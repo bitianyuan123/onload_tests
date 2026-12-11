@@ -1,16 +1,48 @@
-# vLLM 与 SGLang 的 HiSparse 算子差异
+# HiSparse 算子差异分析
 
-在单步 DSA decode 中，两个框架都能把真实 miss 表达为「从哪一行复制到哪个物理槽」。这个边界适合接公共搬运后端。请求内位置的解释、热槽身份、LRU 和最终 attention 索引仍须遵守各框架的约定。[阶段一设备接口](hisparse-onload-on-datasystem-算子设计.md#op-layout) · [两个框架的适配点](hisparse-onload-on-datasystem-推理框架改造.md#framework-changes)
+> **定位**：五份文档系列之四。**纯差异分析**：逐参数 IPO 对比 → 五类差异深析 → 归一判定与可行性。不含设计（见《hisparse-算子归一与解耦设计.md》）。
+> **前置**：《hisparse-基础知识.md》（通用概念、三坐标空间 A 索引/B host/C device、**§8 两侧同构的算法骨架**）；两份实现剖析（各自布局/管理/传输细节）。**本文不重复骨架与实现细节，只讲差异本身**。
+> **贯穿例子**：基础知识 §0——rid/state=42、batch_idx=3、p=100、j=7、K=2048、HOT=4096、bf16 row_bytes=1152；SGLang B=1/槽位517；vLLM B=64/L_g=4/块41/phys=2631/attn_idx=10503。
+> **路径**：SGLang 相对 `f:\code\LLM\sglang`（核 `hisparse.cuh`、投机 `hisparse_spec.cuh`、协调器 `hisparse_coordinator.py`）；vLLM 相对 `f:\code\LLM\vllm`（核 `csrc/hisparse_kernels.cu` 下称 `:行号`）。
+> **判定符号**：✅ 可直接归一（恒等退化/可空/标量）；⚠️ 需实测或条件保留；❌ 划出边界。
+>
+> **两条主因果链**（本文的核心，其余差异都挂在它们下面）：
+> - **「块」意味着什么** → §1.4（一个 B 牵动分配/布局/表规模/指令四件事）→ §4.1（共址如何逼出块最外）
+> - **索引语义为何互为镜像** → §4.1.4（host 映射恒等与否）→ §4.2（两个钩子谁干活、SGLang 省在哪的量化）
 
-对照工作区 SGLang `aa754655a936` 与 vLLM `3e8d2867b46a`。下文对照输入输出，再用同一历史位置走完两侧流程，并说明布局、层组和投机分支的适配条件。示例取请求状态行 42、批内行 3、历史位置 100、逻辑热槽 7、top-k 2048、热容量 4096，bf16 单行 1152 B。vLLM 用每块 64 行、四层同组、块号 41，SGLang 逐槽绑定到物理行 517。历史行号以相应报告的检出为准。[SGLang 上游实现](sglang-hisparse-深度代码分析报告.md) · [vLLM 上游实现](vllm-hisparse-深度代码分析报告.md)
+---
 
-## 1. host 源页、HBM 常驻页和热槽
+## 0. 结论
+
+**单步路径的所有差异都是参数化差异，没有语义级分歧，可以归一。** 四个支撑事实：
+
+1. vLLM 的解析/拷贝分离已在 SGLang 模板空间内（`SkipIO=true + RecordMissPlan=true`；作者注释 `hisparse.cuh:750` "can be separated into a new kernel"）。
+2. SGLang token 粒度绑定表 = vLLM 块粒度公式在 B=1 时的恒等退化。
+3. 核心状态转移（建哈希→命中→LRU 紧凑→驱逐→身份覆写→计划，基础知识 §8.1）在所有参数化差异下不变。
+4. 解析决策层无关（两侧解析核都无层循环），差异只在拷贝侧 launch 形态（§4.5）。
+
+**唯一语义级差异**：SGLang 暂存轮转投机破坏「绑定恒定 I1」，划为独立契约（§4.4）。
+
+**四条不变式**（归一契约的锚点，完整论证见设计文档 §2）：
+
+| 编号 | 名称 | 内容 |
+|---|---|---|
+| I1 | 绑定恒定 | 绑定表核内只读，驱逐只改身份表，不移动物理存储 |
+| I2 | 键空间一致 | 身份表存什么键，写后失效就用同种键比对 |
+| I3 | 计划同点决策 | miss 计划在驱逐决策同一处记录 |
+| I4 | 形状恒定 | 输出形状与 batch 内容无关，CUDA graph 可捕获 |
+
+---
+
+## 1. 术语精确化（差异分析专用）
+
+通用记号见基础知识 §0.3。本文额外需要：
 
 ### 1.1 三种存储角色
 
 | 角色 | 位置 | 装什么 | 准入策略 |
 |---|---|---|---|
-| host 源层 | 本机 host pool | 可下沉的历史 KV；新生成的 dirty 页可能仅在 GPU | 明确写完成后才可读；池化还须版本化获取 |
+| host 源层 | pinned 主机内存 | 全量 KV | 永远有 |
 | 常驻页 resident | GPU | 最近写入窗口（host 的写回缓存，`coordinator.py:89-98` 类文档） | 按写入时间 |
 | 热区 hot | GPU | indexer 选中的历史 token，每请求 HOT 槽 | 按 top-k + LRU |
 
@@ -33,22 +65,70 @@
 bytes_per_block = max(各组页字节和)   ← 取最大不是求和（kv_cache_planning.py:420-437）
 ```
 
-### 1.4 分配、绑定、选择和执行的单位
+### 1.4 「块」是什么：一个 B 牵动四件事
 
-源码中至少有四个不同的单位。区分这些单位后，可以分别调整池对象大小、地址表和 kernel 配置。
+**先分清三个同名的 block_size**（互不相干，SGLang 调用点分开传，`hisparse_coordinator.py:1451-1454`）：
 
-| 单位 | SGLang | vLLM |
+| 名称 | 含义 | SGLang | vLLM |
+|---|---|---|---|
+| CUDA thread block | 一次 launch 的线程数 | 960 | 1024 |
+| **KV 块 B** | KV 池分配粒度（token/块） | page_size=**1** | **64** |
+| 稀疏选择块 | indexer 打分粒度 | SPARSE_BLOCK_SIZE | 无 |
+
+下文「块」一律指 KV 块。**「B=64 是 vLLM 独有」不准确**——SGLang 有 page_size，DSA 取 1 而已。
+
+**B 一旦定下，四件事被同时决定**（这是「块」与布局/管理/计算的全部关系）：
+
+```
+                        ┌─① 分配粒度：一次租 B 个 token 的存储
+                        │    SGLang: 1 token/单位（page_size=1，allocator/hisparse.py:264）
+                        │    vLLM:   64 token/块，按块数申请（single_type_kv_cache_manager.py:3119-3122）
+                        │
+   B（token/块）─────────┼─② 内存布局：块内 B 个 token 挨着，块间隔 L_g 层
+                        │    block_stride_bytes = L_g × B × row_bytes
+                        │    B=1 且 L_g=1 ⇒ 退化为 row_bytes（本层连续）
+                        │
+                        ├─③ 管理表规模：绑定表按块压缩，末维 ceil(HOT/B)
+                        │    HOT=4096: SGLang 4097 项（含保留槽）/ vLLM 64 项
+                        │
+                        └─④ 计算指令：每次寻址要算 /B 与 %B
+                             B=1  ⇒ 商=自身、余=0，编译器常量折叠后指令消失
+                             B=2^k ⇒ 移位与掩码（block_div/block_mod，:169-177）
+                             其它 ⇒ 真整数除法（最贵）
+```
+
+**①②③④ 的因果方向是单向的**：B 由分配需求决定，布局/表规模/指令形态都是它的后果。反过来不成立——不能为了省一次除法去改 B，那会改变分配粒度与显存占用。
+
+**④ 两侧的真实情况不同**（不是「同一套算术取不同 B」）：
+
+| | SGLang | vLLM |
 |---|---|---|
-| 分配页大小（token/页） | 分配器和模型使用配置的 page_size；CUDA PD 用例有 64。示例可取 1 | 从 source specs 取得同一 block size；本文示例取 64，resident/hot 沿用 |
-| 热区绑定粒度 B_bind | 每个热槽保存一个绝对目的槽，等价 B_bind=1，与上面的分配页大小独立 | 绑定表保存整块号，`table[j // B] * B + j % B` 得物理行 |
-| 选择单位 | 线性 DSA 按位置，MiniMax 可按稀疏块选，需再展开 | 本文 DSA 路径按 token |
-| CTA block size | 单步 CUDA 核使用配置的线程数 | CUDA resolve 与 gather 有各自的线程块配置 |
+| 核内有无块算术 | **完全没有**——绑定表每槽一项，值直接就是物理槽位 d，查表即得 | 有：`get_physical_hot_row`（`:179-186`）算 `table[j/B]×B + j%B` |
+| B 怎么进核 | `page_size` 是形参（`:403`）但**函数体内从不使用**；调用点传 1（`coordinator:1453`） | 运行时标量 `hot_block_size` |
+| 除法成本 | 不存在 | B=2^k 走移位；要编译期常量才能特化（`kFixedBlockSize`，`:1291-1301`） |
 
-SGLang 绑定使用逐槽索引；vLLM 的线性 DSA 视图可在每个物理块之间留下其他层和对齐空间。简单无额外填充的例子中，`block_stride_bytes = L_g * B * row_bytes`，实际应从视图读取。分配块大小不能决定层布局或选择粒度。在块内，vLLM 每个 miss 只从 host 拷所选行；热区所租块数由 HOT 预先决定。源码可对照 [SGLang 分配器](../sglang/python/sglang/srt/mem_cache/allocator/hisparse.py)、[SGLang PD 配置实例](../sglang/test/registered/e2e/models/test_dsa_glm52_hisparse.py)、[vLLM 布局](../vllm/vllm/v1/hisparse/layout.py)和 [vLLM 地址换算](../vllm/csrc/hisparse_kernels.cu)。
+**所以「B=1 省掉除法」的准确说法是**：B=1 让绑定表可以每槽存绝对槽位，从而**根本不需要块算术这段代码**，而不是「同一段代码里除法被优化掉」。归一实现若统一写成 `table[j/B_bind]×B_bind + j%B_bind`，B_bind=1 时需保证它是编译期常量，否则会比 SGLang 现状多出除法指令——这是 §5.2 #3 判定为 ✅ 但实现时要注意的点。
 
-**热区块数恒定**：`ceil(HOT/B)` 一次租满（`single_type_kv_cache_manager.py:3119-3123`），**与选中哪些 token、miss 多少无关**。4096 个 token 全 miss 也只用 64 块——槽位与块静态整除绑定，驱逐只改身份表不改块归属。代价仅是 HOT 不对齐 B 时尾部 ≤B−1 槽闲置。
+**B 的取值由谁决定**（两侧动机完全不同）：
 
-**绑定粒度和源/目的布局分别传递**。下面为无额外 padding 的打包示例。
+| | SGLang | vLLM |
+|---|---|---|
+| 决定因素 | **稀疏换入粒度**：indexer 按 token 选，选 1 个不该占 64 个槽 ⇒ B=1 | **前缀缓存约束从源组传导**（下方三步） |
+| 代价 | 绑定表 4097 项、无块压缩 | 选中 1 个 token 也要整块 64 槽驻留 |
+
+vLLM 的 B 传导三步（**不是「三个数被强制相等」**）：
+
+```
+① 源组块大小唯一（layout.py:189-192）
+   ← 块哈希按 B 个 token 算，必须与调度器一致，否则前缀命中错位
+② 常驻组、热区组沿用同一个 gpu_block_size（:212, :217）
+   ← 共址（§1.2）要求两角色块号可互换
+③ 运行期校验 host 组 == 常驻组（coordinator.py:149-158）
+```
+
+**热区块数恒定**：`ceil(HOT/B)` 一次租满（`single_type_kv_cache_manager.py:3119-3123`），**与选中哪些 token、miss 多少无关**。4096 个 token 全 miss 也只用 64 块——槽位与块静态整除绑定，驱逐只改身份表不改块归属（I1）。代价仅是 HOT 不对齐 B 时尾部 ≤B−1 槽闲置。
+
+**B 的两个角色必须分开传**（当前两侧恰好相等，但回答不同问题）：
 
 ```
 角色一（除法）：绑定表压缩率 B_bind   项数 = ceil(HOT/B_bind)，槽 j → 项 j/B_bind
@@ -60,53 +140,53 @@ SGLang 绑定使用逐槽索引；vLLM 的线性 DSA 视图可在每个物理块
 
 ---
 
-## 2. 单步解析器的输入、处理和输出
+## 2. IPO 逐参数对比
 
-以下按调用时传入的字段、解析顺序和输出消费者对照。
+骨架同构（基础知识 §8.1），下表只列**参数化差异**。每项：语义变化 → 吸收手段。
 
-### 2.1 调用方传入的张量和参数
+### 2.1 Input（13 项）
 
-| 参数 | SGLang | vLLM | 适配方式 |
-|---|---|---|---|
-| 选择结果 | `top_k [bs,K]`，1 block=1 请求 | `global_indices [num_tokens,K]`，1 block=1 行 | 行 grid+领头选举，R=1 退化 |
-| 身份表键 | token 位置 p | host 行 g | SourceKey（宽松定义）+ 可空 host 表（§4.2） |
-| 绑定表 | `[max_reqs, HOT+page]` 每槽一项，值=物理槽位 | `[max_reqs, ceil(HOT/B)]` 每 B 槽一项，值=块号 | B_bind=1 恒等退化：`table[j/1]*1+j%1 = table[j]` |
-| host 源索引 | `host_cache_locs [max_reqs,max_ctx]` i64，**仅 miss 查** | **无**（g=全局 slot，`:9-11`） | 可空 |
-| 源页表 | **无** | `source_block_table [num_reqs,max_pages]`，每元素查 | 可空（对应上行的 host 映射） |
-| 常驻捷径 | `device_locs` 每 token 一项（可选，生产未启用） | `resident_block_table` 每 B token 一项存块号，0=读host | 可空 + B_resident |
-| 保留槽 | j=HOT 固定槽；**身份表末维 HOT+page，LRU 末维 HOT**（`coordinator:706-725`） | 无保留槽（最新 token 在常驻页） | **三字段**：hot_capacity / lru_capacity / newest_slot_index。两容量不可合一（保留槽不进 LRU） |
-| LRU | `[L,max_reqs,HOT]` i16 | `[max_states,HOT]` i16 | 共享有效 index 组一份，独立层单持 |
-| 请求身份 | `req_pool_indices[bid]`→rid（一级，rid 即持久槽） | `request_ids[bid]`→batch_idx→`request_state_indices[...]`→state_row（两级） | 可空，空时恒等。两级换来批次重排零搬移 |
-| 序列长度 | `seq_lens` 必需（保留槽判定+短序列快路径） | 不需要 | 条件必需：有保留槽时不可省 |
-| KV 基址 | 解析也传（融合核阶段 5 用） | 解析不传（纯索引） | 只有实际拷贝才使用 KV 基址。plan-only 需另外隔离可能已更新的驻留元数据 |
-| miss 计划形状 | 扁平 per-request：`[bs,cap]`+counts | 按行分段：`clamp(total-(row-first)×K,0,K)`；prefill 用 **mask 形式** `[num_rows,K]`+mask（`:841-868`） | 可适配每行计数或 mask；源编号按实际位宽检查 |
-| vLLM 独有 | — | attention_indices / attention_block_stride / valid_counts / stats / max_union_rows / hash_size | 全部可空或标量 |
+| # | 参数 | SGLang | vLLM | 吸收 |
+|---|---|---|---|---|
+| 1 | 选择结果 | `top_k [bs,K]`，1 block=1 请求 | `global_indices [num_tokens,K]`，1 block=1 行 | ✅ 行 grid+领头选举，R=1 退化 |
+| 2 | 身份表键 | token 位置 p | host 行 g | ✅ SourceKey（宽松定义）+ 可空 host 表（§4.2） |
+| 3 | 绑定表 | `[max_reqs, HOT+page]` 每槽一项，值=物理槽位 | `[max_reqs, ceil(HOT/B)]` 每 B 槽一项，值=块号 | ✅ B_bind=1 恒等退化：`table[j/1]*1+j%1 = table[j]` |
+| 4 | host 源索引 | `host_cache_locs [max_reqs,max_ctx]` i64，**仅 miss 查** | **无**（g=全局 slot，`:9-11`） | ✅ 可空 |
+| 5 | 源页表 | **无** | `source_block_table [num_reqs,max_pages]`，每元素查 | ✅ 可空（与 #4 互为镜像） |
+| 6 | 常驻捷径 | `device_locs` 每 token 一项（可选，生产未启用） | `resident_block_table` 每 B token 一项存块号，0=读host | ✅ 可空 + B_resident |
+| 7 | 保留槽 | j=HOT 固定槽；**身份表末维 HOT+page，LRU 末维 HOT**（`coordinator:706-725`） | 无保留槽（最新 token 在常驻页） | ✅ **三字段**：hot_capacity / lru_capacity / newest_slot_index。两容量不可合一（保留槽不进 LRU） |
+| 8 | LRU | `[L,max_reqs,HOT]` i16 | `[max_states,HOT]` i16 | ✅ 语义全同，按组取一份 |
+| 9 | 请求身份 | `req_pool_indices[bid]`→rid（一级，rid 即持久槽） | `request_ids[bid]`→batch_idx→`request_state_indices[...]`→state_row（两级） | ✅ 可空，空时恒等。两级换来批次重排零搬移 |
+| 10 | 序列长度 | `seq_lens` 必需（保留槽判定+短序列快路径） | 不需要 | ⚠️ 条件必需：有保留槽时不可省 |
+| 11 | KV 基址 | 解析也传（融合核阶段 5 用） | 解析不传（纯索引） | ✅ 解析不传，拷贝传；SkipIO 等价 |
+| 12 | miss 计划形状 | 扁平 per-request：`[bs,cap]`+counts | 按行分段：`clamp(total-(row-first)×K,0,K)`；prefill 用 **mask 形式** `[num_rows,K]`+mask（`:841-868`） | ✅ 统一 i32 + per-row + mask 布局 |
+| 13 | vLLM 独有 | — | attention_indices / attention_block_stride / valid_counts / stats / max_union_rows / hash_size | ✅ 全部可空或标量 |
 
-### 2.2 从命中判断到写回计划
+### 2.2 Process（逐阶段）
 
 | 阶段 | 差异 | 判定 |
 |---|---|---|
-| 填充守卫 | SGLang `bid≥num_real`；vLLM `state_row<0`（两级间接后） | 统一 state_row<0，SGLang 无映射时退化为 bid 比较 |
-| 快路径 | SGLang `seq_len≤HOT`（解析前判，恒等驻留）；vLLM `host_positions==0`（翻译后判，全常驻） | **两个都保留**：判据语义不同不可互替（长序列全常驻 vLLM 走而 SGLang 不走） |
-| 建哈希 | 键 p vs g；容量编译期 2K vs 运行时 min(hash_size,4RK)；Knuth 取模 vs `__umulhi` 无除法；值 i16 vs i32 | 键=SourceKey、容量/函数取 vLLM 形式； 值 dtype 需实测（i32 功能全但 smem 翻倍挤驻留） |
-| 命中检测 | SGLang LRU 序间接 gather 读身份表、命中即写输出（1 pass）；vLLM 槽位序合并读+位图、LRU 序紧凑（2 pass） | 语义等价，性能取舍需实测（取决于命中率与 HOT） |
-| miss 配对驱逐 | SGLang 看 `!=TOKEN_HIT`，vLLM 用 `entry==position` 选首现 | 分别按两侧有效输入约束验重复位置和槽配对 |
-| LRU 写回 | 三段 `[陈旧 \| 刚载入 \| 命中]`，写法不同数学等价 | 可按上述顺序回放 |
-| 拷贝 | 同核阶段 5 vs 独立 gather 核 | 记录计划、完成各平面的 gather 后才可比较输出，原地身份须隔离 |
+| 填充守卫 | SGLang `bid≥num_real`；vLLM `state_row<0`（两级间接后） | ✅ 统一 state_row<0，SGLang 无映射时退化为 bid 比较 |
+| 快路径 | SGLang `seq_len≤HOT`（解析前判，恒等驻留）；vLLM `host_positions==0`（翻译后判，全常驻） | ⚠️ **两个都保留**：判据语义不同不可互替（长序列全常驻 vLLM 走而 SGLang 不走） |
+| 建哈希 | 键 p vs g；容量编译期 2K vs 运行时 min(hash_size,4RK)；Knuth 取模 vs `__umulhi` 无除法；值 i16 vs i32 | ✅ 键=SourceKey、容量/函数取 vLLM 形式；⚠️ 值 dtype 需实测（i32 功能全但 smem 翻倍挤驻留） |
+| 命中检测 | SGLang LRU 序间接 gather 读身份表、命中即写输出（1 pass）；vLLM 槽位序合并读+位图、LRU 序紧凑（2 pass） | ⚠️ 语义等价，性能取舍需实测（取决于命中率与 HOT） |
+| miss 配对驱逐 | miss 判定 `!=TOKEN_HIT` vs `entry==position`（首现）；其余全同 | ✅ 逻辑完全同构 |
+| LRU 写回 | 三段 `[陈旧 \| 刚载入 \| 命中]`，写法不同数学等价 | ✅ |
+| 拷贝 | 同核阶段 5 vs 独立 gather 核 | ✅ SkipIO+回放 ≡ vLLM 默认 |
 
-**拷贝原语**：SGLang 内联 PTX 成对 64-bit、`kPairsPerLane=2` 显式 ILP（656B 载荷在一次循环中发出多路读取，`hisparse.cuh:142-169`）；vLLM 根据源地址、目的地址和长度选择三档拷贝粒度（`:59-87`）。656B = DSA fp8 缩放行宽（512 fp8 NoPE + 16 scale + 128 bf16 RoPE，`dsa_quant_k_cache.py:8-10`），与贯穿例子的 bf16 1152B 是两种 dtype 配置，算子只当标量收。 ILP 收益需实测，SGLang 思路可反哺。
+**拷贝原语**：SGLang 内联 PTX 成对 64-bit、`kPairsPerLane=2` 显式 ILP（656B 一次 host 往返，`hisparse.cuh:142-169`）；vLLM 朴素 uint4 三档对齐降级（`:59-87`）。656B = DSA fp8 缩放行宽（512 fp8 NoPE + 16 scale + 128 bf16 RoPE，`dsa_quant_k_cache.py:8-10`），与贯穿例子的 bf16 1152B 是两种 dtype 配置，算子只当标量收。⚠️ ILP 收益需实测，SGLang 思路可反哺。
 
-### 2.3 调用方消费的索引、计划和字节
+### 2.3 Output（逐项）
 
-| 输出 | SGLang | vLLM | 适配方式 |
+| 输出 | SGLang | vLLM | 吸收 |
 |---|---|---|---|
-| 注意力下标 | 物理槽位 d（B=1 ⇒ d=phys=attn_idx，一个数走到底） | attention_indices（含空洞视图下标） | attention_block_stride=1 退化 |
-| 目的地坐标 | 与上同一个数 | hot_indices（phys 块坐标编码） | 可合并输出 |
-| 有效计数 / 统计 | 无 | valid_counts / stats[2] | 可空 |
-| 身份表更新 | 覆写 p | 覆写 g | SourceKey |
-| LRU 更新 | 三段重写 | 同 | 可按上述顺序回放 |
-| 计划源/目的/计数 | i64 h / i32 d / per-request | i32 g / i32 phys / per-row | 保留 i64 源或经检查转换为有界分片内 i32 偏移 |
-| KV 字节 | 阶段 5 写 | 不写 | SkipIO |
+| 注意力下标 | 物理槽位 d（B=1 ⇒ d=phys=attn_idx，一个数走到底） | attention_indices（含空洞视图下标） | ✅ attention_block_stride=1 退化 |
+| 目的地坐标 | 与上同一个数 | hot_indices（phys 块坐标编码） | ✅ 可合并输出 |
+| 有效计数 / 统计 | 无 | valid_counts / stats[2] | ✅ 可空 |
+| 身份表更新 | 覆写 p | 覆写 g | ✅ SourceKey |
+| LRU 更新 | 三段重写 | 同 | ✅ |
+| 计划源/目的/计数 | i64 h / i32 d / per-request | i32 g / i32 phys / per-row | ✅ 统一 i32 + per-row |
+| KV 字节 | 阶段 5 写 | 不写 | ✅ SkipIO |
 
 **两个输出服务两个消费者**（注意力核 / gather 核），不是主备索引。
 
@@ -114,7 +194,7 @@ SGLang 绑定使用逐槽索引；vLLM 的线性 DSA 视图可在每个物理块
 
 ## 3. 完整示例：一个 token 走完两侧全链路
 
-用开头的请求分别追踪身份键、物理行和 attention 下标。
+场景与参数见头部贯穿例子。按三坐标空间走（基础知识 §4）：
 
 ```
 【A 索引空间】
@@ -166,11 +246,11 @@ vLLM：  同组 4 层在块 41 内相邻页。层 c 地址 = slab + 41×294,912 
 
 ## 4. 五类差异深析
 
-每类：**产生原因 → 关键图/代码 → 判定**。
+每类：**产生原因 → 关键图/代码 → 判定**。布局与索引的通用原理见基础知识 §2/§4，此处只讲两侧为何不同。
 
 ### 4.1 内存布局：B 与共址如何决定步长排列
 
-#### 4.1.1 用张量 stride 对照两侧地址
+#### 4.1.1 先纠正一个错误对比
 
 「SGLang 每层独立张量 vs vLLM 打包 slab」**不是同层次对比**。vLLM 常规路径同样是一块 backing + 每层 `as_strided` 视图（`worker/utils.py:596-642`），且支持 6 种布局、其中 3 种是层最外（`kv_cache_layout.py:23-28`）。**块最外是 HiSparse 的特定要求，不是 vLLM 的通用原则**。
 
@@ -180,8 +260,8 @@ vLLM：  同组 4 层在块 41 内相邻页。层 c 地址 = slab + 41×294,912 
 |---|---|---|
 | shape / stride（元素） | `(size+page, 1, D)` / `(D, D, 1)` | `(num_blocks, B, D)` / `(bytes_per_block/itemsize, D, 1)` |
 | 第 0 维语义 | token 槽位 d | **物理块号 b** |
-| 相邻 token 地址差 | row_bytes 恒定 | 块内 row_bytes；相邻块的块首间距为 block_stride_bytes |
-| 本层数据物理连续 | 此线性 DSA 视图连续 | 取决于实际块步长；打包示例的相邻块之间含其他层数据 |
+| 相邻 token 地址差 | row_bytes 恒定 | 块内 row_bytes；跨块 block_stride_bytes |
+| 本层数据物理连续 | 是 | 否（块间隔着同组其它层的页） |
 
 用贯穿例子画出两侧本层的字节序列（B=64、L_g=4、row_bytes=1152）：
 
@@ -198,7 +278,7 @@ vLLM 本层（B=64，块最外）：
   自检：294,912 − 64×1152 = 294,912 − 73,728 = 221,184 ✓
 ```
 
-#### 4.1.2 vLLM 当前如何把共址映射到块最外布局
+#### 4.1.2 vLLM 为什么被迫块最外（完整因果链）
 
 ```
 ① 两种存储角色共址（§1.2）
@@ -211,15 +291,17 @@ vLLM 本层（B=64，块最外）：
    通用块管理器的分配单位是「一个块号」，不是「一层的字节段」
         │
         ▼
-③ 该实现用统一 bytes_per_block 的块最外 backing，组内逐层放页
-   layout.py 在构造 HiSparse 张量配置时校验这一布局
+③ 一个块号必须覆盖组内全部层的页
+   否则租一个块只够一层用，其余层要各自租块 ⇒ 块表退化成每层一张
+   ⇒ 组内各层的页必须挨着排在同一个块内 = 块最外
+   layout.py:411-413 硬校验：非块最外直接 raise
         │
         ▼
 ④ 热区因共址只能跟随同一布局
    ⇒ 热区本层视图第 0 维是块号，寻址出现 /B、%B 与 block_stride
 ```
 
-共址保证两个角色看见相同的物理字节；块最外是此处 HMA 实现的布局约束。共用块号本身也可由多个基址各自计算偏移。SGLang 线性 DSA 示例每层持有独立张量并按绝对槽号寻址。
+**关键**：这条链的起点是**共址**（管理需求），不是「vLLM 喜欢打包」。SGLang 没有常驻页角色（用保留槽 + eager 备份替代，§1.1），没有共址需求，因此可以每层独立 `torch.zeros` + B=1，本层天然连续。
 
 #### 4.1.3 两条约束不能互相解释
 
@@ -227,8 +309,8 @@ vLLM 本层（B=64，块最外）：
 
 | 约束 | 决定什么 | 驱动原因 | 源码 |
 |---|---|---|---|
-| **块大小统一** | derived 组与源组共用 B（示例为 64） | 当前实现要求源 specs 有唯一块大小，并向 resident/hot 传递 | `layout.py:189-192` |
-| **块最外** | 维度的**顺序** | HMA 的块最外 backing 与同层 resident/hot 共址校验 | `layout.py:411-413` |
+| **块大小统一** | B 的**取值**（=64） | 前缀缓存：块哈希按 B 个 token 算，须与调度器一致 | `layout.py:189-192` |
+| **块最外** | 维度的**顺序** | 共址：一个块号须覆盖组内全部层 | `layout.py:411-413` |
 
 即使 B 统一，也可以选层最外布局（vLLM 常规路径就是）；即使块最外，B 也可以取别的值。**两条约束正交**。
 
@@ -258,7 +340,7 @@ vLLM 本层（B=64，块最外）：
 
 #### 4.1.6 判定
 
- **两个 stride 作为运行时标量即可**。令 B=1、L_g=1 ⇒ `attention_block_stride=1`、`block_stride_bytes=row_bytes`，vLLM 两个公式恒等退化为 SGLang 形式：
+✅ **两个 stride 作为运行时标量即可**。令 B=1、L_g=1 ⇒ `attention_block_stride=1`、`block_stride_bytes=row_bytes`，vLLM 两个公式恒等退化为 SGLang 形式：
 
 ```
 attn_idx = (d/1)×1 + d%1 = d + 0 = d
@@ -266,7 +348,7 @@ addr     = base + (d/1)×row_bytes + (d%1)×row_bytes
          = base + d×row_bytes + 0 = base + d×row_bytes
 ```
 
-**对算法零影响**：核心状态转移全在编号空间，布局只改这两处寻址算术。
+**对算法零影响**：核心状态转移全在编号空间（基础知识 §8.1），布局只改这两处寻址算术。
 
 **官方文档覆盖**：布局选择只写结果没写因果（共址→块最外这条链只在代码硬校验里）；「一组解析一次+逐层拷贝」写了做法与动机（`hisparse.md:237-241`）但没点破「解析层无关」这个底层原因。
 
@@ -301,17 +383,17 @@ indexer 输出 p（请求内相对位置）
 
 #### 4.2.2 为什么必须这样安排：两侧的 host 寻址方式不同
 
-根源在 §4.1.4 那张表的最后一行——**热区的身份键到 host 行的映射是不是恒等**：
+根源在 §4.1.4 那张表的最后一行——**p 到 host 行的映射是不是恒等**：
 
 ```
-SGLang：host 池以页为单位分配（pool_host/hisparse.py:38 alloc_page）
+SGLang：host 池由 HiCache 按页分配（pool_host/hisparse.py:38 alloc_page）
         分到的物理页号取决于当时池的空闲情况 ⇒ 与请求内位置 p 无关
         ⇒ 必须维护 req_to_host_pool[rid, p] 这张表才能找到 host 行
         表形状 [max_reqs, max_compressed_context_len + page]（coordinator:682-687）
         ★ 这是一张「请求数 × 上下文长度」的大表
 
 vLLM： host 池按全局 KV slot 编号，host 行 i 就是全局 slot i（:9-11 注释）
-        ⇒ 不需要额外的逐 token host 行映射表
+        ⇒ 不需要任何 per-request 映射表
         但 indexer 给的是请求内相对位置 p，仍需 p → 全局 slot
         ⇒ 查 source_block_table[batch_idx, p/B]（每请求一张小页表）+ 乘加
 ```
@@ -336,7 +418,7 @@ vLLM： host 池按全局 KV slot 编号，host 行 i 就是全局 slot i（:9-1
 放大倍数 = 2048 / 205 ≈ 10×
 ```
 
-在上述每个 miss 只取一次逻辑源行的假设下，访问次数比为 1 / miss 率。命中率越高，提前翻译越亏——而 HiSparse 的设计目标恰恰是高命中率（热区装的就是反复被选中的 token）。
+**放大倍数 = 1 / miss率**。命中率越高，提前翻译越亏——而 HiSparse 的设计目标恰恰是高命中率（热区装的就是反复被选中的 token）。
 
 代价还有访存形态：`req_to_host_pool` 是 `[max_reqs, max_ctx]` 的 **i64** 大表（`coordinator:682-687`）。同一请求内 2048 次访问按 p 散乱跳（p 是 indexer 选出的历史位置，不连续），跨整个上下文长度，locality 很差；miss 时才查的 205 次同样散乱，但总量少一个数量级。
 
@@ -353,18 +435,27 @@ vLLM 的 `translate_topk_entry`（`:217-261`）一次调用同时产出 g 与 re
 
 注意该函数的嵌套结构：常驻判定写在 `if (source_block_table != nullptr)` 内部（`:228` 开、`:243` 嵌套）。**这不是遗漏**——解析核的生产调用点断言源表必非空（`index_group.py:253-254`），全常驻 / prefill 规模的批走 `_convert_once` 普通转换、**根本不进解析核**（`:234-252`）。源表为空只是核函数保留的通用性，此时无常驻表可查也符合语义。
 
-#### 4.2.4 两种索引翻译的接口
+#### 4.2.4 一句话概括镜像关系
 
-适配器提供源身份键和 host 行换算。SGLang 通常让真实 miss 查询较大的 host 位置表，vLLM 用较小的 source 块表同时翻译和检查常驻。两侧核对同一个请求内的源数据身份。
+```
+SGLang：host 映射贵（大表）⇒ 推迟到 miss 才付钱，键用便宜的 p
+vLLM：  host 映射便宜（小页表）且能顺带判常驻 ⇒ 提前付清，键用 g，后面全免
+```
+
+**两边都是各自约束下的最优解，不存在「谁更先进」。**
+
+#### 4.2.5 判定与配套风险
+
+✅ **可归一**：SourceKey 采用宽松定义（请求内唯一标识一份源数据的整数，**不规定必须是 host 行号**）+ 两个可空钩子：
 
 ```
 source_block_table == nullptr  ⇒ key_of 恒等      （SGLang 走这条）
 host_loc_table     == nullptr  ⇒ host_row_of 恒等 （vLLM 走这条）
 ```
 
-这两个钩子可统一表达源行翻译。上述 90% 热命中示例中，提前翻译所有位置会增加约十倍的逻辑查表次数；实际访问还取决于融合核是否再次查询同一行、缓存命中和特定布局。
+主循环（基础知识 §8.1）完全共享，分叉只在这两个钩子内部。**不能强行统一成 host 行号**——那会让 SGLang 的大表访问放大 10×。
 
- **写后失效使用同一种身份键。**：身份表存什么键，写后失效就必须用同种键比对。vLLM 的 `invalidate_written_slots` 拿被重写的 host slot 去比身份表（`:898-935`，逐元素 `row[offset] == slot` 则置 -1），因为它的键就是 g。若归一后换了键语义而失效逻辑没跟着换 → **静默读陈旧数据**（不报错、结果错）。
+⚠️ **配套风险 I2（键空间一致）**：身份表存什么键，写后失效就必须用同种键比对。vLLM 的 `invalidate_written_slots` 拿被重写的 host slot 去比身份表（`:898-935`，逐元素 `row[offset] == slot` 则置 -1），因为它的键就是 g。若归一后换了键语义而失效逻辑没跟着换 → **静默读陈旧数据**（不报错、结果错）。
 
 设计要求适配层强制提供 `invalidation_keys()`，并加测试断言「写后必 miss」。
 
@@ -375,7 +466,7 @@ host_loc_table     == nullptr  ⇒ host_row_of 恒等 （vLLM 走这条）
 | 格式 | 一个 token 的字节 | 寻址 | 统一 row_bytes？ |
 |---|---|---|---|
 | MLA（两侧） | 一段连续（bf16 1152 / fp8 缩放 656） | 1 次线性 | 能 |
-| MHA（仅 SGLang MiniMax M3） | K/V 两个基址各一段 | 2 次线性 | 能（各一个） |
+| MHA（仅 SGLang M3） | K/V 两个基址各一段 | 2 次线性 | 能（各一个） |
 | DSv4 C4（仅 SGLang） | 页内 value/scale 两段分离 | 页定位+2 次页内偏移 | **不能**（576 vs 8） |
 
 C4 关键数字（`kvcacheio.cuh:17-40`）：页 64 token，`kPageBytes=37440`（584×64 上取整到 576 倍数），`kScaleOffset=36864`。index=100 → 页1偏移36 → value 地址 58176、scale 地址 74592；误用线性 `100×584=58400` 差 224B 且 scale 找不到。
@@ -386,11 +477,11 @@ C4 关键数字（`kvcacheio.cuh:17-40`）：页 64 token，`kPageBytes=37440`�
 
 **准确表述**：KV **存储格式**只在 gather 感知；**选择结果语义**必须在 resolve 入口感知。
 
-实验原型可在 resolve 中展开 token 或块选择，在 gather 中按线性、双平面或 C4 页布局执行复制。当前检出的 vLLM 拒绝 DeepSeek V4 的 HiSparse 配置。接入还需核对模型索引、页布局、写回和 attention 路径，单独验证这些组合。[vLLM 布局检查](../vllm/vllm/v1/hisparse/layout.py)
+**判定**：✅ 两个正交策略轴分属两个核：`SelectionPolicy{Tokens,Blocks}`（resolve）+ `CopyPolicy{Linear,SplitKV,Dsv4C4}`（gather）。实例数 2+3=5 不是 2×3=6（设计文档另加 kFixedBlockSize 特化轴故 4+3=7）。**额外收益**：vLLM 接入 DSv4 只加 gather 特化，resolve 一行不改。
 
-### 4.4 投机 decode 如何提交或丢弃候选行
+### 4.4 投机：两种建模，一个划界
 
-同一请求一次处理多个候选位置时，设备热槽数量仍然有限。两种实现对候选槽的提交与回收采用不同的状态机。
+**矛盾**（基础知识 §6.2）：投机放大需求 R 倍，HOT 固定。两种回答：
 
 | | vLLM 并集式 | SGLang 暂存轮转式 |
 |---|---|---|
@@ -404,8 +495,8 @@ C4 关键数字（`kvcacheio.cuh:17-40`）：页 64 token，`kPageBytes=37440`�
 | 验证 token | 常驻页（拒绝自然覆写） | 额外页（接受后搬移） |
 | 释放 | 直接 | **缓冲 ∪ 暂存区去重**（`coordinator:1354-1362`） |
 | 持久状态 | 2 张（身份+LRU） | +4 张（cuckoo 双候选/CLOCK 纪元/epoch 标签联合哈希/暂存槽表，`coordinator:219-245`） |
-| 绑定表核内只读 | **满足** | **破坏**（仅 rotate_compact；direct_overflow 不写绑定表） |
-| 判定 | 参数扩展（R 从 1 变大） | 独立契约 |
+| I1 | **满足** | **破坏**（仅 rotate_compact；direct_overflow 不写绑定表） |
+| 判定 | ✅ 参数扩展（R 从 1 变大） | ❌ 独立契约 |
 
 **SGLang 为什么这样设计**（四个决策）：验证 token 写额外页（拒绝零回滚）；gather 不驱逐（不知谁被接受，先拷暂存区）；commit 交换不拷贝（gather 已搬过，再搬=两次）；CLOCK 不 LRU（R 行下 LRU 要 R 遍扫描，`:737-740` 注释）。
 
@@ -419,12 +510,12 @@ C4 关键数字（`kvcacheio.cuh:17-40`）：页 64 token，`kPageBytes=37440`�
 
 **解析核两侧都不遍历层**（SGLang 全函数无 layer 变量；vLLM grep layer 零命中）。层由调用方切片传入。依据：单步槽位号层无关（`hisparse.cuh:699` "locs are layer-independent"）。
 
-**在模型允许共享 index 且绑定兼容时，两框架可以一组解析一次**：
+**两框架都据此一组解析一次**（基础知识 §8.6）：
 
 | | SGLang anchor/skip | vLLM leader/followers |
 |---|---|---|
 | 分组依据 | 模型共享 indexer 输出（`coordinator:134-156`） | 同一 index group（`index_group.py:339-379`） |
-| 状态归属 | 普通层分别保存状态；共享组实际消费 anchor 的计划 | **组内共享一份**（`runtime.py:631-641`） |
+| 状态归属 | 每层一份但内容 lockstep 同步 | **组内共享一份**（`runtime.py:631-641`） |
 | 其余层 | 专用回放核（固定 4 block 低占用） | 同一 gather_compact 逐层换基址（≤64 block 限流） |
 
 **拷贝侧四种 layer_span**：
@@ -442,7 +533,7 @@ C4 关键数字（`kvcacheio.cuh:17-40`）：页 64 token，`kPageBytes=37440`�
 
 **写回合并边界**：按相同 resident_source_index 的连续层段合并，段尾一次批量 DMA（`worker.py:728-734`）；描述符上限平台相关（CUDA 0=无上限，ROCm 分块，`cache_kernels.cu:93-107`）。
 
-**判定**：在同一有效共享组内可按组解析。层和目的视图的绑定分别验证。拷贝 launch 形态需实测——fused 与 single 并行划分不同（warp 绑 token 层串行 vs warp 绑 miss 层间 launch 并行），SM 占用与访存局部性不同，不是「加个 for 循环」。归一契约的目的地必须能表达多层，否则 C4 被迫退化失去省 launch 收益。
+**判定**：解析零差异；状态归属统一**按组**；拷贝 launch 形态 ⚠️ 需实测——fused 与 single 并行划分不同（warp 绑 token 层串行 vs warp 绑 miss 层间 launch 并行），SM 占用与访存局部性不同，不是「加个 for 循环」。归一契约的目的地必须能表达多层，否则 C4 被迫退化失去省 launch 收益。
 
 ---
 
@@ -457,14 +548,53 @@ C4 关键数字（`kvcacheio.cuh:17-40`）：页 64 token，`kPageBytes=37440`�
 | **策略级**（语义等价的性能取舍） | 扫描顺序、哈希值 dtype、layer_span、拷贝 ILP | 实测后定 |
 | **参数级**（同一语义不同数值/编号） | stride、SourceKey、绑定粒度、请求下标（§4.1-4.2） | 运行时标量+可空指针 |
 
-单步 DSA 的数据移动可共用；暂存轮转等有不同提交或释放语义的路径需要独立处理。
+**核心洞察**：状态转移在四类差异下都不变，差异全长在核心边缘。参数级占绝大多数且吸收手段统一。
 
-### 5.2 接入时如何做差分
+### 5.2 22 项判定表
 
-- **身份。** 把同一位置在两框架的源身份、物理目的行、attention 下标分别记录下来，执行一次写后失效。用缓存键的实际坐标检查下一次访问，避免请求位置与 host 行混用。
-- **布局。** 记录实际张量的源、目的行步长和块步长。在跨块、非连续块尾、双平面、C4 value/scale 分段的输入下逐段比字节。框架存在保留槽时，同时检查身份表容量和 LRU 容量。
-- **执行。** 用短序列、全驻留、远端源但 HBM 已命中、有效冷行、重复选择和按层不同的绑定分别测试。远端有效行在本层补齐后才能进入 attention。开启投机时另验该框架的候选提交和释放方式。
-- **性能。** 单遍间接扫描与双遍合并读取、哈希值位宽以及多层合并 launch 均需在指定硬件、热容量和命中率下实测。更换布局或内存池时重新记录每次实际搬运的字节。[本地解耦原型](hisparse-算子归一与解耦设计.md) · [阶段一算子验收](hisparse-onload-on-datasystem-算子设计.md#op-changes)
+| # | 差异 | 判定 | 吸收 |
+|---|---|---|---|
+| 1 | grid 语义（请求 vs 行） | ✅ | 行 grid+领头选举 |
+| 2 | 身份表键 | ✅ | SourceKey+可空 host 表 |
+| 3 | 绑定粒度 | ✅ | B_bind=1 退化（须编译期常量，否则多出除法，§1.4④） |
+| 4 | 注意力编号一套 vs 两套 | ✅ | attention_block_stride=1 退化 |
+| 5 | 请求状态间接 | ✅ | 可空 |
+| 6 | 源页表 | ✅ | 可空 |
+| 7 | 常驻捷径粒度 | ✅ | 可空+B_resident |
+| 8 | 保留槽+两个容量 | ✅ | 三字段（hot_capacity/lru_capacity/newest_slot_index） |
+| 9 | 扫描顺序 | ⚠️ | 实测 |
+| 10 | 哈希值 dtype | ⚠️ | 实测 |
+| 11 | 哈希容量 | ✅ | 运行时库内算 |
+| 12 | 哈希函数 | ✅ | 取 __umulhi |
+| 13 | 计划 dtype | ✅ | 统一 i32 |
+| 14 | 计划分段 | ✅ | per-row + mask 形式 |
+| 15 | 融合 vs 分离 | ✅ | SkipIO |
+| 16 | seq_lens | ⚠️ | 保留槽时必需（条件必需，非性能取舍） |
+| 17 | KV 基址 | ✅ | 解析不传 |
+| 18 | 统计 | ✅ | 可空 |
+| 19 | 模板轴 13 参数→3 轴 | ✅ | 运行时参数化+2 模型策略轴 |
+| 20 | LRU 段序写法 | ✅ | 统一 |
+| 21 | 状态归属按层 vs 按组 | ✅ | 统一按组 |
+| 22 | 拷贝 launch 形态 | ⚠️ | 多层目的地契约+实测 |
+
+**统计**：18 ✅ + 4 ⚠️（9/10/22 性能需实测，16 条件必需）。**0 项不可归一**。本表不含投机：SGLang 暂存轮转划独立契约；vLLM 并集式已被 #1 覆盖。
+
+### 5.3 十项容易误判的地方
+
+1. 布局差异是**步长**不是形状，需两个 stride（单位不同）。
+2. 保留槽不只是 bool，**身份表容量与 LRU 容量是两个数**（HOT+page vs HOT）。
+3. 模型格式不完全与 resolve 无关——TopKIsBlocks 是反例。
+4. 投机不都是语义级——vLLM 并集式仍满足 I1。
+5. 「所有层打包进 slab」≠「所有层挤进一个块」——块只装当前占有它的组。
+6. 一个槽位号/行号**只定位一层**，不定位一个 token 的全部层。
+7. B 有两个角色（表压缩率除法 / 步长因子乘法），不能合成一个参数。
+8. B 由源组传导，不是「三个数被强制相等」。
+9. **B 是原因不是结果**：分配粒度 → 布局/表规模/指令形态，因果单向（§1.4）。不能为省一次除法去改 B。
+10. **翻译时机不是「谁更优」而是约束不同**：SGLang 大表贵所以推迟，vLLM 小页表便宜且能顺带判常驻所以提前（§4.2）。强行统一键语义会让一侧放大 10×。
+
+**结论**：归一不是抹平差异，而是把不变的核心抽成契约、可变的边缘留成策略。契约结构/API/分层见《hisparse-算子归一与解耦设计.md》。
+
+---
 
 ## 附录：源码索引（差异论点专用）
 

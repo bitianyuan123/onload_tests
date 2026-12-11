@@ -1,18 +1,18 @@
 # vLLM HiSparse 实现剖析
 
-这份报告追踪一个历史 token 怎样从 host source 页进入 GPU 热区，并说明调度器何时可以收回原来的 GPU 页。需要增加池化后端时，直接查[vLLM 的 connector、worker 与 runtime 改动](hisparse-onload-on-datasystem-推理框架改造.md#framework-vllm)。
-
-当前检出为 `3e8d2867b46a`。正文的历史 CUDA 行号对应 `ae525e95b9` 的 `csrc/hisparse_kernels.cu`。修改当前版本时按函数名定位。[驻留与搬运核](../vllm/csrc/hisparse_kernels.cu) · [runtime](../vllm/vllm/v1/hisparse/runtime.py) · [coordinator](../vllm/vllm/v1/hisparse/coordinator.py) · [worker](../vllm/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py)
-
-下文用一行 KV 核对不同编号。`req_state_idx=42`、`batch_idx=3`，请求内位置 100 映射到块 41 内的槽 7，在 `B=64` 时设备物理行是 2631，attention 视图下标是 10503。取 `L_g=4`、`K=2048`、`HOT=4096`，bf16 行宽 1152 B。[SGLang 对应实现](sglang-hisparse-深度代码分析报告.md) · [两侧算子差异](hisparse-算子差异分析.md)
+> **定位**：五份文档系列之三。只讲 **vLLM 特有的参数化与增量**；通用概念与两侧同构的算法骨架见《hisparse-基础知识.md》§1-8，本文不重复。
+> **方法**：源码行号可查证；伪代码表达逻辑，自然语言只补「为什么」。
+> **贯穿例子**：沿用基础知识 §0——req_state_idx=42、batch_idx=3、p=100、j=7、B=64、L_g=4、块 41、phys=2631、attn_idx=10503、K=2048、HOT=4096、bf16 row_bytes=1152。
+> **路径**：相对 `f:\code\LLM\vllm`。核函数 `csrc/hisparse_kernels.cu`（下称 `:行号`）；运行时 `vllm/v1/hisparse/runtime.py`；协调器 `vllm/v1/hisparse/coordinator.py`；worker `vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py`。
+> **配套**：《sglang-hisparse-深度代码分析报告.md》（对侧）→《hisparse-算子差异分析.md》（差异）→《hisparse-算子归一与解耦设计.md》（设计）。
 
 ---
 
 ## 1. 定位与场景视图
 
-**本地 KV 连接器**：host pool 为可下沉的 KV 分配 backing，新写的 dirty 行可以暂时只有 GPU 副本。GPU 的两类存储为——**常驻页**（最近写入窗口的写回缓存，`coordinator:88-97` 类文档）与**热区**（每请求 HOT 槽 LRU，核函数按需换入）。与 SGLang 的定位差异：
+**本地 KV 连接器**：全量 KV 在 pinned host，GPU 留两类小容量存储——**常驻页**（最近写入窗口的写回缓存，`coordinator:88-97` 类文档）与**热区**（每请求 HOT 槽 LRU，核函数按需换入）。与 SGLang 的定位差异：
 
-- **不要求 PD 分离**（prefill 走 staging 路径，§4.3）；**不关前缀缓存**——在稀疏 attention 的 source/resident/hot 三种角色中，由 source 组发布哈希（§3.4）。
+- **不要求 PD 分离**（prefill 走 staging 路径，§4.3）；**不关前缀缓存**——host 源组是唯一发布块哈希的组（§3.4）。
 - 模型：DSA / QSA；**不支持 DSv4**（`layout.py:65-69`）。
 - 投机 = 并集式（HOT ≥ R×K 硬校验），不是双核函数（§4.2）。
 
@@ -24,7 +24,7 @@ host pinned（LBNHC 层最外，压平 [host_rows, 576]）
   p=100 → source_block_table[3, 1]=89 → g = 89×64+36 = 5732
 
 GPU 共享 slab（HMA 打包，块最外；所有组共用一块物理显存）
-  物理块 b 当前给某一组 = [该组层0页|该组层1页|…|可能的 padding]
+  物理块 b = [组0层0页|组0层1页|…|hot组层k页|…]
   各组字节区间重叠、块号独占；块 0 = 沉洞（无 GPU 副本/读 host）
 
   请求 42 常驻页：residency[组,42,页] → GPU 块号（0=读host）
@@ -53,7 +53,7 @@ GPU indexer 组：独立普通 KV 组，全量驻留，前缀可缓存
 
 ## 2. 概念坐标系（vLLM 特有的三组区分）
 
-vLLM 额外需要三组区分：
+通用记号见基础知识 §0.3。vLLM 额外需要三组区分：
 
 ### 2.1 两套请求下标空间
 
@@ -152,27 +152,27 @@ update_residency（:525-547）每步：
 ① 计划+pin（coordinator:771-827）→ ② 下发命令 → ③ worker 执行
    （restore 在 forward 前 H2D；spill 在下一步提交，排在 draft 镜像之后）
 → ④ 回执计数 → ⑤ 全部 worker completed 才释放 GPU 引用（:999-1003）
-   → 发布 host 块哈希（按本实例 host 写完成的连续页发布本地前缀，:621-647）
+   → 发布 host 块哈希（只发布已持久化前缀，:621-647）
 ```
 
-在稀疏 attention 的 source、resident 和 hot 三组中，source 组按本机 host 写完的连续页发布前缀哈希。resident/hot 组关闭 `prefix_cacheable`，存活的 GPU 副本仍可被同实例的 host 前缀命中复用。indexer 是另一组，拥有自己的块和传输属性。`finish_host_import` 收到外部传输完成通知后推进 host source 的可读状态，调用方仍须确认下一次 top-k 所需的 indexer 块确实可用。跨实例接手时要分别跟踪这两类数据。[组布局](../vllm/vllm/v1/hisparse/layout.py#L249) · [导入完成与前缀依赖](../vllm/vllm/v1/hisparse/coordinator.py#L687)
+**只有 host 源组发布哈希**（resident/hot 的 `prefix_cacheable=False`，`single_type_kv_cache_manager.py:2970-3003`）。host 前缀命中可**收养**尚未回收的 GPU 副本零拷贝变回常驻（`coordinator:267-299`）。
 
 ### 3.5 行镜像与写后失效
 
 - **行镜像**：不等页封存，本步写过的 token 行即同步 host。调度器给页内包络（`coordinator:833-886`），worker 用实际写过的 slot（staging 流异步 D2H 的 slot_mapping）筛出连续 run（`worker.py:107-156`）。
-- **写后失效**：host 行被重写 ⇒ 热区旧副本作废。专用核 `invalidate_written_slots`（`:898-935`）：grid=(被写 token 数, 组数)，**指针的张量**（各组身份表基址打包成 i64 数组，`runtime.py:1093-1102`）一次 launch 失效所有组；对齐时以 int4 一次读四个槽；实际带宽需实测。
+- **写后失效**：host 行被重写 ⇒ 热区旧副本作废。专用核 `invalidate_written_slots`（`:898-935`）：grid=(被写 token 数, 组数)，**指针的张量**（各组身份表基址打包成 i64 数组，`runtime.py:1093-1102`）一次 launch 失效所有组；对齐时 int4 向量读 4 倍带宽。
 
 ---
 
 ## 4. 算子 IPO
 
-Python runtime 按 index group 调度解析工作。host 包装负责参数校验和启动，设备驻留核写出索引与 miss 计划，另一次 gather 启动再搬 KV 字节。
+**结构：三层两次 launch**。Python 编排（流/组分工）→ host 包装（校验/降级/发射）→ device 解析核（**纯索引，不碰字节**）；字节由独立 gather 核搬。算法骨架见基础知识 §8.1。
 
 ### 4.1 解析核 `hisparse_resolve_residency`
 
-**调用方提供的输入**（核函数视角，`:323-351`）：§3.2 各表 + 标量（各表步长、B、HOT、hash_size、max_union_rows、attention_block_stride 等）。host 包装 22 参数 = 14 必选 + 8 optional，成对约束（request_ids↔source 表、三 swap 张量同供等，`:1104-1184`）。
+**Input**（核函数视角，`:323-351`）：§3.2 各表 + 标量（各表步长、B、HOT、hash_size、max_union_rows、attention_block_stride 等）。host 包装 22 参数 = 14 必选 + 8 optional，成对约束（request_ids↔source 表、三 swap 张量同供等，`:1104-1184`）。
 
-**解析顺序**
+**Process 阶段流水**（骨架同基础知识 §8.1，vLLM 增量加粗）：
 
 ```
 阶段P  top-k 预取（:369-377）      ★身份解析前先发 2 个 top-k 加载，
@@ -186,14 +186,14 @@ Python runtime 按 index group 调度解析工作。host 包装负责参数校�
                                    并集 > max_union_rows → __trap()（硬失败）
 阶段2  槽位序扫描+命中位图（:574-609）★按槽位序（非LRU序）扫，读合并；
                                    kSlotBatch=4 批量加载；__any_sync warp 收敛探测
-阶段2b LRU 序紧凑（:612-669）      查位图判命中，ballot+popc+scan 分区
+阶段2b LRU 序紧凑（:612-669）      查位图判命中，ballot+popc+scan 分区（基础知识§8.4）
 阶段3  miss 配对驱逐（:677-777）   ★is_miss = (entry==position) 只有首次引用算 miss
                                    身份覆写 + 计划记录 + 两套索引写出
 阶段4  跨行补写（:789-812）        ★仅 R>1：同 chunk 内晚解析的条目补写索引
 阶段5  LRU 三段重写（:823-835）    [陈旧可驱逐 | 刚载入 | 命中]
 ```
 
-**返回的索引和被更新的状态**　`attention_indices`（attn_idx）+ `hot_indices`（phys）+ `valid_counts` + 紧凑 miss 计划（按行分段 `clamp(total-(row-first)×K, 0, K)`，`:782-787`）+ 身份/LRU 原地更新 + stats。**不写 KV 字节**。
+**Output**：`attention_indices`（attn_idx）+ `hot_indices`（phys）+ `valid_counts` + 紧凑 miss 计划（按行分段 `clamp(total-(row-first)×K, 0, K)`，`:782-787`）+ 身份/LRU 原地更新 + stats。**不写 KV 字节**。
 
 **两套编号一次写出**（`store_hot_index`，`:188-200`）：
 
@@ -204,13 +204,13 @@ attention_indices[index] = (phys/B)*attention_block_stride + phys%B;  // → 注
 
 贯穿例子：phys=2631 → attn_idx = 41×256+7 = **10,503**。自检 10,503×1152 = 41×294,912+7×1152 = 12,099,456 ✓。
 
-**统计口径**：对走热区解析的有效引用，`write_entry_index` 把首次实际换入计一次 miss，同一行后续引用计作 hit；纯常驻直通可绕开该分支。传输量应由紧凑计划的有效 miss 数乘各搬运层的行字节数计算。
+**统计口径**：并集条目（首现计 miss，后续引用计 hit，`:295-299`），非 top-k 元素。
 
-**执行配置**：grid=num_tokens（行粒度），block=1024 固定；smem 按预算定 hash_size（目标容量因子为 4，还受实际内存预算约束）；唯一特化轴 `kBlockSize`（所有启用块大小=64 → 移位特化，表未提供不检查该项，`:1294-1298`）。驻留核只处理索引，字节复制由 gather 核完成。
+**执行配置**：grid=num_tokens（行粒度），block=1024 固定；smem 按预算定 hash_size（负载因子 ≤1/4，`:211`）；唯一特化轴 `kBlockSize`（所有启用块大小=64 → 移位特化，表未提供不检查该项，`:1294-1298`）。**dtype 无关**（只搬字节，`:15`）。
 
 ### 4.2 投机：并集式（同一核函数，R 变大）
 
-vLLM 投机路径的容量要求为**HOT ≥ R×K 硬校验**（`runtime.py:133,142-150`），默认 `(R+1)×K`；装得下就不需要暂存/额外页/回滚。
+原理见基础知识 §6。vLLM 回答：**HOT ≥ R×K 硬校验**（`runtime.py:133,142-150`），默认 `(R+1)×K`；装得下就不需要暂存/额外页/回滚。
 
 ```
 ① 调度 sort：有 draft 的请求排前，一请求占 R 个连续行
@@ -267,11 +267,11 @@ for row in range(blockIdx.x, num_rows, gridDim.x):
 
 ### 5.1 拷贝原语的 vLLM 增量
 
-本地 CUDA 拷贝分支如下。`copy_row_warp`（`:59-87`）按对齐三档降级（16B uint4 / 4B / 逐字节），`__ldcg/__stcg` 绕 L1 留 L2；**无显式多路 ILP 编排**（依赖编译器与硬件 outstanding）。host 层强制 row_bytes%16==0 ⇒ 实际几乎总走 16B 路径。
+原理见基础知识 §8.7。增量：`copy_row_warp`（`:59-87`）按对齐三档降级（16B uint4 / 4B / 逐字节），`__ldcg/__stcg` 绕 L1 留 L2；**无显式多路 ILP 编排**（依赖编译器与硬件 outstanding）。host 层强制 row_bytes%16==0 ⇒ 实际几乎总走 16B 路径。
 
 ### 5.2 页级 DMA：驱动批量
 
-spill/restore/行镜像走 `cuMemcpyBatchAsync`（`cache_kernels.cu:110-192`，CUDA≥12.8；否则逐描述符回退；ROCm 8192 分块）。worker 用 numpy 视图直填描述符（`worker.py:700-708`）批量填写；描述符池化复用。**每层基址 host 侧逐层取 `data_ptr()`**——块内偏移纯算术，无需设备数组。
+spill/restore/行镜像走 `cuMemcpyBatchAsync`（`cache_kernels.cu:110-192`，CUDA≥12.8；否则逐描述符回退；ROCm 8192 分块）。worker 用 numpy 视图直填描述符（`worker.py:700-708`）零 Python 循环；描述符池化复用。**每层基址 host 侧逐层取 `data_ptr()`**——块内偏移纯算术，无需设备数组。
 
 ### 5.3 五条流与一个 step 时序
 
@@ -302,8 +302,8 @@ finish_forward：行镜像 + 写后失效 → record host_write_event
 
 ### 5.4 IPC 三层
 
-1. **调度器↔worker**：连接器元数据携带物理页传输、请求相关的行镜像和 residency 更新；调度器持有请求生命周期。多 worker 计数相加、拷贝 id 取并集。
-2. **TP rank 间**：满足 shared-host 条件（复制型 MLA、对应并行与多进程配置）时每节点一份 shm（32 段并行 pre-fault）；**单写者 rank**（leader）做 DMA；CUDA IPC 事件经 CPU gloo all_gather 分发，非写者 wait leader 的写完成；CoW 后全体 barrier。
+1. **调度器↔worker**：连接器元数据只含物理坐标；请求身份/逻辑页状态留调度器。多 worker 计数相加、拷贝 id 取并集。
+2. **TP rank 间**：MLA 复制型 host KV 每节点一份 shm（32 段并行 pre-fault）；**单写者 rank**（leader）做 DMA；CUDA IPC 事件经 CPU gloo all_gather 分发，非写者 wait leader 的写完成；CoW 后全体 barrier。
 3. **进程内**：指针张量（§3.5）。
 
 ---
@@ -319,7 +319,7 @@ finish_forward：行镜像 + 写后失效 → record host_write_event
 
 ### 6.2 约束与默认值
 
-当前平台需注册 HiSparse backend。本仓 CUDA 和 ROCm 均有实现；ROCm 为每 rank 独立 host 池。禁 PP>1、DCP>1 及单独选择 cudagraph_mode=FULL，要求 reserve-full-isl 与 hybrid manager；FULL_AND_PIECEWISE 在支持的 decode 批次可包含 FULL graph。[后端](../vllm/vllm/v1/hisparse/backend.py) · [配置校验](../vllm/vllm/config/vllm.py)
+强约束：仅 CUDA backend；禁 PP>1 / DCP>1 / FULL graph；必须 reserve-full-isl + hybrid manager；DSA/QSA；host 组先于常驻组；块大小源组传导一致；布局块最外。
 
 默认：HOT=(R+1)×K；eager_host_mirror=True；host_pool_gib 必填；resolve 1024 / gather 512×≤64 / plan 1024×≤256 / invalidate 256；kHashLoadInverse=4；ACTIVE_TAIL_PAGES=2。
 

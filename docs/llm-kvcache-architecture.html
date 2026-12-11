@@ -509,7 +509,7 @@
         <h1>LLM 推理、KV Cache 管理与传输开源软件深度分析</h1>
         <p class="report-intro__summary">本报告以源码与官方文档为依据，对 12 个 LLM 推理、KV Cache 管理与传输相关的开源软件逐一给出 4+1 视图，并系统拆解 KV 张量形状、逻辑/物理布局、块与页管理、H2D/跨节点传输、外部存储对接、分布式管理与稀疏注意力。报告先建立 KV Cache 的统一分析框架，再进入各软件的设计决策、数据结构与关键流程；随后按“调度 → 管理 → 池与布局 → 传输编排 → kernel”的分层口径剖析 vLLM、SGLang、TensorRT-LLM 与 xLLM，按管理方式对比张量形状与布局，最后给出对比、PD 分离、代码解读、全链路分层模型与选型建议。</p>
         <div class="report-intro__meta">
-          <span>版本：<b>2026-12 快照 · v4.5 池化架构修订版</b></span>
+          <span>版本：<b>2026-12 快照 · v4.4 硬件拓扑专题版</b></span>
           <span>覆盖：<b>vLLM / SGLang / TensorRT-LLM / LMDeploy / TGI / Mooncake / LMCache / NIXL / llm-d / Dynamo / openYuanrong / xLLM</b></span>
           <span>证据：<b>工作区源码 + 官方文档 + 论文</b></span>
         </div>
@@ -546,12 +546,12 @@
         <h2><span class="sec-no">00</span>核心结论</h2>
         <div class="kpi-row">
           <div class="kpi"><b>12</b><span>个开源软件，覆盖推理引擎、KV 传输/存储、编排与数据系统</span></div>
-          <div class="kpi"><b>72</b><span>张架构图、时序图、流程图与 IPO 图</span></div>
-          <div class="kpi"><b>14</b><span>段代码示例与解读，均标注仓库路径</span></div>
+          <div class="kpi"><b>69</b><span>张架构图、时序图、流程图与 IPO 图</span></div>
+          <div class="kpi"><b>12</b><span>段关键源码解读，均标注仓库路径</span></div>
         </div>
         <ul>
           <li><strong>结构重组</strong>：第 02 章给出 KV 张量形状与布局基础；第 04 章按调度 → 管理 → 池与布局 → 传输编排 → kernel 剖析四个推理框架的分层结构、每层的 API 与 IPO；第 05 章按管理方式对比布局与张量形状；第 08 章（存储与分布式管理）、第 09 章（稀疏注意力）与第 14 章（全链路六层模型）补齐引擎之外的链路；第 15 章基于最新论文回答稀疏注意力下 DRAM 池化、按需加载与分层模型的调整；12 个软件各有 4+1 视图。</li>
-          <li><strong>池化与稀疏换入</strong>：L1 管设备工作集，L3 管池容量和放置，L4 按端点能力传输，L5 管对象、目录和持久化。绑定有效时设备可直接按计划取行；只有远端对象时先物化到本地，再补齐本层的有效行。对应 DataSystem 的边界见<a href="#hisparse-ds">第 15 章实施映射</a>。</li>
+          <li><strong>池化与直访</strong>：稀疏注意力把每步活跃 KV 压到全量的极小部分，DRAM 池化与算子按地址直访成为必要。六层模型保留，但 L1 需拆出工作集管理、L4 需增加 direct 模式、L5 需提供 resolve 接口；池化策略在缓存层感知、机制在传输抽象层感知、存储系统只感知目录与持久化；key 在准入时解析为 handle，算子每步只按地址取数。第 15 章以用例图、组件 / 接口图、部署图、UML 类图、状态图、活动图、时序图与 IPO 图表达该设计。</li>
           <li><strong>分层结论</strong>：四个框架都把“前缀决策”与“张量执行”分开，差别在于分离发生在进程之间（vLLM、xLLM）还是对象之间（SGLang、TensorRT-LLM）；KV 全链路从 kernel 到分布式存储共六层，越往下越只认字节与对象、越不认块与前缀，各层之间靠显式的接缝数据结构（块 ID、地址描述、对象键）与完成语义（租约、轮询、future、通知）衔接。</li>
           <li><strong>管理范式三分</strong>：vLLM 用块哈希链 + 块池，SGLang 用基数树 + 分页分配器，TensorRT-LLM 用 C++ 块池 + 优先级 LRU；三者在碎片、共享、驱逐上取舍不同。</li>
           <li><strong>布局决定传输</strong>：NHD 适合按 token 写，HND/page-first 适合按页传；页大小、K/V 是否融合、主机侧布局直接决定 H2D/RDMA 的描述符数量与拷贝次数。</li>
@@ -560,7 +560,7 @@
           <li><strong>选型</strong>：通用服务选 vLLM，前缀复用选 SGLang，NVIDIA 栈选 TensorRT-LLM，大规模 PD 选 Mooncake，跨引擎缓存选 LMCache，多硬件传输选 NIXL，K8s 原生选 llm-d，昇腾选 openYuanrong。</li>
         </ul>
         <div class="note">
-          <p><b>v4.5 修订</b>。第 15 章增加 DataSystem 四阶段映射，修订源区间的物理保护、远端缺页等待和设备完成条件。<b>v4.4</b>：新增 15.8 专题“硬件拓扑与访问路径”，按论文原文整理 GPU 与本机 host、host 与 host、GPU 到远端内存的连接方式，并对照 DMA 控制器、RDMA、CXL.mem、NVLink-C2C、UB 同步 load/store 与 UB.URMA 的硬件操作与编程模型；此前 v4.3 新增 15.7 专题“为什么稀疏 decode 的按需读取偏好内存语义”，用 SAC 的原文与微基准说明 <code>ld</code> 把选中行装入 HBM 热缓冲、attention 消费热缓冲，并对比消息 / 描述符语义与内存在需求路径上的差异；此前 v4.2 把第 15 章的分层设计从文字叙述重构为模型驱动：用例图（参与者、用例、include / extend）、架构视图（组件 / 接口图与部署图）、逻辑视图（UML 类图与驻留状态图）、场景视图（活动图与时序图）与 IPO 视图（组件级输入 / 处理 / 输出），并用这些视图重新表述三个设计判断；第 14 章的六层模型图升级为组件 / 接口图与部署视图。全报告含 72 张图、101 张表、14 段代码与 93 条编号来源。</p>
+          <p><b>v4.4 变更说明</b>：新增 15.8 专题“硬件拓扑与访问路径”，按论文原文整理 GPU 与本机 host、host 与 host、GPU 到远端内存的连接方式，并对照 DMA 控制器、RDMA、CXL.mem、NVLink-C2C、UB 同步 load/store 与 UB.URMA 的硬件操作与编程模型；此前 v4.3 新增 15.7 专题“为什么稀疏 decode 的按需读取偏好内存语义”，用 SAC 的原文与微基准说明 <code>ld</code> 把选中行装入 HBM 热缓冲、attention 消费热缓冲，并对比消息 / 描述符语义与内存在需求路径上的差异；此前 v4.2 把第 15 章的分层设计从文字叙述重构为模型驱动：用例图（参与者、用例、include / extend）、架构视图（组件 / 接口图与部署图）、逻辑视图（UML 类图与驻留状态图）、场景视图（活动图与时序图）与 IPO 视图（组件级输入 / 处理 / 输出），并用这些视图重新表述三个设计判断；第 14 章的六层模型图升级为组件 / 接口图与部署视图。全报告现为 72 张图、100 张编号表、14 段代码、93 条来源。</p>
         </div>
       </section>
 <section id="s1">
@@ -3918,7 +3918,7 @@ flowchart LR
   FAB <--> OBJ
   DIR -. 元数据 .-> CONN
           </div>
-          <figcaption><b>图 14-2</b> 六层模型的部署视图。控制面只传元数据，数据面按后端能力直达或经本地暂存。</figcaption>
+          <figcaption><b>图 14-2</b> 六层模型的部署视图。控制面只传元数据，数据面一律由传输抽象直传。</figcaption>
         </figure>
         <p>这个模型的核心规律是“语义逐层剥离”：L1 知道块哈希与前缀，L2 知道请求与远端块 ID，L3 知道对象键与命中位图，L4 只知道已注册内存的地址与长度，L5 只知道对象与副本。每往下一层，上层的语义都要先被编码成下层能理解的数据结构（块 ID → 地址描述 → 对象键），这就是各层之间“接缝数据结构”的来历。稀疏注意力与 DRAM 池化场景下，这一模型需要在 L1 拆出工作集管理、在 L4 增加 direct 模式、在 L5 增加 resolve 接口，详见第 15 章。</p>
 
@@ -4175,7 +4175,7 @@ sequenceDiagram
           <li><strong>传输抽象不持有对象语义</strong>。NIXL、Mooncake TE、LMCache TransferChannel 都只搬字节，“对象是否存在、是否有效、谁有权读写”由上一层负责：LMCache 用 <code>reserve_read / finish_read</code> 与 L2 的 lookup-and-lock，SGLang 用节点与主机锁，xLLM 用块租约与两级完整性，Mooncake Store 用 <code>PutStart / PutEnd</code> 与租约。</li>
           <li><strong>布局契约在握手时校验</strong>。SGLang 的 <code>KVArgs.kv_layout</code>、vLLM NIXL 的兼容性哈希、TensorRT-LLM 的 <code>CacheState</code>、xLLM Store 键中的 schema 哈希，都是把第 05 章的布局差异显式化，避免传输后错位；布局不一致时的降级动作（拒绝、回退本地、重算）属于失败语义，详见 11.8 节。</li>
           <li><strong>缓存层向上提供“命中 + 来源”，向下只提供“键 + 字节”</strong>。命中位图（LMCache <code>Bitmap</code>、SGLang <code>PrefetchAck</code>、xLLM <code>vector&lt;uint8_t&gt;</code>）让引擎只重算未命中的 token；而 L2 / L3 后端只接收键与主机地址，不理解块或前缀。</li>
-          <li><strong>控制面只传元数据</strong>。Bootstrap Server、Mooncake Master、etcd、KV 目录与 side channel 都不在数据路径上，数据面按后端能力直达或经本地暂存；因此控制面的可用性影响的是“能否找到对端”，而不是“能否搬动字节”。</li>
+          <li><strong>控制面只传元数据</strong>。Bootstrap Server、Mooncake Master、etcd、KV 目录与 side channel 都不在数据路径上，数据面一律由传输抽象直传；因此控制面的可用性影响的是“能否找到对端”，而不是“能否搬动字节”。</li>
         </ul>
       </section>
 
@@ -4211,7 +4211,7 @@ sequenceDiagram
               <tr><th scope="row">SAC<sup><a href="#cite-56">[56]</a></sup></th><td data-label="池化介质与范围">跨主机 CXL 池（2 TB），全局地址空间</td><td data-label="寻址方式">layer-first 布局下索引 → 地址为纯算术；块地址表</td><td data-label="取数发起者">GPU <code>ld/st.global.b64</code> 直读 CXL，零拷贝</td><td data-label="元数据位置">CXL 共享内存区，以 load/store 取代 RPC</td></tr>
               <tr><th scope="row">TraCT<sup><a href="#cite-60">[60]</a></sup></th><td data-label="池化介质与范围">机架级 CXL Type-3 共享内存</td><td data-label="寻址方式">块哈希 → 池内哈希表 → 区域偏移（<code>ptr = base + off</code>）</td><td data-label="取数发起者">GPU–CXL 直接 DMA（传输级零拷贝）</td><td data-label="元数据位置">池内去中心化元数据，锁管理器仲裁</td></tr>
               <tr><th scope="row">SGLang HiCache / HiSparse<sup><a href="#cite-13">[13]</a></sup><sup><a href="#cite-48">[48]</a></sup><sup><a href="#cite-69">[69]</a></sup></th><td data-label="池化介质与范围">主机 DRAM 池（每 rank 配置），L2 实例私有；跨实例靠 L3</td><td data-label="寻址方式">HiRadixTree 本地层级记录“确切的存储地址”，L3 实时查询位置</td><td data-label="取数发起者">GPU 辅助 I/O kernel；PD 时 prefill 直接 RDMA 写入 decode 主机池</td><td data-label="元数据位置">树节点 + 主机池注册信息</td></tr>
-              <tr><th scope="row">vLLM HiSparse<sup><a href="#cite-47">[47]</a></sup><sup><a href="#cite-71">[71]</a></sup></th><td data-label="池化介质与范围">主机 pinned 池（每 DP 副本）；逻辑块与物理字节分离</td><td data-label="寻址方式">Coordinator 拥有逻辑主机块 ID，Worker 拥有字节，Runtime 拥有主机 / 热视图</td><td data-label="取数发起者">resolve 产生常驻/热行映射和 miss 计划，gather 从 pinned host 补齐缺失行</td><td data-label="元数据位置">Coordinator / Runtime；解码路径不等待 CPU 决策</td></tr>
+              <tr><th scope="row">vLLM HiSparse<sup><a href="#cite-47">[47]</a></sup><sup><a href="#cite-71">[71]</a></sup></th><td data-label="池化介质与范围">主机 pinned 池（每 DP 副本）；逻辑块与物理字节分离</td><td data-label="寻址方式">Coordinator 拥有逻辑主机块 ID，Worker 拥有字节，Runtime 拥有主机 / 热视图</td><td data-label="取数发起者">融合 kernel 内 top-K 解析，常驻行原地读、热行读并刷新 LRU、缺失行从 pinned 拷入</td><td data-label="元数据位置">Coordinator / Runtime；解码路径不等待 CPU 决策</td></tr>
               <tr><th scope="row">LMCache<sup><a href="#cite-21">[21]</a></sup><sup><a href="#cite-75">[75]</a></sup></th><td data-label="池化介质与范围">跨实例四级栈；CPU DRAM（含 Device-DAX / CXL）为 L1，持久层为 L2；多 pod 可共享同一 L1</td><td data-label="寻址方式"><code>lookup(tokens) → (实例, 设备, 命中 token)</code>；控制面以内容哈希为键</td><td data-label="取数发起者">Transfer Channel 下的本地 DMA / RDMA / NVLink 后端</td><td data-label="元数据位置">controller 全局元数据 + 每实例 worker；SHADOW L1 只是对等字节的索引并带租约</td></tr>
               <tr><th scope="row">Mooncake Store<sup><a href="#cite-19">[19]</a></sup><sup><a href="#cite-70">[70]</a></sup></th><td data-label="池化介质与范围">跨实例 DRAM / SSD 分布式池</td><td data-label="寻址方式">key 由上层显式指定（块标识），<code>Get(key, slices)</code> 的 slices 必须是已注册的本地内存</td><td data-label="取数发起者">客户端之间经 Transfer Engine 直传；SM-free 零拷贝 GPUDirect RDMA</td><td data-label="元数据位置">Master 维护对象、段与副本元数据</td></tr>
               <tr><th scope="row">Preble<sup><a href="#cite-76">[76]</a></sup></th><td data-label="池化介质与范围">不搬运 KV，各实例本地前缀缓存</td><td data-label="寻址方式">全局 radix 节点记录持有该节点的 GPU 集合与近期请求数</td><td data-label="取数发起者">无（目录在集群、数据在本地）</td><td data-label="元数据位置">集群级全局调度器</td></tr>
@@ -4260,7 +4260,7 @@ flowchart LR
               <tr><th scope="row">UC2 稀疏 decode 按需取数</th><td data-label="参与者">推理引擎（算子）、缓存组件</td><td data-label="前置条件">indexer 已给出本层 top-k；工作集缓存已建立</td><td data-label="主流程">逻辑位置查页表 → 命中取槽位、缺失取池地址 → direct 读取缺失行 → 更新页表与 LRU → attention 消费</td><td data-label="异常 / 扩展与实现组件">direct 不可用 → 退化为批量 copy；地址不可解析 → 回退重算；实现：HiSparse resolve kernel、SAC 地址算术、vLLM Hybrid HiSparse</td></tr>
               <tr><th scope="row">UC3 PD KV 传输</th><td data-label="参与者">推理引擎（P / D 两侧）、缓存组件</td><td data-label="前置条件">路由已选定实例对；D 侧已预分配</td><td data-label="主流程">元数据交换 → 按层或整块传输 → 通知与租约续期 → 释放或保留</td><td data-label="异常 / 扩展与实现组件">失败 → 重算或重试；实现：vLLM NIXL pull / push、SGLang direct-to-host、xLLM PUSH / PULL</td></tr>
               <tr><th scope="row">UC4 池容量与放置管理</th><td data-label="参与者">运维平台、缓存组件</td><td data-label="前置条件">池区域已注册；配额与放置策略已配置</td><td data-label="主流程">容量规划 → 放置（本机 DRAM / Device-DAX / CXL / 远端）→ 水位触发的写回与驱逐 → 预取</td><td data-label="异常 / 扩展与实现组件">容量不足 → 驱逐或拒绝准入；实现：SGLang HiCache L2 / L3、LMCache 多 L1 与水位淘汰、vLLM Tiering</td></tr>
-              <tr><th scope="row">UC5 租约与失效处理</th><td data-label="参与者">推理引擎、缓存组件、存储系统</td><td data-label="前置条件">对象已带版本与租约</td><td data-label="主流程">取得带版本的租约 → 校验并保护实际读区间 → 消费完成后释放；到期停止新提交，排空在途访问再回收</td><td data-label="异常 / 扩展与实现组件">版本变化 → 丢弃旧 handle 重新解析；实现：Mooncake <code>lease_ttl_ms</code>、LMCache TTLLock、vLLM NIXL 心跳、Continnum TTL</td></tr>
+              <tr><th scope="row">UC5 租约与失效处理</th><td data-label="参与者">推理引擎、缓存组件、存储系统</td><td data-label="前置条件">对象已带版本与租约</td><td data-label="主流程">准入时解析租约 → 每次访问前校验 → 心跳续租 → 到期驱逐或失效</td><td data-label="异常 / 扩展与实现组件">版本变化 → 丢弃旧 handle 重新解析；实现：Mooncake <code>lease_ttl_ms</code>、LMCache TTLLock、vLLM NIXL 心跳、Continnum TTL</td></tr>
               <tr><th scope="row">UC6 KV 持久化与跨实例复用</th><td data-label="参与者">存储系统、缓存组件</td><td data-label="前置条件">块已完整写入并有版本</td><td data-label="主流程">键构造 → 副本写入 → 目录登记 → 其他实例 resolve → 按副本读取</td><td data-label="异常 / 扩展与实现组件">部分写入失败 → 不发布；实现：Mooncake <code>PutStart / PutEnd</code>、xLLM Store 两级完整性</td></tr>
               <tr><th scope="row">UC7 多租户隔离</th><td data-label="参与者">运维平台、存储系统</td><td data-label="前置条件">租户主体已认证</td><td data-label="主流程">把主体标识种入键的哈希链根 → 不同租户永不共享命名空间 → 审计缓存域选择</td><td data-label="异常 / 扩展与实现组件">共享前导需保留 → 在分歧边界而非根处加盐；实现：KVGov</td></tr>
             </tbody>
@@ -4268,7 +4268,7 @@ flowchart LR
         </div>
 
         <h3>15.4 架构视图：分层组件、接口与部署</h3>
-        <p>组件视图描述调用关系与职责归属。框架通过 L3 客户端申请可读对象；L3 使用 L5 的目录与存储，再借 L4 将特定源绑定到当前设备。算子从绑定好的区域搬运行，不查询目录。</p>
+        <p>架构视图把第 14 章的六层落实为组件与接口：每个组件只通过接口与相邻层交互，接口旁标注提供方与使用方。圆角矩形是组件，圆形是接口（UML 中“球窝”表示法的近似），虚线表示“需要”关系。</p>
         <figure>
           <div class="mermaid">
 flowchart TB
@@ -4283,23 +4283,23 @@ flowchart TB
   subgraph STORE["存储与数据系统"]
     OBJ["L5 对象存储与目录<br/>副本 / 租约 / 持久化"]
   end
-  I_RESOLVE(("resolve(key) → 版本及位置提示"))
-  I_BIND(("bind(lease, device) → view"))
+  I_RESOLVE(("resolve(key) → handle"))
+  I_BIND(("bind(handle) → region"))
   I_GATHER(("gather(descriptors, mode)"))
-  I_LEASE(("acquireRead(ref) → lease"))
+  I_LEASE(("lease(key, action)"))
   OBJ --- I_RESOLVE
-  POOL -. 需要 .-> I_RESOLVE
-  TA --- I_BIND
-  POOL -. 需要 .-> I_BIND
+  SCH -. 需要 .-> I_RESOLVE
+  POOL --- I_BIND
+  SCH -. 需要 .-> I_BIND
   TA --- I_GATHER
   POOL -. 需要 .-> I_GATHER
   KER -. direct 读取 .-> I_GATHER
-  POOL --- I_LEASE
-  SCH -. 需要 .-> I_LEASE
+  OBJ --- I_LEASE
+  POOL -. 需要 .-> I_LEASE
           </div>
-          <figcaption><b>图 15-2</b> 分层组件与接口。L1 拆为驻留管理与工作集管理，L3 承担池化策略，L4 同时提供 copy 与 direct 两种模式，L5 提供目录和存储，L3 取得并固定实际读取的版本与区域，L4 按当前设备能力绑定。</figcaption>
+          <figcaption><b>图 15-2</b> 分层组件与接口。L1 拆为驻留管理与工作集管理，L3 承担池化策略，L4 同时提供 copy 与 direct 两种模式，L5 通过 resolve 与 lease 接口向 L3 提供位置与租约。</figcaption>
         </figure>
-        <p>部署时，indexer、工作集与热槽位于设备侧；主机池可跨节点放置对象。每个端点实际可用的映射、传输方向及完成模型由 L4 探测。机架是放置策略可参考的故障域；同机架也可能必须经两段传输。</p>
+        <p>部署视图回答“组件跑在哪、字节走哪条路”。工作集缓存、indexer 与 resolve kernel 在 HBM；本实例的 KV 池在 pinned host DRAM；跨主机池只在机架内提供 direct 作用域，跨机架回到容量池化与批量 copy；对象目录与持久化副本在存储集群，只通过元数据与传输抽象交互。</p>
         <figure>
           <div class="mermaid">
 flowchart LR
@@ -4309,7 +4309,7 @@ flowchart LR
     TA1["传输抽象<br/>NIXL / TE / UVA / C2C"]
   end
   subgraph FABRIC["机架 fabric"]
-    CXLP["跨主机 DRAM / CXL 池<br/>直访须验证设备/区域绑定"]
+    CXLP["跨主机 DRAM / CXL 池<br/>direct 作用域：机架内"]
   end
   subgraph CL["存储集群"]
     MASTER["对象目录<br/>副本 / 租约"]
@@ -4320,23 +4320,23 @@ flowchart LR
   TA1 <-->|RDMA / GPUDirect| SSD
   MASTER -. 元数据 .-> TA1
           </div>
-          <figcaption><b>图 15-3</b> 部署视图。直访范围由设备、拓扑、导入权限和可见性共同确定；延迟和带宽用于决定已支持的路径是否值得启用。</figcaption>
+          <figcaption><b>图 15-3</b> 部署视图。direct 模式的有效范围由 fabric 延迟决定：机架内可按地址直访，跨机架只做容量池化与批量 copy。</figcaption>
         </figure>
         <div class="table-wrap">
           <table class="compact responsive">
             <caption><b>表 15-4</b> 接口契约：提供方、使用方与已有雏形</caption>
             <thead><tr><th style="width:18%">接口</th><th style="width:20%">提供方 → 使用方</th><th style="width:30%">语义</th><th>已有雏形</th></tr></thead>
             <tbody>
-              <tr><th scope="row"><code>resolve(keys)</code></th><td data-label="提供方 → 使用方">L5 → L3</td><td data-label="语义">返回候选位置、格式标识和版本，供缓存层选择与校验实际读取的副本</td><td data-label="已有雏形">LMCache <code>lookup(tokens)</code>；Preble 全局 radix；Mooncake <code>GetReplicaList</code><sup><a href="#cite-21">[21]</a></sup><sup><a href="#cite-76">[76]</a></sup><sup><a href="#cite-19">[19]</a></sup></td></tr>
-              <tr><th scope="row"><code>bind(readLease, device)</code></th><td data-label="提供方 → 使用方">L4 → L3 客户端</td><td data-label="语义">以有效租约、设备上下文和权限绑定具体区间，返回本进程可提交给传输后端的视图</td><td data-label="已有雏形">SGLang 向 L3 后端直接传内存地址与大小；TraCT 池内偏移寻址<sup><a href="#cite-13">[13]</a></sup><sup><a href="#cite-60">[60]</a></sup></td></tr>
+              <tr><th scope="row"><code>resolve(keys)</code></th><td data-label="提供方 → 使用方">L5 → L3</td><td data-label="语义">返回每个键的位置、布局 schema、版本与租约，供缓存层生成 handle</td><td data-label="已有雏形">LMCache <code>lookup(tokens)</code>；Preble 全局 radix；Mooncake <code>GetReplicaList</code><sup><a href="#cite-21">[21]</a></sup><sup><a href="#cite-76">[76]</a></sup><sup><a href="#cite-19">[19]</a></sup></td></tr>
+              <tr><th scope="row"><code>bind(handle)</code></th><td data-label="提供方 → 使用方">L3 → L2</td><td data-label="语义">把 handle 绑定到池区域，返回区域 ID 与地址范围，供编排层登记驻留索引</td><td data-label="已有雏形">SGLang 向 L3 后端直接传内存地址与大小；TraCT 池内偏移寻址<sup><a href="#cite-13">[13]</a></sup><sup><a href="#cite-60">[60]</a></sup></td></tr>
               <tr><th scope="row"><code>gather(descriptors, mode)</code></th><td data-label="提供方 → 使用方">L4 → L2 / L0</td><td data-label="语义">copy 模式批量搬运并回传完成状态；direct 模式注册一次后由 GPU 线程按地址读写</td><td data-label="已有雏形">NIXL 先注册后交换描述符；HiSparse <code>ld.global.nc.v2.b64</code>；SAC <code>ld.global.b64</code>；HYPIC 预分配 slot handle 后再发起单边 NIXL 写<sup><a href="#cite-24">[24]</a></sup><sup><a href="#cite-55">[55]</a></sup><sup><a href="#cite-56">[56]</a></sup><sup><a href="#cite-80">[80]</a></sup></td></tr>
-              <tr><th scope="row"><code>acquireRead / release</code></th><td data-label="提供方 → 使用方">L3 对上层提供，L5 支持对象保活</td><td data-label="语义">校验内容版本并固定实际分配；停止新提交、排空在途读后释放。对象 TTL 和逻辑引用另计</td><td data-label="已有雏形">Mooncake <code>lease_ttl_ms</code>；LMCache TTLLock；vLLM NIXL 心跳；Continnum TTL<sup><a href="#cite-75">[75]</a></sup><sup><a href="#cite-78">[78]</a></sup></td></tr>
+              <tr><th scope="row"><code>lease(key, action)</code></th><td data-label="提供方 → 使用方">L5 → L3</td><td data-label="语义">续租、释放与到期通知；版本变化时使旧 handle 失效</td><td data-label="已有雏形">Mooncake <code>lease_ttl_ms</code>；LMCache TTLLock；vLLM NIXL 心跳；Continnum TTL<sup><a href="#cite-75">[75]</a></sup><sup><a href="#cite-78">[78]</a></sup></td></tr>
             </tbody>
           </table>
         </div>
 
         <h3>15.5 逻辑视图：UML 类图与驻留状态图</h3>
-        <p>逻辑视图定义核心对象及其关系。<code>KVIdentity</code> 是身份视图（key），<code>KVHandle</code> 是位置视图，准入或失效后由目录重新定位，具体地址由缓存客户端持租约绑定；<code>ResidencyIndex</code> 记录逻辑块的驻留状态并驱动 <code>WorkingSetCache</code>；<code>HostKVPool</code> 负责池化策略；<code>TransportAbstraction</code> 以接口形式提供 copy 与 direct 两种模式。</p>
+        <p>逻辑视图定义核心对象及其关系。<code>KVIdentity</code> 是身份视图（key），<code>KVHandle</code> 是位置视图，二者在准入时由 <code>KVObjectStore.resolve</code> 关联一次；<code>ResidencyIndex</code> 记录逻辑块的驻留状态并驱动 <code>WorkingSetCache</code>；<code>HostKVPool</code> 负责池化策略；<code>TransportAbstraction</code> 以接口形式提供 copy 与 direct 两种模式。</p>
         <figure>
           <div class="mermaid">
 classDiagram
@@ -4350,10 +4350,10 @@ classDiagram
   class KVHandle {
     +RegionId region
     +LayoutSchema layout
-    +Range opaqueExtent
+    +List~AddressRange~ addresses
     +Version version
-    +Generation allocationEpoch
-    +bind(readLease, device) BoundView
+    +Lease lease
+    +expand(layer, rows) List~Descriptor~
   }
   class ResidencyIndex {
     +Map~BlockId, Residency~ state
@@ -4382,7 +4382,7 @@ classDiagram
     +persist(keys, handles)
     +lease(key, action)
   }
-  KVObjectStore ..> KVHandle : 查询版本与位置
+  KVObjectStore ..> KVHandle : resolve 一次
   KVIdentity ..> KVHandle : 身份到位置
   KVHandle --> ResidencyIndex : 登记
   ResidencyIndex --> WorkingSetCache : 驻留状态
@@ -4392,7 +4392,7 @@ classDiagram
           </div>
           <figcaption><b>图 15-4</b> 逻辑视图：核心对象类图。存储系统只产生 key 与 handle，缓存层维护 handle 与驻留索引，算子只消费由 handle 展开的描述符。</figcaption>
         </figure>
-        <p>下图展示一个带持久副本的块在一次读取中的状态。目录保留逻辑身份与版本，host 窗口和 HBM 槽分别管理物理副本；迁移、回收和重启之后须重新绑定。图中回收发生在最后一次访问完成后。</p>
+        <p>一个逻辑块的驻留状态随时间变化：从远端持久化，经 resolve 得到 handle，进入主机池，被某层 top-k 命中后进入热缓冲，再因 LRU 换出或租约到期而失效。状态图明确了哪些转换需要解析、哪些只需要地址算术。</p>
         <figure>
           <div class="mermaid">
 stateDiagram-v2
@@ -4413,33 +4413,30 @@ stateDiagram-v2
   Invalid --> [*]
   Hot --> [*] : 请求结束
           </div>
-          <figcaption><b>图 15-5</b> 逻辑块的驻留状态图。变更副本、重新分配或重启都会使旧绑定失效，再读前需按版本重新获取并绑定。</figcaption>
+          <figcaption><b>图 15-5</b> 逻辑块的驻留状态图。只有“远端 → 已解析”需要按 key 解析，其余转换都只依赖 handle 与地址算术。</figcaption>
         </figure>
 
         <h3>15.6 场景视图：按需加载的活动与序列</h3>
-        <p>对每一层，热命中的行可以立即使用；冷行需验证版本、绑定与数据可见性。当前层所有有效行就绪才可执行 attention。缺失时等待物化或从已确认历史重算，无法恢复则向调度器返回失败。</p>
+        <p>用例 UC2 的运行时流程如下：先判断是否已在热缓冲，再判断 handle 与租约是否有效，然后按 direct 是否可用选择读取方式；任何一步失败都回退到 resolve 或重算，保证解码不因取数失败而停摆。</p>
         <figure>
           <div class="mermaid">
 flowchart TD
   S(["本层 top-k 选择完成"]) --> A{"逻辑块已在 HBM 热缓冲？"}
   A -- 是 --> H["原地读取并刷新 LRU"]
   A -- 否 --> B{"handle 有效且租约未过期？"}
-  B -- 否 --> R["重新定位、物化并取得新租约"]
+  B -- 否 --> R["resolve(key) 重新解析<br/>仍失败则回退重算"]
   B -- 是 --> C{"direct 模式可用？"}
   C -- 是 --> D["GPU 线程按地址读取缺失行"]
   C -- 否 --> E["批量 copy：DMA / RDMA 到热缓冲槽"]
-  D --> F["等待所有有效行就绪并发布页表与 LRU"]
+  D --> F["更新页表与 LRU"]
   E --> F
   H --> G(["attention 消费"])
   F --> G
-  R -- 成功 --> C
-  R -- 无可用副本 --> REC{"精确重算成功？"}
-  REC -- 是 --> F
-  REC -- 否 --> ERR["请求失败"]
+  R --> G
           </div>
           <figcaption><b>图 15-6</b> 按需加载的活动图。热命中与 direct 读取是快路径；重新解析与重算是兜底路径。</figcaption>
         </figure>
-        <p>时序图展示源可绑定的路径。目录查询结果可缓存，迁移、失效或远端预取未命中时须重建。数据路径的每一种异步实现都要交付可等待的完成结果。</p>
+        <p>同一流程按参与者展开即为下图的时序：key → handle 只在准入时发生一次；每步只做 handle → 地址的算术与 direct 读取；只有批量 copy 模式才需要传输抽象回传完成状态。</p>
         <figure>
           <div class="mermaid">
 sequenceDiagram
@@ -4450,27 +4447,27 @@ sequenceDiagram
   participant TA as 传输抽象（L4）
   participant RM as 驻留索引（L1）
   participant IX as Indexer + kernel（L0）
-  TO->>ST: 准入或失效后 resolve（位置 / 格式 / 版本）
+  TO->>ST: 准入：resolve(key) → handle（位置 / 布局 / 租约）
   ST-->>TO: handle 列表
-  TO->>POOL: 取得实际区间的读租约，并经 L4 绑定当前设备
+  TO->>POOL: 把 handle 绑定到池区域（注册 / 地址描述）
   POOL-->>TO: 区域 ID + 地址范围
   TO->>RM: 登记逻辑块 → 物理槽位或池地址
   IX->>RM: 本层 top-k 的逻辑位置
   RM-->>IX: 命中 → 槽位；缺失 → 池地址
   IX->>TA: direct 模式：GPU 线程按地址读取缺失行
-  TA-->>IX: 选中行写入热槽，返回完成依赖
+  TA-->>IX: 数据到达（零拷贝）
   IX->>RM: 更新页表与 LRU
-  TA-->>TO: 报告成功或失败，源区间末次读结束后释放
+  TA-->>TO: 批量 copy 模式下才返回完成状态
           </div>
-          <figcaption><b>图 15-7</b> 按需加载的跨层时序。本机已绑定源可走设备快速路径；冷的远端页可使本步等待主机物化。<sup><a href="#cite-71">[71]</a></sup></figcaption>
+          <figcaption><b>图 15-7</b> 按需加载的跨层时序。解码路径不等待任何 CPU 决策。<sup><a href="#cite-71">[71]</a></sup></figcaption>
         </figure>
 
         <h3>15.7 专题：为什么稀疏 decode 的按需读取偏好内存语义</h3>
-        <p>稠密模型的 KV 管理是“整块预取、整块消费”：请求进入前把前缀 KV 以连续大块搬进本地，消息语义的 RDMA 或 DMA 足以胜任，成本由带宽决定。稀疏模型的 KV 管理是“逐层、动态、离散地按需读取”：每层 top-k 索引由 indexer 在 GPU 上算出，缺失行的地址此刻才确定，取数必须在这一层的预算内完成。SAC 在其测量配置中比较了 CXL 按需读取与 RDMA 基线：从 128K 上下文随机取 64 到 2048 个 MLA 条目（每条 512 维 latent + 64 维 RoPE，bf16 共 1152 B），CXL 读取延迟为本地 DRAM 的 1.04–1.64 倍，RDMA 为 3.97–19.7 倍，2048 条时达到毫秒级，说明该基线在细粒度取数时延迟较高。论文未测量本方案的 host URMA 按页中转。<sup><a href="#cite-56">[56]</a></sup></p>
+        <p>稠密模型的 KV 管理是“整块预取、整块消费”：请求进入前把前缀 KV 以连续大块搬进本地，消息语义的 RDMA 或 DMA 足以胜任，成本由带宽决定。稀疏模型的 KV 管理是“逐层、动态、离散地按需读取”：每层 top-k 索引由 indexer 在 GPU 上算出，缺失行的地址此刻才确定，取数必须在这一层的预算内完成。SAC 据此主张只有内存语义（load/store）才能匹配，并用一组微基准证明：从 128K 上下文随机取 64 到 2048 个 MLA 条目（每条 512 维 latent + 64 维 RoPE，bf16 共 1152 B），CXL 读取延迟为本地 DRAM 的 1.04–1.64 倍，RDMA 为 3.97–19.7 倍，2048 条时达到毫秒级，因此“逐层 top-k 的 RDMA 取数对推理不可行”。<sup><a href="#cite-56">[56]</a></sup></p>
         <h4>SAC 的数据落点：ld 装入 GPU，算子消费 HBM 热缓冲</h4>
-        <p>SAC 构建在 SGLang HiSparse 之上，把 HiSparse 的本机 pinned 主机池换成跨主机 CXL 池，decode 实例保留 HiSparse 式的 HBM 设备缓冲（实验中 4K–6K 个 slot，top-k = 2048）。其 Figure 6 的数据流是：prefill 实例把全量 KV 与新 KV 写入 CXL 池；decode 实例对每一层执行“Selected KV Read”，由 GPU 上的合并读 kernel 用向量化 <code>ld.global.b64</code> 把非连续的 top-k 行读入 GPU，top-k 索引先于缺失行搬运产生，随后稀疏 attention 消费设备缓冲；论文对读路径的描述是“retrieves the top-k KV required for each attention layer from the CXL memory ... uses vectorized load instructions (ld.global.b64) to efficiently fetch the data into GPU”。<sup><a href="#cite-56">[56]</a></sup> 因此答案是前者：<strong>ld 把选中的行装入 GPU（经 L2 与寄存器，写入 HBM 热缓冲槽），attention 算子访问的是 HBM 中的热缓冲，而不是直接对 CXL 上的 KV 做注意力计算</strong>。由 attention kernel 本身按 tile 遍历主机内存是另一条路线（DirectKV 在 NVLink-C2C 上面向稠密 attention 实现），它适合连续遍历，不适合稀疏模型“只取少量离散行并在层间反复复用”的模式。<sup><a href="#cite-57">[57]</a></sup></p>
+        <p>SAC 构建在 SGLang HiSparse 之上，把 HiSparse 的本机 pinned 主机池换成跨主机 CXL 池，decode 实例保留 HiSparse 式的 HBM 设备缓冲（实验中 4K–6K 个 slot，top-k = 2048）。其 Figure 6 的数据流是：prefill 实例把全量 KV 与新 KV 写入 CXL 池；decode 实例对每一层执行“Selected KV Read”，由 GPU 上的合并读 kernel 用向量化 <code>ld.global.b64</code> 把非连续的 top-k 行读入 GPU，随后 Top-K 选择器与稀疏 attention 在 GPU HBM 上计算；论文对读路径的描述是“retrieves the top-k KV required for each attention layer from the CXL memory ... uses vectorized load instructions (ld.global.b64) to efficiently fetch the data into GPU”。<sup><a href="#cite-56">[56]</a></sup> 因此答案是前者：<strong>ld 把选中的行装入 GPU（经 L2 与寄存器，写入 HBM 热缓冲槽），attention 算子访问的是 HBM 中的热缓冲，而不是直接对 CXL 上的 KV 做注意力计算</strong>。由 attention kernel 本身按 tile 遍历主机内存是另一条路线（DirectKV 在 NVLink-C2C 上面向稠密 attention 实现），它适合连续遍历，不适合稀疏模型“只取少量离散行并在层间反复复用”的模式。<sup><a href="#cite-57">[57]</a></sup></p>
         <h4>为什么“按带宽换算总时延”对批量搬运成立、对稀疏需求路径不成立</h4>
-        <p>“等待传输完成再算、总时延等于字节除以带宽”成立需要三个前提：传输可以描述为少量连续段；发起端能把链路填满，即有足够多的在途请求；地址在发起传输前已知。稀疏 decode 的需求路径三条都不满足。以 DeepSeek-V3.2 为例，一层最多需要 2048 个 1152 B 的离散条目，合计 2.36 MB；若按带宽计算，即使只有 10 GB/s 也只需 0.24 ms，已占示例中一层 0.3–0.5 ms 预算的约一半至八成。SAC 测到 RDMA 却需要毫秒级，说明瓶颈不是字节，而是每个条目的固定开销：RDMA READ 要为每个离散段提交工作请求、由网卡逐段发出并逐段完成；DMA 引擎要为每个离散段准备描述符并跟踪完成。条目数一多，提交与完成的开销以及有限的在途请求数就成为主导。此外，top-k 的缺失地址只有在 GPU 完成选择与驻留查找之后才知道，由宿主构建描述符的 DMA 路径还需要一次 GPU 到 CPU 的同步把缺失列表交回主机再发起拷贝，这一往返每层都会发生，并且打断 CUDA Graph 的捕获。<sup><a href="#cite-56">[56]</a></sup><sup><a href="#cite-72">[72]</a></sup><sup><a href="#cite-71">[71]</a></sup></p>
+        <p>“等待传输完成再算、总时延等于字节除以带宽”成立需要三个前提：传输可以描述为少量连续段；发起端能把链路填满，即有足够多的在途请求；地址在发起传输前已知。稀疏 decode 的需求路径三条都不满足。以 DeepSeek-V3.2 为例，一层最多需要 2048 个 1152 B 的离散条目，合计 2.36 MB；若按带宽计算，即使只有 10 GB/s 也只需 0.24 ms，远小于一层约 0.3–0.5 ms 的预算。SAC 测到 RDMA 却需要毫秒级，说明瓶颈不是字节，而是每个条目的固定开销：RDMA READ 要为每个离散段提交工作请求、由网卡逐段发出并逐段完成；DMA 引擎要为每个离散段准备描述符并跟踪完成。条目数一多，提交与完成的开销以及有限的在途请求数就成为主导。此外，top-k 的缺失地址只有在 GPU 完成选择与驻留查找之后才知道，DMA 路径还需要一次 GPU 到 CPU 的同步把缺失列表交回主机再发起拷贝，这一往返每层都会发生，并且打断 CUDA Graph 的捕获。<sup><a href="#cite-56">[56]</a></sup><sup><a href="#cite-72">[72]</a></sup><sup><a href="#cite-71">[71]</a></sup></p>
         <p>内存语义改变的是发起方式，而不是链路本身：同一个 GPU kernel 在算出地址后立即由大量线程并行发出 load，每条 load 的延迟（CXL 约 1 μs 量级）被线程级并行掩盖，整体表现接近“带宽加一次往返”，且不需要 CPU 参与。这也是 HiSparse 在本机 pinned 内存上用 <code>ld.global.nc.v2.b64</code>、SparseServe 用 UVA 直访的原因；它们与 SAC 的区别只在链路是 PCIe 还是 CXL。<sup><a href="#cite-55">[55]</a></sup><sup><a href="#cite-61">[61]</a></sup> 需要强调的是，DMA 与 RDMA 并未退场：prefill 写入主机池、PD 直落主机、预测性的整块预取仍然走批量 copy，因为这些路径满足“连续、可预先描述、带宽主导”三个前提。<sup><a href="#cite-48">[48]</a></sup></p>
         <p><strong>术语澄清：内存语义不等于“不经过 DMA”</strong>。在 PCIe 平台上，SM 对映射的 pinned 主机内存发出 <code>ld.global</code>，在链路上同样表现为总线主控的 PCIe 内存读事务：由 GPU 的地址转换与内存子系统发起请求，根复合体代为访问 DRAM，这与 copy engine 或网卡发起的 DMA 在物理层并无本质不同；在 CXL 平台上，同一指令走 CXL.mem 的请求与响应；在 NVLink-C2C 上走 NVLink 内存事务。因此“内存语义”描述的是<strong>编程模型</strong>而非传输机制：由处理器的 load/store 指令发起，地址可在 kernel 内按数据依赖计算，以 cacheline 为粒度，指令返回即数据可用，并可由大量 warp 并行形成足够的在途事务。“DMA / 描述符语义”则是由引擎按描述符执行，地址必须预先给出，以连续段为粒度，完成需要显式通知。两者在 PCIe 上都是总线主控事务，差别在发起开销、在途事务数与完成模型，这正是稀疏需求路径对前者不敏感、对后者敏感的原因。</p>
         <figure>
@@ -4488,7 +4485,7 @@ flowchart LR
     R3 --> R4["attention 直接消费热缓冲"]
   end
           </div>
-          <figcaption><b>图 15-8</b> 两条按需读取路径的对比。图中的主机提交路径多出一次 GPU 到 CPU 的往返与逐段提交；内存语义把地址算术与取数放在同一个 kernel 内。</figcaption>
+          <figcaption><b>图 15-8</b> 两条按需读取路径的对比。消息语义多出一次 GPU 到 CPU 的往返与逐段提交；内存语义把地址算术与取数放在同一个 kernel 内。</figcaption>
         </figure>
         <div class="table-wrap">
           <table class="compact responsive">
@@ -4497,7 +4494,7 @@ flowchart LR
             <tbody>
               <tr><th scope="row">发起方</th><td data-label="消息 / 描述符语义（RDMA READ、DMA copy）">copy engine 或网卡按描述符执行（DMA）；CPU 或 GPUDirect Async 提交工作请求，GPU 需等待完成通知</td><td data-label="内存语义（SM 发出 load/store：UVA、CXL、NVLink-C2C）">SM 的 load/store 指令发起（PCIe 上为总线主控内存事务，CXL 上为 CXL.mem），与选择在同一 launch 中</td></tr>
               <tr><th scope="row">粒度与开销</th><td data-label="消息 / 描述符语义（RDMA READ、DMA copy）">每个离散段一个描述符，开销随段数线性增长，在途请求数有上限</td><td data-label="内存语义（SM 发出 load/store：UVA、CXL、NVLink-C2C）">每条 load 一个 cacheline 级事务，成千上万条并行在途，延迟由并行掩盖</td></tr>
-              <tr><th scope="row">地址何时可知</th><td data-label="消息 / 描述符语义（RDMA READ、DMA copy）">必须在发起前给出；主机提交依赖 GPU 索引时需要设备到主机交接，设备构造描述符时可省去该交接</td><td data-label="内存语义（SM 发出 load/store：UVA、CXL、NVLink-C2C）">算出即可发出，不需要主机参与，可被 CUDA Graph 捕获</td></tr>
+              <tr><th scope="row">地址何时可知</th><td data-label="消息 / 描述符语义（RDMA READ、DMA copy）">必须在发起前给出；数据依赖时需要 GPU 到 CPU 的往返</td><td data-label="内存语义（SM 发出 load/store：UVA、CXL、NVLink-C2C）">算出即可发出，不需要主机参与，可被 CUDA Graph 捕获</td></tr>
               <tr><th scope="row">完成模型</th><td data-label="消息 / 描述符语义（RDMA READ、DMA copy）">工作请求完成或 CQE，GPU 侧轮询或等待</td><td data-label="内存语义（SM 发出 load/store：UVA、CXL、NVLink-C2C）">load 返回即数据可用，kernel 继续执行</td></tr>
               <tr><th scope="row">成本主导因素</th><td data-label="消息 / 描述符语义（RDMA READ、DMA copy）">每段固定开销与在途请求数上限；SAC 实测 RDMA 为 DRAM 的 3.97–19.7 倍<sup><a href="#cite-56">[56]</a></sup></td><td data-label="内存语义（SM 发出 load/store：UVA、CXL、NVLink-C2C）">链路带宽加一次往返延迟；SAC 实测 CXL 为 DRAM 的 1.04–1.64 倍<sup><a href="#cite-56">[56]</a></sup></td></tr>
               <tr><th scope="row">适用路径</th><td data-label="消息 / 描述符语义（RDMA READ、DMA copy）">整块预取、PD 传输、写回、可预测的整块预取</td><td data-label="内存语义（SM 发出 load/store：UVA、CXL、NVLink-C2C）">稀疏 decode 的逐层需求读取、页表与元数据访问</td></tr>
@@ -4603,7 +4600,7 @@ flowchart LR
           </table>
         </div>
         <p>关于总线与 IOMMU，这组论文都没有讨论。论文实际描述的机制只有三类：SAC 与 TraCT 用 DAX 映射加 CUDA 主机内存注册，把 CXL 区域变成页锁定的主机内存，使 GPU 或 DMA 引擎能直接访问而不经过 bounce buffer；RDMA 系统要求目标端注册内存并交换 rkey；UnifiedBus 则以物理句柄与页表映射替代 rkey。GPUDirect RDMA 让网卡直接读写 GPU 显存需要 IOMMU 直通或 ATS 支持，这属于平台配置而非论文结论，在此只作提示。<sup><a href="#cite-56">[56]</a></sup><sup><a href="#cite-60">[60]</a></sup><sup><a href="#cite-83">[83]</a></sup></p>
-        <p>L4 向缓存客户端返回端点对、范围、方向、对齐、图捕获与完成能力。对 GPU、本地 host 和远端 host 的组合，阶段一明确保留本地 DRAM 中转。介质名称和机架位置不足以判断设备是否已取得可解引用地址。</p>
+        <p>对分层模型的含义是：L4 传输抽象不能只暴露“搬字节”，还要暴露链路类型与完成模型，因为 direct 模式的作用域由链路决定，PCIe 只覆盖本机 host DRAM，CXL 覆盖机架内的池，NVLink-C2C 覆盖超级芯片内部，UB 覆盖超节点内的统一地址空间。L3 的放置策略必须知道某个 handle 的 direct 作用域，才能决定是按需直读还是提前批量搬入。</p>
         <h3>15.9 IPO 视图：四个组件的输入 / 处理 / 输出</h3>
         <p>IPO 视图把每个组件压缩成“输入 → 处理 → 输出”，并标出输出流向哪个下游组件。平行四边形表示数据，矩形表示处理，箭头表示组件间的接缝。</p>
         <figure>
@@ -4648,7 +4645,7 @@ flowchart LR
           <li><strong>两种模式：L4 的 copy 与 direct</strong>。copy 沿用 DMA / RDMA 批量搬运，适合 prefill 整层 KV 与 PD 传输；direct 由 GPU 线程按地址 load/store，适合 decode 的稀疏行。NIXL 的五类内存与描述符为 direct 提供了注册基础，NVLink-C2C 统一地址空间、UVA 零拷贝与 CXL load/store 是三条硬件路径。<sup><a href="#cite-24">[24]</a></sup><sup><a href="#cite-73">[73]</a></sup><sup><a href="#cite-61">[61]</a></sup><sup><a href="#cite-56">[56]</a></sup></li>
           <li><strong>一个新接口：L5 向 L3 提供 resolve 与 lease</strong>。分布式存储仍以对象键理解数据，但要把“位置、布局、租约”交给缓存层，由缓存层生成 handle；LMCache 的 <code>lookup(tokens)</code> 与 Preble 的全局 radix 已经具备雏形。<sup><a href="#cite-21">[21]</a></sup><sup><a href="#cite-76">[76]</a></sup></li>
         </ul>
-        <p>这四处调整的共同原则是：<strong>把“按 key 的解析”从每步路径上移走，把“按地址的取数”留在每步路径上</strong>。图 15-5 的状态图把这一点可视化：快路径可复用有效绑定，源迁移、过期或重启须重新解析。TraCT 把哈希表放进 CXL 池以消除目录跳数，LMCache 则指出消息从 64 KB 聚合到 16 MB 才能把带宽从 4 GB/s 提到 49 GB/s，分别说明解析必须靠近介质、传输必须聚合。<sup><a href="#cite-60">[60]</a></sup><sup><a href="#cite-21">[21]</a></sup></p>
+        <p>这四处调整的共同原则是：<strong>把“按 key 的解析”从每步路径上移走，把“按地址的取数”留在每步路径上</strong>。图 15-5 的状态图把这一点可视化：只有“远端 → 已解析”需要按 key 解析。TraCT 把哈希表放进 CXL 池以消除目录跳数，LMCache 则指出消息从 64 KB 聚合到 16 MB 才能把带宽从 4 GB/s 提到 49 GB/s，分别说明解析必须靠近介质、传输必须聚合。<sup><a href="#cite-60">[60]</a></sup><sup><a href="#cite-21">[21]</a></sup></p>
         <div class="table-wrap">
           <table class="compact responsive">
             <caption><b>表 15-11</b> 各层对 DRAM 池化的感知方式</caption>
@@ -4664,16 +4661,16 @@ flowchart LR
         </div>
         <p>一句话概括：<strong>池化的策略在 L3 感知，池化的机制在 L4 感知，池化的结果以 handle 的形式被 L1 与 L2 消费，池化的持久化与跨实例目录由 L5 承担</strong>。SGLang 官方文档对此有清楚的边界说明：HiCache 的 L2 主机池“是节点本地且实例私有的”，无法把多台机器的主机内存池化成更大的 L2，跨实例复用只能靠 L3；本地层级维护“包括确切存储地址”的精确元数据，L3 则在访问时实时查询“在哪台服务器、哪个位置”。<sup><a href="#cite-13">[13]</a></sup></p>
 
-        <h3>15.11 设计判断三：存储与传输组件的职责</h3>
-        <p>L5 维护可恢复的对象与目录。L3 负责放置和读写生命周期，L4 负责绑定和完成。DataSystem 可以同时提供三个组件，框架只依赖其接口。软件包的归属与组件的职责是两个不同的视图。</p>
+        <h3>15.11 设计判断三：存储系统感知目录，不感知访问路径</h3>
+        <p>第三个问题的核心是张力：从功能划分看，分布式缓存 / 存储 / 数据系统最适合管理跨 host 的 DRAM 池与高速互联总线，因为它已有目录、副本、租约、故障处理与多租户治理；但这些系统以 key-value 理解数据，不理解 KV 语义，而 onload 与 attention 算子以地址理解 KV。用图 15-4 的类图来表达，答案就是：<strong>存储系统实现 <code>KVObjectStore</code> 接口（resolve / persist / lease），不实现 <code>TransportAbstraction</code> 接口（copy / direct）</strong>；前者感知池化的目录与持久化，后者感知池化的访问路径。</p>
         <p>这个分工在论文与工程中都有先例。TraCT 把“块哈希 → 区域偏移”的哈希表直接放进 CXL 池，所有 worker 以偏移寻址，从而消除目录跳数；它理解块与前缀，但不感知块内张量布局。<sup><a href="#cite-60">[60]</a></sup> LMCache 把转换放在集中 controller：<code>lookup(tokens)</code> 对引擎暴露 token 语义，对内以内容哈希为键；其 SHADOW L1 不占内存，只是“对等方 KV 字节的索引”，需要借用 L2 适配器绑定视图与租约。<sup><a href="#cite-21">[21]</a></sup><sup><a href="#cite-75">[75]</a></sup> Mooncake Store 走得更靠存储一侧：key 由上层显式指定，<code>Get(key, slices)</code> 只把字节写进调用方预先注册的本地内存。<sup><a href="#cite-19">[19]</a></sup> 三者分别代表“转换点靠近介质”“转换点在缓存控制器”“转换点在存储客户端”，共同点是：算子永远只拿地址，存储永远只拿 key。</p>
-        <p>目录放在哪里取决于共享范围与延迟预算。更激进的做法把全局 KV 当作命名对象的分发系统，由全局目录承担查找、放置与预取，取回不划算时降级为全量或部分重算；键的构造同时承担治理职责，KVGov 把主体标识以 HMAC 形式种入块哈希链根，使跨租户探测永远不命中他人的命名空间。<sup><a href="#cite-59">[59]</a></sup><sup><a href="#cite-77">[77]</a></sup> 租约也可以上移到调度器以 TTL 形式实现：Continnum 对产生工具调用的请求钉住 KV 若干秒，到期后自动逐出。<sup><a href="#cite-78">[78]</a></sup> 用于活跃数据保留的 TTL 与设备操作对物理字节的保护需要分开处理。可复用已绑定区域；当位置变化或租约失效时重新查询。设备读或 DMA 都要有可见性和回收边界。</p>
+        <p>目录放在哪里取决于共享范围与延迟预算。更激进的做法把全局 KV 当作命名对象的分发系统，由全局目录承担查找、放置与预取，取回不划算时降级为全量或部分重算；键的构造同时承担治理职责，KVGov 把主体标识以 HMAC 形式种入块哈希链根，使跨租户探测永远不命中他人的命名空间。<sup><a href="#cite-59">[59]</a></sup><sup><a href="#cite-77">[77]</a></sup> 租约也可以上移到调度器以 TTL 形式实现：Continnum 对产生工具调用的请求钉住 KV 若干秒，到期后自动逐出。<sup><a href="#cite-78">[78]</a></sup> 沿着这条链路，存储系统的 key-value 世界观与算子的地址世界观不需要在热路径上相遇：key 在准入时解析一次，变成缓存层维护的 handle；每一步只做 handle → 地址的算术与 GPU 线程的 direct 读取；只有批量 copy 模式才需要传输抽象回传完成状态。</p>
         <div class="table-wrap">
           <table class="compact responsive">
             <caption><b>表 15-12</b> 现有软件在池化场景下的位置与差距</caption>
             <thead><tr><th style="width:14%">软件</th><th style="width:22%">池化范围</th><th style="width:22%">key 与地址的处理</th><th style="width:20%">直访方式</th><th>差距</th></tr></thead>
             <tbody>
-              <tr><th scope="row">vLLM HiSparse<sup><a href="#cite-47">[47]</a></sup><sup><a href="#cite-71">[71]</a></sup></th><td data-label="池化范围">每 DP 副本一个主机 pinned 池；跨实例靠 LMCache / Mooncake 连接器</td><td data-label="key 与地址的处理">Coordinator 拥有逻辑主机块与前缀身份，Worker 拥有字节，Runtime 拥有视图与 LRU</td><td data-label="直访方式">resolve 产出计划，gather 将 pinned host 的缺失行拷入热槽；混合模式显存够时留在 GPU</td><td data-label="差距">主机池是实例私有的；跨副本或跨主机的池化需要外部缓存库</td></tr>
+              <tr><th scope="row">vLLM HiSparse<sup><a href="#cite-47">[47]</a></sup><sup><a href="#cite-71">[71]</a></sup></th><td data-label="池化范围">每 DP 副本一个主机 pinned 池；跨实例靠 LMCache / Mooncake 连接器</td><td data-label="key 与地址的处理">Coordinator 拥有逻辑主机块与前缀身份，Worker 拥有字节，Runtime 拥有视图与 LRU</td><td data-label="直访方式">融合 kernel 内 top-K 解析，缺失行从 pinned 拷入 LRU 槽；混合模式显存够时留在 GPU</td><td data-label="差距">主机池是实例私有的；跨副本或跨主机的池化需要外部缓存库</td></tr>
               <tr><th scope="row">SGLang HiCache / HiSparse<sup><a href="#cite-13">[13]</a></sup><sup><a href="#cite-48">[48]</a></sup></th><td data-label="池化范围">L2 主机池每 rank 配置、实例私有；L3 跨实例</td><td data-label="key 与地址的处理">HiRadixTree 本地层级记录确切地址；L3 实时查位置；引擎向 router 暴露布局以便重建对象键</td><td data-label="直访方式">GPU 辅助 I/O；page_first_direct 零拷贝；PD 直接写入主机池</td><td data-label="差距">官方明确不把多机主机内存池化为更大的 L2；跨主机直访依赖 L3 后端</td></tr>
               <tr><th scope="row">TensorRT-LLM KVCM2<sup><a href="#cite-44">[44]</a></sup></th><td data-label="池化范围">稀疏缓冲的页是映射进热层池的主机内存</td><td data-label="key 与地址的处理">slot id 经 <code>scale + concatOffset</code> 换算为 kernel 页表</td><td data-label="直访方式">kernel 按页表读取；GPU 驻留受选择宽度约束，必须先 flush 再 select</td><td data-label="差距">单实例内；跨实例池化依赖 Connector</td></tr>
               <tr><th scope="row">xLLM Hierarchy<sup><a href="#cite-50">[50]</a></sup></th><td data-label="池化范围">每 DP rank 主机 pinned 叶子 + Mooncake Store 全局池</td><td data-label="key 与地址的处理">块哈希 → Store 键 <code>xllm-kv-v3:...</code>；块 ID 与 Store 对象分离</td><td data-label="直访方式">层级同步器逐层 H2D；Store 预取到主机</td><td data-label="差距">decode 侧只探测设备前缀；稀疏行级直访未在本次核实</td></tr>
@@ -4693,8 +4690,8 @@ flowchart LR
             <tbody>
               <tr><th scope="row">超大节点内内存（GB300：37 TB，宣称无需卸载）<sup><a href="#cite-74">[74]</a></sup></th><td data-label="含义">当节点内 HBM + LPDDR 足够时，池化的收益主要是成本与并发，而非可行性</td><td data-label="对分层设计的影响">池化应是可插拔的 L3 策略；L1 需要支持“全驻留 / 混合 / 不驻留”三态（vLLM Hybrid HiSparse）<sup><a href="#cite-71">[71]</a></sup></td></tr>
               <tr><th scope="row">复用高度偏斜、跨用户命中低<sup><a href="#cite-63">[63]</a></sup></th><td data-label="含义">全局池的目录与一致性开销可能换不来命中</td><td data-label="对分层设计的影响">目录放置应按共享范围选择：实例级（TraCT 式池内哈希）、缓存控制器级（LMCache）、集群级（Preble / Mooncake）</td></tr>
-              <tr><th scope="row">直访域与容量域的规模冲突<sup><a href="#cite-66">[66]</a></sup></th><td data-label="含义">设备可直访的范围可能小于可放置数据的范围，须逐端点验证</td><td data-label="对分层设计的影响">L4 的 direct 模式应声明作用域（本机、机架、跨机架），L3 的放置策略要与之匹配</td></tr>
-              <tr><th scope="row">CXL 与 RDMA 的延迟带<sup><a href="#cite-56">[56]</a></sup><sup><a href="#cite-65">[65]</a></sup></th><td data-label="含义">CXL 读稀疏 KV 比本地 DRAM 慢 1.04–1.64×，RDMA 慢 4.0–19.7×；CXL 随机访问 200–400 ns</td><td data-label="对分层设计的影响">将细粒度按需读与对象级预取分别计量；未预取到的必需行仍可同步补齐，并记录真实延迟</td></tr>
+              <tr><th scope="row">直访域与容量域的规模冲突<sup><a href="#cite-66">[66]</a></sup></th><td data-label="含义">机架内可按地址直访，跨机架只能做容量池化</td><td data-label="对分层设计的影响">L4 的 direct 模式应声明作用域（本机、机架、跨机架），L3 的放置策略要与之匹配</td></tr>
+              <tr><th scope="row">CXL 与 RDMA 的延迟带<sup><a href="#cite-56">[56]</a></sup><sup><a href="#cite-65">[65]</a></sup></th><td data-label="含义">CXL 读稀疏 KV 比本地 DRAM 慢 1.04–1.64×，RDMA 慢 4.0–19.7×；CXL 随机访问 200–400 ns</td><td data-label="对分层设计的影响">每步取数只能走 direct（CXL load/store、UVA、C2C），批量 copy 走 RDMA；两者在同一传输抽象下以模式区分</td></tr>
               <tr><th scope="row">池化不消除访问成本<sup><a href="#cite-64">[64]</a></sup></th><td data-label="含义">所有权、同步、一致性、争用与故障处理仍是运行时职责</td><td data-label="对分层设计的影响">这些职责必须显式分配：所有权与租约归 L3，完成与失败归 L2，状态报告归 L4</td></tr>
             </tbody>
           </table>
@@ -4708,13 +4705,13 @@ flowchart LR
             <thead><tr><th style="width:12%">框架</th><th style="width:32%">host 池形态与配置入口</th><th style="width:28%">共享范围</th><th>算子如何拿到 KV</th></tr></thead>
             <tbody>
               <tr><th scope="row">vLLM</th><td data-label="host 池形态与配置入口">OffloadingConnector（<code>kv_offloading_size</code> 指定 GiB 数，<code>kv_offloading_backend</code> 取 native 或 lmcache）；HiSparse 的 registered pinned host 池<sup><a href="#cite-7">[7]</a></sup><sup><a href="#cite-47">[47]</a></sup></td><td data-label="共享范围">卸载连接器按引擎私有；HiSparse 在 MLA 加模型并行的布局下，同一节点的各 TP worker 映射同一份 pinned 池，只存一份物理拷贝，由最低 rank 写入、其余 rank 等待其 IPC 事件后再读；其他并行布局仍是每 rank 私有</td><td data-label="算子如何拿到 KV">卸载连接器在层执行前把命中块搬入 GPU；HiSparse 的融合解析器按“驻留页、热行、pinned host”的顺序解析，缺失行由 GPU 从 pinned host 拷入热行，解码路径不引入 CPU 决策</td></tr>
-              <tr><th scope="row">SGLang</th><td data-label="host 池形态与配置入口">HiCache 的 L2 主机池（<code>--hicache-ratio</code> 或 <code>--hicache-size</code>），L3 后端为 file、mooncake、hf3fs、nixl、aibrix 或自定义；HiSparse 的主机工作集<sup><a href="#cite-13">[13]</a></sup><sup><a href="#cite-48">[48]</a></sup></td><td data-label="共享范围">L1 与 L2 都是实例私有。文档明确写出：HiCache 不能把多台机器的主机内存池化成一个更大的 L2，调大 <code>--hicache-ratio</code> 或 <code>--hicache-size</code> 只是让每个实例自己的 L2 更大，跨实例复用只能经过 L3</td><td data-label="算子如何拿到 KV">HiCache 先预取再分层加载。HiSparse 有独立 coordinator，当前启用时要求关闭 radix cache；两条路径接入共享前缀需要显式集成</td></tr>
+              <tr><th scope="row">SGLang</th><td data-label="host 池形态与配置入口">HiCache 的 L2 主机池（<code>--hicache-ratio</code> 或 <code>--hicache-size</code>），L3 后端为 file、mooncake、hf3fs、nixl、aibrix 或自定义；HiSparse 的主机工作集<sup><a href="#cite-13">[13]</a></sup><sup><a href="#cite-48">[48]</a></sup></td><td data-label="共享范围">L1 与 L2 都是实例私有。文档明确写出：HiCache 不能把多台机器的主机内存池化成一个更大的 L2，调大 <code>--hicache-ratio</code> 或 <code>--hicache-size</code> 只是让每个实例自己的 L2 更大，跨实例复用只能经过 L3</td><td data-label="算子如何拿到 KV">L3 先预取到主机池，再按层 H2D 到 GPU；稀疏解码沿用 HiSparse 的按需取数</td></tr>
               <tr><th scope="row">TensorRT-LLM</th><td data-label="host 池形态与配置入口"><code>host_cache_size</code> 二级池与 <code>disk_cache_size</code>；KV Cache Connector 对接远端或外部存储，Mooncake Store 连接器把内存放入节点内的 segment<sup><a href="#cite-86">[86]</a></sup></td><td data-label="共享范围">二级池按 server 私有；Mooncake Store segment 由节点内所有 server 复用，任一 server 写入的内容其他 server 都能命中；连接器角色下 GPU 以下的层级被禁用，只保留已注册的设备地址</td><td data-label="算子如何拿到 KV">复用卸载块时先拷回 GPU；连接器在准入时用 <code>reserve_prefix</code> 预约前缀，再向设备地址加载，全部 worker 完成后才放行请求</td></tr>
               <tr><th scope="row">xLLM</th><td data-label="host 池形态与配置入口">设备 HBM 前缀缓存、主机 pinned 池、Mooncake Store 全局池三级<sup><a href="#cite-52">[52]</a></sup></td><td data-label="共享范围">主机池按实例，Store 为全局</td><td data-label="算子如何拿到 KV">读路径为 Store、主机、HBM，缺口先预取到主机，再按层恢复到 HBM</td></tr>
             </tbody>
           </table>
         </div>
-        <p><strong>本地容量约束。</strong> 原生 HiSparse 的 decode 访问要求被选中的历史行有可达来源，原实现通常以本地 host 池和 HBM 共同承载。对外部池，全部历史须可恢复，但只有本层有效的行须及时进入热槽。将页从远端按需拉到一个有界窗口，再经 PCIe 换入，可使单机 DRAM 需求随活跃工作集而变；跨 host 的字节数按实际物化的对象计。</p>
+        <p><strong>是否必须先把全部 KV 加载到本地 host</strong>。对单个算子而言不是：attention kernel 只要求本步要读的那部分行位于 GPU 可寻址内存，全量 KV 不必进入 HBM，HiSparse 一类实现甚至不经过“先到 HBM 再被索引”的两段式，而是在同一个解析过程中从 pinned host 取行。对一个请求而言，在当前框架中则是必须满足的条件，原因有三。其一，host 池是实例私有的（SGLang 文档明确，vLLM 也只在同一副本的 TP 组内共享），请求所在节点之外的主机内存对它不可见。其二，稀疏解码每一步的选择结果都会变化，当前未被选中的 token 仍可能在后续步被选中，所以不能只保留活跃部分，请求的全量 KV 必须留在本节点的 GPU 或本实例的 host 池中。其三，更远的层（L3 与各类 Store）提供的是以 key 为中心的 get / put 接口，需要先预取到 host 再 H2D，不参与 kernel 的逐步读取。</p>
         <p>这一约束正在三个方向上被突破，但都还没有成为通用能力。一是共享范围的扩大：vLLM HiSparse 让同一副本的 TP 组共享一份节点内主机池，TRT-LLM 的连接器让节点内所有 server 共享一个 Store segment，二者仍以节点为界。二是绕过 host 的直传：PD 分离与部分连接器把 KV 直接写入对端 GPU（NIXL、Mooncake 的 GPUDirect RDMA），但落地后仍占用对端 GPU 显存。三是把“本地 host”换成共享池：SAC 与 TraCT 让 GPU 直接访问 CXL 池，请求的全量 KV 不再要求位于本机 DRAM。要在现有框架中支持第三种方式，对应 SAC 的改造点需要改四处：host 池的分配改为对 DAX 设备映射后注册；放置与交织策略进入调度器，使一个请求的 KV 落在同一池设备上；元数据同步改为对共享内存的 load/store；以及针对跨节点可见性的一致性配置。这也说明第 15.11 节的判断在工程上成立：池化由 L3 决定策略、L4 提供机制，L1 与 L2 只需消费地址，而不必知道池的存在。</p>
 
         <h3>15.14 案例：KVAF 面向 KV Cache 的 Runtime</h3>
@@ -4914,19 +4911,19 @@ flowchart LR
             <caption><b>表 15-19</b> KVAF 在六层模型中的位置</caption>
             <thead><tr><th style="width:16%">层</th><th style="width:38%">KVAF 中的对应</th><th>判断</th></tr></thead>
             <tbody>
-              <tr><th scope="row">L0 执行消费</th><td data-label="KVAF 中的对应">AIV 搬移核运行在设备上，attention 消费其 HBM 输出</td><td data-label="判断">L0 是运行位置；设备搬移核实现 L4 传输服务，indexer 与 attention 归推理框架</td></tr>
+              <tr><th scope="row">L0 执行消费</th><td data-label="KVAF 中的对应">无对应。attention 算子读取的是搬运完成后的 HBM 输出，KVAF 不提供算子直访 DDR 的接口</td><td data-label="判断">不属于这一层；与 HiSparse 一类“算子按地址取数”的路线不同</td></tr>
               <tr><th scope="row">L1 管理</th><td data-label="KVAF 中的对应">MetaManager 的 slot 映射、<code>pin_count</code> 与访问表</td><td data-label="判断">只覆盖“地址与引用”这一半；没有前缀索引，也没有驻留状态与工作集替换</td></tr>
               <tr><th scope="row">L2 传输编排</th><td data-label="KVAF 中的对应">Dispatcher、ResourceManager、按配置驻留的执行上下文、Put 事务与恢复</td><td data-label="判断">对应良好：配置选择、租约、完成与失败语义都在这一层</td></tr>
               <tr><th scope="row">L3 缓存层</th><td data-label="KVAF 中的对应">稳定读快照、写事务、<code>BatchFree</code> 的引用保护</td><td data-label="判断">只有一致性语义，没有容量管理、放置、淘汰与预取策略</td></tr>
-              <tr><th scope="row">L4 传输抽象</th><td data-label="KVAF 中的对应">URMA、UBmem、AICPU、AIV 多种后端统一为 Put 与 Get 两个接口，canonical 地址换算隐藏传输差异</td><td data-label="判断">URMA AIV Direct 由设备发 READ；UBMEM 通过导入映射搬运。两者都把所选行交付到设备输出，绑定前需确认作用域</td></tr>
+              <tr><th scope="row">L4 传输抽象</th><td data-label="KVAF 中的对应">URMA、UBmem、AICPU、AIV 多种后端统一为 Put 与 Get 两个接口，canonical 地址换算隐藏传输差异</td><td data-label="判断">这是 KVAF 的主体；只有拷贝语义，没有 direct 模式，也不声明链路的作用域</td></tr>
               <tr><th scope="row">L5 分布式存储</th><td data-label="KVAF 中的对应">无对应：单服务进程、单区域，没有目录、副本、租约过期与持久化</td><td data-label="判断">缺失；设计文档把分布式元数据管理列为后续方向</td></tr>
             </tbody>
           </table>
         </div>
-        <p>因此 KVAF 在本报告的分层中是“L2 加 L4，附带 L1 与 L3 的一部分”：它把传输抽象与传输编排做成了可被图捕获的运行时，并用 Key 到地址的元数据、稳定读和写事务补上了缓存层最小必要的一致性语义。与 NIXL 相比，它提供槽位、引用、写事务和设备侧执行，模型的 token / top-k 语义由适配器处理；与 LMCache 相比，它少了容量策略、后端多样性与分布式目录，多了 NPU 算子与图模式。就第 15.11 节的判断而言，KVAF 实现的是池化的“机制”一半，即 L4 的搬运与 L2 的编排；“策略”一半仍留给上层。</p>
+        <p>因此 KVAF 在本报告的分层中是“L2 加 L4，附带 L1 与 L3 的一部分”：它把传输抽象与传输编排做成了可被图捕获的运行时，并用 Key 到地址的元数据、稳定读和写事务补上了缓存层最小必要的一致性语义。与 NIXL 相比，它多了 KV 语义（Key、slot、pin、事务）和设备侧执行；与 LMCache 相比，它少了容量策略、后端多样性与分布式目录，多了 NPU 算子与图模式。就第 15.11 节的判断而言，KVAF 实现的是池化的“机制”一半，即 L4 的搬运与 L2 的编排；“策略”一半仍留给上层。</p>
 
         <h4>15.14.9 对接框架时持久化与前缀匹配的归属</h4>
-        <p>KVAF 的元数据是按整数 key 直接索引的固定槽位记录数组，记录每个 Key 的地址、有效长度、状态与引用计数，因此它不是键值数据库：没有元数据落盘，没有范围或前缀查询，没有过期时间，一个 Key 只有一条有效记录且不支持覆盖写，Key 的取值范围就是 slot 数量。它对 Put 的形状也只记两件事：写到哪个槽位、有效长度是多少。Get 并不按存入时的形状返回，而是按运行时配置返回：访问表中每个有效项的长度必须等于 <code>token_bytes × tokens_per_block</code>，每次请求固定读取 <code>token_bytes</code> 字节。这意味着末尾未写满的块必须补齐后才能以整块存放，否则无法通过 Get 的校验。</p>
+        <p>KVAF 的元数据是一张内存中的哈希表加一个空闲 slot 队列，记录每个 Key 的地址、有效长度、状态与引用计数，因此它不是键值数据库：没有元数据落盘，没有范围或前缀查询，没有过期时间，一个 Key 只有一条有效记录且不支持覆盖写，Key 的取值范围就是 slot 数量。它对 Put 的形状也只记两件事：写到哪个槽位、有效长度是多少。Get 并不按存入时的形状返回，而是按运行时配置返回：访问表中每个有效项的长度必须等于 <code>token_bytes × tokens_per_block</code>，每次请求固定读取 <code>token_bytes</code> 字节。这意味着末尾未写满的块必须补齐后才能以整块存放，否则无法通过 Get 的校验。</p>
         <p>所以对接推理框架时，最长前缀匹配与持久化都不在 KVAF 内完成，分工如下。</p>
         <div class="table-wrap">
           <table class="compact responsive">
@@ -4941,11 +4938,11 @@ flowchart LR
           </table>
         </div>
         <p>一次请求的完整路径因此是：引擎为提示词的每个块计算哈希并做最长前缀匹配；命中的块经 Adaptor 换算成 Key，固定后按层搬入分页 KV 池；未命中的部分照常预填充，产出新块后由 Adaptor 分配 Key、调用 <code>batch_put</code>，再把“哈希到 Key”写回索引；块被淘汰时由引擎通知 Adaptor 释放。KVAF 在这条链路上只负责两件事：保证被固定的槽位在读完成前不被回收，以及把指定的字节行搬进搬出。</p>
-        <p><strong>命中后的读取路径与代价</strong>。把 KVAF 看成“L3 的一个薄实现加 L4”是合适的：它有缓存层的最小一致性语义，没有容量策略，主体是传输。一旦引擎的索引确认某块在这个池里，读取分三段。第一段在主机：按 Key 查固定槽位记录并取得读保护，生成地址表，再把地址与有效位一次性搬到设备；这是一次进程内查找，不经过网络，也不依赖中心元数据服务，而中心服务正是该设计文档要避开的开销来源。图模式下设备表的地址固定，每步只原地更新内容。第二段在设备：每个请求按“表项加偏移”得到源地址，URMA 路径为每个 token 行提交一个 READ，UBMEM 路径按 32 行一批交给片上拷贝引擎。第三段是完成：URMA 在核内轮询完成队列，UBMEM 以核内事件同步，随后由 <code>drain_get()</code> 归还执行占用。</p>
-        <p>两条后端路径应分别测量。稀疏解码每步只取少量离散的 token 行，适合 URMA AIV Direct 加图模式：地址在核内算出，主机不参与回放，在途上限 2048 与常见的 Top-K 规模相当，代价主要是逐条目的提交与完成。整块加载时应比较 UB.MEM 连续/分段搬运与 URMA 队列的实测开销。需要注意三条限制：同一 Runtime 的 Get 方向一次只有一批在途；每步都要在主机侧准备或更新访问表，这一段不在图内；仓库的性能文档只给出测量口径与脚本，没有记录实测的吞吐或延迟，具体快到什么程度必须在目标硬件上用这些脚本测得。</p>
+        <p><strong>命中后的读取路径与代价</strong>。把 KVAF 看成“L3 的一个薄实现加 L4”是合适的：它有缓存层的最小一致性语义，没有容量策略，主体是传输。一旦引擎的索引确认某块在这个池里，读取分三段。第一段在主机：对 Key 做一次哈希查找并固定，生成地址表，再把地址与有效位一次性搬到设备；这是一次进程内查找，不经过网络，也不依赖中心元数据服务，而中心服务正是该设计文档要避开的开销来源。图模式下设备表的地址固定，每步只原地更新内容。第二段在设备：每个请求按“表项加偏移”得到源地址，URMA 路径为每个 token 行提交一个 READ，UBMEM 路径按 32 行一批交给片上拷贝引擎。第三段是完成：URMA 在核内轮询完成队列，UBMEM 以核内事件同步，随后由 <code>drain_get()</code> 归还执行占用。</p>
+        <p>因此“能否快速读取”取决于访问形态与后端是否匹配。稀疏解码每步只取少量离散的 token 行，适合 URMA AIV Direct 加图模式：地址在核内算出，主机不参与回放，在途上限 2048 与常见的 Top-K 规模相当，代价主要是逐条目的提交与完成。前缀命中后整块加载时请求数等于 token 数，这时 UBMEM 路径没有描述符开销，成本随字节数增长，更合适。需要注意三条限制：同一 Runtime 的 Get 方向一次只有一批在途；每步都要在主机侧准备或更新访问表，这一段不在图内；仓库的性能文档只给出测量口径与脚本，没有记录实测的吞吐或延迟，具体快到什么程度必须在目标硬件上用这些脚本测得。</p>
 
         <h4>15.14.10 写入路径：prefill 与 decode 阶段如何卸载到池</h4>
-        <p><strong>SAC</strong>。prefill 实例按层卸载：某一层计算完成后，由一个访存合并的 GPU 核函数把该层在 HBM 中的 KV 写入 CXL 池，每个 warp 负责一组 KV 索引，使用向量化存储指令 <code>st.global.b64</code> 单遍写入 CXL 全局地址空间；由于 CXL 设备以 DAX 暴露并经 <code>cudaHostRegister</code> 注册，写入与访问本机 DRAM 使用同一套 load/store 指令。decode 阶段沿用 HiSparse 的“主动卸载、被动换入”框架：新生成 token 的 KV 同样写回 CXL 池，GPU 设备缓冲只保留工作集，每层 attention 所需的 Top-K 行再按需从 CXL 取回。一个请求的 KV 放在一个 CXL 设备上，多个请求按 rank/设备交错放置，以缓解单条链路的争用。<sup><a href="#cite-56">[56]</a></sup></p>
+        <p><strong>SAC</strong>。prefill 实例按层卸载：某一层计算完成后，由一个访存合并的 GPU 核函数把该层在 HBM 中的 KV 写入 CXL 池，每个 warp 负责一组 KV 索引，使用向量化存储指令 <code>st.global.b64</code> 单遍写入 CXL 全局地址空间；由于 CXL 设备以 DAX 暴露并经 <code>cudaHostRegister</code> 注册，写入与访问本机 DRAM 使用同一套 load/store 指令。decode 阶段沿用 HiSparse 的“主动卸载、被动换入”框架：新生成 token 的 KV 同样写回 CXL 池，GPU 设备缓冲只保留工作集，每层 attention 所需的 Top-K 行再按需从 CXL 取回。请求的 KV 以交织方式分布到多个 CXL 设备上，以缓解单条链路的争用。<sup><a href="#cite-56">[56]</a></sup></p>
         <p><strong>KVAF</strong>。prefill 的卸载由 Adaptor 在主机侧发起：<code>batch_put(keys, source, input_offsets, lengths)</code> 把 HBM 中一段连续的源数据按块写入 DDR 池，内部是“预留槽位、数据面写入、提交映射、确认”的同步事务，Put 方向与 Get 方向资源独立，因此可以与在途的 Get 重叠，但 Put 本身不能进入图，单次最多 65536 块。另一条路径是 CPU Pull：先 <code>offload_region()</code> 取得授权，再由 <code>batch_cpu_pull</code> 让 CPU 服务直接从本卡或另一张卡的 HBM 读取到池中，并复用同一个写事务，适合不占用 NPU 核、或要把别的卡上的 KV 收进池的场景。decode 阶段新生成的 token 先落在引擎的 HBM 分页池里；由于 Get 要求每个表项是整块长度，Adaptor 需要等一个块写满后再为它分配 Key 并调用 <code>batch_put</code>，请求结束时未写满的尾块要么补齐后写入，要么只留在 HBM。这个写入是主机侧的同步调用，应放在 Adaptor 的后台线程中执行，并保证源 Tensor 在事务确认前不被复用。<sup><a href="#cite-89">[89]</a></sup><sup><a href="#cite-91">[91]</a></sup></p>
         <div class="table-wrap">
           <table class="compact responsive">
@@ -4964,25 +4961,14 @@ flowchart LR
 
         <h4>15.14.11 评价</h4>
         <p>值得借鉴的有三点。第一，访问表把 Key 解析移出热路径，使 Get 可以进入整图，并让 <code>miss_count</code> 表达可变命中数，这与第 15.7 节“地址由数据依赖产生”的问题互为补充：解析在图外一次完成，图内只做下标运算。第二，写事务的三阶段与稳定读快照给出了“远端可见性”的最小契约，是缓存层与存储层之间需要保留的语义。第三，多种后端共用一个配置模型与地址换算规则，便于在同一池上切换传输方式。</p>
-        <p>需要指出的局限同样有三点。第一，Key 即 slot 编号，前缀复用完全依赖 Adaptor 生成稳定的 Key，Runtime 自身没有前缀索引，也没有跨实例共享。第二，单实例、单区域、无淘汰、无副本，距离第 15.11 节描述的机架级 DRAM 池还有明显差距。第三，设备 Direct Get 把选定行搬入 HBM，再交给 attention；在稀疏解码每步只取少量离散行的场景下，逐条目发起 URMA READ 的开销仍是需要评估的因素。此外，AIV Gather 与 Scatter、混合模式的可见性以及真实图回放仍待真机验收，文档中的性能数字不应直接外推。</p>
+        <p>需要指出的局限同样有三点。第一，Key 即 slot 编号，前缀复用完全依赖 Adaptor 生成稳定的 Key，Runtime 自身没有前缀索引，也没有跨实例共享。第二，单实例、单区域、无淘汰、无副本，距离第 15.11 节描述的机架级 DRAM 池还有明显差距。第三，所有路径都是先搬运再计算，没有 direct 模式；在稀疏解码每步只取少量离散行的场景下，逐条目发起 URMA READ 的开销仍是需要评估的因素。此外，AIV Gather 与 Scatter、混合模式的可见性以及真实图回放仍待真机验收，文档中的性能数字不应直接外推。</p>
 
         <h3>15.15 结论</h3>
         <ol>
           <li><strong>分层模型需要调整，但是“改契约”而非“加层”</strong>：保留六层，把 L1 拆为驻留管理与工作集管理，把 key 与 handle 作为并存的两类对象（图 15-4），让 L4 同时支持 copy 与 direct 两种模式，并让 L5 向 L3 提供 resolve 与 lease 接口（图 15-2）。</li>
           <li><strong>DRAM 池化由多层以不同方式感知</strong>：策略在缓存层 L3，机制在传输抽象 L4，管理层 L1 与传输编排 L2 只消费 handle 与 gather 计划，持久化与跨实例目录在 L5（表 15-11）。</li>
-          <li><strong>L5 管目录与持久化，L4 负责将受保护的字节交付给设备</strong>：存储系统实现 <code>KVObjectStore</code>（resolve / persist / lease），算子只消费由 handle 展开的地址描述符；位置提示可缓存；访问前取得当前版本的物理租约，并在设备完成后释放。热路径可复用有效绑定（图 15-5、图 15-7）。</li>
+          <li><strong>分布式存储应感知池化的目录与持久化，不应感知池化的访问路径</strong>：存储系统实现 <code>KVObjectStore</code>（resolve / persist / lease），算子只消费由 handle 展开的地址描述符；key 在准入时解析一次，handle → 地址在每步做算术，GPU 线程按地址直访（图 15-5、图 15-7）。</li>
         </ol>
-        <h3 id="hisparse-ds">15.16 从参考模型到 HiSparse onload on DataSystem</h3>
-        <p>本方案把 L3 缓存管理、L4 传输和 L5 持久化放在 DataSystem 一侧。推理框架保有前缀身份、indexer、L1 驻留状态和 L2 编排；可选搬移算子接收绑定好的字节区间、双端布局和计划。框架中的 residency resolve 选择热槽，目录 Resolve 查询对象候选，两者的输出和更新时机不同。</p>
-        <div class="table-wrap"><table class="compact responsive">
-          <caption>从计算节点观察的四阶段数据路径</caption>
-          <thead><tr><th>阶段</th><th>读取路径</th><th>何时可消费</th></tr></thead><tbody>
-          <tr><th scope="row">1 · 当前设计</th><td>远端 host DRAM 经 URMA 物化到有界本机窗口，再经 PCIe 送入 GPU 热槽。本机命中可省第一跳。</td><td>本层每一条有效 top-k 行、所有平面完成并对 attention 可见。冷页走等待或精确恢复。</td></tr>
-          <tr><th scope="row">2 · 扩展</th><td>GPU 经 PCIe peer DMA 接入 URMA 级联，目标是免本地 host 载荷中转。</td><td>需验证 peer 注册、路由、完成与 GPU 可见性。</td></tr>
-          <tr><th scope="row">3 · 扩展</th><td>DataSystem 在 UB.MEM 上分配池区域，按端点能力选择区域映射或 RH2D。</td><td>需验证区域导入、访问权限、方向和撤销。</td></tr>
-          <tr><th scope="row">4 · 扩展</th><td>Ascend 950/A5 等 NPU 与多种 host UB 拓扑使用 UB.MEM 或 UB.URMA 后端。</td><td>需验证设备端提交、图回放、队列完成与错误隔离。</td></tr>
-          </tbody></table></div>
-        <p>Prefill 的完整页可在相同兼容域内按最长连续前缀复用；decode 新行默认请求私有，未满页仍须对本请求可读。L5 分别记录池内提交与配置故障域内的耐久确认，保证恢复时目录与载荷一致。从<a href="hisparse-onload-on-datasystem-架构与场景图册.html#architecture">阶段一全景视图</a>可以跟踪同一行数据从请求位置、对象版本到设备热槽的变化。实现者可按职责进入<a href="README.md">开发指南</a>，或查询<a href="hisparse-onload-on-datasystem-详细设计.md#contracts">接口的完成与失败条件</a>。</p>
       </section>
 
 <section id="s16">

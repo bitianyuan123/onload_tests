@@ -1,18 +1,18 @@
 # SGLang HiSparse 实现剖析
 
-这份报告沿着一次本地 decode，从 indexer 选出历史位置开始，追踪到 HBM 槽、字节拷贝和 attention 下标。需要把 host 页接入分布式池时，直接查[协调器与存储插件改动](hisparse-onload-on-datasystem-推理框架改造.md#framework-sglang)。
-
-当前检出为 `aa754655a936`。正文沿用原剖析的行号，其中部分 coordinator 行号对应 `57d5896402`。修改当前版本时按函数名定位。[协调器](../sglang/python/sglang/srt/managers/hisparse_coordinator.py) · [单步核](../sglang/python/sglang/kernels/jit/csrc/kvcacheio/hisparse.cuh) · [投机核](../sglang/python/sglang/kernels/jit/csrc/kvcacheio/hisparse_spec.cuh) · [参数校验](../sglang/python/sglang/srt/arg_groups/hisparse_hook.py)
-
-下文用线性 MLA 举例。请求槽 `rid=42`，请求内位置 `p=100`，热槽 `j=7` 对应物理行 517。每页 1 行，每行 1152 B，类型为 bf16，取 `K=2048`、`HOT=4096`、61 层。其它行布局在相应章节单列。[vLLM 对应实现](vllm-hisparse-深度代码分析报告.md) · [两侧算子差异](hisparse-算子差异分析.md)
+> **定位**：五份文档系列之二。只讲 **SGLang 特有的参数化与增量**；通用概念（paged attention、布局、三坐标空间、LRU/CLOCK、投机原理）与**两侧同构的算法骨架**（主循环伪代码、填充守卫、smem 哈希、warp 紧凑、快路径、计划回放、拷贝原语、晚绑定）见《hisparse-基础知识.md》§1-8，本文不重复。
+> **方法**：源码行号可查证；伪代码表达逻辑，自然语言只补「为什么」。
+> **贯穿例子**：沿用基础知识 §0——rid=42、p=100、j=7、物理槽位 517、K=2048、HOT=4096、bf16 row_bytes=1152、L=61。
+> **路径**：相对 `f:\code\LLM\sglang`。核函数 `python/sglang/kernels/jit/csrc/kvcacheio/hisparse.cuh`（下称 `hisparse.cuh`）、投机 `hisparse_spec.cuh`；协调器 `python/sglang/srt/managers/hisparse_coordinator.py`（下称 `coordinator`）。
+> **配套**：《vllm-hisparse-深度代码分析报告.md》（对侧）→《hisparse-算子差异分析.md》（差异）→《hisparse-算子归一与解耦设计.md》（设计）。
 
 ---
 
 ## 1. 定位与场景视图
 
-HiSparse 的 decode 用 indexer 选取历史 KV 并换入 GPU 工作集。部署指南列出 PD decode；源码同时有 prefill 结果进入 `admit_request_into_staging` 以及 PD 接收后 `admit_request_direct` 两条准入路径。DSA、DSv4、MiniMax M3 根据模型与布局分派；当前 `validate_hisparse` 要求关闭 radix cache。[部署指南](../sglang/docs/docs/advanced_features/hisparse_guide.mdx) · [staging 入口](../sglang/python/sglang/srt/managers/scheduler_components/batch_result_processor.py) · [PD decode 入口](../sglang/python/sglang/srt/disaggregation/decode.py)
+**decode 侧专用**的分层稀疏 KV：全量 KV 在 host pinned 内存，GPU 每请求只留固定热缓冲，按 indexer top-k 按需换入，无精度损失。前提：模型自带稀疏选择（DSA / DSv4 / MiniMax M3）+ PD 分离 decode 实例 + 关 radix cache（`arg_groups/hisparse_hook.py:114-162`）。
 
-DSA 仍须保有用于 indexer 计算的状态；共享 KV 的层可以省掉重复的 index-K 分配。这里只分析 attention KV 的换入。实际每 token 的索引开销取决于 dtype、模型和共享层配置。跨请求跳过 prefill 还须恢复 indexer 与其他必要状态。
+**支点**：indexer K 全量驻留 GPU（每 token ~128B），只有 attention 读的压缩 latent KV 下沉 host。
 
 ### 1.1 一个请求的存储全景（贯穿例子）
 
@@ -31,7 +31,7 @@ GPU 设备池（每层独立张量 kv_buffer[l]，[size+1, 1, 576]）
 GPU index K 池：全量驻留，indexer 算分用
 ```
 
-最近写入的 token 先占用一个保留槽。下一步覆盖该槽前，协调器把上一行备份到 host（§2.6）。
+**没有 vLLM 式常驻页**——「最近写入窗口」由**保留槽 + eager 备份**承担（§2.6 节点 3）。
 
 ### 1.2 文件地图（只列核心）
 
@@ -50,7 +50,7 @@ GPU index K 池：全量驻留，indexer 算分用
 
 ## 2. 布局与管理表
 
-### 2.1 线性 DSA 设备池和 token 粒度绑定
+### 2.1 设备池：每层独立张量，B=1
 
 ```python
 kv_buffer = [torch.zeros((size + page_size, 1, D), ...) for l in range(L)]
@@ -58,7 +58,7 @@ kv_buffer = [torch.zeros((size + page_size, 1, D), ...) for l in range(L)]
 ```
 
 - 第 0 维 = 设备物理槽位 d；`d=0` 是 padding 沉洞（graph 填充 token 写垃圾输出用，分配器永不分配、释放只收 ≥page_size，`allocator/hisparse.py:96-100`）。
-- **B_bind=1** 表示每个热槽一个绑定项。线性 DSA 行的地址为 `base + d × item`。分配器的 `hisparse_page_size` 取配置的 `page_size`，可大于 1；例如本仓 PD 测试使用 64。[分配器](../sglang/python/sglang/srt/mem_cache/allocator/hisparse.py) · [PD 用例](../sglang/test/registered/e2e/models/test_dsa_glm52_hisparse.py)
+- **B=1（page_size=1）**：块表退化为槽位表，地址 = `base + d × item`，无块间跳跃。
 - `item`：bf16 = 1152 B；DSA fp8 缩放 = 656 B（512 fp8 NoPE + 16 scale + 128 bf16 RoPE，`dsa_quant_k_cache.py:8-10`）。
 - 每层基址互不相关、不可推导 → 收集成设备端 `data_ptrs` 数组（`memory_pool.py:4934-4938`），供全层融合拷贝核索引。
 
@@ -69,7 +69,7 @@ kv_buffer = [torch.zeros((size + page_size, 1, D), ...) for l in range(L)]
 | 形状 | `[L, host_size, 1, D]`（`pool_host/mla.py:400-407`） | `[host_size, L, 1, D]`（`:408-414`） |
 | 本层 token 连续 | 是 | **否**（层交错在 token 内） |
 | 行距 | `item` | `item × L`（`:481`） |
-| 传给核函数 | 实参基址，行距=item | **晚绑定** `host_binding=[基址,行距]` |
+| 传给核函数 | 实参基址，行距=item | **晚绑定** `host_binding=[基址,行距]`（基础知识 §8.8） |
 
 `host_size ≈ size × ratio`（`coordinator:637-652` 传 host_size=0 走推导分支）。晚绑定实现：`hisparse_memory_pool.py:295,307-317`——graph 捕获前建 zeros 显存槽，HiCache attach 后 copy_ 真值。
 
@@ -104,9 +104,9 @@ scale_ptr = page_base + 64*576 + off * 8      # kvcacheio.cuh:31-40
 | 输出 `top_k_device_locs_buffer` | `[max_reqs, K]` | i32 | 第 i 个选中 token 的 d；-1=无效 | 只写 |
 | `num_real_reqs` | `[1]` | i32 | 真实请求数（设备标量） | 只读 |
 
-**两个容量必须分开**：身份/绑定表末维 = `padded = HOT+page`（`:706-717`），LRU 末维 = `HOT`（`:718-725`）——**保留槽不进 LRU**，否则会被当驱逐候选。若仅按有符号 int16 槽号换算，槽号最大为 32767。实际 HOT 上限还受 kernel 配置与共享内存限制。
+**两个容量必须分开**：身份/绑定表末维 = `padded = HOT+page`（`:706-717`），LRU 末维 = `HOT`（`:718-725`）——**保留槽不进 LRU**，否则会被当驱逐候选。int16 ⇒ HOT ≤ 32767。
 
-单步核的目的绑定在初始化时可跨层广播；身份表和 LRU 记录该层实际选过的 token。只有已验证共用 indexer 与绑定的组可用 anchor 计划回放。普通独立层可选出不同的行；投机轮转还会改变各层物理绑定。
+**L 维是冗余而非独立**：单步路径槽位号层无关（核内注释 `hisparse.cuh:699` "locs are layer-independent"），各层内容 lockstep 同步；投机轮转才让各层分叉（`coordinator:308-311`）。
 
 ### 2.6 三地址空间与生命周期
 
@@ -115,15 +115,16 @@ scale_ptr = page_base + 64*576 + off * 8      # kvcacheio.cuh:31-40
    │ full_to_hisparse_device_index_mapping（0=未映射）
    ▼
 设备物理槽位 d（容量 size）◀── 绑定表[rid,j]（恒定）── 槽位 j
-
-请求内位置 p ── req_to_host_pool[rid,p] ──▶ host 物理槽位 h
+   │ req_to_host_pool[rid,p]
+   ▼
+host 物理槽位 h（容量 ≈ size×ratio）
 ```
 
-双分配器可用量为 `min(逻辑余量, 设备侧余量 × compress_ratio)`。线性 DSA 的压缩比为 1；host/device 容量比另用于定容。[HiSparseAllocatorBase.available_size](../sglang/python/sglang/srt/mem_cache/allocator/hisparse.py)
+双分配器双重准入：`available = min(逻辑余量, 物理余量×ratio)`（`allocator/hisparse.py:140-198`）。
 
-协调器在请求准入、生成新 token 和结束请求时更新这些表。
+**五个生命周期节点**：
 
-1. **分配 decode 热槽**（`alloc_device_buffer`，`allocator:263-275` + `coordinator:966-1014`）：prefill 转 decode 时取出已映射物理槽、**清零映射**（隔离外部寻址）、身份表初始化 `arange(HOT)`（恒等驻留）、绑定跨层广播。
+1. **收割**（`alloc_device_buffer`，`allocator:263-275` + `coordinator:966-1014`）：prefill 转 decode 时取出已映射物理槽、**清零映射**（隔离外部寻址）、身份表初始化 `arange(HOT)`（恒等驻留）、绑定跨层广播。
 2. **direct-to-host 修正**（`coordinator:907-939`）：RDMA 只写 host ⇒ 长序列身份表置 -1（全 miss）；短序列预载全量（快路径假设恒等驻留）。
 3. **保留槽步间更新**（`coordinator:1131-1197`）：每步把新 token 逻辑 loc 重映射到槽 HOT 的物理槽；eager 备份流把上一 token D2H，下一步 `wait_for_pending_backup` 挂回计算流——**换入读 host 前上一 token 必已落地**。
 4. **释放**：非投机直接还缓冲物理槽；投机取**缓冲 ∪ 暂存区**并集去重（`coordinator:1354-1362`，轮转后单侧不再权威）。
@@ -133,9 +134,9 @@ scale_ptr = page_base + 64*576 + off * 8      # kvcacheio.cuh:31-40
 
 ## 3. 单步算子 IPO
 
-**结构：两层一次 launch**。host 包装（`hisparse.cuh:785-958`）校验/降级/发射；device 核（`:376-771`）解析+拷贝融合。1 launch = 1 层 × 1 step × 整 batch。各阶段见下表。
+**结构：两层一次 launch**。host 包装（`hisparse.cuh:785-958`）校验/降级/发射；device 核（`:376-771`）解析+拷贝融合。1 launch = 1 层 × 1 step × 整 batch。算法骨架见基础知识 §8.1，此处只列 SGLang 参数化。
 
-### 3.1 调用方提供的本层输入
+### 3.1 Input（核函数视角，本层切片）
 
 | 参数 | 形状 | 读写 | SGLang 特有语义 |
 |---|---|---|---|
@@ -155,7 +156,7 @@ scale_ptr = page_base + 64*576 + off * 8      # kvcacheio.cuh:31-40
 
 **编译期 13 个模板参数**（`:362-375`）：BLOCK_SIZE / NUM_TOP_K / HOT_BUFFER_SIZE / IsMLA / IsDsv4Layout / SPARSE_BLOCK_SIZE / TopKIsBlocks / RecordMissPlan / SkipIO / PassThroughDeviceLocs / LateBoundHostBase / SeqLensT / ReqPoolIndicesT。运行时仅 dtype 四选一分派（`:880-957`）。
 
-### 3.2 核怎样识别命中、选择目的槽并复制行
+### 3.2 Process：阶段流水（骨架同基础知识 §8.1）
 
 ```
 阶段0  填充守卫（:427-432）          bid ≥ num_real → 输出全-1，return
@@ -172,11 +173,11 @@ scale_ptr = page_base + 64*576 + off * 8      # kvcacheio.cuh:31-40
                                      dst = dev_base + d × item
 ```
 
-以请求 42 的位置 100 为例。身份表 `[42,7]==100` 时，绑定表给出设备行 517，attention 直接读该行。如未命中，核选择驱逐槽并改写身份，从 `host_cache_locs[42,100]=5678` 指向的 host 行搬 1152 B 到目的槽。外部适配器若在热槽扫描前检查 host 可达性，可能把已经在 517 的行误判成远端缺页。[框架读计划的接入点](hisparse-onload-on-datasystem-推理框架改造.md#framework-resolver)
+**贯穿例子走一遍**（命中路径）：p=100 → key=100 → 身份表 `[42,7]==100` 命中 → 绑定表 `[42,7]=517` → 输出 517。B=1 无重编号，**一个数走到底**。若 miss：驱逐槽 evict → 身份覆写 → **此时才查** `host_cache_locs[42,100]=5678` → 搬 1152 B 进 evict 绑定的物理槽。
 
-**阶段 5 可分离**：作者注释（`:750`）"can be separated into a new kernel if parallelism is a concern"——`SkipIO=true + RecordMissPlan=true` 可产出不复制 KV 的计划，但仍写身份/LRU。生产路径须持有计划、执行搬移并接好完成与出错后的失效逻辑；仅设置调试 skip_io 会给出错误的 attention 输入。
+**阶段 5 可分离**：作者注释（`:750`）"can be separated into a new kernel if parallelism is a concern"——`SkipIO=true + RecordMissPlan=true` 即纯解析实例，这是归一可行性的直接代码证据。
 
-### 3.3 返回的下标和更新的状态
+### 3.3 Output
 
 | 输出 | 内容 |
 |---|---|
@@ -186,11 +187,11 @@ scale_ptr = page_base + 64*576 + off * 8      # kvcacheio.cuh:31-40
 | miss 计划（可选） | `(h, d, count)`，层无关可回放 |
 | KV 字节 | 仅被驱逐物理槽覆写 item 字节 |
 
-### 3.4 设备槽直通与按块选择
+### 3.4 两个可选分支（启用状态如实区分）
 
 **池直通 `device_locs`**：token 仍在常规 KV 池时直接返回池槽位，绕过热区（第三来源）。三处作用：关短序列快路径、建哈希阶段提前分流（`:526-533`）、越界掩蔽。**当前仅 `HiSparseHiCacheBuffer` 传入（`hisparse_memory_pool.py:397`），该类只被单测引用，生产路径未启用**。默认实例 `PassThroughDeviceLocs=false`，相关代码编译期消除。
 
-**块选 `TopKIsBlocks`**（MiniMax M3）：indexer 输出块号，核内展开 `NUM_TOP_K_TOKENS = NUM_TOP_K × SPARSE_BLOCK_SIZE`（`:413`）。这里的块展开改变参与驻留判定的位置集合。
+**块选 `TopKIsBlocks`**（MiniMax M3）：indexer 输出块号，核内展开 `NUM_TOP_K_TOKENS = NUM_TOP_K × SPARSE_BLOCK_SIZE`（`:413`）。**这是模型格式影响 resolve 的唯一反例**——其余格式开关只影响拷贝。
 
 ### 3.5 smem 与执行配置
 
@@ -202,7 +203,7 @@ scale_ptr = page_base + 64*576 + off * 8      # kvcacheio.cuh:31-40
 
 ### 4.1 共享索引预取（anchor/skip）
 
-由共享 indexer 的层组发起预取。
+原理见基础知识 §8.6。SGLang 实例化：
 
 - 分组：`_build_prefetch_groups`（`coordinator:134-156`），按模型是否共享 indexer 输出。
 - anchor 解析 + 记录计划（`:1552-1558`）→ fork 到 `prefetch_stream` 逐层发射**专用回放核** `copy_cache_planned`（`hisparse.cuh:964-1016`）。
@@ -210,11 +211,11 @@ scale_ptr = page_base + 64*576 + off * 8      # kvcacheio.cuh:31-40
 - skip 层只 `event.wait` + 复用 anchor 槽表（`:1540-1547`）。
 - 回放核只支持直传 host 基址（行距硬编码 item，`:1011`）——预取仅用于私有 host 池路径。
 
-### 4.2 投机解码如何验证与提交
+### 4.2 投机：另一对核函数（不是单步核）
 
 **分派点**：`coordinator:1421-1430` 按 top-k 维数分流——`ndim==3`（`[bs,R,K]`）→ `spec_swap.swap_in`（`:510-544`）→ JIT 编译 `hisparse_spec.cuh`；`ndim==2` 才走单步核。
 
-当候选行的并集超过 HOT 时，先把本次验证需要的行装入暂存区，再按接受结果更新热槽。
+**回答核心矛盾的方式**（基础知识 §6.2）：允许并集 > HOT，用**暂存区周转 + 事后准入**。
 
 ```
 一个请求的投机存储：
@@ -280,7 +281,7 @@ cuckoo 插入踢出上限 64（`spec:262`），失败置降级标记 → 查询�
 
 | 路径 | 方向 | 机制 | 流 |
 |---|---|---|---|
-| PD 接收 | prefill → decode **host**（可下沉部分） | Mooncake 将该部分写到 host；配套 indexer/常驻数据按各自目标处理 | NIC |
+| PD 接收 | prefill GPU → decode **host** | Mooncake RDMA（DRAM 目标，GPU 零占用） | NIC |
 | staging 备份 | GPU → host | 页级核拷贝 | write_staging_stream |
 | eager 备份 | 上一 token GPU → host | 同上；C4 散 token 用 `transfer_cache_dsv4_mla` | decode_backup_stream |
 | swap-in | host → 热区 | 融合核零拷贝读 pinned（`cudaHostGetDevicePointer`，`runtime.cuh:123-137`） | 计算流 |
@@ -289,10 +290,10 @@ cuckoo 插入踢出上限 64（`spec:262`），失败置降级标记 → 查询�
 
 ### 5.2 拷贝原语的 SGLang 增量
 
-本地 CUDA 拷贝分支如下。
+原理见基础知识 §8.7。增量：
 
-- **通用 MLA**（`hisparse.cuh:141-181`）：内联 PTX `ld.global.nc.v2.b64` + `st.global.cg.v2.b64`，`kPairsPerLane=2` 显式 ILP——656B=41 对，一轮全装再统一存，同一拷贝循环内提高并发读数；实际 PCIe 事务数取决于访问合并和平台。
-- **C4**（`kvcacheio.cuh:42-76`）：value/scale 不连续 → 73 个 64-bit 字统一空间，32 lane×2 轮装 value 主体、lane<8 装尾字、其余广播装 scale。ROCm 版 `transfer_dsv4_item_warp`（`hisparse.cuh:105-139`）。
+- **通用 MLA**（`hisparse.cuh:141-181`）：内联 PTX `ld.global.nc.v2.b64` + `st.global.cg.v2.b64`，`kPairsPerLane=2` 显式 ILP——656B=41 对，一轮全装再统一存，**一次 host 往返**。
+- **C4**（`kvcacheio.cuh:42-76`）：value/scale 不连续 → 73 个 64-bit 字统一空间，32 lane×2 轮装 value 主体、lane<8 装尾字、其余广播装 scale，一次往返。ROCm 版 `transfer_dsv4_item_warp`（`hisparse.cuh:105-139`）。
 - **ROCm 宽路径门槛**（`:39-89`）：wave64 下 128-bit 路径要求 `item ≥ WARP_SIZE×16`，否则只有半 warp 干活（实测慢 14-22%）；加载 non-temporal 防缓存污染。
 
 ### 5.3 一个 decode step 时序
@@ -338,7 +339,7 @@ forward（graph replay）
 
 ### 6.2 约束与默认值
 
-当前校验要求关闭 radix，按模型、dtype 和平台配对后端，禁 mixed chunk。线性投机校验列出 EAGLE、EAGLE3、UNO、DFLASH 并限制 topk=1。共享索引预取另受 PP 限制；PD decode 是指南给出的部署。
+强约束（`hisparse_hook.py:114-162`）：PD 分离 + decode 侧 + 关 radix；DSA/DSv4/M3；bf16/fp8；投机仅线性 EAGLE 系；PP>1 禁预取。
 
 默认（`factory.py:65-110`）：top_k=2048、device_buffer_size=2×top_k、ratio=2、swap_in_block_size=960。
 

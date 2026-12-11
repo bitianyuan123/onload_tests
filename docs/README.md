@@ -1,31 +1,49 @@
-# HiSparse on DataSystem 设计文档
+# HiSparse onload on DataSystem · 阅读指南
 
-先看[全景视图（离线 HTML）](hisparse-onload-on-datasystem-架构与场景图册.html)。同一页里可以沿一个请求追踪 KV 写回、跨请求复用、远端缺页和取消，查看每个组件持有什么状态，以及 API 和算子交付什么结果。偏好 Markdown 可从[目标架构与模块协作](hisparse-onload-on-datasystem-设计总览.md)开始。
+长上下文、高并发的时候，HBM 和本机的 DRAM 会同时吃紧。这份设计把稀疏注意力要用的全量 KV 放到 DataSystem 管理的 host 池里，推理节点只保留有预算的工作集：框架决定每一层取哪些行，DataSystem 负责把这些行从本机或远端供给到 GPU。阶段一的数据路径是远端 host DRAM → host URMA → 本机的有界窗口 → PCIe → GPU。
 
-已实现的框架入口、SDK 与算子构建方式，以及两台 URMA 主机加一张 4090D 的合成 KV 功能和性能测试，见[阶段一实现与双机验收](hisparse-阶段一开发与双机测试.md)。
+当前的状态：设计文档经过了一轮独立审视和一次人工复核。首个开发切片已经完成：协议参考实现、主机侧算子、完成队列、Python 绑定，以及两个框架适配器的读路径；CUDA 算子和真实环境测试脚本已写好但尚未在设备上执行。当前的环境是 Linux，没有 GPU，也没有 UB 的硬件和软件栈，设备上的验证按[阶段一测试方案](hisparse-onload-on-datasystem-阶段一测试方案.md)另行安排。
 
-准备向 DataSystem、vLLM 或 SGLang 提交改动时，可从[三方必须满足的发布条件](hisparse-onload-on-datasystem-详细设计.md#upstream-publication)开始。该节说明谁决定公共页的胜者、请求何时必须保留自己的 KV，以及两个实例如何在没有 GPU 的机器上验证并发行为。[竞争与分块 prefill 验收](hisparse-阶段一开发与双机测试.md#framework-publish-review)
+## 先读哪一份
 
-## 沿一次请求阅读
+| 读者 | 建议的顺序 |
+|---|---|
+| 第一次接触这份设计 | [全景视图](hisparse-onload-on-datasystem-全景视图.md)：先看一页总览，再看架构图和接口与算子总表。然后读[设计总览](hisparse-onload-on-datasystem-设计总览.md)，了解需求、六个用例和四个阶段 |
+| 评审设计 | 全景视图 → [现状盘点与决策记录](hisparse-onload-on-datasystem-现状盘点与决策记录.md)（源码基线与架构决策）→ [设计交叉审视记录](hisparse-onload-on-datasystem-设计交叉审视记录.md)（几份设计的取舍）→ [详细设计](hisparse-onload-on-datasystem-详细设计.md) |
+| 准备开发 | [阶段一并行任务清单](hisparse-onload-on-datasystem-阶段一并行任务清单.md)（三方如何配合、各模块的交付项、集成验收）→ [推理全流程与接口明细](hisparse-onload-on-datasystem-推理全流程与接口明细.md)（每一步的调用与字段级的输入输出）→ 本模块的文档 → 详细设计中的公共契约 |
+| 准备测试 | [阶段一测试方案](hisparse-onload-on-datasystem-阶段一测试方案.md)：三个环境各能证明什么、命令、通过标准、指标与未覆盖项 |
+| 推进上游 | [上游推进方案](hisparse-onload-on-datasystem-上游推进方案.md)：DataSystem、vLLM、SGLang 各自必须补齐的能力，现有 vLLM-Ascend 接入的差异，共用的约定与验收顺序 |
 
-1. **第一个请求产生了哪些可共享数据？** 读 prefill 时序，找到设备写完、池内提交、共享清单发布三个时刻。第二个请求能跳过多少 token，还取决于连续页及模型所需的 indexer 等状态能否恢复。[写回与复用](hisparse-onload-on-datasystem-详细设计.md#publish-reuse)
-2. **第二个请求怎样取回本层选中的一行？** 从请求位置跟到对象版本、本地窗口、GPU 热槽，最后看 attention 实际使用的下标。用“两页、一个窗口”的样例核对重复选择和等待时机。[一行 KV 的坐标](hisparse-onload-on-datasystem-设计总览.md#coordinates) · [decode 时序](hisparse-onload-on-datasystem-详细设计.md#sparse-onload) · [CPU 演示及命令](hisparse-onload-on-datasystem-阶段一并行任务清单.md#cpu-example)
-3. **谁保存新生成的 KV，取消或重启后还能找回什么？** decode 尾页属于当前请求。交接要确认写权和有效长度，故障恢复要核对每个必需分片和清单的收据。[尾页与实例交接](hisparse-onload-on-datasystem-详细设计.md#private-handoff) · [故障与恢复](hisparse-onload-on-datasystem-详细设计.md#faults)
+## 跟着两个请求读懂阶段一
 
-## 按开发职责阅读
+1. **数据放在哪里。** 在全景架构图里找到推理进程、本机的有界窗口和远端的 owner，分清 KV 的字节、对象的收据和设备的完成事件各自经过哪里。
+2. **第一个请求怎样给第二个请求留下可以复用的前缀。** 从 prefill 的分片写回读到共享清单的发布，再看新的请求遇到缺页时，最长的连续前缀停在哪一页。见《详细设计》的"Prefill 写回与跨请求前缀复用"。
+3. **第二个请求怎样完成一层 decode。** 先看 HBM 命中的行，再看不在本机的页怎样取回、绑定、搬进热区，以及什么时候才放行 attention。见《详细设计》的"阶段一精确 onload"和共同测试向量。
 
-三方以[跨模块 API、版本与完成条件](hisparse-onload-on-datasystem-详细设计.md#contracts)对接。下表从实际改动进入各模块。
+请求末尾新产生的 KV、prefill 与 decode 分离部署、节点重启，这三种情况分别见《详细设计》的"私有尾页写回与 PD 交接"和"持久化与故障语义"。每一步由谁发起、调用哪个接口或算子、输入输出的字段是什么，以及字段如何在接口之间传递、组件内部如何组装，见[推理全流程与接口明细](hisparse-onload-on-datasystem-推理全流程与接口明细.md)。
 
-| 我负责的改动 | 实现细节 | 可以先独立交付什么 |
+## 按模块开发
+
+三个团队共用《详细设计》里的对象、接口签名、错误与完成的语义，以及同一份测试向量。每个接口与算子在流程中的位置、字段级的输入输出，见[推理全流程与接口明细](hisparse-onload-on-datasystem-推理全流程与接口明细.md)。
+
+| 负责的模块 | 实现设计与源码入口 | 交付与验收 |
 |---|---|---|
-| 推理框架 | [vLLM 后端、host 源池和 connector](hisparse-onload-on-datasystem-推理框架改造.md#framework-vllm) · [SGLang coordinator、HiCache 和 PD](hisparse-onload-on-datasystem-推理框架改造.md#framework-sglang) | [用模拟目录和延迟事件验证准入、驻留与写回](hisparse-onload-on-datasystem-阶段一并行任务清单.md#framework-tasks) |
-| DataSystem | [worker 与客户端的改动](hisparse-onload-on-datasystem-DataSystem改造.md#ds-changes) · [各 API 的输入、处理与输出](hisparse-onload-on-datasystem-DataSystem改造.md#ds-api) | [用合成分片验证发布、放置、租约和恢复](hisparse-onload-on-datasystem-阶段一并行任务清单.md#pool-tasks) |
-| 搬运算子 | [两种搬运、两种压缩、兼容回滚和两个框架钩子](hisparse-onload-on-datasystem-算子设计.md#op-catalog) · [源码修改点](hisparse-onload-on-datasystem-算子设计.md#op-changes) | [用静态计划逐字节核对布局、目的槽与异步完成](hisparse-onload-on-datasystem-阶段一并行任务清单.md#operator-tasks) |
+| 上游推理框架 | [推理框架改造](hisparse-onload-on-datasystem-推理框架改造.md)：vLLM 与 SGLang 的修改点、驻留解析的三个入口、框架的独立验收 | 任务清单的"上游推理框架"一节 |
+| DataSystem | [DataSystem 改造](hisparse-onload-on-datasystem-DataSystem改造.md)：组件与数据路径、按交付项找到源码、各接口的输入处理输出、封存与恢复 | 任务清单的"DataSystem"一节 |
+| 搬运算子 | [算子设计](hisparse-onload-on-datasystem-算子设计.md)：两端的字节布局、七项操作、源码修改点 | 任务清单的"搬运算子"一节 |
 
-CPU 样例已验证协议。单机 GPU、双机 host URMA + PCIe 和故障域内恢复仍待实测。[集成验收的配置与判据](hisparse-onload-on-datasystem-阶段一并行任务清单.md#integration-gates)
+三个模块汇合时，按单机 GPU、双机 host URMA 加 PCIe、故障与耐久这三项验收依次核对，见任务清单的"三方集成验收"。
 
-## 设计依据
+## 评审与研究资料
 
-- **审查本次取舍。** [源码基线与决策](hisparse-onload-on-datasystem-现状盘点与决策记录.md) · [第二版独立设计的采纳与修正](hisparse-onload-on-datasystem-独立方案交叉审视.md)
-- **追索原生实现。** [KV cache 六层模型](llm-kvcache-architecture.html#s14) · [vLLM 源码分析](vllm-hisparse-深度代码分析报告.md) · [SGLang 源码分析](sglang-hisparse-深度代码分析报告.md) · [算子差异](hisparse-算子差异分析.md) · [算子解耦](hisparse-算子归一与解耦设计.md)
-- **评估后续硬件。** [四阶段适用范围](hisparse-onload-on-datasystem-设计总览.md#phases) · [GPU/UB 直通验证设计](gpu_ub_puncture_design.md) · [BoostKit](../kvaf_boostkit/README.md) · [SAC 的 CXL 实验](../paper_research/papers/arxiv/2026/sac-cxl-sparse-attention-kv/paper.pdf)
+- **取舍的来龙去脉。** [现状盘点与决策记录](hisparse-onload-on-datasystem-现状盘点与决策记录.md)说明 DataSystem 和两个框架现在能做什么、架构上为什么这样选择；[设计交叉审视记录](hisparse-onload-on-datasystem-设计交叉审视记录.md)说明几份设计之间采纳了什么、修正了什么。
+- **框架与算子的原理。** [六层模型](llm-kvcache-architecture.html#s14)解释框架、缓存、传输和存储之间的边界；[vLLM 代码分析](vllm-hisparse-深度代码分析报告.md)和[SGLang 代码分析](sglang-hisparse-深度代码分析报告.md)说明两边原生的索引与驻留流程；[算子差异分析](hisparse-算子差异分析.md)和[算子归一与解耦设计](hisparse-算子归一与解耦设计.md)说明两边可以共用的部分。
+- **后续的拓扑。** 四个阶段的边界见《设计总览》；GPU 直接访问 UB 内存池的前提见[穿刺设计](gpu_ub_puncture_design.md)；相关实现可以参考 [BoostKit](../kvaf_boostkit/README.md)和 [SAC 论文](../paper_research/papers/arxiv/2026/sac-cxl-sparse-attention-kv/paper.pdf)。
+- **离线图册。** [架构与场景图册](hisparse-onload-on-datasystem-架构与场景图册.html)可以在浏览器中直接打开，每一幅图都链接到维护其定义的章节。
+
+## 其他材料
+
+| 材料 | 说明 |
+|---|---|
+| `phase1_cpu_mock/` | 纯 Python 的协议样例，包含 25 个用例和一条演示的闭环。它仍然按早期的约定实现，与当前设计的差距列在任务清单里 |
+| `docs_agent_g/`、`docs_agent_g_2/` | 另外两轮独立设计的归档，都是自包含的。其中的基础文档是另一个修订版本，阅读以 `docs/` 为准 |

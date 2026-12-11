@@ -1,22 +1,56 @@
-# HiSparse 驻留解析与搬移算子如何解耦
+# HiSparse 算子归一与解耦设计
 
-推理框架适配器用驻留表决定哪些位置已经命中，搬运后端将剩余行写入框架预留的设备槽。阶段一先共用搬运接口，框架继续运行已有解析器。本文的 `MissPlan`、`AddressingPolicy` 和调用示例用于本地原型研究。DataSystem 池化接入使用带版本的读写绑定和可等待的完成对象。[阶段一 API](hisparse-onload-on-datasystem-详细设计.md#contracts) · [算子实现和失败处理](hisparse-onload-on-datasystem-算子设计.md#op-catalog)
+> **性质**：**纯设计文档**。目的与可行性 → 架构层解耦 → 详细设计（结构/API/分支策略）→ 落地路径。
+> **不含差异论证**：逐参数 IPO 对比与可归一判定见《hisparse-算子差异分析.md》
+> **前置阅读**：《hisparse-基础知识.md》（通用概念、三个坐标空间、贯穿例子）；两份实现剖析（框架各自的布局/管理/传输/IPO）
+> **术语前提**：「常驻页」「热区」「保留槽」「slab」「组 / 页 / 物理块」「SourceKey」、两个 stride、四条不变式 I1-I4 的精确化定义见《hisparse-算子差异分析.md》§1（组页块见 §1.3），本文直接使用
+> **本文新引入的类型**：`GroupHandle` / `LayerView` / `BatchDesc`（§9）、`AddressingPolicy`（§10）、`MissPlan`（§11）、`KvSource` / `KvDestination` / `KvTransport`（§12）、`SpecWorkspace`（§13）
+> **设计依据**：差异分析 22 项判定（18 项可直接归一 + 4 项条件保留）+ 两侧真实源码核实
+> **路径**：vLLM 相对 `f:\code\LLM\vllm`；SGLang 相对 `f:\code\LLM\sglang`
+> **贯穿例子**：沿用《hisparse-基础知识.md》§0（rid/state=42、p=100、j=7、vLLM B=64/L_g=4/块41、SGLang 槽位517），§18 调用示例用同一组数字
 
-| 维护者要解决的问题 | 从哪里开始 |
-|---|---|
-| 新接一个框架，需要提供哪些请求状态、层视图和编号？ | [框架适配器](#adapter-protocol) |
-| 同一份计划在哪些布局和内存视图上能安全执行？ | [源、目的、传输和完成](#local-transport) |
-| 普通 decode、共享层和 C4 页分别如何发起调用？ | [调用例子](#local-examples) |
+---
 
-两份本地检出的能力覆盖如下。核对原生索引、布局和投机分支时可参照[差异分析](hisparse-算子差异分析.md)、[vLLM 源码分析](vllm-hisparse-深度代码分析报告.md)和[SGLang 源码分析](sglang-hisparse-深度代码分析报告.md)。
+## 0. 设计目标与可行性
+
+### 0.1 目的
+
+**让「稀疏 KV 按需换入」成为可被任意框架/模型复用的能力单元。**
+
+当前能力锁在两个框架的私有实现里，各有一半：
 
 | 能力 | vLLM | SGLang |
 |---|---|---|
-| DSA 稀疏 KV 卸载 | 已支持 | 已支持 |
-| QSA（indexer_budget） | 已支持 | 当前路径未支持 |
-| DeepSeek V4 C4 布局 | 当前路径未支持（`layout.py:65-69` 拒绝） | 已支持 |
-| MHA 块选（非 MLA） | 当前路径未支持 | 已支持 |
-| 小 HOT 跑多步投机 | 当前路径未支持 | 已支持 |
+| DSA 稀疏 KV 卸载 | ✅ | ✅ |
+| QSA（indexer_budget） | ✅ | ❌ |
+| DeepSeek V4 C4 布局 | ❌（`layout.py:65-69` 拒绝） | ✅ |
+| MHA 块选（非 MLA） | ❌ | ✅ |
+| 小 HOT 跑多步投机 | ❌ | ✅ |
+
+第三个框架接入要从零重写。**归一后：填适配协议即可，不写 CUDA。**
+
+### 0.2 为什么可行（差异分析的四个支撑事实）
+
+1. **决策路径同构**：建哈希→命中→LRU 紧凑→驱逐→身份覆写→计划，在所有参数化差异下不变（差异分析 §0）。
+2. **参数化差异可恒等退化**：B=1、attention_block_stride=1、可空指针，vLLM 公式退化为 SGLang 形式（差异分析 §2-4）。
+3. **解析/拷贝可分离**：SGLang 模板空间已有 `SkipIO + RecordMissPlan`，作者注释明说可拆核（`hisparse.cuh:750`）。
+4. **解析层无关**：两侧解析核都无层循环，按组归一持久状态有代码依据（差异分析 §4.5）。
+
+**唯一语义级差异**（SGLang 暂存轮转投机，破坏 I1）划为独立契约 B，不强行归一（§13）。
+
+### 0.3 解耦的三个正交轴（概览）
+
+| 轴 | 变化的是什么 | 吸收机制 | 详见 |
+|---|---|---|---|
+| **框架轴** | 寻址、下标、管理表布局 | 运行时数据（可空指针 + 标量） | §3、§10 AddressingPolicy |
+| **模型轴** | 字节格式、选择语义 | 编译期策略（影响最内层循环） | §3、§12 CopyPolicy / §3 SelectionPolicy（实例数 §14） |
+| **算法轴** | 投机状态机 | 划出边界（独立契约） | §3、§13 契约 B |
+
+三轴不相乘：框架差异不进模板、模型差异不进运行时 if-else、算法差异不混入主契约。这是「不需要大量 if-else」（§16）的结构保证。各轴的组件级展开见 §3。
+
+---
+
+# Part I：结构设计
 
 ## 1. 最小契约
 
@@ -25,20 +59,20 @@ sparse_resolve : 选择结果 + 驻留状态 → 物理索引 + miss 计划   �
 sparse_gather  : miss 计划 + 两端地址 → KV 字节               （纯字节）
 ```
 
-传输后端可用同一行计划切换本地映射读取和有界 staging。对远端页，框架在读取前另外申请物化与绑定。
+**这个切分是设计的基础**：决策与搬运分离，才能独立替换传输技术。
 
-## 2. 单步解析需要保持的条件
+## 2. 四条不变式
 
 | 不变式 | 内容 | 为什么必须 |
 |---|---|---|
-| **绑定表核内只读** | 绑定表核函数内只读，驱逐只改身份表 | 不移动物理块，框架块管理器引用计数不被破坏 |
-| **身份键与失效键一致** | 身份表存什么键，失效就用同种键 | 否则静默失配，热区读陈旧数据 |
-| **计划与驱逐同时记录** | miss 计划在驱逐决策点记录 | 计划与身份表一致 |
-| **计划容量固定** | 预分配固定地址与上界，另传真实长度 | 为可捕获设备片段提供前提 |
+| **I1 绑定恒定** | 绑定表核函数内只读，驱逐只改身份表 | 不移动物理块，框架块管理器引用计数不被破坏 |
+| **I2 键空间一致** | 身份表存什么键，失效就用同种键 | 否则静默失配，热区读陈旧数据 |
+| **I3 计划同点决策** | miss 计划在驱逐决策点记录 | 计划与身份表一致 |
+| **I4 形状恒定** | 输出形状与 batch 内容无关 | CUDA graph 可捕获 |
 
-这些条件适用于本地单步解析。异步池化还要保证源页版本与寿命、目的槽写入前后的所有权、完整搬移和事件依赖。若解析已经预写身份而搬移失败，需冻结相关请求、失效受影响槽/组后再重算，详见[框架改造](hisparse-onload-on-datasystem-推理框架改造.md)。
+**这四条是可移植的充要条件**：满足它们，任何框架都能在不改调度语义的前提下接入。
 
-## 3. 哪些差异由框架、模型或状态机决定
+## 3. 三轴解耦
 
 ```
 轴一：框架差异 → 运行时数据
@@ -53,47 +87,95 @@ sparse_gather  : miss 计划 + 两端地址 → KV 字节               （纯�
     Dsv4C4  = 页内两段分离寻址（value 段 + scale 段）
 
 轴三：算法差异 → 划边界
-  单步 LRU + 并集投机 → 单步驻留接口
-  暂存轮转投机        → 暂存轮转接口（独立）
+  单步 LRU + 并集投机 → 契约 A
+  暂存轮转投机        → 契约 B（独立）
 ```
 
-**模板实例数只随模型策略与块大小特化增长，与框架数无关。** 这是控制编译体积的一种候选策略。具体实例数拆解见 §14。
+**模板实例数只随模型策略与块大小特化增长，与框架数无关。** 这对 vLLM AOT 构建是硬要求（`csrc/AGENTS.md`：一个 `.cu` 每架构编译一次）。具体实例数拆解见 §14。
 
 ## 4. 统一主循环
 
-按真实请求过滤填充行，先解析可直接消费的常驻/热命中，再将需要换入的唯一源与目标槽配对，生成计划和 attention 下标。只有在当前路径的去重、快路径、保留槽和投机语义一致时，才可直接比较两个解析结果。
+骨架见《hisparse-基础知识.md》§8.1（含完整伪代码），本设计**原样采用**。只加一条约束：
 
-单步本地实验可以 `key_of` 和 `host_row_of` 表达两套源编号；独立的设备视图、返回事件与所有权约束仍须由适配器表达。
+**分叉只在阶段 1 的 `key_of` 与阶段 3 的 `host_row_of`，主循环完全共享。** 这两个钩子由 `AddressingPolicy` 的可空指针决定（§10），不进模板。
 
 ---
 
-## 5. 六层目标架构中的位置
+# Part II：分层架构
 
-沿用[全链路分层](llm-kvcache-architecture.html#s14)与[目标架构](hisparse-onload-on-datasystem-设计总览.md)。L1 保存 HBM 工作集和驻留身份，L2 组织请求、选择结果和设备依赖。L3 管理池的位置、版本与租约，L4 选择合法搬移路线并执行，L5 提供对象目录、提交和可选持久化。设备端解析和行搬移的执行位置均可在 L0；它们的逻辑责任分别属于框架的 L1/L2 与传输服务的 L4。
+## 5. 四层结构
 
-## 6. 可复用的已有组件
+```
+┌─ L4 框架适配层 ────────────────────────────────────────┐
+│  请求池 / 批组织 / 调度语义 / CUDA graph / 生命周期        │
+│  每框架一份，薄                                          │
+└───────────────────────────────────────────────────────┘
+┌─ L3 稀疏驻留层 ─────────────────────────────────────────┐
+│  sparse_resolve + sparse_gather                        │
+│  决定「哪些 token 该在 GPU」，产出 miss 计划               │
+│  不关心字节从哪来、怎么搬                                 │
+└───────────────────────────────────────────────────────┘
+┌─ L2 KV 传输层 ──────────────────────────────────────────┐
+│  把 miss 计划变成实际字节搬运                             │
+│  传输原语 / 介质适配 / 流与同步                           │
+└───────────────────────────────────────────────────────┘
+┌─ L1 KVStore 层 ─────────────────────────────────────────┐
+│  KV 持久化与寻址，通用 KV 接口                            │
+│  host pool / Mooncake / NIXL / 3FS / LMCache / ...      │
+└───────────────────────────────────────────────────────┘
+```
 
-- SGLang 的 HiCache 有 `HiCacheStorage` 和多个后端，接口可参考其批量读写；HiSparse coordinator 的私有 host pool、请求级热区和 DataSystem 的版本化对象属于不同接口。[HiCacheStorage](../sglang/python/sglang/srt/mem_cache/hicache_storage.py)
-- vLLM 的 `HiSparseBackend` 已提供硬件后端抽象，`HiSparseRuntime` 可从 compact miss 计划按层发起 gather。SGLang 的单步 MLA wrapper 能记录计划，必须配上生产级搬移与完成处理才能用于外部 source。[vLLM 后端](../vllm/vllm/v1/hisparse/backend.py) · [SGLang wrapper](../sglang/python/sglang/kernels/ops/kvcache/hisparse.py)
+## 6. 各层成熟度
+
+| 层 | 现状 | 本设计提供 |
+|---|---|---|
+| L4 框架适配 | 两侧各有私有实现 | 统一 Protocol（§9） |
+| L3 稀疏驻留 | 两侧核函数已存在 | 统一契约 + 7 实例（§14） |
+| **L2 KV 传输** | **无统一抽象** | **新增 `KvTransport` 契约（§12）** |
+| L1 KVStore | SGLang 已有十余后端 | 沿用，不重新设计 |
+
+### 6.1 L1 已有成熟范本
+
+SGLang `srt/mem_cache/hicache_storage.py:397` 的 `HiCacheStorage` 是通用 KV 抽象基类：
+
+```python
+class HiCacheStorage(ABC):
+    def batch_get_v2(self, transfers: List[PoolTransfer], extra_info) -> dict[str, List[bool]]
+    def batch_set_v2(self, transfers: List[PoolTransfer], extra_info) -> dict[str, List[bool]]
+```
+
+`storage/` 下有 mooncake / nixl / hf3fs / eic / lmcache / aibrix / flexkv / shm / mmap / file 等十余后端 + `backend_factory.py`。**L1 不需要重新设计。**
+
+### 6.2 L2 是当前真正缺失的一层
+
+vLLM 传输代码散在四处：`hisparse_kernels.cu`（token gather）、`cache_kernels.cu:110-260`（页级批量 DMA）、`vllm/v1/hisparse/coordinator.py`（生命周期）、`vllm/v1/hisparse/worker.py`（DMA 描述符/IPC）。
+
+**没有统一抽象，换 RDMA/GDS 无路径。** 因此 L2 必须先有接口——若 `sparse_gather` 直接收 `Tensor`，等于把它钉死在 pinned host 上。
 
 ## 7. 层间契约
 
-| 搭接点 | 输入与输出 |
-|---|---|
-| 框架本地 resolve | top-k、请求身份、页表、热状态 → 目的行、attention 下标、带有效长度的 miss 计划 |
-| L2 → L3 | 逻辑源键 → 对象版本/范围，批量 Resolve/Prefetch → AcquireRead 原子 pin 具体 extent |
-| L3/L4 → 搬移 | Bind 得到本设备可用且受租约保护的源视图。GatherRows 消费计划、源/目的布局、依赖流；完成结果包含成功或错误及对应 fence |
-| 字节完成 → attention | 框架确认本层全部必需行就绪后才发布/消费新索引。最后一个源读者完成后 Release；目标热槽需保留到其消费者完成 |
+```
+L3 → L2：miss 计划（源键 + 目的物理行 + 计数/mask）
+         L3 说「搬这些」，L2 决定「怎么搬」
+L2 → L1：源键 → 实际地址
+         L2 说「我要键 g」，L1 答「在 host 第 g 行」或「在某 object」
+```
 
-## 8. 资源所有者
+**L3 不知道数据在哪；L2 不知道为什么要搬；L1 不知道谁在用。**
 
-框架负责调度和 HBM 槽，DataSystem 负责跨请求的前缀目录、host 内存额度、写入/发布、回收与恢复。算子只读其授权源范围、写授权目的范围。这里的 `sparse_resolve` 是本地解析算法；公共 `Resolve` 是 DataSystem 的位置提示。
+## 8. 排除在契约之外
 
-> §9–§18 是研究统一解析器时的本机伪代码，类型名称无共享 ABI 含义。线上接口采用前述的 ReadLease、Bind、GatherRows 和 Completion。
+KV 管理（块空间分配、写回事务、前缀缓存、跨进程共享、释放语义）属**框架职责**，不归一。
 
-<a id="adapter-protocol"></a>
+算子只负责「给定驻留状态，解析索引 + 产出计划」，**不决定谁该驻留**。统一这部分会把两个框架的调度语义耦死。
 
-## 9. 本地解析器的框架适配 Protocol
+---
+
+# Part III：API 设计
+
+> 以下代码块为**契约伪代码**：`Tensor` / `Stream` / `Event` 指框架的对应对象，`Protocol` / `Literal` / `Sequence` 取自 `typing`，`dataclass` 取自 `dataclasses`，省略 import。
+
+## 9. L4 框架适配 Protocol
 
 **先定义 `GroupHandle`**——它是本文唯一的「组」句柄，由适配层构造：
 
@@ -102,11 +184,11 @@ sparse_gather  : miss 计划 + 两端地址 → KV 字节               （纯�
 class GroupHandle:
     resolve_layers: Sequence[int]   # 共享同一份解析结果的层（vLLM leader+followers；
                                     # SGLang anchor+skip）。持久状态按这个集合归一。
-    move_layers: Sequence[int]      # 当前拷贝涉及的层，须有相容布局和实际有效计划
+    move_layers: Sequence[int]      # 本次 gather 要搬的层。可以比 resolve_layers 大
                                     # （C4 fused 一次搬全部层），也可以只取其中一层。
 ```
 
-**两个层集合分开的原因**：各层的选行、绑定和驻留历史相同时才可共享解析。一次搬多层还需核实同一份计划适用于各层的源目映射，且每层数据和目的槽均已就绪。[层组与布局的源码对照](hisparse-算子差异分析.md)
+**两个层集合分开的原因**：解析共享的边界由「indexer 输出是否相同」决定，搬运合并的边界由「层基址能否一次表达」决定，两者不是同一件事（依据《hisparse-算子差异分析.md》§4.5）。
 
 **`LayerView`** 是适配层提供的每层视图对象，契约只读三个字段：
 
@@ -152,7 +234,7 @@ class SparseResidencyAdapter(Protocol):
     def layer_view(self, layer_id) -> LayerView:
         """该层的 hot_cache / stride0_bytes / ready_event（定义见上）"""
 
-    # ---- 写后失效 ----
+    # ---- I2 强制项 ----
     def invalidation_keys(self, written_slots, block_ids) -> Tensor:
         """必须与 identity 的键空间一致"""
 
@@ -170,13 +252,13 @@ class SparseResidencyAdapter(Protocol):
 
 **为什么按组而非按层**（完整论证见《hisparse-算子差异分析.md》§4.5）：
 
-- **解析本身核不遍历层**：两侧解析核函数都不含层循环。SGLang 单步绑定可跨层广播（SGLang 核内注释 `hisparse.cuh:699`："locs are layer-independent"）。在输入选择、身份与 LRU 初态、目的槽映射均相同时，逐层解析结果可复用。
+- **解析本身层无关**：两侧解析核函数都不含层循环，单步路径下槽位号全层通用（SGLang 核内注释 `hisparse.cuh:699`："locs are layer-independent"）。同一组内所有层的「选哪些 token、驱逐哪个槽」答案相同。
 - **vLLM 已按组建模**：`device_global_indices`/`lru_slots` 只在组 leader 分配（`runtime.py:631-641`），follower 仅 append 引用；跨层 KV-sharing 通过 `bind_hot_cache(owner=...)` 别名 owner 张量（`:759-764`）。
-- **SGLang 的状态按层分配**：显式配置的共享 index 组可在单步路径复用 anchor 的结果，独立 index 层可选择不同的 token。只有历史驻留、绑定和选中位置都一致时，才能消除重复状态。
+- **SGLang 虽按层存但内容同步**：`[layer_num, max_reqs, HOT+page]` 每层一份，anchor 解析后 skip 层直接复用槽位表（`hisparse_coordinator.py:1552-1568`）。按组归一是把这份冗余去掉，不改变语义。
 
-按层分配的内存开销随层数增长。能否按组复用取决于上述不变量及请求重置语义。
+按层分配会导致显存翻倍且组内解析结果不一致。
 
-**需要单独处理的情况**：SGLang 投机路径可能在各层分别轮转槽位所有权。回收时须用每层实际持有的槽集合去重（`hisparse_coordinator.py:308-311`）。
+**唯一例外**：SGLang 投机路径的所有权轮转让各层槽位分叉（`hisparse_coordinator.py:308-311`），这正是它划入契约 B 的原因之一。
 
 ## 10. AddressingPolicy
 
@@ -206,7 +288,7 @@ class AddressingPolicy:
     newest_slot_index: int = -1            # -1 = 无保留槽
 ```
 
-**`hot_capacity` 与 `lru_capacity` 为什么必须分开**：保留槽不参与 LRU 替换，两侧 LRU 表都只有 HOT 项，SGLang 的身份表/绑定表还有保留页，共 HOT+page 项（SGLang `hisparse_coordinator.py:706-725`：前两者用 `padded_buffer_size`，`lru_slots` 用 `device_buffer_size`）。合成一个容量会让 LRU 扫描越界读到保留槽。
+**`hot_capacity` 与 `lru_capacity` 为什么必须分开**：保留槽不参与 LRU 替换，两侧 LRU 表都只有 HOT 项，而身份表/绑定表有 HOT+page 项（SGLang `hisparse_coordinator.py:706-725`：前两者用 `padded_buffer_size`，`lru_slots` 用 `device_buffer_size`）。合成一个容量会让 LRU 扫描越界读到保留槽。
 
 **两框架取值对照**：
 
@@ -234,7 +316,7 @@ class AddressingPolicy:
 @dataclass
 class MissPlan:
     layout: Literal["compact", "masked"]
-    src: Tensor                      # 当前逻辑源行；可为 i64，转局部 i32 前检查范围
+    src: Tensor                      # 源行号
     dst: Tensor                      # 目的物理行号
     counts: Tensor | None = None     # compact：每行段长
     mask: Tensor | None = None       # masked：逐元素 0/1
@@ -245,27 +327,25 @@ class MissPlan:
 | layout | src / dst 形状 | 第三张表 | 用在哪 |
 |---|---|---|---|
 | `compact` | `[num_rows, max_miss]`，前 `counts[row]` 项有效 | `counts[num_rows]` | decode 主路径（`hisparse_gather_compact_kernel`，`:871`） |
-| `masked` | `[num_rows, plan_width]`，与实际 staging 行计划同形 | `mask[num_rows, plan_width]` | prefill staging（`hisparse_gather_plan_kernel`，`:841-868`） |
+| `masked` | `[num_rows, K]`，与选择结果同形 | `mask[num_rows, K]` | prefill staging（`hisparse_gather_plan_kernel`，`:841-868`） |
 
-**为什么 prefill 需要 masked**：staging 阶段没有驱逐决策，是否从 host 读由 staging 计划中的每个目标行及其 mask 决定，宽度可为打包后的页行数，不需要紧凑重排。核内直接 `if (miss_mask[base+col] == 0) continue;`（`:860-862`）。
+**为什么 prefill 需要 masked**：staging 阶段没有驱逐决策，miss 与否由上游给的 mask 决定，位置与 top-k 一一对应，不需要紧凑重排。核内直接 `if (miss_mask[base+col] == 0) continue;`（`:860-862`）。
 
 **只保留紧凑形式会漏掉 prefill 路径**——这是 §11 必须留两种布局的原因。
 
-<a id="local-transport"></a>
-
-## 12. 本地搬移原型与 L4 的映射
+## 12. L2 传输契约
 
 ```python
 @dataclass
 class KvSource:
-    medium: Literal["pinned_host"]  # 本机实验后端；池化生产 API 使用 Bind 的有类型视图
-    handles: Sequence[object]       # 每层一个：本地测试用源张量或映射视图
+    medium: Literal["pinned_host", "rdma", "gds", "nvlink"]
+    handles: Sequence[object]       # 每层一个：Tensor | NixlHandle | ...
     row_bytes: int                  # 一个 token 的载荷字节数
     row_stride_bytes: int = 0       # 相邻两个 token 起点的字节距离
                                     # 0 = 等于 row_bytes（层最外连续）
                                     # page_first 交错时 = 行宽 × 层数
     # ★ 仅 CopyPolicy.Linear / SplitKV 读这两个字段。
-    #   Dsv4C4 的两段行距不同（576 / 8），token 的两段在页内分离，
+    #   Dsv4C4 的两段行距不同（576 / 8），无统一行距，
     #   寻址完全由该策略内部的页公式负责，不读此二字段。
 
 @dataclass
@@ -292,7 +372,7 @@ class KvTransport(Protocol):
 | `fused` | **一次 launch 内循环所有层**，warp 绑定 token | SGLang `transfer_cache_dsv4_mla_kernel`（`hisparse.cuh:258-268`） |
 | `batched` | 逐层填描述符，一次批量提交（CUDA 无上限；ROCm 分块） | vLLM 写回 DMA（`worker.py:676-710`、`cache_kernels.cu:93-107`） |
 
-**对现有全层搬移任务**：SGLang 的 C4 路径在**不满整页**时只能 token 粒度拷贝（一个 token 的两段字节在页内分离），会从 1 次 launch 变成 L 次，失去省 launch 的收益。整页对齐时 SGLang 走页级快路径（`memory_pool_host.py:530-543`），该判断属 `CopyPolicy.Dsv4C4` 实现内部，不暴露给适配层。
+**若只保留 `single`**：SGLang 的 C4 路径在**不满整页**时只能 token 粒度拷贝（一个 token 的两段字节在页内分离），会从 1 次 launch 变成 L 次，失去省 launch 的收益。整页对齐时 SGLang 走页级快路径（`memory_pool_host.py:530-543`），该判断属 `CopyPolicy.Dsv4C4` 实现内部，不暴露给适配层。
 
 **注意 `layer_span` 的层集合与 resolve 的组不必相同**：resolve 按「共享 indexer 输出的组」划分（可能只含几层），而 `fused`/`batched` 的搬运可以覆盖更多层——SGLang 的 `transfer_cache_dsv4_mla` 就是一次搬全部层（`memory_pool_host.py:518-523`）。因此 `KvDestination.handles` 的长度由**搬运需求**决定，不是由 `group_handle` 决定。
 
@@ -300,7 +380,7 @@ class KvTransport(Protocol):
 
 **三种形态不是「加个 for 循环」的等价变换**：`fused` 是 warp 绑 token、层串行；`single` 是 warp 绑 miss 条目、层由外层 launch 并行。SM 占用与访存局部性不同，**属策略级差异，需实测选优**，不能先验规定。
 
-生产接入由 L4 provider 选择设备和路线。仅更换介质标签无法建立合法访问、版本或完成保证；设备不可直接读远端 worker 地址时，先加载到受保护的本地窗口。
+**这是 L2 存在的意义**：介质可替换，pinned host 只是 `medium` 的一个取值。
 
 **已有可纳入的传输原语**：
 
@@ -311,10 +391,10 @@ class KvTransport(Protocol):
 | 批量 DMA | `cuMemcpyBatchAsync`（`cache_kernels.cu:136-192`，描述符可混合多层；上限见 `:93-107`） | 类似 |
 | **核内多层循环** | **无**（四个核函数均无 `num_layers`） | `transfer_cache_dsv4_mla_kernel` / `transfer.cu:241` |
 
-## 13. 本地原型调用 API
+## 13. L3 算子调用 API
 
 ```python
-# ---- 单步和并集投机 ----
+# ---- 契约 A：单步 + 并集投机 ----
 def sparse_resolve(selection, addr, identity, lru, *, R=1,
                    request_ids=None, num_valid_rows=None,
                    seq_lens=None,          # newest_slot_index >= 0 时必需
@@ -332,15 +412,15 @@ def sparse_gather(src: KvSource, dst: KvDestination, plan: MissPlan, *,
        fused/batched 取全部（长度 = 本次要搬的层数，由 GroupHandle.move_layers 给出，
        不必等于 resolve 组的层数）。"""
 
-# ---- 暂存轮转投机----
+# ---- 契约 B：暂存轮转投机（独立）----
 def spec_gather(...) -> SpecWorkspace:
-    """显式声明：暂存轮转模式可以改变绑定表。"""
+    """显式声明：本契约不保证 I1。"""
 def spec_commit(workspace, ...) -> None:
     """绑定表在此被写入。释放必须走 adapter.release_owned_slots()。"""
 
 # ---- 辅助 ----
 def invalidate_written_slots(identity, keys, addr, *, stream=None) -> None:
-    """keys 必须由 adapter.invalidation_keys() 提供。"""
+    """keys 必须由 adapter.invalidation_keys() 提供（I2）。"""
 
 def reset_hot_state(identity, lru, *, stats=None,
                     compute_stream: Stream, copy_stream: Stream) -> None:
@@ -355,7 +435,7 @@ def reset_hot_state(identity, lru, *, stats=None,
 2. 前后各一次流同步，否则与进行中的 gather 竞争
 3. 同时清 `swap_stats`
 
-**`SpecWorkspace`** 在暂存轮转的 gather 和 commit 之间传递状态。原型将 SGLang 现有的两个 POD 结构封装在一起（`hisparse_spec.cuh:35-52`）：
+**`SpecWorkspace`** 是契约 B 里 gather 与 commit 之间传递的状态句柄。它不是新设计，而是把 SGLang 现有的两个 POD 结构包起来（`hisparse_spec.cuh:35-52`）：
 
 ```python
 @dataclass
@@ -371,7 +451,7 @@ class SpecWorkspace:
     counters: Tensor           # 认领计数 / 命中计数 / epoch
 ```
 
-请求适配器持有这些跨 launch 的表，结束时合并热区和暂存区的槽，再按唯一物理槽释放。
+**为什么必须显式暴露而不能藏在库里**：这些表跨 launch 持久、且请求释放时要参与并集去重（I1 被破坏的后果），生命周期只能由适配层管理。库不持有它们。
 
 ## 14. 核函数签名与实例数
 
@@ -384,7 +464,7 @@ __global__ void sparse_resolve_kernel(
     int32_t hot_capacity, int32_t lru_capacity,
     int32_t newest_slot_index, int32_t R,
     int32_t* attn_indices, int32_t* phys_indices, int32_t* valid_counts,
-    int64_t* plan_src, int32_t* plan_dst, int32_t* plan_counts,
+    int32_t* plan_src, int32_t* plan_dst, int32_t* plan_counts,
     uint64_t* stats,
     const int32_t* request_ids, const int32_t* request_state_indices,
     const int32_t* num_valid_rows, const int32_t* seq_lens,
@@ -394,7 +474,7 @@ template <CopyPolicy kCopy>                            // 3 实例
 __global__ void sparse_gather_kernel(...);
 ```
 
-**此伪代码示例生成 7 个布局/选择特化（resolve 4 + gather 3）**。对比 SGLang 当前融合核的 **13 个模板参数**（`hisparse.cuh:362-375`：BLOCK_SIZE / NUM_TOP_K / HOT_BUFFER_SIZE / IsMLA / IsDsv4Layout / SPARSE_BLOCK_SIZE / TopKIsBlocks / RecordMissPlan / SkipIO / PassThroughDeviceLocs / LateBoundHostBase / SeqLensT / ReqPoolIndicesT）。模板参数数量与实际构建实例数口径不同，构建耗时和二进制体积要单独测量。
+**总计 7 实例 = resolve 4 + gather 3**。对比 SGLang 当前融合核的 **13 个模板参数**（`hisparse.cuh:362-375`：BLOCK_SIZE / NUM_TOP_K / HOT_BUFFER_SIZE / IsMLA / IsDsv4Layout / SPARSE_BLOCK_SIZE / TopKIsBlocks / RecordMissPlan / SkipIO / PassThroughDeviceLocs / LateBoundHostBase / SeqLensT / ReqPoolIndicesT），是数量级改善。
 
 **13 个参数如何收敛到 3 个轴**：
 
@@ -406,7 +486,7 @@ __global__ void sparse_gather_kernel(...);
 | `HOT_BUFFER_SIZE` / `NUM_TOP_K` | 运行时标量 `hot_capacity` / `lru_capacity` / K。**注意块选路径下 `NUM_TOP_K` 计块，需先乘 `SPARSE_BLOCK_SIZE` 换算成 K**（`hisparse.cuh:413`） |
 | `SkipIO` / `RecordMissPlan` | 由「传不传 plan 出参」决定，可空指针 |
 | `PassThroughDeviceLocs` / `LateBoundHostBase` | 可空指针（常驻表 / host 绑定二元组） |
-| `SeqLensT` / `ReqPoolIndicesT` | 按范围校验后选择局部 int32 或保留原位宽 |
+| `SeqLensT` / `ReqPoolIndicesT` | 统一 int32 |
 | `BLOCK_SIZE` | 库内 launch 配置，不进用户可见模板轴 |
 
 **只有 `TopKIsBlocks` 与块大小特化真正需要编译期分叉**，其余都是「某段代码是否执行」。
@@ -452,15 +532,17 @@ def _resolve_launch_config(hot_capacity, max_union, device_index):
 
 ---
 
-## 16. 怎样选择运行时参数和编译期特化
+# Part IV：分支策略
 
-### 16.1 vLLM 如何对可空张量分支
+## 16. 不需要大量 if-else
+
+### 16.1 vLLM 已在用正确策略
 
 `csrc/hisparse_kernels.cu` 中 21 处 `!= nullptr` / `== nullptr` 判断（`:193,228,243,280,379,383,389,392,398,404,407,413,418,459,507,518,741,747,782,813,1141`），条件**全部是 kernel 参数是否为空**，整个 launch 恒定：
 
-- warp 内 32 lane 走同一侧，该条件在一个 launch 内相同
+- warp 内 32 lane 走同一侧 → **零 divergence**
 - 编译器可 loop unswitching 提到循环外
-- 一次谓词判断保护的是数百 cycle 的内存访问 → 具体开销随编译结果和硬件变化，需在基准中记录
+- 一次谓词判断保护的是数百 cycle 的内存访问 → 结构上开销可忽略（**未实测具体占比**）
 
 且已把真正值得特化的挑出来（`:1291-1301`）：
 > Block arithmetic dominates the all-resident path; specialize the ubiquitous 64-row block.
@@ -487,37 +569,37 @@ def _resolve_launch_config(hot_capacity, max_union, device_index):
 ### 16.3 两个反例
 
 ```cpp
-template <Framework kFw>          // 实例数随框架线性增长，新框架要改核函数
-template <bool HasSourceBT, ...>  // 2^7 实例，而这些分支本无 divergence 代价
+template <Framework kFw>          // ❌ 实例数随框架线性增长，新框架要改核函数
+template <bool HasSourceBT, ...>  // ❌ 2^7 实例，而这些分支本无 divergence 代价
 ```
 
-适配器构造上述视图和设备能力描述。设备端按输入布局、计数及掩码选择工作，无需接收框架名。
+**解耦成功的标志**：核函数里没有 `if (framework == VLLM)`，剩余分支全是「某段代码是否执行」，不是「用哪套算法」。
 
 ---
 
-## 17. 各调用场景需要更换哪些参数
+# Part V：使用场景
 
-| 场景 | 调用变化 |
-|---|---|
-| vLLM 普通 decode | 标准调用，`R=1`，`newest_slot_index=-1` |
-| SGLang 普通 decode | 原型共用单步核的目标，`hot_capacity=HOT+page`、`lru_capacity=HOT`、`newest_slot_index=HOT` + `seq_lens` |
-| vLLM 投机 | 传入 R 的实际值、请求行和并集输入，须满足 `HOT ≥ R×K` |
-| SGLang 投机 | 走 `spec_gather/spec_commit` + 并集释放 |
-| DSv4 接入 vLLM | 当前 vLLM 的 HiSparse 配置拒绝 DSv4；候选搬移策略可复用，但需新增模型/页布局、解析、写回与 attention 接线并验收 |
-| MHA 块选模型（MiniMax M3） | `SelectionPolicy=Blocks` + `copy_policy=SplitKV` |
-| MHA token 选模型 | `SelectionPolicy=Tokens` + `copy_policy=SplitKV`（两轴独立） |
-| 第三方框架 | 已有布局/设备可复用内核，适配器接入生命周期与索引 |
-| 传输介质替换 | 向 L4 注册具备相应访问与完成能力的 provider；框架按公共契约提交 |
-| prefill staging | `MissPlan(layout="masked")`，同一 gather 入口 |
-| 组重置 | `reset_hot_state(..., compute_stream, copy_stream)` |
+## 17. 场景清单
 
-在 MHA 场景中，`SelectionPolicy` 由 indexer 输出的是块号还是 token 位置决定，`CopyPolicy` 由 KV 载荷怎么摆决定。MHA 模型两种选择方式都可能，不能把「MHA」当成一个整体开关。
+| # | 场景 | 调用变化 |
+|---|---|---|
+| 1 | vLLM 普通 decode | 标准调用，`R=1`，`newest_slot_index=-1` |
+| 2 | SGLang 普通 decode | **同一份二进制**，`hot_capacity=HOT+page`、`lru_capacity=HOT`、`newest_slot_index=HOT` + `seq_lens` |
+| 3 | vLLM 投机 | **只改 `R=3`**，无新 API（须满足 `HOT ≥ R×K`） |
+| 4 | SGLang 投机 | 走 `spec_gather/spec_commit` + 并集释放 |
+| 5 | DSv4 接入 vLLM | **只换 `copy_policy=Dsv4C4`**，resolve 不变 |
+| 6 | MHA 块选模型（MiniMax M3） | `SelectionPolicy=Blocks` + `copy_policy=SplitKV` |
+| 6b | MHA token 选模型 | `SelectionPolicy=Tokens` + `copy_policy=SplitKV`（两轴独立） |
+| 7 | 第三方框架 | 实现适配 Protocol，**不写一行 CUDA** |
+| 8 | 传输介质替换 | 换 `KvSource.medium`，resolve/适配层不动 |
+| 9 | prefill staging | `MissPlan(layout="masked")`，同一 gather 入口 |
+| 10 | 组重置 | `reset_hot_state(..., compute_stream, copy_stream)` |
 
-<a id="local-examples"></a>
+**场景 6 与 6b 说明两轴真正正交**：`SelectionPolicy` 由 indexer 输出的是块号还是 token 位置决定，`CopyPolicy` 由 KV 载荷怎么摆决定。MHA 模型两种选择方式都可能，不能把「MHA」当成一个整体开关。
 
-## 18. 调用示例
+## 18. 完整调用示例
 
-沿用贯穿例子：rid/state=42、p=100、j=7、K=2048、HOT=4096、bf16 row_bytes=1152；vLLM B=64、L_g=4、块41、phys=2631、attn_idx=10503；SGLang 物理槽位517。
+沿用贯穿例子（《hisparse-基础知识.md》§0）：rid/state=42、p=100、j=7、K=2048、HOT=4096、bf16 row_bytes=1152；vLLM B=64、L_g=4、块41、phys=2631、attn_idx=10503；SGLang 物理槽位517。
 
 ```python
 # ===== vLLM decode（组内 leader 解析一次）=====
@@ -566,10 +648,9 @@ sparse_resolve(topk, addr, identity, lru, R=1,
                seq_lens=seq_lens,               # ★ 保留槽判定必需
                attn_indices=out, plan=plan)      # 只在 anchor 层解析一次
 for layer_id in group.resolve_layers:            # skip 层只回放拷贝
-    host_layer_view = host_pool_view(layer_id)    # shape [tokens, ...]
-    src = KvSource(medium="pinned_host", handles=[host_layer_view],
+    src = KvSource(medium="pinned_host", handles=[host_pool.kv_buffer[layer_id]],
                    row_bytes=1152,
-                   row_stride_bytes=host_layer_view.stride(0) * host_layer_view.element_size())  # page_first 时非零
+                   row_stride_bytes=host_pool.layout_dim)  # page_first 时非零
     dst = KvDestination(handles=[device_pool.kv_buffer[layer_id]],
                         block_stride_bytes=1152, block_size=1)   # 连续 → 退化
     sparse_gather(src, dst, plan, layer_span="single",
@@ -582,7 +663,7 @@ class MyAdapter:
     def addressing_policy(self, group, meta): return AddressingPolicy(...)
     def batch_description(self, meta): ...
     def layer_view(self, layer_id): ...               # 返回 LayerView
-    def invalidation_keys(self, slots, blocks): ...   # 使用身份表相同的键
+    def invalidation_keys(self, slots, blocks): ...   # I2 强制
     def speculative_mode(self): return "none"
     def release_owned_slots(self, req): ...
     def compute_stream(self): ...
@@ -592,15 +673,25 @@ class MyAdapter:
 
 ---
 
-## 19. 接入顺序
+# Part VI：落地与风险
 
-先用双方已支持的线性布局对行计划和目标字节做差分。随后可以用命中率、热容量和请求行数衡量驻留解析是否适合合并。C4 或分离 K/V 需要独立的双端布局与对应模型的端到端验证。SGLang 的暂存轮转走单独的提交接口。工程阶段一采用原生解析器和通用搬移，具体硬件路径见[目标架构](hisparse-onload-on-datasystem-设计总览.md)。
+## 19. 落地顺序
+
+| 阶段 | 内容 | 风险 |
+|---|---|---|
+| **一** | 统一 gather 契约 + `KvTransport` 接口 | 低（两侧契约已几乎逐项对应） |
+| **二** | 统一 resolve 契约 | 中（需实测扫描顺序 + I2 断言） |
+| **三** | 模型策略互补（DSv4 / MHA） | 低（能力互补，解析不改） |
+
+**L2 接口必须先于 L1 改动**，否则 `sparse_gather` 会成为新耦合点。
+
+**不做**：投机路径归一、KV 管理归一。
 
 ## 20. 风险与缓解
 
 | 风险 | 缓解 |
 |---|---|
-| **写后失效使用了错误的键** | 适配层强制 `invalidation_keys` + 测试断言「写后必 miss」 |
+| **I2 键空间失配** | 适配层强制 `invalidation_keys` + 测试断言「写后必 miss」 |
 | **保留槽被误驱逐** | `hot_capacity` / `lru_capacity` / `newest_slot_index` 三者必须成套提供；LRU 扫描只到 `lru_capacity` |
 | **reset 与 gather 竞争** | 签名强制两条流，内部双向同步 |
 | 构建爆炸 | 严守 2 轴 + 1 特化；一变体一 `.cu` |
@@ -610,7 +701,7 @@ class MyAdapter:
 | **多层拷贝被迫退化** | `KvDestination.handles` 为层序列 + `layer_span` 三态，C4 路径可保持 fused |
 | **host 行距被写死** | `KvSource.row_stride_bytes` 显式表达 page_first 交错，不假设层最外 |
 
-## 21. 根据哪些实测结果选择实现
+## 21. 三项有意开放的决策
 
 | 项 | 为何不定 | 决策方式 |
 |---|---|---|
@@ -618,11 +709,18 @@ class MyAdapter:
 | 哈希值 dtype（i16 vs i32） | i32 功能更全但 smem 翻倍，挤压驻留 block 数 | 实测占用与带宽 |
 | **拷贝 `layer_span`（fused vs single）** | **并行划分不同**：fused 是 warp 绑 token、层串行；single 是 warp 绑 miss 条目、层间 launch 并行。SM 占用与局部性各异 | 固定 miss 数扫层数，测 launch 开销与带宽 |
 
-候选实现应保存基线数据，分别记录编译体积、执行耗时和实传字节，再决定是否保留额外特化。
+**不应提前拍板。** 统一实现先取更通用侧，回退显著再加特化。
 
 ## 22. 验证方式
 
-以相同的输入、热槽初态和计算流比较两个版本。单步逐项核对有效行、重复位置、LRU 和选中字节，分别记录 resolve 与 gather 的执行耗时。vLLM 的基准可直接调用 compact gather，独立测量行宽、miss 比例与带宽。[vLLM gather 基准](../vllm/benchmarks/kernels/benchmark_hisparse_gather.py)
+实验台是**手段不是目的**，只回答两问：
+
+1. **正确性**：归一后 R=1 路径与原实现逐元素一致？→ 差分测试
+2. **无回退**：性能不低于原实现？→ 对比基准
+
+已有 `benchmarks/kernels/benchmark_hisparse_gather.py` 直接调 `gather_compact`、绕开解析、参数化 `row_bytes/miss_ratio`，可直接用于 gather 层验证。
+
+**测完即止**，不需要长期维护排行榜。
 
 ---
 
@@ -648,6 +746,6 @@ class MyAdapter:
 | prefill mask 形式 | `csrc/hisparse_kernels.cu:841-868` |
 | gather grid 上限 | `csrc/hisparse_kernels.cu:1442-1446` |
 | 批量 DMA | `cache_kernels.cu:136-192`（上限策略 `:93-107`） |
-| HiCache 存储后端接口范本 | `srt/mem_cache/hicache_storage.py:397-520` / `storage/` |
+| L1 KVStore 范本 | `srt/mem_cache/hicache_storage.py:397-520` / `storage/` |
 | 释放取并集 | `hisparse_coordinator.py:1351-1362` |
 | vLLM 不支持 DSv4 | `vllm/v1/hisparse/layout.py:65-69` |
