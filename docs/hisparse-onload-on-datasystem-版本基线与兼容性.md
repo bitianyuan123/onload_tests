@@ -75,6 +75,8 @@
    - 接口与数据的名字以较新版本为准，因为在稳定版本上缺少的只是便利接口，设计依赖的接口两边同名。
 4. **一致性测试集作为两个版本的共同验收。** worker 侧的实现在这两个版本上跑同一组用例。
 
+测试环境里使用分支 `hisparse-onload-datasystem-abbfde3b6`。它以 `abbfde3b6` 为起点，只包含本项目的两个提交，从它构建的安装包会带上 `yr.datasystem.hisparse_onload`。原有的 `hisparse-onload-datasystem` 分支以较新提交为起点，内容相同，留给向上游提交时使用。应用到 `abbfde3b6` 时，Python 包的构建文件和仓库索引按该版本的结构做了对应的修改。由于 `abbfde3b6` 是较新提交的祖先，前一个分支的提交可以直接移到后一个分支之上。
+
 ## 5. 环境限制对测试的影响
 
 | 限制 | 对测试的影响 |
@@ -89,8 +91,8 @@
 
 | 内容 | 结果 |
 |---|---|
-| 参考库在 `abbfde3b6` 源码树里构建并测试 | 35 项通过 |
-| Python 包与一致性用例在 `abbfde3b6` 的包目录下运行 | 23 项通过 |
+| 参考库在分支 `hisparse-onload-datasystem-abbfde3b6` 上构建并测试 | 35 项通过 |
+| Python 包与一致性用例在同一个分支上运行 | 23 项通过 |
 | 两个框架的适配器测试在 `abbfde3b6` 的 Python 包上重跑，适配器代码不变 | vLLM 14 项、SGLang 5 项通过 |
 | 版本探测脚本比较两个源码树 | 正确报出五项接口差异，见 [datasystem_baseline.py](../yuanrong-datasystem/client/hisparse_onload/tests/real_env/datasystem_baseline.py) |
 
