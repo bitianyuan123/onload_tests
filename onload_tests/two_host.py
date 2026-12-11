@@ -108,6 +108,36 @@ def verify_direct_reads(profiles, *, pages, selected_bytes, materializations):
         )
 
 
+def read_port_counters(paths):
+    snapshot = {}
+    for path in paths:
+        with path.open(encoding="ascii") as source:
+            stat = os.fstat(source.fileno())
+            identity = (stat.st_dev, stat.st_ino)
+            value = source.read().strip()
+        if identity in snapshot:
+            raise ValueError(f"duplicate traffic counter: {path} and {snapshot[identity][0]}")
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError(f"expected a nonnegative integer traffic counter at {path}")
+        snapshot[identity] = (path, int(value))
+    return snapshot
+
+
+def port_counter_deltas(before, after, *, unit_bytes, min_bytes):
+    if before.keys() != after.keys():
+        raise ValueError("traffic counter files changed during measurement")
+    reports = []
+    for identity, (path, start) in before.items():
+        end_path, end = after[identity]
+        if path != end_path or end < start:
+            raise ValueError(f"traffic counter at {path} changed identity or moved backwards")
+        nbytes = (end - start) * unit_bytes
+        if nbytes < min_bytes:
+            raise AssertionError(f"{path} advanced by {nbytes} bytes, expected >= {min_bytes}")
+        reports.append(dict(path=str(path), start=start, end=end, unit_bytes=unit_bytes, bytes=nbytes))
+    return reports
+
+
 @contextmanager
 def closing_request(request):
     try:
@@ -238,19 +268,15 @@ def benchmark(store, args, prefix):
     planes = 2 if args.bench_workload == "attention" else 1
     first_read = args.pattern == "first-read"
     page_count = jobs * step_pages if first_read else min(args.pages, jobs * step_pages)
+    counter_paths = args.traffic_counter or ()
+    if isinstance(counter_paths, Path):
+        counter_paths = (counter_paths,)
     owner = store.private_request() if args.source == "pool" else None
     measure_route = getattr(store, "rh2d_mode", "staged") != "staged"
     transfer = PageTransfer(owner.store, profile=True if measure_route else None) if owner else None
     objects = {}
     devices = torch.device(args.device)
     worker = local()
-
-    def counter():
-        return (
-            int(args.traffic_counter.read_text().strip())
-            if args.traffic_counter
-            else None
-        )
 
     with closing_request(owner) if owner else nullcontext():
         for p in range(page_count):
@@ -337,9 +363,10 @@ def benchmark(store, args, prefix):
             for _ in pool.map(one, range(args.warmup)):
                 pass
             samples = []
-            initial_traffic = counter()
             sdk_before = store.profile_snapshot()
             route_before = transfer.stats() if transfer else {}
+            wall_start = time.perf_counter_ns()
+            initial_traffic = read_port_counters(counter_paths)
             start = time.perf_counter_ns()
             # Rotate bounded groups so validation and outputs never grow with the run length.
             verification_ns = 0
@@ -369,22 +396,20 @@ def benchmark(store, args, prefix):
                         )
                     samples.append(elapsed * 1e-3)
                 verification_ns += time.perf_counter_ns() - check_start
-            seconds = (time.perf_counter_ns() - start - verification_ns) / 1e9
-            end_traffic = counter()
+            end = time.perf_counter_ns()
+            end_traffic = read_port_counters(counter_paths)
+            wall_ns = time.perf_counter_ns() - wall_start
+            seconds = (end - start - verification_ns) / 1e9
             sdk_delta = {
                 k: value - sdk_before.get(k, 0)
                 for k, value in store.profile_snapshot().items()
                 if value != sdk_before.get(k, 0)
             }
-        traffic = (
-            None
-            if initial_traffic is None
-            else (end_traffic - initial_traffic) * args.counter_unit_bytes
+        counters = port_counter_deltas(
+            initial_traffic, end_traffic,
+            unit_bytes=getattr(args, "counter_unit_bytes", 1),
+            min_bytes=getattr(args, "min_traffic_bytes", 0),
         )
-        if traffic is not None and traffic < args.min_traffic_bytes:
-            raise AssertionError(
-                f"traffic counter advanced by {traffic} bytes, expected >= {args.min_traffic_bytes}"
-            )
         useful = args.iterations * args.topk * width * 4 * planes
         route_delta = {
             key: value - route_before.get(key, 0)
@@ -400,11 +425,13 @@ def benchmark(store, args, prefix):
             "latency_us": percentiles(samples),
             "ops_per_s": args.iterations / seconds,
             "useful_MiB_per_s": useful / seconds / 2**20,
+            "measured_wall_ns": wall_ns,
+            "verification_ns": verification_ns,
+            "wall_useful_MiB_per_s": useful * 1e9 / (wall_ns * 2**20),
             "requested_row_bytes": useful,
-            "observed_counter_bytes": traffic,
-            "traffic_counter": str(args.traffic_counter)
-            if args.traffic_counter
-            else None,
+            "port_counters": counters,
+            "observed_counter_bytes": counters[0]["bytes"] if len(counters) == 1 else None,
+            "traffic_counter": counters[0]["path"] if len(counters) == 1 else None,
             "referenced_page_bytes": size * read_pages,
             "leased_page_bytes": size * (read_pages - route_delta.get("read_rh2d_pages", 0)),
             "transfer_profile_measured": route_delta,
@@ -467,11 +494,14 @@ def main():
     )
     p.add_argument(
         "--traffic-counter",
-        type=Path,
-        help="monotonic port counter, sampled after warmup",
+        type=Path, action="append", metavar="PATH",
+        help="repeat for distinct physical ports on the same side and direction, using the same unit. "
+             "The measured wall interval includes correctness checks and both counter snapshots.",
     )
-    p.add_argument("--counter-unit-bytes", type=int, default=1)
-    p.add_argument("--min-traffic-bytes", type=int, default=0)
+    p.add_argument("--counter-unit-bytes", type=int, default=1,
+                   help="bytes per tick for every selected counter")
+    p.add_argument("--min-traffic-bytes", type=int, default=0,
+                   help="minimum observed byte increase required on each selected counter")
     p.add_argument(
         "--require-rh2d", action="store_true",
         help="require direct reads for every measured gather and zero reader-side SDK payload materializations",
@@ -505,6 +535,8 @@ def main():
         or (args.min_traffic_bytes and not args.traffic_counter)
     ):
         p.error("traffic gate requires a monotonic counter and a positive unit")
+    if len(args.traffic_counter or ()) > 1 and args.phase not in ("bench", "all"):
+        p.error("multiple port counters require a benchmark. Select --phase bench or all")
     if args.source == "pinned" and args.device != "cuda":
         p.error("pinned PCIe baseline requires CUDA")
     if args.device == "cuda" and not torch.cuda.is_available():
