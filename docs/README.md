@@ -13,6 +13,7 @@
 | 准备开发 | [阶段一并行任务清单](hisparse-onload-on-datasystem-阶段一并行任务清单.md)（三方如何配合、各模块的交付项、集成验收）→ [推理全流程与接口明细](hisparse-onload-on-datasystem-推理全流程与接口明细.md)（每一步的调用与字段级的输入输出）→ 本模块的文档 → 详细设计中的公共契约 |
 | 准备测试 | [阶段一测试方案](hisparse-onload-on-datasystem-阶段一测试方案.md)：三个环境各能证明什么、命令、通过标准、指标与未覆盖项 |
 | 推进上游 | [上游推进方案](hisparse-onload-on-datasystem-上游推进方案.md)：DataSystem、vLLM、SGLang 各自必须补齐的能力，现有 vLLM-Ascend 接入的差异，共用的约定与验收顺序 |
+| 确定版本 | [版本基线与兼容性](hisparse-onload-on-datasystem-版本基线与兼容性.md)：测试环境稳定运行的软件栈，DataSystem 新旧两个版本的接口差异，迁移做法与向上游演进的规则。接到真实的 worker 之前，再读[稳定版本接口说明](hisparse-onload-on-datasystem-稳定版本接口说明.md)：部署版本上 onload 会用到的接口及其签名 |
 
 ## 跟着两个请求读懂阶段一
 

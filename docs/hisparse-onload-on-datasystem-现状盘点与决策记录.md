@@ -13,6 +13,7 @@
 | SGLang `700e3eeca346` | 按函数名定位当前的调度和驻留路径。[coordinator](../sglang/python/sglang/srt/managers/hisparse_coordinator.py) |
 | vLLM `650396c3f6a5` | 核对 backend 与原生 CUDA 核。[HiSparse backend](../vllm/vllm/v1/hisparse/backend.py) |
 | DataSystem `14e5e0e3940b` | KV、对象引用与发布路径已经有实现。本文的 `AcquireRead`、设备绑定与清单发布属于拟议的接口。[KVClient](../yuanrong-datasystem/include/datasystem/kv_client.h) · [worker 发布](../yuanrong-datasystem/src/datasystem/worker/object_cache/service/worker_oc_service_publish_impl.cpp) |
+| DataSystem `abbfde3b6` | 测试环境里实际部署的版本。上面核对过的能力在这个版本里同样存在，客户端接口上的差别见[版本基线与兼容性](hisparse-onload-on-datasystem-版本基线与兼容性.md)，签名见[稳定版本接口说明](hisparse-onload-on-datasystem-稳定版本接口说明.md) |
 | BoostKit `7209193b3814` | 核对读快照、写入预留与 NPU 的执行分派。各硬件后端的验证进展见仓库说明。[RuntimeCore](../kvaf_boostkit/runtime/src/runtime.cc) · [执行器调度](../kvaf_boostkit/runtime/execution/execution_dispatcher.cc) · [后端状态](../kvaf_boostkit/README.md) |
 
 ## 2. DataSystem 已有什么，离稀疏 onload 还差什么

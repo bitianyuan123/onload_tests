@@ -172,7 +172,7 @@ flowchart LR
 
 ## 5. 开发与验证环境
 
-当前环境是 Linux，没有 GPU，也没有 UB 硬件与软件栈。
+当前环境是 Linux，没有 GPU，也没有 UB 硬件与软件栈。测试环境的内核、UB 软件栈、GPU 驱动和 DataSystem 的版本，以及开发为什么要迁移到这些版本上，见[版本基线与兼容性](hisparse-onload-on-datasystem-版本基线与兼容性.md)。
 
 | 环境 | 可以完成 | 不能完成 |
 |---|---|---|

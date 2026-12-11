@@ -38,8 +38,13 @@
 | `tests/real_env/remote_pages.py --self-check` | 双机脚本在本机回环：分波取页、容量不超预算、缺键、连接中断、淘汰后重新物化、未发布版本被拒绝 | 通过 |
 | `tests/real_env/test_vllm_pooled_path.py --self-check` | vLLM 池化交付：8 个请求各选 2048 行，共 96 页其中 72 页在远端，结果与对照一致 | 16384 行一致 |
 | `make -C yuanrong-datasystem/client/hisparse_onload bench` | 完成队列与缓存行 | 见下 |
+| `tests/real_env/datasystem_baseline.py --self-check` | 比较测试环境部署的 DataSystem 版本与较新版本的接口差异 | 正确报出五项差异 |
 
-完成队列在本机（64 核 ARM64）的结果：
+版本依据见[版本基线与兼容性](hisparse-onload-on-datasystem-版本基线与兼容性.md)。测试环境里的 DataSystem 固定在提交 `abbfde3b6`。参考库、Python 包和两个框架的适配器都已经放到该版本上重跑，全部通过：原生库 35 项，Python 侧 23 项，vLLM 适配器 14 项，SGLang 适配器 5 项。适配器的重跑只把 `yr.datasystem` 换成该版本的包目录，适配器自身的代码不变。
+
+连接真实 worker 的验证在测试环境里执行，入口是同一个脚本的 `--worker` 选项，它做三次整块往返并核对字节。
+
+完成队列与缓存行的结果：
 
 | 项目 | 结果 |
 |---|---|
