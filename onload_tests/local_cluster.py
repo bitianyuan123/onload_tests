@@ -54,18 +54,29 @@ def launch(stack, command, cwd, log, env=None):
     return process
 
 
-def wait_ready(process, probe, description, timeout=90):
-    deadline = time.monotonic() + timeout
+def temporarily_unavailable(exc):
+    return any(marker in str(exc).lower() for marker in ("not ready", "no routable workers"))
+
+
+def wait_ready(process, probe, description, timeout=90, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + timeout
+    last_error = None
     while time.monotonic() < deadline:
-        if process.poll() is not None:
+        if process is not None and process.poll() is not None:
             raise RuntimeError(
                 f"{process.args[0]} exited with {process.returncode} while waiting for {description}"
             )
-        result = probe()
+        try:
+            result = probe()
+        except RuntimeError as exc:
+            if not temporarily_unavailable(exc):
+                raise
+            last_error, result = exc, False
         if result:
             return result
-        time.sleep(0.25)
-    raise TimeoutError(f"timeout waiting for {description}")
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    raise TimeoutError(f"timeout waiting for {description}") from last_error
 
 
 def etcd_ready(url):
@@ -108,52 +119,57 @@ class WorkerStartupLog:
         return self.ready and self.joined
 
 
-def probe_store(config, role, owner, *, expected_id=None):
+def probe_store(config, role, owner, *, expected_id=None, process=None, deadline=None):
     from hisparse_onload import open_store
 
     if expected_id is None and owner != config["local"]:
         raise ValueError("Discover the worker's directory ID at its own endpoint first")
-    with ExitStack() as cleanup:
-        try:
-            store = open_store(
-                dict(config, owner=owner, durable=False, namespace=f"readiness-{role}")
-            )
-            challenge = uuid4()
-            cleanup.callback(store.purge_offline, [challenge.hex])
-            ref = store.put(challenge.hex, challenge.bytes)
-            (size, locations), = store.locations([ref])
-            if size != len(challenge.bytes) or len(locations) != 1:
-                return False
-            worker_id = locations[0]
-            if not isinstance(worker_id, str) or not worker_id.strip():
-                return False
-            if expected_id is not None and worker_id != expected_id:
-                return False
-            with store.acquire_read(ref) as lease:
-                if bytes(lease.view) != challenge.bytes:
-                    raise ValueError(f"{role} readiness read returned incorrect bytes")
-            return worker_id
-        except RuntimeError as exc:
-            if any(marker in str(exc).lower() for marker in ("not ready", "no routable workers")):
-                return False
-            raise
+    store = open_store(dict(config, owner=owner, durable=False, namespace=f"readiness-{role}"))
+    challenge = uuid4()
+
+    def purge():
+        store.purge_offline([challenge.hex])
+        return True
+
+    try:
+        ref = store.put(challenge.hex, challenge.bytes)
+        (size, locations), = store.locations([ref])
+        if size != len(challenge.bytes) or len(locations) != 1:
+            return False
+        worker_id = locations[0]
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            return False
+        if expected_id is not None and worker_id != expected_id:
+            return False
+        with store.acquire_read(ref) as lease:
+            if bytes(lease.view) != challenge.bytes:
+                raise ValueError(f"{role} readiness read returned incorrect bytes")
+        return worker_id
+    finally:
+        wait_ready(process, purge, f"purge of {role} probe {challenge.hex}", deadline=deadline)
+
+
+def wait_for_store(process, config, role, owner, description, *, expected_id=None, timeout=90):
+    deadline = time.monotonic() + timeout
+    probe = partial(probe_store, config, role, owner, expected_id=expected_id,
+                    process=process, deadline=deadline)
+    return wait_ready(process, probe, description, deadline=deadline)
 
 
 def probe_workers(configs, processes):
     ids = {}
     for role, process in processes.items():
         local = configs[role]["local"]
-        ids[role] = wait_ready(
-            process, partial(probe_store, configs[role], role, local),
+        ids[role] = wait_for_store(
+            process, configs[role], role, local,
             f"{role} directory ID at {local}",
         )
     if ids["owner"] == ids["consumer"]:
         raise ValueError("Both worker endpoints report the same directory ID")
     for role, peer in (("owner", "consumer"), ("consumer", "owner")):
-        wait_ready(
-            processes[role],
-            partial(probe_store, configs[role], role, configs[peer]["local"], expected_id=ids[peer]),
-            f"{role} cold read from {peer} directory ID {ids[peer]}",
+        wait_for_store(
+            processes[role], configs[role], role, configs[peer]["local"],
+            f"{role} cold read from {peer} directory ID {ids[peer]}", expected_id=ids[peer],
         )
     return ids
 

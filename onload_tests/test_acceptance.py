@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from hisparse_onload import open_store
 from onload_tests.fixture import NativeKVFixture, fixture_store
-from onload_tests.local_cluster import probe_store, probe_workers
+from onload_tests.local_cluster import probe_store, probe_workers, wait_for_store
 from onload_tests.two_host import benchmark, check, page_name, prepare
 
 
@@ -192,9 +192,93 @@ class TestTwoHostAcceptance(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incorrect bytes"):
                     probe_store({"local": endpoint}, "owner", endpoint)
             self.assertFalse(transport.objects)
-            with patch.object(store, "purge_offline", side_effect=RuntimeError("not ready during cleanup")):
-                with self.assertRaisesRegex(RuntimeError, "not ready during cleanup"):
+            with patch.object(store, "purge_offline", side_effect=RuntimeError("permission denied")):
+                with self.assertRaisesRegex(RuntimeError, "permission denied"):
                     probe_store({"local": endpoint}, "owner", endpoint)
+
+    def test_unavailable_purge_expires_with_the_pending_operation_id(self):
+        store = fixture_store(64, client=PlacementFixture())
+        endpoint = {"host": "B", "port": 4001}
+        now = [1.0]
+
+        def advance(seconds):
+            now[0] += seconds
+
+        with (
+            patch("hisparse_onload.open_store", return_value=store),
+            patch.object(store, "put", wraps=store.put) as write,
+            patch.object(store, "purge_offline", side_effect=RuntimeError("Not ready")) as purge,
+            patch("onload_tests.local_cluster.time.monotonic", side_effect=lambda: now[0]),
+            patch("onload_tests.local_cluster.time.sleep", side_effect=advance),
+            self.assertRaises(TimeoutError) as error,
+        ):
+            wait_for_store(None, {"local": endpoint}, "owner", endpoint, "directory ID", timeout=0.5)
+        write.assert_called_once()
+        op_id = write.call_args.args[0]
+        self.assertIn(op_id, str(error.exception))
+        self.assertEqual([call.args for call in purge.call_args_list], [([op_id],)] * 2)
+
+    def test_startup_retry_purges_the_uncertain_write_before_the_next_probe(self):
+        transport = PlacementFixture()
+        store = fixture_store(64, client=transport)
+        endpoint = {"host": "B", "port": 4001}
+        put, purge = store.put, store.purge_offline
+        writes, cleanups = [], []
+
+        def write(op_id, data):
+            self.assertFalse(transport.objects)
+            writes.append(op_id)
+            ref = put(op_id, data)
+            if len(writes) == 1:
+                raise RuntimeError("Not ready")
+            return ref
+
+        def clean(keys):
+            cleanups.extend(keys)
+            if len(cleanups) == 1:
+                raise RuntimeError("no routable workers")
+            purge(keys)
+
+        with (
+            patch("hisparse_onload.open_store", return_value=store),
+            patch.object(store, "put", side_effect=write),
+            patch.object(store, "purge_offline", side_effect=clean),
+            patch("onload_tests.local_cluster.time.sleep"),
+        ):
+            result = wait_for_store(None, {"local": endpoint}, "owner", endpoint, "directory ID")
+        self.assertEqual(result, "owner")
+        self.assertEqual(cleanups, [writes[0], writes[0], writes[1]])
+        self.assertNotEqual(*writes)
+        self.assertFalse(transport.objects)
+
+    def test_cold_read_retries_cleanup_without_reading_the_warmed_replica(self):
+        transport = PlacementFixture()
+        store = fixture_store(64, client=transport)
+        reader = {"host": "A", "port": 4000}
+        owner = {"host": "B", "port": 4001}
+        purge = store.purge_offline
+        attempts = []
+
+        def clean(keys):
+            attempts.extend(keys)
+            if len(attempts) == 1:
+                transport.workers.append("reader")
+                raise RuntimeError("Not ready")
+            purge(keys)
+
+        with (
+            patch("hisparse_onload.open_store", return_value=store),
+            patch.object(store, "acquire_read", wraps=store.acquire_read) as read,
+            patch.object(store, "put", wraps=store.put) as write,
+            patch.object(store, "purge_offline", side_effect=clean),
+            patch("onload_tests.local_cluster.time.sleep"),
+        ):
+            result = wait_for_store(None, {"local": reader}, "consumer", owner, "cold read", expected_id="owner")
+        self.assertEqual(result, "owner")
+        read.assert_called_once()
+        write.assert_called_once()
+        self.assertEqual(attempts, [write.call_args.args[0]] * 2)
+        self.assertFalse(transport.objects)
 
     def test_both_readers_verify_their_peer_using_discovered_ids(self):
         transport = PlacementFixture()
