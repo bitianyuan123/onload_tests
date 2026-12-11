@@ -11,8 +11,21 @@ git clone --branch "$branch" git@github.com:bitianyuan123/sglang.git sglang
 git clone --branch compat/hisparse-abbfde3-b089 git@github.com:bitianyuan123/yuanrong-datasystem.git yuanrong-datasystem
 ```
 
-只验证 prefill 写回、跨请求前缀复用和 decode 稀疏取回的协议时，可以在本仓直接运行 CPU mock。
+## 在开发机上验证改动
+
+检查 prefill 写回、跨请求前缀复用和 decode 稀疏取回时，先运行纯 Python CPU mock。它只用 Python 标准库，无需编译或启动服务。
 
 ```bash
 python3 -m unittest discover -s phase1_mock -t .
 ```
+
+日常修改从下表选择受影响模块的一行，在本仓根目录执行。算子和框架用例使用装有 NumPy、CPU 版 PyTorch 的开发环境；框架用例使用内存 KV fixture，运行时清除 `HISPARSE_DS_CONFIG` 即可。
+
+| 改动模块 | 定向回归命令 |
+|---|---|
+| 共享行搬运和布局 | `python3 -m unittest -v onload_tests.test_operators` |
+| 稳定版 DataSystem Python 页、清单、租约 | `PYTHONPATH=./yuanrong-datasystem/python python3 -m unittest discover -s yuanrong-datasystem/tests/python -p test_hisparse.py -v` |
+| vLLM 前缀导入和外部页源 | `env -u HISPARSE_DS_CONFIG HISPARSE_TEST_DEVICE=cpu PYTHONPATH=.:vllm python3 vllm/tests/v1/kv_connector/unit/test_hisparse_external_source.py` |
+| SGLang HiSparse 协调器和存储适配 | `env -u HISPARSE_DS_CONFIG PYTHONPATH=. python3 sglang/test/manual/mem_cache/test_hisparse_datasystem_cpu.py` |
+
+修改 DataSystem 原生协议、worker 或 Python 原生绑定，或准备发布候选时，再运行双 worker 集成回归。四核 8 GB 开发机复用同一源码版本的 CMake 构建目录，以 `--parallel 1` 增量编译；构建退出后再启动测试。真实 URMA 流量、PCIe 搬运和 GPU 延迟在目标双机测量。[稳定版构建预算](docs/compat/datasystem-b089.md#4-核8-gb-开发机的构建预算) · [双 worker 与目标硬件验收](docs/hisparse-阶段一开发与双机测试.md)

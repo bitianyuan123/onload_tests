@@ -34,6 +34,17 @@ export HISPARSE_OPS_LIBRARY="$PWD/build/hisparse/libhisparse_copy.so"
 
 ## 本机开发者回归
 
+四核 8 GB 开发机按改动范围选一项来跑。平时保留同一构建目录、依赖缓存和已验证的 worker。下面的耗时是本机样本。
+
+| 本次改动 | 日常检查 |
+|---|---|
+| 设计、说明 | 核对链接和 `git diff --check`。|
+| prefill、前缀或 decode 状态机 | `python3 -m unittest discover -s phase1_mock -t .`。只依赖标准库。本机含解释器启动约 0.08 秒，峰值 RSS 约 20 MiB，共 16 项。|
+| Python SDK、某一框架或测试驱动 | 从下方选择改动模块的测试文件，开发时可按 `unittest` 的类名和方法名单跑。复用测试环境的 CPU torch 和内存 KV。|
+| CPU 搬运行或边界检查 | 在已有算子构建目录增量编译，运行 `ctest --test-dir "$OPS_BUILD" -R host_copy --output-on-failure`。|
+| 改动原生绑定、RPC、目录或持久化 | 增量编译受影响目标，先跑对应目录或 SFS 的定向用例。跨进程行为再用配套的两个原生 worker 验证。|
+| 发布候选或设备路径变更 | 在固定提交上记录已执行的完整集成结果。URMA 与 PCIe 计数、CUDA kernel 执行和性能数据留给目标双机。相同代码的文档归档和版本标签整理直接引用现有记录。|
+
 以下命令在根目录执行，Python 环境须有 NumPy、CPU 或 CUDA 版 PyTorch。第一条验证原设计的状态机。后续命令运行本次提交的算子、DataSystem SDK 和框架适配器。fixture 仅替代原生 KV 服务与硬件依赖。
 
 ```bash
@@ -96,7 +107,25 @@ A 上的 `a.json` 如下，两个地址替换为本机与远端 worker 的实际
 
 ## 双机功能测试
 
-在 B 和 A 使用同一 `RUN_ID`。B 写入按页发布的公共前缀后进程退出，A 从新 SDK 会话导入。检测冷读时使用新的 run ID，传入 DataSystem 返回的实际 worker ID。若权限或元数据不匹配，测试直接失败。需要验证真实 GPU D2H 写回到远端 owner 时，在 A 用另一个 run ID 执行同样的 `prepare --device cuda --config a.json`。
+在 B 和 A 使用同一 `RUN_ID`。B 写入按页发布的公共前缀后进程退出，A 从新 SDK 会话导入。检测冷读时使用新的 run ID，传入 DataSystem 返回的实际 worker ID。0.8.2 的位置字段是注册 ID，较新版使用通告地址。可以在两台主机上各运行下面的 Python 片段，`CONFIG` 指向本节点的测试配置；分别将结果用作 `A_WORKER_ID`、`B_WORKER_ID`，两者应当不同。若权限或元数据不匹配，测试直接失败。需要验证真实 GPU D2H 写回到远端 owner 时，在 A 用另一个 run ID 执行同样的 `prepare --device cuda --config a.json`。
+
+```python
+import json, os, uuid
+from pathlib import Path
+from hisparse_onload import open_store
+
+cfg = json.loads(Path(os.environ["CONFIG"]).read_text())
+cfg.update(owner=cfg["local"], durable=False, namespace="worker-identity-probe")
+store = open_store(cfg)
+op = uuid.uuid4().hex
+ref = store.put(op, b"id")
+try:
+    (size, locations), = store.locations([ref])
+    assert size == 2 and len(locations) == 1 and locations[0]
+    print(locations[0])
+finally:
+    store.purge_offline([op])
+```
 
 ```bash
 # B

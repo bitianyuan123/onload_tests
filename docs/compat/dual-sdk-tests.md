@@ -4,10 +4,10 @@
 
 | DataSystem 源码 | SDK 对象、候选发布与恢复 | vLLM 外部源 | SGLang 协调器及存储适配 | 共享 bridge 与验收驱动 |
 |---|---:|---:|---:|---:|
-| 部署基线 `abbfde3b6` 的移植提交 `45eeb3802` | 22 通过 | 9 通过 | 23 通过 | 6 通过 |
-| 主线 `e04d54956` 的功能提交 `372256457` | 21 通过 | 9 通过 | 23 通过 | 6 通过 |
+| 部署基线 `abbfde3b6` 的移植提交 `43297f2c4` | 22 通过 | 9 通过 | 23 通过 | 11 通过 |
+| 主线 `e04d54956` 的功能提交 `372256457` | 21 通过 | 9 通过 | 23 通过 | 11 通过 |
 
-源码用例使用内存 KV fixture。bridge 用例还覆盖有放置策略枚举的客户端和只有固定 worker 端点的客户端。独立加载两版 SDK 后，前缀清单和私有尾页交接的双向互读均通过。阶段一 CPU mock 16 项通过，共享测试另运行 20 项，其中 18 项通过，2 项 GPU 测试因无设备跳过。原生测试另外覆盖 pybind、进程间传输和 worker 恢复。
+源码用例使用内存 KV fixture。bridge 用例还覆盖有放置策略枚举的客户端和只有固定 worker 端点的客户端。独立加载两版 SDK 后，前缀清单和私有尾页交接的双向互读均通过。阶段一 CPU mock 16 项通过，共享测试另运行 25 项，其中 23 项通过，2 项 GPU 测试因无设备跳过。原生测试另外覆盖 pybind、进程间传输和 worker 恢复。
 
 
 在工作区根目录设置 `DS_TREE` 为其中一个 DataSystem 工作树，按以下步骤复现；换另一版后重新创建临时目录。命令使用测试 Python 环境，要求可导入 torch 和 NumPy。
@@ -34,6 +34,38 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 PY
 done
 python -m unittest -v onload_tests.test_acceptance
+```
+
+## 历史版的原生 worker、持久恢复及测试口径
+
+在 x86_64、4 核 8 GB、无 swap 的开发机，原生编译选择了两个目标 `ds_client_py` 和 `datasystem_worker_bin`。构建使用 CPython 3.11，关闭硬件 URMA、GPU 和 pipeline，第三方依赖采用该版本的缓存。CMake 缓存是 Release 配置，开发用编译器启动器给 C++ 翻译单元追加 `-O0 -g0 -U_FORTIFY_SOURCE`，以减少功能验证的编译开销。现场制品应使用正常发行版优化和加固配置。CPU 单测、交叉编译与原生进程运行串行进行，CPU 工作集限制在一核，编译组上限为一核的 90%、3500 MiB 内存。首次增量构建峰值约 2.7 GiB。最后更新 CMake 的 Git 版本标识时，复用已构建的同版对象和第三方库，重新生成版本对象，用 CMake 生成的链接命令更新客户端、绑定、worker 库和可执行文件。此处的耗时不作为目标硬件性能指标。
+
+| 验收 | 观测 |
+|---|---|
+| 非持久双 worker | 新建本地 etcd，两个独立 worker 各在自己的端点写入小对象，得到互异的目录 ID。随后两个方向分别验证新对象仅在远端，才执行冷读。真实 SDK 的不可变写、引用、点分键及无效依赖用例均通过。prefill 写入 4 页、8 个分片，另一个请求命中 32 个 token。decode 选择 4 行，去重为 3 行，8 个完整分片及合成 attention 均通过。 |
+| WriteThroughL2 + SFS | 写完后同时强制终止两个 worker，保留 etcd、RocksDB 及 SFS。重启后再次发现目录 ID、执行双向冷读，再校验恢复的 8 个分片、32 token 前缀和稀疏行。随后检验竞争发布、写者中断的日志清理、私有尾页交接以及 consumer 发起的远端写回。SGLang 和 vLLM 各有两项真实客户端集成用例通过。这一轮允许已落盘页在首次读取前没有 DRAM 副本。 |
+| 目录与 SFS 专项 | 目录查询的 C++ 用例核对路由失败时有正面 etcd 证据、已确认缺失和结果未决三种情况。SFS 的两个 C++ 用例通过公开的 `Init()` 验证并发及重复创建目录成功、同名普通文件被拒绝。开发机构建将三个用例单独链接到原生 worker 库并执行。 |
+
+非持久完整回归运行在修复共享 SFS 建目录前的 `c1cc1ae78`。持久完整回归使用已编入 SFS 修复的原生库（worker 库 SHA-256 为 `6e2e89f984351fbb5159d3c20ece478f3ffbd3f5fcc16f99219f779c4e6bf8aa`），当时 CMake 缓存仍带上一轮配置的 Git 标识。下表这组重新链接的制品已在真实 worker 启动日志核对版本，并通过原生 SDK 键与引用测试、三个 C++ 专项及非持久前缀和 decode 校验。重复的整套验收在这些检查之后停止，持久恢复和双框架结果归属前述完整运行。
+
+本次历史版开发制品的源码提交为 `43297f2c437ba0762d7db58a4492c26f9f5f0337`，`libdatasystem.so` 和 `libdatasystem_worker.so` 内均核对了完整提交号。校验和标识本机 ELF 样本，现场发行版应记录自己的构建结果。
+
+| 本机 x86_64 产物 | SHA-256 |
+|---|---|
+| `libdatasystem.so` | `75af93d66515ee3362e32302e83f1eff9a031ae5f6f099a604a036643d503cc0` |
+| `libdatasystem_worker.so` | `ce787e6d8b4bec52e20b2f5c8511a9545637ca6f40ac03a2866b736926781f04` |
+| `libds_client_py.so` | `7bb1ef93fb05b61d0129e05302700099c366b627e9bd6fb2fb16962d7818cd01` |
+| `libhisparse_copy.so`（CPU） | `9a046ecc04966dc81a8bc84fe1e60b178c44b7eaf887915f6a1bc0e651f73019` |
+
+复现时先按[开发机构建说明](datasystem-b089.md#4-核8-gb-开发机的构建预算)准备匹配的 worker 与 SDK。新建 Python 环境或显式设置生成包路径，避免导入系统内另一套同名包。以独立的日志目录分别运行下面两条命令。
+
+```bash
+case_id=test_kv_cache_client.TestKVClientMethods.test_immutable_dotted_key_and_dependency_validation
+python -m onload_tests.local_cluster --worker "$WORKER" --etcd "$ETCD" \
+  --datasystem-source "$DS_TREE" --readiness peer-readback --sdk-test "$case_id" --log-dir "$LOG_DIR"
+python -m onload_tests.local_cluster --worker "$WORKER" --etcd "$ETCD" \
+  --datasystem-source "$DS_TREE" --readiness peer-readback --sdk-test "$case_id" --log-dir "$LOG_DIR" \
+  --durable --framework-checks
 ```
 
 ## 较新版本原生制品的恢复对照

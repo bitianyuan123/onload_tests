@@ -8,7 +8,7 @@
 |---|---|---|
 | 系统与 GPU | 鲲鹏 AArch64，内核 `6.6.0-145.3.13.143.oe2403sp3.aarch64`，源码 `1c4ae507d1ee`。计算节点有 RTX 4090 D、驱动 570.144（内核模块 `8ec351aeb96a`）和 CUDA 12.8；池节点仅配 CPU。 | 保留现有内核、驱动与 SMMU 配置。GPU 只访问本机 DRAM。设备侧产物为 SM89，宿主侧目标为 AArch64。[CUDA 构建与实机验收](cuda-570.md) |
 | UB 栈 | 现场记录为 UMDK 25.12.0-B089、obmm 1.0-3、ubctl 1.0.3-3、ubs-comm 1.0.0-25、ubs-engine 1.0.0-61、ubs-mem-shmem 1.0.0-8、ubutils 1.0.2-6。 | 阶段一使用系统的 host URMA 和普通主机页，不需要安装 UB.MEM provider 或更新以上包。B089 的 spec、Source0 与补丁以制品提交 `a3326ec4de8f` 为一组；同名 Source0 还需配套 spec 补丁。SP3 分支较新的 B149 不能代替现场版本。[B089 制品 spec](https://gitcode.com/src-openeuler/umdk/blob/a3326ec4de8fba5abf6a1aff5e03161e5564c54a/umdk.spec) |
-| DataSystem | 稳定源码 `abbfde3b6fbdf3f94a7cc3417ec326c4b129bac1`，仓库 `VERSION=0.8.2`，移植提交 `45eeb3802`。本次比较的上游 master 为 `e04d549568e5`，`VERSION=0.10.1`，配套 HiSparse 开发提交为 `372256457aba`。 | 两台机器的 worker、内置 master、Python SDK/原生绑定均选择同一套移植制品。记录提交号与 wheel 校验和，单凭 0.8.2 包名无法区分原版和移植版。[稳定基线](https://github.com/openeuler-mirror/yuanrong-datasystem/tree/abbfde3b6fbdf3f94a7cc3417ec326c4b129bac1) · [稳定移植](https://github.com/bitianyuan123/yuanrong-datasystem/commit/45eeb38027d7428feb0c020b54398f738a9a59f4) · [开发版](https://github.com/bitianyuan123/yuanrong-datasystem/commit/372256457abab456fea479a31872206ae02d896b) |
+| DataSystem | 稳定源码 `abbfde3b6fbdf3f94a7cc3417ec326c4b129bac1`，仓库 `VERSION=0.8.2`，移植提交 `43297f2c4`。本次比较的上游 master 为 `e04d549568e5`，`VERSION=0.10.1`，配套 HiSparse 开发提交为 `372256457aba`。 | 两台机器的 worker、内置 master、Python SDK/原生绑定均选择同一套移植制品。记录提交号与 wheel 校验和，单凭 0.8.2 包名无法区分原版和移植版。[稳定基线](https://github.com/openeuler-mirror/yuanrong-datasystem/tree/abbfde3b6fbdf3f94a7cc3417ec326c4b129bac1) · [稳定移植](https://github.com/bitianyuan123/yuanrong-datasystem/commit/43297f2c437ba0762d7db58a4492c26f9f5f0337) · [开发版](https://github.com/bitianyuan123/yuanrong-datasystem/commit/372256457abab456fea479a31872206ae02d896b) |
 | 推理框架 | 使用已有 vLLM `4a96fd5304` 和 SGLang `39b824e6de` 验证适配契约。 | 框架只依赖共享包与 HiSparse SDK 的能力。4090 D 的算子正确性可以用合成 KV 和索引单独验收。完整模型还需要支持 SM89 的 attention backend 和与 R570 兼容的 PyTorch/扩展。[vLLM 分支](https://github.com/bitianyuan123/vllm/commit/4a96fd530455dfd5cfd743eead7aa0fe08790b76) · [SGLang 分支](https://github.com/bitianyuan123/sglang/commit/39b824e6de1ed4dd03719a5ad09ef32580584318) |
 
 重复制品时按安装 RPM 的 **Version 和 Release** 找 spec，再取它列出的 Source0 与补丁。已核对 obmm 1.0-3、ubctl 1.0.3-3、ubs-comm 1.0.0-25、ubs-engine 1.0.0-61、ubs-mem 1.0.0-8、ubutils 1.0.2-6 的对应 spec。环境记录所列的较新 ubs-engine spec 已是 1.0.1-3，ubctl 与 ubutils 的 master 快照也分别达到 1.10.16-1 和 1.0.2-10。开发部署可直接复用现场包。[obmm](https://gitcode.com/src-openeuler/obmm/blob/8098bb6/obmm.spec) · [ubctl](https://gitcode.com/src-openeuler/ubctl/blob/746d13f96322733560e697b6d5c91c3d15a9cb6c/ubctl.spec) · [ubs-comm](https://gitcode.com/src-openeuler/ubs-comm/blob/6d2320a98126a263f3fac0a71fd5421c0bf38670/ubs-comm.spec) · [ubs-engine](https://gitcode.com/src-openeuler/ubs-engine/blob/e158121cc1d7cbff23d7f57ce4b162c393658061/ubs-engine.spec) · [ubs-mem](https://gitcode.com/src-openeuler/ubs-mem/blob/c67033c4918011dcb6d70fbc867a1e31fd4a9af9/ubs-mem.spec) · [ubutils](https://gitcode.com/src-openeuler/ubutils/blob/accbfdc56cb21aa0bee5c39fd25a6b20f8c6e2c2/ubutils.spec)
@@ -27,8 +27,10 @@
 |---|---|---|
 | URMA 握手 | `abbfde3b6` 已使用 jetty，真实硬件路径从系统库按需解析符号，初始化还会装入 `liburma_ubagg`。其后一笔合入 `5a383b7cc` 增加远端 jetty 和 segment context 的 get/put 四个调用。现行硬件构建直接链接 URMA，mock 路径才动态装入。 | 旧分支保留原握手和传输实现。同机编译通过、全套依赖链接成功和跨机数据面可用是三个独立的验证结果。[握手变更](https://github.com/openeuler-mirror/yuanrong-datasystem/commit/5a383b7ccaeb31c0fac7045b007645ed4ac328e8) |
 | 连接与放置 | 0.8.2 缺少新 SDK 的 `DataPlacementPolicy`。共享包对旧 SDK 要求显式 reader/owner 的 host、port，并禁止切换备用 worker。原生条件写在持有实际 worker API 时核对目标地址，失败时上报。 | 新版仍用 reader 的本地缓存和 owner 的 `REQUIRED_SAME_NODE` 策略。两版向调用者提供同一份固定 owner、条件发布及超时查证语义。[连接工厂](../../hisparse_onload/bridge.py) |
+| 对象键 | 0.8.2 原客户端会拒绝 `hs1.…` 中的点号。移植在对象客户端接受与主线一致的点分字符集，保留历史版 255 字节上限，并检查 NX 写的每个依赖键。 | 两版使用相同的页键与清单，不需要转换已有数据。点号或双点单独成键、路径分隔符、租户分隔符不能用于移植版的对象名。[上游对象键变更](https://github.com/openeuler-mirror/yuanrong-datasystem/commit/1adbd18765e2ad96ce8cc350fa71277ba665d39b) |
+| 副本位置 | B089 的目录返回注册的 worker ID，较新版返回通告地址。两者均由目录生成。 | 上层只比较同一集群返回的不透明标识。验收时在各固定 owner 写入不同的小对象，首次取数据前从目录读取各自的标识，再用全新对象验证跨端冷读。[双机验收](../hisparse-阶段一开发与双机测试.md#双机功能测试) |
 | 元数据查询 | 历史版 `QueryMetadataFromMaster` 原有布尔参数控制 etcd/L2 查询。另传 `skipAddLocation` 到 master，重定向也携带它。仅查大小或存在性时不应登记新副本，部分路由失败不能被当成缺页。 | 使用与上游相同的 `QueryMetaReqPb.skip_add_location = 7`。严格大小查询另用 `QuerySizeReqPb.require_complete = 6`，保留现行版本字段 5 的路由语义和旧调用的缺省行为。完整集群升级后才验收“查询不产生副本”；旧 master 忽略新字段。此保证不覆盖跨 DataSystem 版本混部。 |
-| 对象与持久化 | 固定 owner 上以 NX 提交依赖明确的不可变对象。两版使用相同的对象格式，完整前缀清单最后发布，decode 尾页以请求私有版本写时复制。 | 对象键、角色、版本、有效长度、摘要及收据格式相同。需要掉电/重启恢复时选 write-through 及有效 L2 后端，内存模式按池内可用验收。 |
+| 对象与持久化 | 固定 owner 上以 NX 提交依赖明确的不可变对象。两版使用相同的对象格式，完整前缀清单最后发布，decode 尾页以请求私有版本写时复制。 | 对象键、角色、版本、有效长度、摘要及收据格式相同。需要重启恢复时选 write-through 及有效 L2 后端。两端同时创建共享 SFS 子目录时，确认对端已创建的同名路径确实是目录后继续启动。同名普通文件仍使初始化失败。内存模式按池内可用验收。 |
 
 ## 开发者 API
 
@@ -42,7 +44,7 @@
 | `acquire_read(ref)` 或 `prefetch(ref, executor=...)` | 引用 → 读租约或异步票据 | 校验页长度和摘要，窗口不足时报告资源约束；搬运读的是租约绑定的数据。共享算子在搬运完成后释放，无法确认排空时隔离租约。 |
 | `private_request()`，`seal_handoff`，`claim_handoff`，`ack/abort` | 请求私有尾页 → 带角色、版本和有效行数的交接快照 | 接收者先复制到自己的私有版本，再确认接管。私有尾页不进入跨请求共享前缀。 |
 
-SDK 原生绑定使用 `set_immutable`、`query_object_sizes`、`get_object_locations`、`increase_refs/decrease_refs` 和 `get_read_only_buffers`。接口完整示例及异常后回收见配套版本的开发说明。[稳定版 SDK API](https://github.com/bitianyuan123/yuanrong-datasystem/blob/45eeb38027d7428feb0c020b54398f738a9a59f4/docs/source_zh_cn/best_practices/hisparse_host_pool.md)
+SDK 原生绑定使用 `set_immutable`、`query_object_sizes`、`get_object_locations`、`increase_refs/decrease_refs` 和 `get_read_only_buffers`。接口完整示例及异常后回收见配套版本的开发说明。[稳定版 SDK API](https://github.com/bitianyuan123/yuanrong-datasystem/blob/43297f2c437ba0762d7db58a4492c26f9f5f0337/docs/source_zh_cn/best_practices/hisparse_host_pool.md)
 
 ## 编译与验收入口
 
@@ -54,7 +56,8 @@ SDK 原生绑定使用 `set_immutable`、`query_object_sizes`、`get_object_loca
 python3 -m onload_tests.urma_abi --source "$DS_SRC" --library /usr/lib64/liburma.so.0
 python3 -m onload_tests.sdk_interop "$DS_STABLE_SRC" "$DS_CURRENT_SRC"
 python3 -m onload_tests.local_cluster --datasystem-source "$DS_SRC" \
-  --readiness peer-readback --worker "$WORKER" --etcd "$ETCD" --durable --framework-checks
+  --readiness peer-readback --worker "$WORKER" --etcd "$ETCD" --durable --framework-checks \
+  --sdk-test test_kv_cache_client.TestKVClientMethods.test_immutable_dotted_key_and_dependency_validation
 ```
 
 最后一条命令在开发机启动一次性本地集群，自选空闲端口且关闭 URMA，验证实际 worker 与 SDK 的协议、恢复和框架接入。现场跨机验收使用上一项双机步骤。
@@ -73,19 +76,21 @@ systemd-run --wait --pipe --collect --unit=hisparse-local-build \
   cmake --build "$DS_BUILD" --target ds_client_py datasystem_worker_bin --parallel 1
 ```
 
-运行双 worker 时两端各使用 128 MiB 对象共享内存，还需为元数据、线程、etcd 和 Python/PyTorch 预留空间。可设置 `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`，在编译退出后再启动测试。构建时可用 `systemctl show hisparse-local-build -p MemoryCurrent -p MemoryPeak -p EffectiveCPUs` 核对实际占用。本机的配额面向功能回归；性能数据应采自目标双机。
+运行双 worker 时两端各使用 128 MiB 对象共享内存，还需为元数据、线程、etcd 和 Python/PyTorch 预留空间。本机驱动把 stream 服务、扫描、远端发送、L2 删除和 RocksDB 后台线程设置为小池。历史版还会为多种 RPC 服务建线程；若 cgroup 的 `pids.events` 中 `max` 增长，检查任务数预算与线程池配置。可设置 `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`，在编译退出后再启动测试。构建时可用 `systemctl show hisparse-local-build -p MemoryCurrent -p MemoryPeak -p EffectiveCPUs` 核对实际占用。本机的配额面向功能回归；性能数据应采自目标双机。
 
 ## 已验证的范围
 
 | 验证对象 | 结果与口径 |
 |---|---|
-| B089 用户态 ABI | 核对 Source0 及全部 198 个 spec 补丁的 Git blob 后交叉构建 AArch64 库。对历史 shim 匹配 38/38，对上游硬件 shim 匹配 38/42，缺 `urma_get_rjetty`、`urma_put_rjetty`、`urma_get_seg_ctx`、`urma_put_seg_ctx`。QEMU 下加载 `liburma` 与 ubagg provider，并验证符号。历史 DataSystem 的 5 个真实 URMA 翻译单元使用配套头文件通过 AArch64 编译。现场原记录的 36/36 与本次遍历全部 shim 入口的统计口径分开。[制品核对与复现](urma-b089.md) |
-| SDK、框架及数据格式 | 稳定与现行两套源码分别验证公共接口、vLLM 与 SGLang 的 prefill、前缀竞争和 decode。稳定版 60 项、开发版 59 项均通过。另用独立加载的两套 SDK 对同一内存 KV 做双向写读，覆盖前缀、私有交接、ACK 和续写后的字节。此项验证的是对象格式。[双版本回归](dual-sdk-tests.md) · [互读测试](../../onload_tests/sdk_interop.py) |
-| 原生双 worker | 较新原生制品通过本机持久重启及两框架回归。稳定版 SDK 上述通过项为源码回归，历史 worker 的本机 TCP 验收单独记录。[版本与制品标识](dual-sdk-tests.md) |
+| B089 用户态 ABI | 核对 Source0 及全部 198 个 spec 补丁的 Git blob 后交叉构建 AArch64 库。对历史 shim 匹配 38/38，对上游硬件 shim 匹配 38/42，缺 `urma_get_rjetty`、`urma_put_rjetty`、`urma_get_seg_ctx`、`urma_put_seg_ctx`。QEMU 下加载 `liburma` 与 ubagg provider，并验证符号。历史 DataSystem 的 5 个真实 URMA 翻译单元使用配套头文件通过 AArch64 编译。改动涉及的对象客户端、KV pybind、worker 查询、master 元数据管理 4 个翻译单元亦使用 B089 头文件和 Neoverse N2 目标编译通过。现场原记录的 36/36 与本次遍历全部 shim 入口的统计口径分开。[制品核对与复现](urma-b089.md) |
+| SDK、框架及数据格式 | 稳定与现行两套源码分别验证公共接口、vLLM 与 SGLang 的 prefill、前缀竞争和 decode。稳定版 65 项、开发版 64 项均通过。另用独立加载的两套 SDK 对同一内存 KV 做双向写读，覆盖前缀、私有交接、ACK 和续写后的字节。此项验证的是对象格式。[双版本回归](dual-sdk-tests.md) · [互读测试](../../onload_tests/sdk_interop.py) |
+| 原生双 worker | 历史版非持久冷读、WriteThroughL2 故障重启及两框架真实 SDK 用例通过。较新原生制品也通过本机持久恢复对照。[版本与制品标识](dual-sdk-tests.md) |
 | GPU 搬运 | 共享库、vLLM 实际 CUDA 翻译单元和 SGLang 缺行模板均用 CUDA 12.8 Update 1 生成 AArch64 ELF 与 SM89 机器码。QEMU 运行共享库的宿主搬运入口通过。GPU 执行、映射成功率和跨机 token 延迟须在目标双机采样。[GPU 验证记录](cuda-570.md) |
 
 ## 后续向上游合入
 
 保持公共 Python API 和对象格式一致。稳定 SDK 的 `_present` 在内存和持久模式下都查询严格目录，普通 `KVClient.exist` 仍按旧版的部分成功语义工作。未决查询中止清理并保留候选日志。这个差异给历史版的内存模式增加了 master 目录查询，应在真机核对延时。SDK/框架改动在两版运行同一组契约用例，增加角色或调整序列化时再验证两个版本互读。稳定分支只维护原生放置适配、严格元数据查询和配套构建；上游分支沿用自己的放置、Append 和当前握手实现。涉及 worker/master 的新字段保持缺省语义并验证重定向，硬件能力按真实符号、布局与端点探测。发布时分别标记两套 worker/SDK，跨版本互读数据的测试不替代混部或整集群原地升级试验。
+
+较新版 SFS 初始化也使用先检查目录再创建的逻辑；向上游提交并发建目录修复时，可复用稳定版的并发初始化与同名普通文件用例。
 
 较新版 `372256457` 的 worker 在 `QuerySize` 中尚未逐键检查分组路由失败。故障时可能将未决查询返回为大小 0。移植版对 HiSparse 的目录查询保留逐键确认；向主线合入时需覆盖分组路由失败、etcd 恢复以及真实缺失三种情况。两版健康集群的 SDK 契约和对象互读回归不覆盖这种故障。
