@@ -12,7 +12,7 @@
 python -m pip install .
 cmake -S hisparse_onload/native -B build/hisparse -DCMAKE_BUILD_TYPE=Release \
   -DHISPARSE_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
-cmake --build build/hisparse -j4
+cmake --build build/hisparse --parallel 1
 ctest --test-dir build/hisparse --output-on-failure
 export HISPARSE_OPS_LIBRARY="$PWD/build/hisparse/libhisparse_copy.so"
 ```
@@ -54,14 +54,14 @@ PYTHONPATH=.:vllm python vllm/tests/v1/kv_connector/unit/test_hisparse_external_
 
 安装与本检出匹配的 DataSystem Python SDK，准备 `datasystem_worker` 和 `etcd` 可执行文件。原生构建树可将生成 SDK 的上级目录加入 `PYTHONPATH`，未打发行包时可用 `HISPARSE_WORKER_LIBRARY_PATH` 指定 worker 依赖的动态库目录列表。下列命令自行分配 loopback 端口、独立 UDS 和工作目录，并在结束后关闭所启动的进程。`--log-dir` 在指定位置内新建本次运行的目录，保留两端日志和存储文件供核查。[本机集群驱动](../onload_tests/local_cluster.py)
 
-开发机构建使用 CPython 3.11 和 DataSystem 自带的 URMA mock。准备仓库要求的 C++ 工具链与第三方依赖后，可选择两个必需的 CMake 目标。内存紧张的机器可用 `-j1` 续编。[DataSystem 构建选项](../yuanrong-datasystem/build.sh)
+以下示例适用于带 URMA mock 的较新 DataSystem 和 CPython 3.11。稳定版 0.8.2 在开发机上使用普通 CPU 传输，启动命令须增加 `--readiness peer-readback`。四核 8 GB 的机器只启一个编译进程，待编译退出后再启动 worker。[稳定版构建配额与选项](compat/datasystem-b089.md#4-核8-gb-开发机的构建预算)
 
 ```bash
 cmake -S yuanrong-datasystem -B build/ds-cpu -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_PYTHON_API=ON -DPYTHON_EXECUTABLE="$(command -v python3)" \
   -DBUILD_WITH_URMA_MOCK=ON -DBUILD_WITH_URMA=OFF -DBUILD_HETERO_GPU=OFF \
-  -DBUILD_STREAM_CACHE=OFF -DWITH_TESTS=OFF
-cmake --build build/ds-cpu --target ds_client_py datasystem_worker_bin -j2
+  -DBUILD_STREAM_CACHE=OFF -DWITH_TESTS=OFF -DBUILD_THREAD_NUM=1 -DTRANSFER_ENGINE_BUILD_THREAD_NUM=1
+cmake --build build/ds-cpu --target ds_client_py datasystem_worker_bin --parallel 1
 export PYTHONPATH="$PWD/build/ds-cpu/generated:${PYTHONPATH:-}"
 export DS_WORKER="$PWD/build/ds-cpu/src/datasystem/worker/datasystem_worker"
 ```
