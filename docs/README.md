@@ -28,6 +28,7 @@ CPU 样例已验证协议。单机 GPU、双机 host URMA + PCIe 和故障域内
 
 ## 设计依据
 
+- **评估远端 DRAM 直达 GPU 热槽。** [RH2D 设计、分支清单与验收](hisparse-rh2d.md)记录现场证据、两版 SDK 的能力边界、共享读路径的选路和双机通过条件。
 - **比较已提交的实现。** [两套阶段一实现的源码对照](hisparse-onload-on-datasystem-实现对照.md)核对 vLLM 连续前缀导入、SGLang 精确换入、现场版对象键，以及上游提交前需要修复和实测的项目。
 - **审查本次取舍。** [源码基线与决策](hisparse-onload-on-datasystem-现状盘点与决策记录.md) · [第二版独立设计的采纳与修正](hisparse-onload-on-datasystem-独立方案交叉审视.md)
 - **追索原生实现。** [KV cache 六层模型](llm-kvcache-architecture.html#s14) · [vLLM 源码分析](vllm-hisparse-深度代码分析报告.md) · [SGLang 源码分析](sglang-hisparse-深度代码分析报告.md) · [算子差异](hisparse-算子差异分析.md) · [算子解耦](hisparse-算子归一与解耦设计.md)

@@ -4,11 +4,55 @@ import os
 from collections import Counter
 from copy import copy
 from importlib import import_module
+from numbers import Integral
 from pathlib import Path
 from threading import Lock
 from time import perf_counter_ns
 
-from .ops import DrainError, _quarantined, gather_rows, write_blocks
+from .layout import compile_spans, merge_adjacent_spans
+from .ops import DrainError, _quarantined, _tensor, gather_rows, write_blocks
+from .providers import resolve_device_read_provider
+
+
+class _RH2DUnavailable(NotImplementedError):
+    """No device transfer has been submitted."""
+
+
+def _read_mode(mode):
+    if mode not in ("staged", "auto", "required"):
+        raise ValueError("rh2d_mode must be staged, auto or required")
+    return mode
+
+
+def _rh2d_destination(tensor, stream):
+    if not _tensor(tensor) or not tensor.is_cuda:
+        raise _RH2DUnavailable("RH2D requires a CUDA destination")
+    import torch
+
+    if (
+        tensor.layout != torch.strided
+        or not tensor.is_contiguous()
+        or tensor.is_conj()
+        or tensor.is_neg()
+        or tensor.is_quantized
+    ):
+        raise _RH2DUnavailable("RH2D requires a contiguous physical tensor view")
+    if stream is None:
+        stream = torch.cuda.current_stream(tensor.device)
+    if stream.device != tensor.device:
+        raise ValueError("stream belongs to a different device")
+    with torch.cuda.stream(stream):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("RH2D requires eager CUDA execution")
+    return tensor.detach().view(-1).view(torch.uint8), stream
+
+
+def _release_device_read(lease, destination, stream):
+    try:
+        lease.release()
+    except BaseException as exc:
+        _quarantined.append((lease, destination, stream))
+        raise RuntimeError("RH2D lease release was not confirmed") from exc
 
 
 def open_store(config, *, require_prefix_candidate=False):
@@ -22,6 +66,13 @@ def open_store(config, *, require_prefix_candidate=False):
             "HiSparseStore.prefix_candidate. Upgrade the SDK to use prefix sharing."
         )
     options = {}
+    mode = _read_mode(config.get("rh2d_mode", "staged"))
+    provider = config.get("rh2d_provider")
+    if mode != "staged":
+        if callable(getattr(HiSparseStore, "acquire_device_read", None)):
+            options["rh2d_mode"] = mode
+        elif mode == "required" or provider is not None:
+            raise RuntimeError("this DataSystem SDK lacks RH2D read support")
     if "candidate_journal_dir" in config:
         if not callable(getattr(HiSparseStore, "reconcile_journal_offline", None)):
             raise RuntimeError(
@@ -69,6 +120,10 @@ def open_store(config, *, require_prefix_candidate=False):
 
     reader = connect(reader_options)
     writer = connect(writer_options)
+    if mode != "staged" and provider is not None:
+        options["device_read_provider"] = resolve_device_read_provider(
+            provider, reader, writer
+        )
     return HiSparseStore(
         reader,
         config["window_bytes"],
@@ -83,6 +138,7 @@ def open_store(config, *, require_prefix_candidate=False):
 class PageTransfer:
     def __init__(self, store, *, mapped=None, profile=None):
         self.store = store
+        self.rh2d_mode = _read_mode(getattr(store, "rh2d_mode", "staged"))
         self.mapped = (
             os.getenv("HISPARSE_MAP_HOST") == "1" if mapped is None else mapped
         )
@@ -95,6 +151,7 @@ class PageTransfer:
     def for_store(self, store):
         transfer = copy(self)
         transfer.store = store
+        transfer.rh2d_mode = _read_mode(getattr(store, "rh2d_mode", self.rh2d_mode))
         return transfer
 
     def stats(self):
@@ -112,6 +169,21 @@ class PageTransfer:
 
     def gather(self, ref, dst_tensor, src_layout, dst_layout, pairs, *, stream=None):
         started = perf_counter_ns() if self.profile else 0
+        if self.rh2d_mode != "staged":
+            if len(pairs) == 0:
+                compile_spans(src_layout, dst_layout, pairs, ref.size, 0)
+                return
+            try:
+                self._gather_rh2d(
+                    ref, dst_tensor, src_layout, dst_layout, pairs, stream, started
+                )
+                return
+            except _RH2DUnavailable:
+                if self.rh2d_mode == "required":
+                    raise
+                if self.profile:
+                    with self._lock:
+                        self._counts["read_rh2d_fallback_pages"] += 1
         lease = self.store.acquire_read(ref)
         try:
             acquired = perf_counter_ns() if self.profile else 0
@@ -146,6 +218,67 @@ class PageTransfer:
                 done.copied_bytes,
                 done.path,
                 times,
+            )
+
+    def _gather_rh2d(self, ref, tensor, src_layout, dst_layout, pairs, stream, started):
+        destination, stream = _rh2d_destination(tensor, stream)
+        spans = compile_spans(src_layout, dst_layout, pairs, ref.size, len(destination))
+        spans = merge_adjacent_spans(spans)
+        spans.setflags(write=False)
+        expected = int(spans[:, 2].sum())
+        acquire = getattr(self.store, "acquire_device_read", None)
+        if not callable(acquire):
+            raise _RH2DUnavailable("this store does not support RH2D reads")
+        try:
+            lease = acquire(ref)
+        except NotImplementedError as exc:
+            raise _RH2DUnavailable(str(exc)) from exc
+        try:
+            prepare = getattr(lease, "prepare_destination", None)
+            if prepare is not None:
+                prepare(destination, stream=stream)
+        except NotImplementedError as exc:
+            _release_device_read(lease, destination, stream)
+            raise _RH2DUnavailable(str(exc)) from exc
+        except BaseException:
+            _release_device_read(lease, destination, stream)
+            raise
+        acquired = perf_counter_ns() if self.profile else 0
+        try:
+            done = lease.submit_gather(destination, spans, stream=stream)
+        except BaseException as exc:
+            _quarantined.append((lease, destination, spans, stream))
+            raise DrainError("RH2D submission was not confirmed") from exc
+        try:
+            submitted = perf_counter_ns() if self.profile else 0
+            visible = done.wait_visible()
+            if (
+                not isinstance(visible, Integral)
+                or isinstance(visible, bool)
+                or not 0 <= visible <= expected
+            ):
+                raise ValueError("invalid RH2D completion byte count")
+        except BaseException as exc:
+            _quarantined.append((lease, destination, spans, stream, done))
+            raise DrainError("RH2D transfer did not confirm device visibility") from exc
+        _release_device_read(lease, destination, stream)
+        if visible != expected:
+            raise RuntimeError(
+                f"short RH2D transfer: {visible} of {expected} bytes visible"
+            )
+        if self.profile:
+            self._record(
+                "read",
+                started,
+                ref.size,
+                expected,
+                "rh2d",
+                {
+                    "read_rh2d_spans": len(spans),
+                    "acquire_ns": acquired - started,
+                    "gather_submit_ns": submitted - acquired,
+                    "gather_drain_release_ns": perf_counter_ns() - submitted,
+                },
             )
 
     def write(

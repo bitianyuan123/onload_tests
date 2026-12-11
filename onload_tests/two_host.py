@@ -8,7 +8,7 @@ import platform
 import resource
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import local
 
@@ -96,6 +96,33 @@ def verify_owner(store, refs, args):
             )
 
 
+def verify_direct_reads(profiles, *, pages, selected_bytes, materializations):
+    def total(key):
+        return sum(profile.get(key, 0) for profile in profiles)
+
+    reads = (total("read_rh2d_pages"), total("read_pages"), total("read_selected_bytes"))
+    if pages <= 0 or selected_bytes <= 0 or reads != (pages, pages, selected_bytes) or materializations:
+        raise AssertionError(
+            "RH2D gate requires all selected bytes via direct reads "
+            "and zero SDK payload materializations"
+        )
+
+
+@contextmanager
+def closing_request(request):
+    try:
+        yield
+    except BaseException:
+        try:
+            request.close()
+        except BufferError:
+            # A quarantined transfer still owns this request. Preserve the transfer error.
+            pass
+        raise
+    else:
+        request.close()
+
+
 def check(store, args, prefix):
     names = [page_name(prefix, i) for i in range(args.pages)]
     # A diverging suffix ends the hit, even if a later directory key exists.
@@ -136,18 +163,23 @@ def check(store, args, prefix):
 
 
 def check_decode(store, args, hits):
-    public = PageTransfer(store)
+    required = getattr(args, "require_rh2d", False)
+    profile = True if required else None
+    public = PageTransfer(store, profile=profile)
     layout = RowLayout.linear(args.rows, 4 * args.width)
     private = store.private_request()
-    tail = PageTransfer(private.store)
+    tail = PageTransfer(private.store, profile=profile)
     selected = [(args.pages - 1, args.rows - 1), (0, 1), (args.pages, 0), (0, 1)]
     outputs, references = [], []
-    try:
+    before = store.profile_snapshot().get("materializations", 0) if required else 0
+    with closing_request(private):
         for plane, name in enumerate(("key", "value")):
             row = kv_page(args.pages, args.rows, args.width, plane)[:1].to(args.device)
             ref = tail.write(
                 "decode/" + name, row, layout, layout, [(0, 0)], layout.page_bytes
             )
+            if required:
+                verify_owner(private.store, [ref], args)
             if store.resolve(["decode/" + name]) != [None]:
                 raise AssertionError("decode page became visible to prefix lookup")
             try:
@@ -178,8 +210,13 @@ def check_decode(store, args, hits):
             rtol=1e-5,
             atol=1e-5,
         )
-    finally:
-        private.close()
+    if required:
+        verify_direct_reads(
+            (public.stats(), tail.stats()),
+            pages=2 * len({p for p, _ in selected}),
+            selected_bytes=2 * len(selected) * args.width * 4,
+            materializations=store.profile_snapshot().get("materializations", 0) - before,
+        )
     return {
         "matched_tokens": len(hits) * args.rows,
         "selected_rows": len(selected),
@@ -202,7 +239,8 @@ def benchmark(store, args, prefix):
     first_read = args.pattern == "first-read"
     page_count = jobs * step_pages if first_read else min(args.pages, jobs * step_pages)
     owner = store.private_request() if args.source == "pool" else None
-    transfer = PageTransfer(owner.store) if owner else None
+    measure_route = getattr(store, "rh2d_mode", "staged") != "staged"
+    transfer = PageTransfer(owner.store, profile=True if measure_route else None) if owner else None
     objects = {}
     devices = torch.device(args.device)
     worker = local()
@@ -214,7 +252,7 @@ def benchmark(store, args, prefix):
             else None
         )
 
-    try:
+    with closing_request(owner) if owner else nullcontext():
         for p in range(page_count):
             for plane in range(planes):
                 raw = kv_page(p, rows, width, plane)
@@ -301,6 +339,7 @@ def benchmark(store, args, prefix):
             samples = []
             initial_traffic = counter()
             sdk_before = store.profile_snapshot()
+            route_before = transfer.stats() if transfer else {}
             start = time.perf_counter_ns()
             # Rotate bounded groups so validation and outputs never grow with the run length.
             verification_ns = 0
@@ -347,6 +386,16 @@ def benchmark(store, args, prefix):
                 f"traffic counter advanced by {traffic} bytes, expected >= {args.min_traffic_bytes}"
             )
         useful = args.iterations * args.topk * width * 4 * planes
+        route_delta = {
+            key: value - route_before.get(key, 0)
+            for key, value in (transfer.stats() if transfer else {}).items()
+        }
+        read_pages = args.iterations * step_pages * planes if owner else 0
+        if getattr(args, "require_rh2d", False):
+            verify_direct_reads(
+                (route_delta,), pages=read_pages, selected_bytes=useful,
+                materializations=sdk_delta.get("materializations", 0),
+            )
         return {
             "latency_us": percentiles(samples),
             "ops_per_s": args.iterations / seconds,
@@ -356,9 +405,9 @@ def benchmark(store, args, prefix):
             "traffic_counter": str(args.traffic_counter)
             if args.traffic_counter
             else None,
-            "leased_page_bytes": size * args.iterations * step_pages * planes
-            if owner
-            else 0,
+            "referenced_page_bytes": size * read_pages,
+            "leased_page_bytes": size * (read_pages - route_delta.get("read_rh2d_pages", 0)),
+            "transfer_profile_measured": route_delta,
             "window_peak_bytes": store.peak_window_bytes,
             "transfer_profile_including_warmup": transfer.stats() if transfer else {},
             "sdk_profile_measured": sdk_delta,
@@ -372,9 +421,6 @@ def benchmark(store, args, prefix):
             "source": args.source,
             "workload": args.bench_workload,
         }
-    finally:
-        if owner:
-            owner.close()
 
 
 def main():
@@ -426,6 +472,10 @@ def main():
     )
     p.add_argument("--counter-unit-bytes", type=int, default=1)
     p.add_argument("--min-traffic-bytes", type=int, default=0)
+    p.add_argument(
+        "--require-rh2d", action="store_true",
+        help="require direct reads for every measured gather and zero reader-side SDK payload materializations",
+    )
     args = p.parse_args()
     if (
         min(args.width, args.pages, args.iterations, args.concurrency, args.topk) < 1
@@ -438,6 +488,15 @@ def main():
         p.error("invalid workload dimensions")
     if args.consumer_id and not args.owner_id:
         p.error("--consumer-id requires --owner-id")
+    if args.require_rh2d and not (
+        args.backend == "datasystem" and args.device == "cuda" and args.phase in ("check", "bench")
+        and args.source == "pool" and args.owner_id and args.consumer_id
+        and args.owner_id != args.consumer_id and not args.verify_all_shards
+    ):
+        p.error(
+            "--require-rh2d requires a CUDA DataSystem pool check/bench with distinct owner "
+            "and consumer IDs. Run full-shard verification separately."
+        )
     if args.owner_id and args.backend != "datasystem":
         p.error("placement checks require DataSystem")
     if (
@@ -459,7 +518,12 @@ def main():
     if args.backend == "datasystem":
         if args.config is None:
             p.error("--config is required for DataSystem")
-        store = open_store(json.loads(args.config.read_text()))
+        config = json.loads(args.config.read_text())
+        if args.require_rh2d:
+            if config.get("rh2d_mode") != "required":
+                p.error("--require-rh2d requires rh2d_mode=required in the configuration")
+            config["profile"] = True
+        store = open_store(config)
     else:
         store = fixture_store(size * args.concurrency)
     prefix = hashlib.sha256(
@@ -467,6 +531,8 @@ def main():
     ).hexdigest()
     result = {
         "backend": args.backend,
+        "rh2d_mode": getattr(store, "rh2d_mode", "staged"),
+        "require_rh2d": args.require_rh2d,
         "device": args.device,
         "arch": platform.machine(),
         "torch": str(torch.__version__),

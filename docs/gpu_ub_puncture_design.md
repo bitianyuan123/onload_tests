@@ -8,7 +8,7 @@
 | GPU 能否通过本地映射直接加载池侧数据？ | 本地 GPU 复制引擎（CE）或执行单元（SM） | GPU ↔ PCIe ↔ 本地 UB decoder 窗口 ↔ 远端 DRAM | 阶段三，[给 GPU 映射池内存](#ub-window) |
 | 直通能力未验证时如何工作？ | 本地及远端 worker 搬对象，本机 GPU 搬有效行 | 远端 DRAM ↔ host URMA ↔ 有界本地 DRAM ↔ PCIe ↔ GPU | [阶段一 DataSystem 路径](hisparse-onload-on-datasystem-DataSystem改造.md#ds-components) |
 
-这两种直通方式交给上游的仍是当前进程可使用的受限绑定和完成状态。DataSystem 保护范围、版本和在途使用者，设备后端探测特定方向的映射或传输能力，框架在所需数据对消费流可见后放行 attention。阶段三表中的实验验证 GPU 映射窗口。RH2D 需要另行确认传输服务是否能向该 GPU 的目标分配直接交付，不能从一次窗口读取推断。
+这两种直通方式交给上游的仍是当前进程可使用的受限绑定和完成状态。DataSystem 保护范围、版本和在途使用者，设备后端探测特定方向的映射或传输能力，框架在所需数据对消费流可见后放行 attention。现场另已验证注册 DRAM 直接写入指定 GPU 分配。框架热槽、受支持的设备后端和消费流的验收见 [RH2D 的现场结论及实现](hisparse-rh2d.md)。
 
 ## 先确认硬件和源码边界
 

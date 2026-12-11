@@ -123,6 +123,19 @@ def compact_by_mask(src, dst, mask):
     return selected
 
 
+def merge_adjacent_spans(spans):
+    """Combine runs only when both byte ranges are contiguous in plan order."""
+    if len(spans) < 2:
+        return spans
+    adjacent = np.all(spans[1:, :2] == spans[:-1, :2] + spans[:-1, 2:3], axis=1)
+    if not adjacent.any():
+        return spans
+    starts = np.r_[0, np.flatnonzero(~adjacent) + 1]
+    runs = spans[starts]
+    runs[:, 2] = np.add.reduceat(spans[:, 2], starts)
+    return runs
+
+
 def compact_by_reach(pairs, local):
     arr, local = np.asarray(pairs), np.asarray(local)
     row_pairs(arr)

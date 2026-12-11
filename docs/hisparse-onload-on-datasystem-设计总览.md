@@ -145,7 +145,7 @@ flowchart TB
 | 阶段 | 拟支持的数据路径 | 能力门槛与交付 |
 |---|---|---|
 | **1 · GPU 有 host 中转** | 远端 host DRAM → URMA → 本地有界 DRAM → PCIe → GPU；本机命中省去 URMA。写回反向分步提交 | 本期实施范围。单 GPU 验证字节与事件，两机验证真实 URMA、远端写入及本地容量上限。CPU 假后端用于协议联调 |
-| **2 · GPU 级联直通** | 远端 host → URMA → 本地适配器经 PCIe peer DMA → GPU，目标是省去本地 host **载荷**中转 | 预留设备内存注册/导入、拓扑可达性与可见性屏障；控制面可在 CPU。具体 GPU、适配器、驱动组合需真机验证 |
+| **2 · GPU 级联直通** | 远端 host → URMA → 本地适配器经 PCIe peer DMA → GPU，目标是省去本地 host **载荷**中转 | 固定设备探针已验证物理路径。两个 SDK 和共享读层已提供可选 RH2D 接口，框架分配需要受支持的 provider 并通过设备可见性验收。[分支及验证](hisparse-rh2d.md) |
 | **3 · DataSystem on UB.MEM / RH2D** | 池可放在 UB.MEM 区域；可达的平台通过映射读写或 RH2D 远端 host → device | 区域分配、映射撤销、跨域授权与 RH2D 单向/双向能力分别探测。UB.MEM 的存储介质和 RH2D 的传输能力可独立启用 |
 | **4 · NPU 多 UB 拓扑** | Ascend 950/A5 的 NPU ↔ host 池，按可用路径选 UB.MEM 或 UB.URMA | 预留多区域绑定、设备队列、图与完成桥接。kvaf 的访问表和设备核作为参考；新 NPU 组合须单独验收 |
 
