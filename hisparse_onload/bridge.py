@@ -1,0 +1,218 @@
+import hashlib
+import json
+import os
+from collections import Counter
+from copy import copy
+from pathlib import Path
+from threading import Lock
+from time import perf_counter_ns
+
+from .ops import DrainError, _quarantined, gather_rows, write_blocks
+
+
+def open_store(config, *, require_prefix_candidate=False):
+    from yr.datasystem.hisparse import HiSparseStore
+    from yr.datasystem.kv_client import DataPlacementPolicy, KVClient
+
+    if require_prefix_candidate and not callable(
+        getattr(HiSparseStore, "prefix_candidate", None)
+    ):
+        raise RuntimeError(
+            "External prefix caching requires a DataSystem SDK with "
+            "HiSparseStore.prefix_candidate. Upgrade the SDK to use prefix sharing."
+        )
+    options = {}
+    if "candidate_journal_dir" in config:
+        if not callable(getattr(HiSparseStore, "reconcile_journal_offline", None)):
+            raise RuntimeError(
+                "Upgrade the DataSystem SDK to use candidate_journal_dir."
+            )
+        options["candidate_journal_dir"] = config["candidate_journal_dir"]
+    local = dict(config["local"])
+    owner = dict(config.get("owner", local))
+    if "client_options_file" in config:
+        if "client_options" in config:
+            raise ValueError("configure only one client options source")
+        common = json.loads(
+            Path(config["client_options_file"]).read_text(encoding="utf-8")
+        )
+    else:
+        common = config.get("client_options", {})
+    if not isinstance(common, dict):
+        raise TypeError("client options must be a JSON object")
+
+    def connect(endpoint, **options):
+        params = dict(common, **endpoint)
+        params.update(options)
+        client = KVClient(**params)
+        client.init()
+        return client
+
+    reader = connect(local, enable_local_cache=True)
+    writer = connect(
+        owner,
+        enable_local_cache=False,
+        data_placement_policy=DataPlacementPolicy.REQUIRED_SAME_NODE,
+    )
+    return HiSparseStore(
+        reader,
+        config["window_bytes"],
+        owner_client=writer,
+        namespace=config["namespace"],
+        durable=config.get("durable", False),
+        profile=config.get("profile", os.getenv("HISPARSE_PROFILE") == "1"),
+        **options,
+    )
+
+
+class PageTransfer:
+    def __init__(self, store, *, mapped=None, profile=None):
+        self.store = store
+        self.mapped = (
+            os.getenv("HISPARSE_MAP_HOST") == "1" if mapped is None else mapped
+        )
+        self.profile = (
+            os.getenv("HISPARSE_PROFILE") == "1" if profile is None else profile
+        )
+        self._counts = Counter()
+        self._lock = Lock()
+
+    def for_store(self, store):
+        transfer = copy(self)
+        transfer.store = store
+        return transfer
+
+    def stats(self):
+        with self._lock:
+            return dict(self._counts)
+
+    def _record(self, direction, started, bound, copied, path, times):
+        with self._lock:
+            self._counts[direction + "_pages"] += 1
+            self._counts[direction + "_" + path + "_pages"] += 1
+            self._counts.update(times)
+            self._counts[direction + "_object_bytes"] += bound
+            self._counts[direction + "_selected_bytes"] += copied
+            self._counts[direction + "_ns"] += perf_counter_ns() - started
+
+    def gather(self, ref, dst_tensor, src_layout, dst_layout, pairs, *, stream=None):
+        started = perf_counter_ns() if self.profile else 0
+        lease = self.store.acquire_read(ref)
+        try:
+            acquired = perf_counter_ns() if self.profile else 0
+            done = gather_rows(
+                lease.view,
+                dst_tensor,
+                src_layout,
+                dst_layout,
+                pairs,
+                stream=stream,
+                mapped=self.mapped,
+            )
+            submitted = perf_counter_ns() if self.profile else 0
+            done.wait()
+        except DrainError:
+            _quarantined.append(lease)
+            raise
+        except BaseException:
+            lease.release()
+            raise
+        lease.release()
+        if self.profile:
+            times = {
+                "acquire_ns": acquired - started,
+                "gather_submit_ns": submitted - acquired,
+                "gather_drain_release_ns": perf_counter_ns() - submitted,
+            }
+            self._record(
+                "read",
+                started,
+                ref.size,
+                done.copied_bytes,
+                done.path,
+                times,
+            )
+
+    def write(
+        self,
+        op_id,
+        src_tensor,
+        src_layout,
+        dst_layout,
+        pairs,
+        size,
+        *,
+        stream=None,
+        base_ref=None,
+        base_store=None,
+    ):
+        started = perf_counter_ns() if self.profile else 0
+        original = None
+        base_read_ns = 0
+        if base_store is not None and base_ref is None:
+            raise ValueError("base_store requires base_ref")
+        if base_ref is not None:
+            if base_ref.size != size:
+                raise ValueError("copy-on-write page size changed")
+            reader = self.store if base_store is None else base_store
+            with reader.acquire_read(base_ref) as base:
+                original = bytes(base.view)
+            if self.profile:
+                base_read_ns = perf_counter_ns() - started
+        write = self.store.begin_write(op_id, size)
+        try:
+            if original is not None:
+                write.view[:] = original
+                del original
+            bound = perf_counter_ns() if self.profile else 0
+            done = write_blocks(
+                src_tensor,
+                write.view,
+                src_layout,
+                dst_layout,
+                pairs,
+                stream=stream,
+                mapped=self.mapped,
+            )
+            submitted = perf_counter_ns() if self.profile else 0
+            done.wait()
+            drained = perf_counter_ns() if self.profile else 0
+            try:
+                ref = self.store.commit(write)
+            except (RuntimeError, OSError) as commit_error:
+                try:
+                    receipt = self.store.query_commit(op_id)
+                except (RuntimeError, OSError):
+                    raise commit_error from None
+                if (
+                    getattr(receipt, "op_id", None) != op_id
+                    or receipt.size != size
+                    or receipt.digest != hashlib.sha256(write.view).hexdigest()
+                ):
+                    raise
+                self.store.abort(write)
+                ref = receipt
+        except DrainError:
+            _quarantined.append(write)
+            raise
+        except BaseException:
+            self.store.abort(write)
+            raise
+        if self.profile:
+            times = {
+                "write_base_read_bytes": base_ref.size if base_ref is not None else 0,
+                "write_base_read_ns": base_read_ns,
+                "write_bind_ns": bound - started - base_read_ns,
+                "write_submit_ns": submitted - bound,
+                "write_drain_ns": drained - submitted,
+                "commit_ns": perf_counter_ns() - drained,
+            }
+            self._record(
+                "write",
+                started,
+                size,
+                done.copied_bytes,
+                done.path,
+                times,
+            )
+        return ref

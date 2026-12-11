@@ -1,0 +1,31 @@
+# HiSparse on DataSystem 设计文档
+
+先看[全景视图（离线 HTML）](hisparse-onload-on-datasystem-架构与场景图册.html)。同一页里可以沿一个请求追踪 KV 写回、跨请求复用、远端缺页和取消，查看每个组件持有什么状态，以及 API 和算子交付什么结果。偏好 Markdown 可从[目标架构与模块协作](hisparse-onload-on-datasystem-设计总览.md)开始。
+
+已实现的框架入口、SDK 与算子构建方式，以及两台 URMA 主机加一张 4090D 的合成 KV 功能和性能测试，见[阶段一实现与双机验收](hisparse-阶段一开发与双机测试.md)。
+
+准备向 DataSystem、vLLM 或 SGLang 提交改动时，可从[三方必须满足的发布条件](hisparse-onload-on-datasystem-详细设计.md#upstream-publication)开始。该节说明谁决定公共页的胜者、请求何时必须保留自己的 KV，以及两个实例如何在没有 GPU 的机器上验证并发行为。[竞争与分块 prefill 验收](hisparse-阶段一开发与双机测试.md#framework-publish-review)
+
+## 沿一次请求阅读
+
+1. **第一个请求产生了哪些可共享数据？** 读 prefill 时序，找到设备写完、池内提交、共享清单发布三个时刻。第二个请求能跳过多少 token，还取决于连续页及模型所需的 indexer 等状态能否恢复。[写回与复用](hisparse-onload-on-datasystem-详细设计.md#publish-reuse)
+2. **第二个请求怎样取回本层选中的一行？** 从请求位置跟到对象版本、本地窗口、GPU 热槽，最后看 attention 实际使用的下标。用“两页、一个窗口”的样例核对重复选择和等待时机。[一行 KV 的坐标](hisparse-onload-on-datasystem-设计总览.md#coordinates) · [decode 时序](hisparse-onload-on-datasystem-详细设计.md#sparse-onload) · [CPU 演示及命令](hisparse-onload-on-datasystem-阶段一并行任务清单.md#cpu-example)
+3. **谁保存新生成的 KV，取消或重启后还能找回什么？** decode 尾页属于当前请求。交接要确认写权和有效长度，故障恢复要核对每个必需分片和清单的收据。[尾页与实例交接](hisparse-onload-on-datasystem-详细设计.md#private-handoff) · [故障与恢复](hisparse-onload-on-datasystem-详细设计.md#faults)
+
+## 按开发职责阅读
+
+三方以[跨模块 API、版本与完成条件](hisparse-onload-on-datasystem-详细设计.md#contracts)对接。下表从实际改动进入各模块。
+
+| 我负责的改动 | 实现细节 | 可以先独立交付什么 |
+|---|---|---|
+| 推理框架 | [vLLM 后端、host 源池和 connector](hisparse-onload-on-datasystem-推理框架改造.md#framework-vllm) · [SGLang coordinator、HiCache 和 PD](hisparse-onload-on-datasystem-推理框架改造.md#framework-sglang) | [用模拟目录和延迟事件验证准入、驻留与写回](hisparse-onload-on-datasystem-阶段一并行任务清单.md#framework-tasks) |
+| DataSystem | [worker 与客户端的改动](hisparse-onload-on-datasystem-DataSystem改造.md#ds-changes) · [各 API 的输入、处理与输出](hisparse-onload-on-datasystem-DataSystem改造.md#ds-api) | [用合成分片验证发布、放置、租约和恢复](hisparse-onload-on-datasystem-阶段一并行任务清单.md#pool-tasks) |
+| 搬运算子 | [两种搬运、两种压缩、兼容回滚和两个框架钩子](hisparse-onload-on-datasystem-算子设计.md#op-catalog) · [源码修改点](hisparse-onload-on-datasystem-算子设计.md#op-changes) | [用静态计划逐字节核对布局、目的槽与异步完成](hisparse-onload-on-datasystem-阶段一并行任务清单.md#operator-tasks) |
+
+CPU 样例已验证协议。单机 GPU、双机 host URMA + PCIe 和故障域内恢复仍待实测。[集成验收的配置与判据](hisparse-onload-on-datasystem-阶段一并行任务清单.md#integration-gates)
+
+## 设计依据
+
+- **审查本次取舍。** [源码基线与决策](hisparse-onload-on-datasystem-现状盘点与决策记录.md) · [第二版独立设计的采纳与修正](hisparse-onload-on-datasystem-独立方案交叉审视.md)
+- **追索原生实现。** [KV cache 六层模型](llm-kvcache-architecture.html#s14) · [vLLM 源码分析](vllm-hisparse-深度代码分析报告.md) · [SGLang 源码分析](sglang-hisparse-深度代码分析报告.md) · [算子差异](hisparse-算子差异分析.md) · [算子解耦](hisparse-算子归一与解耦设计.md)
+- **评估后续硬件。** [四阶段适用范围](hisparse-onload-on-datasystem-设计总览.md#phases) · [GPU/UB 直通验证设计](gpu_ub_puncture_design.md) · [BoostKit](../kvaf_boostkit/README.md) · [SAC 的 CXL 实验](../paper_research/papers/arxiv/2026/sac-cxl-sparse-attention-kv/paper.pdf)

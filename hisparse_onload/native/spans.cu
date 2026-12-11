@@ -1,0 +1,70 @@
+#include "spans.h"
+#include <cuda_runtime.h>
+#include <algorithm>
+
+namespace {
+template<class T>
+__device__ void copy_span(const char *src, char *dst, std::uint64_t n, unsigned lane)
+{
+    auto *out = reinterpret_cast<T *>(dst);
+    auto *in = reinterpret_cast<const T *>(src);
+    for (std::uint64_t i = lane; i < n / sizeof(T); i += warpSize) out[i] = in[i];
+}
+
+__global__ void copy_kernel(const char *src, char *dst, const ByteSpan *plan, std::size_t count)
+{
+    const unsigned lane = threadIdx.x % warpSize;
+    const auto warp = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+    for (std::size_t i = warp; i < count; i += gridDim.x * blockDim.x / warpSize) {
+        const ByteSpan span = plan[i];
+        const char *in = src + span.source;
+        char *out = dst + span.destination;
+        const auto alignment = reinterpret_cast<std::uintptr_t>(in) |
+                               reinterpret_cast<std::uintptr_t>(out) | span.size;
+        if (!(alignment & 15)) copy_span<uint4>(in, out, span.size, lane);
+        else if (!(alignment & 3)) copy_span<unsigned>(in, out, span.size, lane);
+        else copy_span<char>(in, out, span.size, lane);
+    }
+}
+}
+
+extern "C" int hisparse_copy_device(const void *source, void *destination,
+                                    const ByteSpan *plan, std::size_t count, cudaStream_t stream)
+{
+    if (!count) return cudaSuccess;
+    const int blocks = static_cast<int>(std::min<std::size_t>(1 + (count - 1) / 8, 65535));
+    copy_kernel<<<blocks, 256, 0, stream>>>(static_cast<const char *>(source),
+            static_cast<char *>(destination), plan, count);
+    return cudaGetLastError();
+}
+
+extern "C" int hisparse_map_host(void *host, std::size_t bytes, int readonly, void **device)
+{
+    int ord = 0, supported = 0;
+    auto status = cudaGetDevice(&ord);
+    if (status != cudaSuccess) return status;
+    status = cudaDeviceGetAttribute(&supported, cudaDevAttrCanMapHostMemory, ord);
+    if (status != cudaSuccess) return status;
+    if (!supported) return -1;
+    status = cudaHostRegister(host, bytes, cudaHostRegisterMapped |
+                              (readonly ? cudaHostRegisterReadOnly : 0));
+    if (status == cudaErrorNotSupported || status == cudaErrorInvalidValue ||
+        status == cudaErrorMemoryAllocation || status == cudaErrorNotPermitted ||
+        status == cudaErrorHostMemoryAlreadyRegistered) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    if (status != cudaSuccess) return status;
+    status = cudaHostGetDevicePointer(device, host, 0);
+    if (status != cudaSuccess) {
+        auto cleanup = cudaHostUnregister(host);
+        if (cleanup != cudaSuccess) return -2;
+        if (status == cudaErrorNotSupported || status == cudaErrorInvalidValue) {
+            (void)cudaGetLastError();
+            return -1;
+        }
+    }
+    return status;
+}
+
+extern "C" int hisparse_unmap_host(void *host) { return cudaHostUnregister(host); }

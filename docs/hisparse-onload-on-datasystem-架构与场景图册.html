@@ -1,0 +1,780 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HiSparse on DataSystem · 架构、请求流程与模块接口</title><style>
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:#f7f8fa;color:#172d3e;font:16px/1.6 system-ui,"Noto Sans CJK SC",sans-serif}a{color:#175872;text-underline-offset:.2em}
+.layout{display:grid;grid-template-columns:16rem minmax(0,1fr);max-width:112rem;margin:auto}nav{position:sticky;top:0;align-self:start;max-height:100vh;overflow:auto;padding:1.35rem 1.2rem}nav p{margin:1.3rem 0 .3rem;font-weight:700}nav a{display:block;margin:.35rem 0;text-decoration:none}a:hover,a:focus-visible{text-decoration:underline;color:#06465f}
+main{min-width:0;background:white;padding:1.4rem clamp(.9rem,3vw,3.2rem) 4rem}h1{font-size:clamp(1.7rem,3vw,2.5rem);line-height:1.2}h2{font-size:1.35rem;line-height:1.4;margin:0}section{scroll-margin-top:1rem;border-top:1px solid #cad6dc;padding:1.8rem 0}section p{margin:.45rem 0;max-width:70rem}.toolbar{display:flex;gap:1.5rem;align-items:center;font-size:.9rem;margin:.6rem 0}.toolbar label{cursor:pointer}.drawing{overflow:auto;border:1px solid #dde5e9;background:#fff;border-radius:.4rem;padding:.65rem}.mermaid{margin:0;text-align:center;white-space:pre-wrap}.drawing svg{height:auto;vertical-align:middle}.toolbar:has(:checked)+.drawing svg{width:var(--native-width)!important;max-width:none!important}
+@media(max-width:850px){.layout{display:block}nav{position:static;max-height:none;padding:1rem}nav a,nav p{display:inline-block;margin:.2rem .75rem .2rem 0}nav p{display:block}main{padding:1rem}}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}@media print{nav,.toolbar{display:none}.layout{display:block}main{padding:0}section{break-before:page}.drawing{overflow:visible}.drawing svg{max-width:100%!important}}
+/* panorama notes */
+.table-scroll{overflow-x:auto;margin:.55rem 0 1.1rem}.table-scroll table{width:100%;border-collapse:collapse;font-size:.94rem}th,td{padding:.55rem .7rem;vertical-align:top;text-align:left;border-bottom:1px solid #d4e1e5}th{background:#edf4f5;color:#153d49}td code,li code,p code,summary{overflow-wrap:anywhere}td{min-width:9rem}h3{font-size:1.09rem;margin:1.1rem 0 .25rem}details{margin:.4rem 0;padding:.5rem .65rem;border:1px solid #d5e1e6;border-radius:.35rem}summary{cursor:pointer;font-weight:600}details p{margin:.65rem 0}nav a{overflow-wrap:anywhere}</style></head><body><div class="layout"><nav aria-label="全景目录"><a href="README.md">返回阅读指南</a><p>全景与坐标</p>
+<a href="#architecture">部署架构与数据路径</a>
+<a href="#objects">对象关系与一行 KV 的坐标</a>
+<a href="#use-cases">用例及其完成条件</a>
+<p>请求从写入到回收</p>
+<a href="#lifecycle">准入、生成与回收</a>
+<a href="#prefill">Prefill 写回与跨请求复用</a>
+<a href="#onload">本层选择如何分流</a>
+<a href="#waves">本地就绪与跨主机换入</a>
+<a href="#private">私有尾页与实例交接</a>
+<a href="#cancel">取消、驱逐与恢复</a>
+<p>按组件开发</p>
+<a href="#framework">框架组件与状态所有权</a>
+<a href="#pool">DataSystem 服务、客户端和 API</a>
+<a href="#operators">搬运与计划操作的调用关系</a></nav><main><h1>HiSparse on DataSystem 全景视图</h1>
+<p>阶段一把长上下文的历史 KV 放在 host 池，让 GPU 节点用有限本地内存完成精确解码。从部署图开始，可跟随两个请求检查写回、前缀复用和按层取数。</p>
+<p><a href="#collaboration">谁调用谁</a> · <a href="#coordinates">一行 KV 的坐标</a> · <a href="#pool-api">12 个 DataSystem API</a> · <a href="#operator-api">七项算子与框架操作</a></p>
+<section id="architecture"><h2>部署架构与数据路径</h2><p>远端缺页读两跳，host URMA 取对象，PCIe 送选中行。写回沿反向路径提交。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-设计总览.md#panorama">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="部署架构与数据路径"><pre class="mermaid">flowchart TB
+  subgraph C[&quot;控制面 · 谁决定取哪些行、哪些字节可读&quot;]
+    direction LR
+    F[&quot;推理框架&lt;br/&gt;L1 驻留 / L2 请求编排&quot;]
+    W[&quot;DataSystem 客户端与 worker&lt;br/&gt;L3 放置 / L5 清单&quot;]
+    B[&quot;进程内设备绑定器&lt;br/&gt;L4 设备与访问范围&quot;]
+    X[&quot;搬运插件&lt;br/&gt;L4 GatherRows / WriteBlocks&quot;]
+    F -. &quot;对象读写&quot; .-&gt; W
+    W -. &quot;物理租约&quot; .-&gt; B
+    B -. &quot;Binding&quot; .-&gt; X
+    F -. &quot;传行计划，取 Completion&quot; .-&gt; X
+  end
+  subgraph D[&quot;数据面 · 远端缺页时的实际读路径&quot;]
+    direction LR
+    S[&quot;L5 持久后端&quot;]
+    R[&quot;池 worker&lt;br/&gt;owner DRAM&quot;]
+    H[&quot;本机 worker&lt;br/&gt;有界 DRAM&quot;]
+    G[&quot;GPU&lt;br/&gt;HBM 热槽&quot;]
+    A[&quot;L0 稀疏 attention&quot;]
+    S --&gt;|按需恢复| R
+    R --&gt;|URMA 按对象| H
+    H --&gt;|PCIe 按需搬行| G
+    G --&gt;|全部就绪| A
+  end
+  C ~~~ D
+  classDef framework fill:#e8f3fa,stroke:#457692,color:#12384a
+  classDef pool fill:#e8f4ee,stroke:#4a7a66,color:#1b4536
+  classDef op fill:#f9efd9,stroke:#9b782f,color:#533e16
+  class F,G,A framework
+  class W,B,S,R,H pool
+  class X op</pre></div>
+<div id="collaboration" class="notes"><h3>组件的调用方、状态和输出</h3><div class="table-scroll"><table>
+<thead>
+<tr>
+<th>组件与运行位置</th>
+<th>谁调用，传入什么</th>
+<th>持有的状态、返回结果和使用者</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>请求调度与前缀适配器 · 框架进程</td>
+<td>准入时接收 token、模型版本、mask、租户和分片要求，向 DataSystem 查候选清单</td>
+<td>保活最长连续完整前缀，恢复所需 indexer 等状态，把可跳算长度交给调度器</td>
+</tr>
+<tr>
+<td>驻留管理与 indexer · 框架执行进程/GPU</td>
+<td>每层接收真实 top-k、请求页表和热槽身份，先查 HBM</td>
+<td>保留热命中的原生下标，记录待取行、目的槽和原选择位置。计算流在全部有效行可用后消费</td>
+</tr>
+<tr>
+<td>目录与池 worker · DataSystem 服务进程</td>
+<td>接收写入意图、确认等级、版本查询和物化请求</td>
+<td>选择持有权威副本的 worker（owner），管理对象、清单、预算、收据和恢复。向框架返回逐项结果及版本引用</td>
+</tr>
+<tr>
+<td>绑定器 · 推理进程内的 DataSystem 客户端</td>
+<td>用读写租约、设备上下文和方向校验区间</td>
+<td>交付本次设备可用的映射或有界 staging，持有至末次访问排空。worker 无需理解 GPU 地址</td>
+</tr>
+<tr>
+<td>搬运插件 · 推理进程和设备流</td>
+<td>框架传入绑定、两端布局、源行或写回范围、目的视图和生产事件</td>
+<td><code>GatherRows</code> 填热槽，<code>WriteBlocks</code> 填 host 区间。返回状态和可等待的完成事件，由框架决定发布、提交或重试</td>
+</tr>
+</tbody>
+</table></div>
+</div></section>
+<section id="objects"><h2>对象关系与一行 KV 的坐标</h2><p>清单保活一个内容版本。读租约固定本次分配，绑定只在当前进程和设备上下文有效。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-详细设计.md#domain-model">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="对象关系与一行 KV 的坐标"><pre class="mermaid">classDiagram
+  direction TB
+  class Manifest {
+    pageKey
+    compatibilityId
+    validTokens
+  }
+  class ObjectRef {
+    key
+    contentVersion
+  }
+  class LogicalRef {
+    requestEpoch
+    manifestVersion
+  }
+  class ReadLease {
+    leaseId
+    extentGeneration
+    allowedRange
+  }
+  class WriteLease {
+    opId
+    exclusiveRange
+  }
+  class Binding {
+    deviceContext
+    access
+    readyDependency
+  }
+  class GatherPlan {
+    planEpoch
+    sourceRows
+    reservedSlots
+  }
+  class Completion {
+    status
+    consumerFence
+  }
+  LogicalRef --&gt; Manifest : Retain 固定清单及其依赖
+  Manifest &quot;1&quot; --&gt; &quot;1..*&quot; ObjectRef : 引用必需分片版本
+  ReadLease --&gt; ObjectRef : AcquireRead 固定本次实读区间
+  Binding ..&gt; ReadLease : 读绑定
+  Binding ..&gt; WriteLease : 写绑定
+  GatherPlan ..&gt; Binding : 本波源行索引已绑定的页
+  Completion ..&gt; GatherPlan : GatherRows 的计划代次
+  Completion ..&gt; Binding : 本次搬运的访问寿命
+  WriteLease ..&gt; ObjectRef : Commit 后返回已封存版本</pre></div>
+<div id="coordinates" class="notes"><h3>位置 3 怎样落入热槽 7</h3><div class="table-scroll"><table>
+<thead>
+<tr>
+<th>在哪里看</th>
+<th>位置 3 对应什么</th>
+<th>可用于什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>框架请求页表</td>
+<td>请求内第 1 页、第 1 行（从 0 起算）。vLLM 按源块表换算行号，SGLang 先按请求映射到 host loc</td>
+<td>定位逻辑行，并记录 top-k 的第 0、2 项都等它</td>
+</tr>
+<tr>
+<td>DataSystem 清单</td>
+<td>该页、该层或平面对应的 ObjectRef 和内容版本</td>
+<td>确定要找回哪份字节。迁移后仍可通过这一引用找到同一内容</td>
+</tr>
+<tr>
+<td>本地物化窗口</td>
+<td>读租约固定当前分配，绑定器交付本波页表。示例为线性行，页内字节偏移为 2</td>
+<td>搬运插件读到 <code>22 23</code>。窗口下次换代时重新绑定</td>
+</tr>
+<tr>
+<td>HBM 热槽与 attention 视图</td>
+<td>示例给位置 3 分配槽 7、位置 0 分配槽 2，输出 <code>[7,2,7,-1]</code></td>
+<td>两个选择位置共享已搬字节。该示例中槽号与 attention 下标相同，实际布局由框架分别换算</td>
+</tr>
+</tbody>
+</table></div>
+</div></section>
+<section id="use-cases"><h2>用例及其完成条件</h2><p>同一份页会被多个请求使用。不同调用者分别等待共享发布、设备可见或写权交接。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-设计总览.md#use-cases">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="用例及其完成条件"><pre class="mermaid">flowchart LR
+  Producer[&quot;Prefill 实例&quot;]
+  Reader[&quot;新请求 / Decode 实例&quot;]
+  Runtime[&quot;调度器或恢复过程&quot;]
+  subgraph System[&quot;HiSparse 与 DataSystem 协作范围&quot;]
+    Publish([&quot;发布完整提示词页&quot;])
+    Reuse([&quot;复用连续前缀&quot;])
+    Onload([&quot;按本层 top-k 补齐热槽&quot;])
+    Tail([&quot;写回私有 decode 尾页&quot;])
+    Transfer([&quot;交接 PD 请求&quot;])
+    Recover([&quot;取消、重试或故障恢复&quot;])
+  end
+  Producer --&gt; Publish
+  Reader --&gt; Reuse
+  Reader --&gt; Onload
+  Reader --&gt; Tail
+  Producer --&gt; Transfer
+  Reader --&gt; Transfer
+  Runtime --&gt; Recover</pre></div>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>场景</th>
+<th>调用方需要的结果</th>
+<th>如何判断这次操作完成</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Prefill 写回</td>
+<td>生产实例把完整页交给池，供新请求发现</td>
+<td>所有必需分片及辅助状态达到指定确认等级，目录条件发布不可变清单。<a href="hisparse-onload-on-datasystem-详细设计.md#publish-reuse">写回时序</a></td>
+</tr>
+<tr>
+<td>跨请求前缀复用</td>
+<td>同一授权域的请求复用相同输入语义下的最长前缀</td>
+<td>首个缺页或缺分片处截断，保活命中版本并恢复必要辅助状态，之后才登记可跳算 token 数。<a href="hisparse-onload-on-datasystem-详细设计.md#publish-reuse">前缀导入</a></td>
+</tr>
+<tr>
+<td>当层稀疏换入</td>
+<td>indexer 选中的历史行在 HBM 可供本层消费</td>
+<td>本地或远端缺行按需分批补齐，计算流等到全部有效行和平面可见。失败时隔离受影响槽。<a href="hisparse-onload-on-datasystem-详细设计.md#sparse-onload">换入时序</a></td>
+</tr>
+<tr>
+<td>Decode 新行写回</td>
+<td>正在生成的请求可读回已接受 token，其他请求保持隔离</td>
+<td>提交私有版本和有效长度，拒绝的推测行不推进水位。<a href="hisparse-onload-on-datasystem-详细设计.md#private-handoff">私有写回</a></td>
+</tr>
+<tr>
+<td>Prefill/decode 分离部署</td>
+<td>接手实例取得已确认的前缀、尾页和写权</td>
+<td>新写者取得同代写权并确认接手，源实例收到匹配回执后才释放。<a href="hisparse-onload-on-datasystem-详细设计.md#private-handoff">交接时序</a></td>
+</tr>
+<tr>
+<td>取消、重试、重启</td>
+<td>请求可确定哪些分片已提交、哪些缓冲还能复用</td>
+<td>按操作标识查明提交结果，排空旧设备访问。持久恢复逐项核对清单与载荷。<a href="hisparse-onload-on-datasystem-详细设计.md#faults">故障与恢复</a></td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="lifecycle"><h2>准入、生成与回收</h2><p>一个新请求先复用连续前缀，再计算缺少的部分。Decode 按层取数，只有已接受的 token 才进入私有尾页。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-设计总览.md#request-lifecycle">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="准入、生成与回收"><pre class="mermaid">flowchart TB
+  Start[&quot;收到请求，计算兼容域和连续页键&quot;] --&gt; Lookup[&quot;查清单，保活完整的连续前缀&quot;]
+  Lookup --&gt; Prefix[&quot;恢复必要辅助状态，登记可跳算长度&quot;]
+  Prefix --&gt; Compute[&quot;Prefill 计算剩余 token&quot;]
+  Compute --&gt; Write[&quot;完整页写分片并发布清单，未满页保留在请求内&quot;]
+  Write --&gt; Handoff{&quot;需要交给 decode 实例？&quot;}
+  Handoff --&gt;|需要| Transfer[&quot;密封私有尾页，接手方取得写权并确认&quot;]
+  Handoff --&gt;|同一实例| Choose[&quot;每层 indexer 选择历史行&quot;]
+  Transfer --&gt; Choose
+  Choose --&gt; Load[&quot;复用热命中，分波补齐有效冷行&quot;]
+  Load --&gt; Attend[&quot;消费流运行 attention&quot;]
+  Attend --&gt; Append[&quot;保存已接受的新行，推进私有水位&quot;]
+  Append --&gt;|继续生成| Choose
+  Append --&gt;|请求结束| Finish[&quot;排空访问，归还租约与逻辑引用&quot;]
+  Load --&gt;|取消或失败| Stop[&quot;隔离旧计划，排空后精确重试或结束请求&quot;]</pre></div>
+</section>
+<section id="prefill"><h2>Prefill 写回与跨请求复用</h2><p>页的所有必需分片达到要求的确认等级后，目录才发布共享清单。下一个请求在首个缺口截断。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-详细设计.md#publish-reuse">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="Prefill 写回与跨请求复用"><pre class="mermaid">sequenceDiagram
+  participant P as Prefill 框架实例
+  participant C as 进程内 DataSystem 客户端
+  participant W as DataSystem 池与目录
+  participant X as WriteBlocks 后端
+  participant D as 发起复用的框架实例
+  P-&gt;&gt;W: BeginWrite（页和物理分片、写意图、确认等级）
+  W--&gt;&gt;P: 选定 owner，授予私有写租约
+  P-&gt;&gt;C: Bind 当前设备、本代写租约与范围
+  C--&gt;&gt;P: 受限写绑定
+  P-&gt;&gt;X: 持写绑定，等待 KV 生产事件后 WriteBlocks
+  X--&gt;&gt;P: 绑定目标完整可读（含必要的 host scatter）
+  P-&gt;&gt;W: Commit（有效长度、摘要、幂等标识）
+  W--&gt;&gt;P: 逐分片 owner 或配置的耐久确认
+  P-&gt;&gt;W: PublishManifest（全部必要分片和辅助状态）
+  W--&gt;&gt;P: 条件发布结果与版本
+  D-&gt;&gt;W: Resolve（授权域中的有序候选清单）
+  W--&gt;&gt;D: 逐页候选与清单版本
+  D-&gt;&gt;W: 按有序候选 Retain 清单及必要依赖
+  W--&gt;&gt;D: 保活结果与成功项的清单视图
+  D-&gt;&gt;D: 取连续完整区间，归还缺口之后的引用，恢复必要辅助状态
+  D-&gt;&gt;W: 按消费需要预取并取得读租约</pre></div>
+</section>
+<section id="onload"><h2>本层选择如何分流</h2><p>先查 HBM 热槽。尚未就绪的有效项记在当前计划中，保留重复位置与原始顺序。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-详细设计.md#sparse-onload">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="本层选择如何分流"><pre class="mermaid">flowchart TB
+  Entry[&quot;Indexer 给出本层有效选择&quot;] --&gt; Hit{&quot;已在 HBM 有效驻留？&quot;}
+  Hit --&gt;|命中| Keep[&quot;保留该位置的 attention 下标&quot;]
+  Hit --&gt;|真实 miss| Route{&quot;本次采用的计划来源&quot;}
+  Route --&gt;|原生分段 miss 计划| Split[&quot;按 reach 分出本地与待物化项 · 可用 ByReach&quot;]
+  Route --&gt;|可选框架优化| Native[&quot;框架驻留核在驱逐配对前分流&quot;]
+  Split --&gt; Wave[&quot;保存本步有效选择与已分配的槽&quot;]
+  Native --&gt; Wave
+  Wave --&gt; Ready{&quot;本波源版本已本地就绪？&quot;}
+  Ready --&gt;|否| Fetch[&quot;客户端 Prefetch，从 owner 物化或从持久层恢复&quot;]
+  Ready --&gt;|是| Lease[&quot;客户端 AcquireRead 与 Bind&quot;]
+  Fetch --&gt;|成功| Lease
+  Lease --&gt; Copy[&quot;目的槽就绪，搬运插件执行 GatherRows&quot;]
+  Copy --&gt;|仍有本步未搬项| Ready
+  Copy --&gt;|全部成功| Join[&quot;框架按原始选择顺序回填，等待消费流就绪&quot;]
+  Keep --&gt; Join
+  Join --&gt; Attn[&quot;运行本层 attention，末次读后归还目的槽&quot;]
+  Copy --&gt;|失败或取消| Recover[&quot;隔离旧代次并排空，失效受影响槽，重试或报错&quot;]</pre></div>
+</section>
+<section id="waves"><h2>本地就绪与跨主机换入</h2><p>URMA 完成时，本机可以申请读租约。只有 PCIe 搬运完成且计算流可见，当前层才可消费。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-详细设计.md#sparse-onload">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="本地就绪与跨主机换入"><pre class="mermaid">sequenceDiagram
+  participant F as 框架工作集和 indexer
+  participant C as DataSystem 客户端和本机 worker
+  participant R as 远端池 owner
+  participant G as GPU 搬运后端
+  F-&gt;&gt;F: 本层 top-k 产生热命中与待取行，保留计划
+  F-&gt;&gt;C: Resolve 批量定位真实 miss 涉及的不同页
+  loop 按预算分波物化与换入
+  opt 当前窗口缺少对象
+    F-&gt;&gt;C: Prefetch 本波对象及预算，取得 ticket
+    C-&gt;&gt;R: 预留本地预算，按对象向 owner 请求
+    R--&gt;&gt;C: URMA 写入本地 DRAM，完成并校验
+    C--&gt;&gt;F: ticket 逐对象报告就绪或失败
+  end
+  F-&gt;&gt;C: AcquireRead 校验版本并固定本波源区间
+  C--&gt;&gt;F: 读租约或逐项失败
+  F-&gt;&gt;C: 在本进程 Bind，验证目标设备能读取该区间
+  C--&gt;&gt;F: 设备绑定或有界 staging 路径
+  F-&gt;&gt;G: 按窗口 GatherRows 至预留 HBM 槽
+  G--&gt;&gt;F: 成功状态与可见 fence
+  F-&gt;&gt;C: 本波末次源读结束，Release 并回收窗口
+  end
+  F-&gt;&gt;F: 全部有效行成功后发布驻留映射，执行 attention</pre></div>
+<div class="notes"><h3>一页窗口的检查点</h3><div class="table-scroll"><table>
+<thead>
+<tr>
+<th>检查时刻</th>
+<th>框架看到什么</th>
+<th>池与搬运后端看到什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A 已完成，B 尚未到达</td>
+<td>本层仍待取，不发 attention</td>
+<td>槽 2 为 <code>10 11</code>；A 的末次读完成后可释放窗口，保留 HBM 槽</td>
+</tr>
+<tr>
+<td>B 的 URMA 已完成，PCIe 尚未完成</td>
+<td>仍未就绪</td>
+<td>可以读租约绑定 B；槽 7 仍不可消费</td>
+</tr>
+<tr>
+<td>B 的 PCIe 已成功且计算流可见</td>
+<td>attention 下标为 <code>[7, 2, 7, padding]</code>；重复选择保留两次</td>
+<td>槽 7 为 <code>22 23</code>；两个未选中的行和目的区哨兵不变</td>
+</tr>
+<tr>
+<td>用取消替换最后一次成功</td>
+<td>请求不能消费这次计划；新的 request epoch 不接受其迟到回执</td>
+<td>回收前排空旧写，原租约与预算归还一次</td>
+</tr>
+</tbody>
+</table></div>
+</div></section>
+<section id="private"><h2>私有尾页与实例交接</h2><p>本机已写范围、池内可恢复水位、接手方获得写权是三个不同状态。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-详细设计.md#private-handoff">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="私有尾页与实例交接"><pre class="mermaid">sequenceDiagram
+  participant P as 当前写者实例
+  participant O as WriteBlocks 后端
+  participant W as DataSystem 池与客户端
+  participant D as 接手的 decode 实例
+  P-&gt;&gt;W: BeginWrite 私有分片，绑定本代写窗口
+  P-&gt;&gt;O: WriteBlocks 已接受范围，依赖 KV 生产完成
+  O--&gt;&gt;P: 成功，绑定目标有效字节已就绪
+  P-&gt;&gt;W: Commit 私有版本、有效长度和要求的确认等级
+  W--&gt;&gt;P: 已确认的私有 ObjectRef
+  alt 继续本请求
+    P-&gt;&gt;P: 记录已提交水位，后续层按需读取
+  else 交接或迁移请求
+    P-&gt;&gt;P: 停止推进该分支写入，密封末页
+    P-&gt;&gt;D: 请求代次、授权、末位置、分片及辅助状态引用
+    D-&gt;&gt;W: Retain 共享前缀与获授权的私有清单
+    W--&gt;&gt;D: 可恢复版本及有效范围
+    D-&gt;&gt;D: 准备必须常驻的状态
+    D-&gt;&gt;W: BeginWrite 按交接授权及旧写者代次条件接手
+    W--&gt;&gt;D: 新代次写租约或同一交接的原结果
+    D--&gt;&gt;P: 同一交接代次 ACK
+    P-&gt;&gt;W: 归还本方引用，排空本方在途访问
+  end</pre></div>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>时点</th>
+<th>写入、可见性、回收</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>新 token 完成计算</td>
+<td>保留 producer 事件、逻辑位置和原生设备槽，将已接受的新 token 追加到当前请求/分支的未满页。推测 token 使用独立代次，接受后才能推进有效长度</td>
+</tr>
+<tr>
+<td>D2H 仍在途</td>
+<td>请求从原生 HBM 读该行，或等待备份完成；保留源槽</td>
+</tr>
+<tr>
+<td>D2H 完成</td>
+<td>记录本机尾缓冲中已写的有效区间。当前写者可在保护下读取，追加写避开在读区间。该范围仍受本机缓冲的生命周期约束</td>
+</tr>
+<tr>
+<td>私有版本提交成功</td>
+<td>取得覆盖必要层与平面的收据后，推进可从池找回、可供授权接手方使用的已提交水位。提交未决时保留最后一份有效副本并查证</td>
+</tr>
+<tr>
+<td>满页、PD 交接或请求结束</td>
+<td>满页封为私有对象并转至池 owner。PD 可密封尾页有效长度与状态。正常结束或取消后撤销新读、排空事件，再显式删除或从结束时起短 TTL 回收</td>
+</tr>
+<tr>
+<td>多轮选择复用</td>
+<td>默认不扫描其它请求的私有输出。产品显式启用且获授权时，由所有者把已密封、已验完整的页条件发布到共享清单；仅延长 TTL 不授予共享读权限</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="cancel"><h2>取消、驱逐与恢复</h2><p>未排空的 URMA 或 PCIe 访问继续占用当代分配。确认末次访问结束后，窗口方可复用。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-DataSystem改造.md#ds-window">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="取消、驱逐与恢复"><pre class="mermaid">stateDiagram-v2
+    state &quot;可分配&quot; as Free
+    state &quot;已预留，传输入窗&quot; as Filling
+    state &quot;物化完成，可申请租约&quot; as Local
+    state &quot;已固定，进程可绑定&quot; as Pinned
+    state &quot;撤销新访问，隔离旧区间&quot; as Draining
+    [*] --&gt; Free
+    Free --&gt; Filling : 预留预算并记录分配代次
+    Filling --&gt; Local : 传输结束且版本和字节校验通过
+    Filling --&gt; Draining : 超时或取消时旧传输尚在途
+    Local --&gt; Free : 预算驱逐且已无使用者
+    Local --&gt; Pinned : AcquireRead 原子校验并 pin
+    Pinned --&gt; Pinned : 新读租约或其他读者仍持租
+    Pinned --&gt; Local : 最后一次访问完成且最后读者 Release
+    Pinned --&gt; Draining : 取消或失联且排空状态未知
+    Draining --&gt; Free : 所有旧使用者退出且传输已排空</pre></div>
+<div class="notes"><h3>重启后仍能承诺什么</h3><div class="table-scroll"><table>
+<thead>
+<tr>
+<th>策略</th>
+<th>发布与故障后承诺</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>临时/可重算</td>
+<td>owner 收到并校验对象即可返回池提交。单节点 DRAM 与 worker spill 的故障域需明示；丢失后缩短前缀或精确重建。活动 decode 唯一历史另有保护</td>
+</tr>
+<tr>
+<td>异步写回</td>
+<td>分别报告池内提交与后端写入完成。只有所有 payload 取得后端确认后才能耐久发布 manifest；缺少确认接口的组合只返回池内提交</td>
+</tr>
+<tr>
+<td>同步持久</td>
+<td>对已启用且能在约定故障域恢复的后端，先按同步策略写 payload，再条件发布同级耐久 manifest；两者校验通过才报告可恢复。后端离线时返回失败，或由调用方显式选择较弱等级</td>
+</tr>
+<tr>
+<td>重启/驱逐</td>
+<td>重建目录或按确定性 key 读取 manifest，校验兼容域、版本、长度、摘要与分片；旧设备绑定作废。先移除索引可见性，等逻辑引用及物理租约释放后才清理 payload</td>
+</tr>
+</tbody>
+</table></div>
+</div></section>
+<section id="framework"><h2>框架组件与状态所有权</h2><p>调度器决定可跳算长度。框架执行进程维护待取行、槽位身份和 attention 下标。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-推理框架改造.md#framework-components">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="框架组件与状态所有权"><pre class="mermaid">flowchart TD
+  subgraph Framework[&quot;推理框架&quot;]
+    direction TB
+    sched[&quot;调度与准入 · 请求代次及可跳算长度&quot;]
+    prefix[&quot;前缀与写回 · 分片清单及私有水位&quot;]
+    idx[&quot;indexer · 当层 top-k&quot;]
+    resid[&quot;驻留解析 · HBM 命中与候选槽&quot;]
+    adapt[&quot;执行适配器 · 对象版本与页内行&quot;]
+    ready[&quot;层完成与槽位发布 · 计划代次&quot;]
+    attn[&quot;attention 消费流&quot;]
+    sched --&gt;|准入或交接| prefix
+    sched --&gt;|调度就绪请求| idx
+    idx --&gt; resid
+    resid --&gt;|行计划与原位置| adapt
+    prefix --&gt;|写回或导入意图| adapt
+    adapt --&gt;|提交回执或导入完成| prefix
+    prefix --&gt;|可跳算的连续长度| sched
+    adapt --&gt;|字节完成与可见事件| ready
+    ready --&gt;|设备下标与消费依赖| attn
+  end
+  pool[&quot;DataSystem 客户端 · 取得对象租约并绑定设备&quot;]
+  ops[&quot;设备搬运算子 · 读取或写回字节&quot;]
+  adapt --&gt;|查清单、取源、提交分片| pool
+  pool --&gt;|版本、受限绑定、确认等级| adapt
+  adapt --&gt;|GatherRows 或 WriteBlocks| ops
+  ops --&gt;|Completion| adapt</pre></div>
+<div class="notes"><h3>框架何时调用适配器</h3><div class="table-scroll"><table>
+<thead>
+<tr>
+<th>钩子与调用时机</th>
+<th>上游交给插件的输入</th>
+<th>插件交回的结果及上游动作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>选择后端，分配 KV 池前</td>
+<td>设备上下文、布局、执行模式、本地预算</td>
+<td>支持的布局/模式与窗口约束。框架据此选择可用配置并建立逻辑页表</td>
+</tr>
+<tr>
+<td>查询与导入前缀，请求准入时</td>
+<td>请求代次、兼容域、有序块哈希、全部必需分片和 indexer 状态规格</td>
+<td>连续候选区间和导入完成状态。框架验证辅助状态已恢复后，登记实际可跳算的 token 数</td>
+</tr>
+<tr>
+<td>交付待写数据，prefill 分片或已接受的 decode 行生成时</td>
+<td>分片所有者、覆盖区间、设备视图、源就绪依赖、共享或私有用途</td>
+<td>源读完的设备依赖、池提交回执及逐项失败。框架分别决定何时能复用源槽、交接或推进已写水位</td>
+</tr>
+<tr>
+<td>提交当层 miss，indexer 与热命中判定完成时</td>
+<td>框架原生选择、已解析的逻辑源行、已预留的目的槽或待配槽的位置、两端布局、请求/计划代次、消费流</td>
+<td>与该计划对应的完成状态及 fence。框架在全部有效行就绪后发布驻留身份，按原选择顺序向 attention 提供下标。失败时冻结或失效受影响槽</td>
+</tr>
+<tr>
+<td>结束、抢占或 PD 交接时</td>
+<td>请求代次、应保留的已接受范围、在途读写及对端接手状态</td>
+<td>本代操作的排空和交接结果。框架据此释放热槽和逻辑页映射</td>
+</tr>
+</tbody>
+</table></div>
+</div></section>
+<section id="pool"><h2>DataSystem 服务、客户端和 API</h2><p>服务侧选 owner 并管理版本和预算。绑定器位于推理进程，用租约为设备建立受限访问。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-DataSystem改造.md#ds-components">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="DataSystem 服务、客户端和 API"><pre class="mermaid">flowchart LR
+    subgraph APP[&quot;推理进程&quot;]
+        F[&quot;框架适配器&quot;]
+        S[&quot;DataSystem 客户端会话&quot;]
+        B[&quot;本进程设备绑定器&quot;]
+        K[&quot;行搬运算子 / GPU 热槽&quot;]
+        F --&gt;|读写意图| S
+        S --&gt;|租约与访问方向| B
+        B --&gt;|框架转交 Binding| K
+        K --&gt;|Completion| F
+    end
+    subgraph LOCAL[&quot;本机 DataSystem worker&quot;]
+        Q[&quot;配额、位置选择与物化队列&quot;]
+        L[&quot;分配表与租约表&quot;]
+        H[&quot;有界 ingress / 读窗口&quot;]
+        Q --&gt;|预留字节| L
+        L --&gt;|固定物理分配| H
+    end
+    subgraph POOL[&quot;DataSystem 池&quot;]
+        D[&quot;对象目录、manifest 与收据&quot;]
+        R[&quot;远端 owner 内存&quot;]
+        P[&quot;持久化后端&quot;]
+    end
+    S --&gt;|查询、保活、发布或查证| D
+    S --&gt;|预留或取回| Q
+    S --&gt;|获取或归还租约| L
+    Q --&gt;|登记并确认放置| D
+    D --&gt;|条件发布与恢复校验| P
+    H ==&gt;|写回分片 / host URMA| R
+    R ==&gt;|读取对象 / host URMA| H
+    H ==&gt;|选中行 / PCIe| K
+    K ==&gt;|有效范围 / PCIe| H
+    R ==&gt;|按策略保存载荷| P
+    P ==&gt;|恢复指定内容版本| R</pre></div>
+<div id="pool-api"><div class="notes"><h3>写入、确认与条件发布</h3><div class="table-scroll"><table>
+<thead>
+<tr>
+<th>调用与触发时机</th>
+<th>调用方传入</th>
+<th>执行者与状态变化</th>
+<th>返回值和失败处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>BeginWrite</code>，prefill 分片或私有尾页需要写回</td>
+<td>会话、写入身份与范围、大小、放置/确认策略、opId</td>
+<td>worker 放置逻辑选择 owner，配额账本预留 ingress，分配表登记独占区间</td>
+<td>返回 WriteLease。预算不足返回 NO_CAPACITY，框架限流或延后写入，保留原始数据</td>
+</tr>
+<tr>
+<td><code>Commit</code>，搬运算子确认有效字节到达绑定的 host 目标后</td>
+<td>WriteLease、有效字节数、摘要、确认等级、opId</td>
+<td>worker 封存该分片，按要求将内容交给 owner、登记可找回的位置或写入持久层，将实际等级写入操作记录</td>
+<td>返回分片 CommitReceipt。超时且结果未知时查同一 opId，框架保留可恢复来源和未决状态</td>
+</tr>
+<tr>
+<td><code>QueryCommit</code>，提交或条件发布应答遗失</td>
+<td>已认证会话、原 opId</td>
+<td>目录按原 opId 读取权威记录，核对操作内容、状态和实际确认等级</td>
+<td>返回原收据、已中止或待决。待决分片不能计入已满足的 manifest 依赖</td>
+</tr>
+<tr>
+<td><code>Abort</code>，写入失败或调用方取消</td>
+<td>WriteLease、opId</td>
+<td>worker 关闭未提交写入的新访问，客户端和 worker 等待所有旧写排空，再归还 extent 及配额</td>
+<td>返回中止或该操作的既有终态。Commit 与 Abort 竞争时以同一操作记录查证，已提交内容仍受引用关系保护</td>
+</tr>
+<tr>
+<td><code>PublishManifest</code>，完整 prefill 页的所有必需分片有收据时</td>
+<td>页键、兼容域、必需角色及带版本/长度/摘要的引用、所需确认等级、opId</td>
+<td>目录验证完整性和确认等级，按页键条件发布，建立 manifest 到分片的引用。耐久发布还需同级 manifest 保存成功</td>
+<td>返回可发现的清单版本及其收据。必需项失败则保留未发布状态，重复等价发布可复用，不同内容报冲突。私有 decode 尾页不调用此入口</td>
+</tr>
+</tbody>
+</table></div>
+</div><div class="notes"><h3>查找并保活前缀</h3><div class="table-scroll"><table>
+<thead>
+<tr>
+<th>调用与触发时机</th>
+<th>调用方传入</th>
+<th>执行者与状态变化</th>
+<th>返回值和失败处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Resolve</code>，请求准入查有序页键或层内定位对象</td>
+<td>认证域、有序 keys</td>
+<td>目录读取当前位置、内容版本、可取性，区分本地、远端、需恢复和缺失</td>
+<td>返回逐项 LocationHint，候选页包含 manifestRef。缺失的前缀由框架在首个缺口截断。已接受的活动历史按恢复路径处理</td>
+</tr>
+<tr>
+<td><code>Retain</code>，框架准备接纳候选页时</td>
+<td>指定键和版本的 manifestRef、请求 epoch</td>
+<td>目录原子取得清单及所有必需依赖的逻辑引用，保护活动请求获得同版本字节的能力</td>
+<td>返回 LogicalRef 和只读清单视图。任一依赖不可保活时本页不计入命中，若并行检查了后续页，应归还未接纳页的引用</td>
+</tr>
+<tr>
+<td><code>DropLogicalRef</code>，请求完成、丢弃候选或 PD 接手已确认</td>
+<td>会话、LogicalRef</td>
+<td>目录幂等归还该请求的保活引用，继续核算其他请求、清单和物理租约的引用</td>
+<td>返回释放状态。私有数据在结束后按策略清理，仍被其他使用者引用的共享分片继续可用</td>
+</tr>
+</tbody>
+</table></div>
+</div><div class="notes"><h3>物化、绑定和归还本次搬运使用的字节</h3><div class="table-scroll"><table>
+<thead>
+<tr>
+<th>调用与触发时机</th>
+<th>调用方传入</th>
+<th>执行者与状态变化</th>
+<th>返回值和失败处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Prefetch</code>，当层所需对象在远端或持久层</td>
+<td>带版本的 refs、字节预算、截止时间</td>
+<td>物化队列按租户、内容版本与目标合并在途请求，预留窗口，远读/恢复后核对版本和完整性，再标记本地已物化</td>
+<td>返回 Ticket 及逐项 MaterializedRef 或错误。排队、超额或取消订阅都不使该项变为可读，其他订阅者继续等同一次传输</td>
+</tr>
+<tr>
+<td><code>AcquireRead</code>，本机已有候选副本且即将搬运行</td>
+<td>对象引用、预期版本、有效范围、读取会话</td>
+<td>worker 原子校验授权、身份、版本、可读范围并固定该物理 extent 的分配代次</td>
+<td>返回 ReadLease。失配或本机已驱逐时重查/物化。成功后再调用 Bind</td>
+</tr>
+<tr>
+<td><code>Bind</code>，读或写租约交给搬运算子前</td>
+<td>活租约、设备/context、权限与区间</td>
+<td>客户端绑定器校验分配代次及授权，验证该设备的直接映射或建立有界 staging，保留局部资源</td>
+<td>返回受限 Binding 和就绪依赖。映射不适用可转 staging，均不可用时返回 UNSUPPORTED 或容量错误</td>
+</tr>
+<tr>
+<td><code>Release</code>，本波末次访问绑定字节已结束</td>
+<td>ReadLease，客户端核实搬运算子的完成/排空证据</td>
+<td>客户端归还映射引用，worker 解除本次物理 pin，其他读者仍持有各自的保护</td>
+<td>幂等返回状态。最后一个使用者退出后窗口才可复用。框架的 HBM 槽另需保护至 attention 最后一次读</td>
+</tr>
+</tbody>
+</table></div>
+</div></div></section>
+<section id="operators"><h2>搬运与计划操作的调用关系</h2><p>读写算子返回搬运终态。压缩操作生成计划。驻留身份、回滚和 attention 发布由框架管理。</p>
+<div class="toolbar"><a href="hisparse-onload-on-datasystem-算子设计.md#op-catalog">查看设计正文</a><label><input type="checkbox">原始尺寸</label></div>
+<div class="drawing" tabindex="0" aria-label="搬运与计划操作的调用关系"><pre class="mermaid">flowchart TB
+    Written[&quot;Prefill 分片或已接受的 decode 行&quot;] --&gt; Writable[&quot;DataSystem 授予写租约，客户端绑定目标&quot;]
+    Writable --&gt; Offload[&quot;WriteBlocks 写回&quot;]
+    Offload --&gt; Receipt[&quot;框架确认目标可读后提交，等待所需等级的分片收据&quot;]
+    Receipt --&gt;|共享页| Manifest[&quot;全部必要分片就绪，DataSystem 发布清单&quot;]
+    Receipt --&gt;|私有页| Watermark[&quot;框架记录私有版本及有效水位&quot;]
+    Selection[&quot;当层 top-k&quot;] --&gt; Resolve[&quot;框架判定 HBM 常驻和热命中&quot;]
+    Resolve --&gt;|HBM 命中| Hot[&quot;保留已有热槽及原选择位置&quot;]
+    Resolve --&gt;|真实 miss| Split[&quot;框架驻留钩子或 ByReach 拆分可搬和待取项&quot;]
+    Split --&gt; Pending[&quot;保存原选择位置与请求代次&quot;]
+    Resolve --&gt;|原地改写后取消| Repair[&quot;回滚同代槽身份，排空后补齐或重建&quot;]
+    Mask[&quot;Prefill staging 的 host 拷贝掩码&quot;] --&gt; Compact[&quot;ByMask 压紧源目行对&quot;]
+    Pending --&gt; Source[&quot;DataSystem 逐波物化，客户端获取读租约及绑定&quot;]
+    Compact --&gt; Source
+    Source --&gt; Read[&quot;GatherRows 写入本波目的热槽&quot;]
+    Read --&gt; Publish[&quot;框架确认所有必需行和各平面就绪，再交给计算流&quot;]
+    Hot --&gt; Publish</pre></div>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>调用入口</th>
+<th>调用者及触发点</th>
+<th>返回值及其使用者</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="#op-gather">GatherRows</a></td>
+<td>框架已为一批 decode miss 或 prefill staging 行取得读绑定</td>
+<td>设备后端写目的行，返回 <code>Completion</code>。计算流汇合各波和各平面后读取</td>
+</tr>
+<tr>
+<td><a href="#op-write">WriteBlocks</a></td>
+<td>prefill 分片生产完成，或 decode 新行被接受，框架已取得写绑定</td>
+<td>设备后端写指定范围并报告终态。框架据此向 DataSystem 提交该分片</td>
+</tr>
+<tr>
+<td><a href="#op-by-reach">compact_plan&lt;ByReach&gt;</a></td>
+<td>框架拿到真实 miss 的分段计划，需区分本地可搬与待取源</td>
+<td>返回两组带计数和位置映射的计划。框架据此申请物化、绑定并分波换入。eager 路径也可以在适配器中完成同样的拆分</td>
+</tr>
+<tr>
+<td><a href="#op-by-mask">compact_plan&lt;ByMask&gt;</a></td>
+<td>prefill staging 已有 host 拷贝掩码，后端接受紧凑行对</td>
+<td>返回选中的源、目的行及计数。框架绑定源页后提交读取</td>
+</tr>
+<tr>
+<td><a href="#op-rollback">rollback_remote_identity</a></td>
+<td>原地解析已改写身份，框架取消该代预留或搬运失败</td>
+<td>逐项返回身份失效结果。框架负责受影响槽的隔离与重建，采用延后发布的实现可省略此操作</td>
+</tr>
+<tr>
+<td><a href="#op-v0">vLLM 驻留解析</a></td>
+<td>runtime 在 HBM 常驻页与热槽都未命中后，按源块区分真实 miss</td>
+<td>原生索引、局部可搬计划和保留所有选择位置的待取计划。框架可在图外完成相同分流</td>
+</tr>
+<tr>
+<td><a href="#op-g2b">SGLang 驻留解析</a></td>
+<td>coordinator 在热槽命中判定后、驱逐配对前检查 host 行位置</td>
+<td>可搬条目和待取条目。调度器在本层完成数据搬运后发布 <code>top_k_device_locs</code></td>
+</tr>
+</tbody>
+</table></div>
+<div id="operator-api" class="notes"><h3>逐项查输入、执行、结果与失败处理</h3><details id="op-gather"><summary>GatherRows · 将就绪源行写入热槽</summary><p><strong>调用和结果。</strong> 框架在 decode 当层或 prefill staging 拿到本波 <code>ReadLease</code>、绑定和预留目的槽后调用 <code>GatherRows</code>。输入是一组带有效计数的（绑定内页号、页内行号、物理目的行）、双端布局和依赖。处理单位是一个逻辑行在一个平面中的全部字节段。输出是一批目的槽的更新和 <code>Completion</code>。搬运后端只写计划授权的字节。框架在所有必需平面和波次到齐后发布 decode 的热槽与下标。prefill staging 还要汇合 resident D2D 分支，向本次 prefill 交付就绪视图。</p>
+<ol>
+<li>DataSystem 为本机已就绪页建只读视图。能逐范围验证 CUDA 可读映射时，binder 取该设备的 device alias。DataSystem 现有 host 注册回调使用 <code>Portable</code>，且分片 pin 允许部分失败；一个 <code>pinCompleted</code> 标志不构成每个分片可被 SM 直接访问的证据。<a href="../yuanrong-datasystem/src/datasystem/common/device/nvidia/cuda_host_memory.cpp">注册回调</a>、<a href="../yuanrong-datasystem/src/datasystem/client/mmap_manager/shm_mmap_table_entry.cpp">分片注册</a>、<a href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEM.html">CUDA 内存管理</a></li>
+<li>可映射路径上传本波页表，在设备上读取 <code>count ∈ [0,capacity]</code>。每段按源地址、目的地址及段长选择 16 B、4 B 或逐字节复制。vLLM 连续行入口要求 16 B 对齐的行宽、连续热行及二维连续计划，其分段实现使用 512 线程、二维 grid，每个 warp 搬一行。flat 计划可用有界 grid 按 warp 步长遍历，独立测量并发度。<a href="../vllm/csrc/hisparse_kernels.cu#L89">行拷贝原语</a> · <a href="../vllm/csrc/hisparse_kernels.cu#L1430">原生入口与 launch</a></li>
+<li>通用 staging 路径按可用预算分批。CPU 可从就绪对象按计划打包行，也可复制整页；经 pinned host buffer 和 PCIe H2D 到临时 device buffer，再由设备 scatter 按目的布局写槽。若计划只在 GPU 上且 CPU 要用它，图边界异步 D2H 计划并等待该依赖。每批引用保留至对应 DMA/kernel 完成，固定大小环形缓冲满时背压并保序重用。</li>
+<li>有效条目的源越界、目的越界、<code>count &gt; capacity</code>、过期映射或异步复制错误均使本次结果无效。提交前可校验的形状、计数和合法范围须先校验。设备端校验先于相关指针解引用。某批若已写入部分行，未确认的槽保持隔离，排空后才可重试或回收。原生 vLLM 对某些非法 host 行清零是其自带内存池的防御行为；DataSystem 的已提交对象与版本是精确读，有效行被清零、截断或跳过都会改变 attention 的输入。</li>
+</ol>
+<p><strong>验收样例。</strong> 源页 B 的两行为 <code>20 21 | 22 23</code>（十六进制）。计划 <code>(B,1,7)</code> 完成后槽 7 为 <code>22 23</code>，相邻槽和块尾 padding 保持哨兵。再覆盖错位段首、非 4 B 段长、C4 跨页和 MHA 的 K/V 平面仅一侧完成。任一必需项失败都不能发布热槽。<a href="hisparse-onload-on-datasystem-算子设计.md#op-layout">两端布局与 C4 预期偏移</a> · <a href="hisparse-onload-on-datasystem-详细设计.md#test-vector">跨模块单窗口样例</a></p>
+</details><details id="op-write"><summary>WriteBlocks · 写回完整分片或私有尾行</summary><p><strong>调用和结果。</strong> 框架按生产进度，在 prefill 的页/分片完成时或 decode 行被接受后调用 <code>WriteBlocks</code>。每个范围指定设备源起始行、目标绑定内页及起始行、有效行数、平面/段，覆盖写租约允许的区间。搬运后端在两端各自的布局下复制，返回所写范围与终态。一页 KV 和一页 indexer 可分开完成。DataSystem 持有未发布对象，框架只有在当前分片成功后才可调用 <code>Commit</code>。失败由框架停止发布并请求 <code>Abort</code>，DataSystem 在收到搬运后端的排空确认后才可回收该写区间。</p>
+<ol>
+<li>框架在 producer 流记录源就绪依赖，DataSystem 在 <code>BeginWrite</code> 中分配事务、预期范围及版本。搬运后端在拷贝流等待 producer 后才能读 HBM。</li>
+<li>双端连续、布局一致且范围独立时，在 host 构造源、目的和长度数组。vLLM 在 CUDA 12.8+ 编译分支动态查询驱动批量 API，以 stream 有序的源访问提交。legacy 默认流或缺少该符号时，逐项提交异步 D2H。搬运后端逐批检查提交与异步终态，并持有描述符及两端缓冲至完成。<a href="../vllm/csrc/cache_kernels.cu#L141">批量分派与回退</a> · <a href="../vllm/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py#L599">描述符生命周期</a></li>
+<li>稀疏行或跨层页可先在 device scratch 按段打包，经有界 D2H staging，由 host scatter 写到绑定目标。设备写映射须单独校验写权限与 fence。D2H 事件结束后可解除设备源的在途使用，待目标字节完整可读，搬运后端才返回成功、覆盖范围和有效长度。框架据此提交分片并查收 owner 或所需耐久级别的确认。超时未决时保留隔离区间，以原幂等标识查证终态。</li>
+</ol>
+<p><strong>验收样例。</strong> DataSystem 私有页初值为 <code>ee ee | ee ee</code>，写入第一行 <code>32 33</code> 后，目标为 <code>32 33 | ee ee</code>。此时搬运完成仅说明目标绑定中的第一行已写好。收到覆盖该行、该请求代次和所需确认等级的 <code>Commit</code> 收据后，框架才将可交接、可从池恢复的已提交水位推进一行。其他请求仍无法通过共享前缀查到它。对整块输入强制走批量与逐项路径，比对目标字节。再注入第二批提交失败，排空可能在途的写，保持未决分片隔离。提交错误下标只标识失败位置，签发完整分片收据还须核验所有范围的终态。</p>
+</details><details id="op-by-reach"><summary>compact_plan&lt;ByReach&gt; · 把真实缺行分成可读和待取</summary><p>框架先从原生解析器取得 <code>swap_host_rows[R,K]</code>、<code>swap_device_rows[R,K]</code>、<code>counts[R]</code>，再交出该计划代次的可达性快照和原选择映射。压缩返回两份带有效计数的计划。<strong>本地候选</strong>保留源行、目的槽；<strong>待取项</strong>保留源引用、页内行、原选择位置，以及已预留的目的槽。框架若在重放时才分配待取项的槽，就随计划保留重放输入。压缩操作只读取这些记录，物理租约和驻留身份分别由 DataSystem 与框架维护。</p>
+<ol>
+<li>只枚举每行 <code>0 ≤ j &lt; counts[r] ≤ K</code> 的有效前缀，忽略槽尾旧值。vLLM 的源行 <code>g</code> 通过 source 块大小 B 得到 <code>g // B</code> 和页内行。SGLang 的 <code>int64 h</code> 通过框架映射定位对象和页内行，保留完整宽度。先检查映射、代次和范围。越界、计数溢出或容量不足使本批分流失败。</li>
+<li>框架在同一计划代次提供稳定的 reach 快照。阶段一将本地物化就绪的候选归入本地候选，其余归入待取项。待取项标明远端、待恢复、未知/缺失，分别触发物化、L5 恢复或重查/重算。DataSystem 在 <code>AcquireRead</code> 发现本地候选的版本或位置已变时，框架保留原行并重新定位。</li>
+<li>两份计划按原输入位置构成不相交的分区，两者的并集覆盖所有有效条目。框架可按 ObjectRef 合并预取或相同的字节拷贝，保留全部消费者。框架给本地候选绑定并调用 GatherRows，待取项逐波就绪后继续该层。</li>
+</ol>
+<p><strong>两种压缩共用的设备实现。</strong> 分段计数，用块间 exclusive scan 定出各段输出区间，再按原位置稳定 scatter。按一个 warp 处理一行时，1,024 线程上限、warp 宽 32 的 CTA 同轮最多处理 32 行，更多行需分片或循环。对 33 和 1,025 行、不等长计数、重复源行、跳号 mask 做顺序差分。固定地址连续回放时依次传入满、零和非满计数，检查槽尾旧值没有进入消费视图。<a href="../sglang/python/sglang/kernels/jit/csrc/kvcacheio/hisparse.cuh#L812">SGLang 原生 64 位 miss 源行</a></p>
+<p><strong>例。</strong> 每页两行，分段源为 <code>[[3,0,x],[2,x,x]]</code>，目的为 <code>[[7,2,x],[5,x,x]]</code>，计数为 <code>[2,1]</code>。源页 A（0、1）在本机，B（2、3）待取。本地项为 <code>[(0,2)]</code>，待取项为 <code>[(3,7),(2,5)]</code>，只需为 B 请求一次物化。任一待取项未确认，本层仍处于等待。原生分段布局与调用入口见 <a href="../vllm/vllm/v1/hisparse/runtime.py">vLLM runtime</a>。</p>
+</details><details id="op-by-mask"><summary>compact_plan&lt;ByMask&gt; · 压缩 prefill 的搬运计划</summary><p>prefill staging 将有效的 host 拷贝掩码交给 <code>compact_plan&lt;ByMask&gt;(missMask[R,K], src[R,K], dst[R,K], capacity) → flatPairs, count</code>。框架提供同形状的掩码、源行和目的行。vLLM prefill staging 原生路径已从有效行和 resident group 计算 host miss mask。掩码为零可能表示该行由 GPU 路径供给，也可能是 padding。两者的来源和最终依赖由框架保留。<a href="../vllm/vllm/v1/hisparse/runtime.py">PrefillStagingPlan 与 gather 调用</a> · <a href="../vllm/csrc/hisparse_kernels.cu">原生 masked gather</a></p>
+<p>按行优先枚举 <code>mask != 0</code> 的项，用<a href="hisparse-onload-on-datasystem-算子设计.md#op-compact">共用压缩实现</a>得到输出位置与 <code>count = Σ(mask != 0)</code>。仅校验真值位置的源和目的，空掩码产生零工作。维度不匹配、有效项错误或计数超限时整批失败，框架丢弃部分输出。框架按对象引用向 DataSystem 查询当前版本，按需将远端页物化到本机。保留原生 masked 搬运的后端可直接消费同一输入。</p>
+<p><strong>例。</strong> <code>mask=[0,1,0,1]</code>、<code>src=[x,3,x,0]</code>、<code>dst=[x,7,x,2]</code> 产生 <code>[(3,7),(0,2)]</code>。若第一个零由 resident 行提供，框架仍须等待对应的 device copy 才能消费完整的 prefill staging。</p>
+</details><details id="op-rollback"><summary>rollback_remote_identity · 使提前发布的槽身份失效</summary><p>当原生 resolve 已分配槽并覆写身份，后续读取可能把未到账的行判为命中。此时适配器需要让本代槽身份失效。设备工具可将身份表条目标为 <code>-1</code>。槽中的字节、LRU 顺序、attention 下标和共享层映射仍需另行恢复。</p>
+<p><strong>输入、修改和终态。</strong> 框架优先使用本步私有的驻留/LRU 计划或冻结整组，等 gather 成功后再发布。失败时可以丢弃私有元数据。若任一目的槽可能已被写过，须同时失效对该槽原有字节的映射，等待在途访问排空，再从正确版本重建。若接入点必须原地解析，框架在解析前记录请求及槽位代次、预期身份和受影响组。调用补偿时提供 <code>(stateRow, logicalSlot, expectedIdentity, reservationEpoch)</code>，逐项返回已失效、重复完成或代次不符。由适配器在同流或受保护的同步点验证代次与身份，再使对应条目失效。vLLM 用持久请求状态行和<strong>逻辑热槽</strong>索引身份表，SGLang 用 req pool 行和所选 evict slot；API 返回的物理目的行不能直接充当该下标。若原生输出不足以找回这两个坐标，必须隔离并重建受影响组。</p>
+<p><strong>触发、恢复与例。</strong> 槽 7 原属 X，resolve 拟把它交给远端行 B，但 B 的传输失败。框架阻止使用旧、新任何身份，等先前写槽的工作排空，从权威页补齐/重建字节及元数据，再恢复调度。旧 epoch 的补偿在槽重新分给 C 后只能返回过期。搬运后端的设备工具即便把对应身份填为 <code>-1</code>，框架仍拥有恢复和 attention 放行责任。首版可以通过隔离、延后发布完全避免调用此工具。<a href="../vllm/csrc/hisparse_kernels.cu">vLLM 身份与 LRU 更新</a> · <a href="../sglang/python/sglang/kernels/jit/csrc/kvcacheio/hisparse.cuh">SGLang 淘汰槽与身份写入</a></p>
+</details><details id="op-v0"><summary>vLLM · 在驱逐配对前分流</summary><p>vLLM 可在 <code>hisparse_resolve_residency</code> 增加可选的 <code>reach_table[nSourceBlocks]</code>，历史设计称此钩子为 <code>resolve + reach (V0)</code>。源行翻译后先查常驻和热身份，确认 miss 后才检查该源块当前是否可取。若 <code>g</code> 所在页在远端但该行仍在 HBM，当前层应直接消费已有槽。<a href="../vllm/csrc/hisparse_kernels.cu#L640">热身份分类</a> · <a href="../vllm/csrc/hisparse_kernels.cu#L724">真实 miss 与槽配对</a> · <a href="../vllm/vllm/v1/hisparse/runtime.py">runtime 输出张量</a></p>
+<p><strong>输入和输出。</strong> 框架给出原生的 top-k、request row/state row、source/resident/hot 块表、hot identity 与 LRU，外加按 source 块编址的同一计划代次的可达性快照。输出为原生热行、attention 索引、可执行的本地 miss 计划，以及待取源行和可追溯的原始选择位置。例如选择 <code>[g7,g9,g7]</code> 时，<code>atomicAdd</code> 仅追加源行和计数不能确定原位置。应同时保存从原位置到唯一源项的映射，或保留同代输入用于完整重放，确保第 0 和第 2 个选择均被回填。设备端待取计数不能超过各行容量。未提供可达性表或关闭 provider 时走原生接口。</p>
+<p><strong>生效顺序。</strong> 先翻译有效位置，再解析 resident 和 hot 命中。对仍需从 host 换入的唯一源行检查 reach，在真实 miss 与可驱逐槽配对前将其分流。HBM 命中保留现有物理行和 attention stride。对本地候选在隔离的状态中分配热槽，其他候选进入本步待取表。只要还有有效行尚未换入，输出下标就是待补的工作表，框架保留所有有效位置和逻辑有效数，阻止 attention 消费。框架经图外物化后在该代计划中补配槽或重放，再按原选择顺序发布。旧方案由 <code>-1</code> 或截短 <code>valid_counts</code> 让本层先算的行为会漏读有效行。</p>
+<p><strong>差分与故障。</strong> 当 source 页标为远端但 <code>g</code> 已在 hot 槽时，期望零次远端读取并直接复用该槽。再令同页另一有效行未驻留，只有后一行进入待取表。关闭可达性输入后，对照原生路径的索引、LRU 和搬运行。版本过期、待取表容量不足或预取失败时，保留请求代次，回到 eager 精确补取或按可恢复策略重算。</p>
+</details><details id="op-g2b"><summary>SGLang · 在热槽扫描后分流</summary><p>SGLang 的可选驻留钩子在历史设计中称为 <code>resolve + reach (G2b)</code>。对真实 miss，取 <code>h = host_cache_locs[rid,p]</code>，按对应源页查询当前可达性。当前 CUDA 核第一遍把 top-k 的 token 放入临时哈希表，第二遍扫描 <code>device_buffer_tokens</code> 才认出热区命中，第三遍才给真实 miss 选择 evict slot。<code>SkipIO</code> 跳过字节传输，<code>RecordMissPlan</code> 导出 miss 计划，两者仍可更新身份/LRU。<a href="../sglang/python/sglang/kernels/jit/csrc/kvcacheio/hisparse.cuh">SGLang resolve、LRU 与 copy</a> · <a href="../sglang/python/sglang/kernels/ops/kvcache/hisparse.py">SGLang 算子包装</a></p>
+<p><strong>输入和输出。</strong> 框架从 coordinator 提供 req pool id、请求内位置 <code>p</code>、top-k、序列长度、热槽身份与位置表、host 映射和对应版本的 reach 快照。若采用原提案的稠密 <code>reach_table[h]</code>，需证明 <code>h</code> 属于这张表的有效区间；池化路径可让框架先把 <code>int64 h</code> 规范化为逻辑页索引。普通 ready miss 产出与原生类型相容的 <code>miss_src:int64</code>、<code>miss_dst:int32</code> 及每请求计数。待取表记录 <code>(rid, p, h, 原选择位置, planEpoch)</code> 等待图外补齐。DataSystem 只解释对象和绑定。</p>
+<p><strong>生效顺序。</strong> 保留短序列、最新 token 专用槽及已启用的 pass-through 快路径。对普通请求先扫描热身份，得出尚未命中的选择，再按 <code>h</code> 分类并分别计算 ready 与 pending 的计数，只有 ready 子集参与当前波 evict slot 配对。待取项保留在本层工作表，其槽及 attention 下标须在补齐后确定。对于共享 index 的 anchor/skip 层，只在源/目的映射与预留一致时回放同一计划；各层仍需自己的绑定与完成事件。首版由框架在图外做这些步骤即可。未提供可达性表走原生融合路径。</p>
+<p><strong>差分与故障。</strong> 让最新 token 和另一个已在热槽的 <code>p</code> 对应的源对象都位于远端，另加一个真正的冷 miss。前两项沿用设备槽，仅冷 miss 触发 DataSystem 预取。共享计划任一必要层 gather 失败，框架隔离受影响的映射、等待旧写完成，再重建该层或组。单个 <code>miss_count=0</code> 只说明本波无复制，框架还须检查本层待取表才可放行对应的 attention。</p>
+</details></div></section></main></div><script src="_shared/js/mermaid.min.js"></script><script>
+mermaid.initialize({startOnLoad:false,securityLevel:"strict",theme:"neutral",fontFamily:'Arial, "Noto Sans CJK SC", sans-serif',flowchart:{htmlLabels:false,curve:"linear",nodeSpacing:24,rankSpacing:34}});
+(async()=>{await mermaid.run({querySelector:".mermaid"});for(const svg of document.querySelectorAll(".drawing svg")){svg.style.setProperty("--native-width",svg.viewBox.baseVal.width+"px")}})();
+</script><script>function revealOperation(){const e=document.getElementById(location.hash.slice(1));if(e instanceof HTMLDetailsElement)e.open=true}addEventListener('hashchange',revealOperation);revealOperation();</script></body></html>

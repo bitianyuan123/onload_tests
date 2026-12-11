@@ -1,0 +1,515 @@
+"""Synthetic sparse attention on deterministic KV. Run from the checkout with -m."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import resource
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+from threading import local
+
+import numpy as np
+import torch
+
+from hisparse_onload import (
+    PageTransfer,
+    RowLayout,
+    gather_rows,
+    open_store,
+    pinned_budget_stats,
+)
+
+from .fixture import fixture_store
+
+
+def page_name(prefix, page):
+    return f"{prefix}/prefix/{page}"
+
+
+def kv_page(page, rows, width, plane):
+    seed = 127 * page + 21 * plane
+    row = np.arange(rows, dtype=np.int64)[:, None]
+    col = np.arange(width, dtype=np.int64)
+    # Floating-point values exactly representable in binary32 on both devices.
+    return torch.from_numpy(
+        ((row * 17 + col * 13 + seed) % 509 - 254).astype("float32") / 128
+    )
+
+
+def prepare(store, args, prefix):
+    transfer = PageTransfer(store)
+    layout = RowLayout.linear(args.rows, 4 * args.width)
+    pairs = np.repeat(np.arange(args.rows)[:, None], 2, axis=1)
+    commits, publications = [], []
+    for page in range(args.pages):
+        key = page_name(prefix, page)
+        refs = {}
+        for plane, name in enumerate(("key", "value")):
+            data = kv_page(page, args.rows, args.width, plane).to(args.device)
+            started = time.perf_counter_ns()
+            refs[name] = transfer.write(
+                f"{key}/{name}", data, layout, layout, pairs, layout.page_bytes
+            )
+            commits.append((time.perf_counter_ns() - started) / 1000)
+        started = time.perf_counter_ns()
+        store.publish_manifest(key, refs, op_id=key, required_roles=("key", "value"))
+        publications.append((time.perf_counter_ns() - started) / 1000)
+        verify_owner(store, list(refs.values()), args)
+    return {
+        "verified_placement_objects": len(commits) if args.owner_id else 0,
+        "write_commit_us": percentiles(commits),
+        "publish_us": percentiles(publications),
+        "payload_bytes": len(commits) * layout.page_bytes,
+        "profile": transfer.stats(),
+    }
+
+
+def percentiles(samples):
+    return dict(
+        zip(("p50", "p95", "p99"), np.percentile(samples, [50, 95, 99]).tolist())
+    )
+
+
+def sparse_attention(k, v):
+    query = torch.linspace(-0.5, 0.5, k.shape[-1], device=k.device)
+    return torch.softmax(k @ query / k.shape[-1] ** 0.5, dim=0) @ v
+
+
+def verify_owner(store, refs, args):
+    if not args.owner_id:
+        return
+    locations = store.locations(refs)
+    if len(locations) != len(refs):
+        raise AssertionError("incomplete placement report")
+    for ref, (size, workers) in zip(refs, locations):
+        if size != ref.size or args.owner_id not in workers:
+            raise AssertionError(
+                f"expected owner {args.owner_id} and size {ref.size}, got {workers} and {size}"
+            )
+        if args.consumer_id and args.consumer_id in workers:
+            raise AssertionError(
+                "consumer already holds a replica before its first read"
+            )
+
+
+def check(store, args, prefix):
+    names = [page_name(prefix, i) for i in range(args.pages)]
+    # A diverging suffix ends the hit, even if a later directory key exists.
+    lookup = names + [prefix + "/new-suffix", names[0]]
+    hits = []
+    for shards in store.resolve(lookup):
+        if shards is None or set(shards) != {"key", "value"}:
+            break
+        hits.append(shards)
+    if len(hits) != args.pages:
+        raise AssertionError("incomplete cross-request prefix")
+    verify_owner(store, [ref for page in hits for ref in page.values()], args)
+    with ExitStack() as holds:
+        live = [holds.enter_context(store.retain(name)) for name in names]
+        result = check_decode(store, args, live)
+        if args.verify_all_shards:
+            count = 0
+            for p, (name, page) in enumerate(zip(names, live, strict=True)):
+                if store.query_commit(name) != dict(page):
+                    raise AssertionError(
+                        "manifest receipt differs from the published page"
+                    )
+                for plane, role in enumerate(("key", "value")):
+                    ref = page[role]
+                    if store.query_commit(ref.op_id) != ref:
+                        raise AssertionError("missing matching shard receipt")
+                    expected = (
+                        kv_page(p, args.rows, args.width, plane).numpy().tobytes()
+                    )
+                    with store.acquire_read(ref) as read:
+                        if read.view != expected:
+                            raise AssertionError(
+                                f"recovered shard differs at page {p}, {role}"
+                            )
+                    count += 1
+            result["verified_full_shards"] = count
+        return result
+
+
+def check_decode(store, args, hits):
+    public = PageTransfer(store)
+    layout = RowLayout.linear(args.rows, 4 * args.width)
+    private = store.private_request()
+    tail = PageTransfer(private.store)
+    selected = [(args.pages - 1, args.rows - 1), (0, 1), (args.pages, 0), (0, 1)]
+    outputs, references = [], []
+    try:
+        for plane, name in enumerate(("key", "value")):
+            row = kv_page(args.pages, args.rows, args.width, plane)[:1].to(args.device)
+            ref = tail.write(
+                "decode/" + name, row, layout, layout, [(0, 0)], layout.page_bytes
+            )
+            if store.resolve(["decode/" + name]) != [None]:
+                raise AssertionError("decode page became visible to prefix lookup")
+            try:
+                leaked = store.acquire_read(ref)
+            except ValueError:
+                pass
+            else:
+                leaked.release()
+                raise AssertionError("public session accepted a private reference")
+            dst = torch.full((len(selected) + 1, args.width), 777.0, device=args.device)
+            for p in sorted({p for p, _ in selected}):
+                pairs = [(r, i) for i, (page, r) in enumerate(selected) if page == p]
+                loader, obj = (
+                    (tail, ref) if p == args.pages else (public, hits[p][name])
+                )
+                loader.gather(obj, dst, layout, layout, pairs)
+            expected = torch.stack(
+                [kv_page(p, args.rows, args.width, plane)[r] for p, r in selected]
+            )
+            torch.testing.assert_close(dst[:-1].cpu(), expected, rtol=0, atol=0)
+            if not (dst[-1] == 777).all().item():
+                raise AssertionError("untouched slot changed")
+            outputs.append(dst[:-1])
+            references.append(expected)
+        torch.testing.assert_close(
+            sparse_attention(*outputs).cpu(),
+            sparse_attention(*references),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+    finally:
+        private.close()
+    return {
+        "matched_tokens": len(hits) * args.rows,
+        "selected_rows": len(selected),
+        "unique_rows": len(set(selected)),
+        "verified_placement_objects": 2 * len(hits) if args.owner_id else 0,
+        "attention": "passed",
+        "decode_profile": tail.stats(),
+        "public_read_profile": public.stats(),
+        "window_peak_bytes": store.peak_window_bytes,
+    }
+
+
+def benchmark(store, args, prefix):
+    rows, width = args.rows, args.width
+    size = rows * width * 4
+    layout = RowLayout.linear(rows, width * 4)
+    jobs = args.iterations + args.warmup
+    step_pages = args.pages_per_step
+    planes = 2 if args.bench_workload == "attention" else 1
+    first_read = args.pattern == "first-read"
+    page_count = jobs * step_pages if first_read else min(args.pages, jobs * step_pages)
+    owner = store.private_request() if args.source == "pool" else None
+    transfer = PageTransfer(owner.store) if owner else None
+    objects = {}
+    devices = torch.device(args.device)
+    worker = local()
+
+    def counter():
+        return (
+            int(args.traffic_counter.read_text().strip())
+            if args.traffic_counter
+            else None
+        )
+
+    try:
+        for p in range(page_count):
+            for plane in range(planes):
+                raw = kv_page(p, rows, width, plane)
+                objects[p, plane] = (
+                    owner.put(f"{prefix}/bench/{p}/{plane}", raw.numpy())
+                    if owner
+                    else (raw.pin_memory() if devices.type == "cuda" else raw)
+                )
+        if owner:
+            refs = list(objects.values())
+            for start in range(0, len(refs), 128):
+                verify_owner(owner.store, refs[start : start + 128], args)
+        rng = np.random.default_rng(32)
+        # Keep the transferred row count constant while varying locality.
+        destinations = np.array_split(np.arange(args.topk), step_pages)
+        plans = []
+        for i in range(jobs):
+            groups = []
+            for part, slots in enumerate(destinations):
+                sequence = i * step_pages + part
+                page = sequence if first_read else sequence % args.pages
+                pairs = np.column_stack(
+                    (rng.choice(rows, len(slots), replace=False), slots)
+                )
+                groups.append((page, pairs))
+            plans.append(groups)
+
+        def copy_plane(plan, plane, dst, stream):
+            for page, pairs in plan:
+                obj = objects[page, plane]
+                if owner:
+                    transfer.gather(obj, dst, layout, layout, pairs, stream=stream)
+                elif args.source == "pinned":
+                    packed = worker.packed.narrow(0, int(pairs[0, 1]), len(pairs))
+                    torch.index_select(
+                        obj, 0, torch.from_numpy(pairs[:, 0]), out=packed
+                    )
+                else:
+                    gather_rows(
+                        obj,
+                        dst,
+                        layout,
+                        layout,
+                        pairs,
+                        stream=stream,
+                        mapped=os.getenv("HISPARSE_MAP_HOST") == "1",
+                    ).wait()
+            if args.source == "pinned":
+                dst.copy_(worker.packed, non_blocking=True)
+                complete = torch.cuda.Event(blocking=True)
+                complete.record(stream)
+                complete.synchronize()
+
+        def one(i):
+            if not hasattr(worker, "stream"):
+                worker.stream = (
+                    torch.cuda.Stream(device=devices)
+                    if devices.type == "cuda"
+                    else None
+                )
+                if args.source == "pinned":
+                    worker.packed = torch.empty(
+                        (args.topk, width), dtype=torch.float32, pin_memory=True
+                    )
+            stream = worker.stream
+            with torch.cuda.stream(stream) if stream is not None else nullcontext():
+                slots = [
+                    torch.empty((args.topk, width), dtype=torch.float32, device=devices)
+                    for _ in range(planes)
+                ]
+                start = time.perf_counter_ns()
+                for plane, dst in enumerate(slots):
+                    copy_plane(plans[i], plane, dst, stream)
+                result = sparse_attention(*slots) if planes == 2 else None
+                if result is not None and stream is not None:
+                    complete = torch.cuda.Event(blocking=True)
+                    complete.record(stream)
+                    complete.synchronize()
+                return time.perf_counter_ns() - start, slots, result, plans[i]
+
+        with ThreadPoolExecutor(args.concurrency) as pool:
+            for _ in pool.map(one, range(args.warmup)):
+                pass
+            samples = []
+            initial_traffic = counter()
+            sdk_before = store.profile_snapshot()
+            start = time.perf_counter_ns()
+            # Rotate bounded groups so validation and outputs never grow with the run length.
+            verification_ns = 0
+            for begin in range(args.warmup, jobs, args.concurrency):
+                group = list(
+                    pool.map(one, range(begin, min(begin + args.concurrency, jobs)))
+                )
+                check_start = time.perf_counter_ns()
+                for elapsed, slots, attention, selected in group:
+                    reference = [
+                        torch.cat(
+                            [
+                                kv_page(page, rows, width, plane)[pairs[:, 0]]
+                                for page, pairs in selected
+                            ]
+                        )
+                        for plane in range(planes)
+                    ]
+                    for dst, expected in zip(slots, reference, strict=True):
+                        torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+                    if attention is not None:
+                        torch.testing.assert_close(
+                            attention.cpu(),
+                            sparse_attention(*reference),
+                            rtol=1e-5,
+                            atol=1e-5,
+                        )
+                    samples.append(elapsed * 1e-3)
+                verification_ns += time.perf_counter_ns() - check_start
+            seconds = (time.perf_counter_ns() - start - verification_ns) / 1e9
+            end_traffic = counter()
+            sdk_delta = {
+                k: value - sdk_before.get(k, 0)
+                for k, value in store.profile_snapshot().items()
+                if value != sdk_before.get(k, 0)
+            }
+        traffic = (
+            None
+            if initial_traffic is None
+            else (end_traffic - initial_traffic) * args.counter_unit_bytes
+        )
+        if traffic is not None and traffic < args.min_traffic_bytes:
+            raise AssertionError(
+                f"traffic counter advanced by {traffic} bytes, expected >= {args.min_traffic_bytes}"
+            )
+        useful = args.iterations * args.topk * width * 4 * planes
+        return {
+            "latency_us": percentiles(samples),
+            "ops_per_s": args.iterations / seconds,
+            "useful_MiB_per_s": useful / seconds / 2**20,
+            "requested_row_bytes": useful,
+            "observed_counter_bytes": traffic,
+            "traffic_counter": str(args.traffic_counter)
+            if args.traffic_counter
+            else None,
+            "leased_page_bytes": size * args.iterations * step_pages * planes
+            if owner
+            else 0,
+            "window_peak_bytes": store.peak_window_bytes,
+            "transfer_profile_including_warmup": transfer.stats() if transfer else {},
+            "sdk_profile_measured": sdk_delta,
+            "iterations": args.iterations,
+            "pages_per_step": step_pages,
+            "concurrency": args.concurrency,
+            "verified_placement_objects": len(objects)
+            if owner and args.owner_id
+            else 0,
+            "pattern": args.pattern,
+            "source": args.source,
+            "workload": args.bench_workload,
+        }
+    finally:
+        if owner:
+            owner.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--backend", choices=("fixture", "datasystem"), required=True)
+    p.add_argument(
+        "--phase", choices=("prepare", "check", "bench", "all", "purge"), default="all"
+    )
+    p.add_argument("--config", type=Path)
+    p.add_argument(
+        "--verify-all-shards",
+        action="store_true",
+        help="after sparse checks, read every stored byte and receipt",
+    )
+    p.add_argument(
+        "--owner-id", help="expected DataSystem worker ID for payload placement"
+    )
+    p.add_argument(
+        "--consumer-id",
+        help="reject an existing consumer replica before the first read",
+    )
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    p.add_argument("--rows", type=int, default=64)
+    p.add_argument("--width", type=int, default=96)
+    p.add_argument("--pages", type=int, default=8)
+    p.add_argument("--iterations", type=int, default=40)
+    p.add_argument("--warmup", type=int, default=4)
+    p.add_argument("--topk", type=int, default=8)
+    p.add_argument(
+        "--pages-per-step",
+        type=int,
+        default=1,
+        help="distinct source pages sharing the total top-k row count in a benchmark operation",
+    )
+    p.add_argument("--concurrency", type=int, default=1)
+    p.add_argument("--pattern", choices=("first-read", "repeat"), default="repeat")
+    p.add_argument("--source", choices=("host", "pool", "pinned"), default="pool")
+    p.add_argument(
+        "--bench-workload",
+        choices=("gather", "attention"),
+        default="gather",
+        help="measure one KV plane or both planes plus one sparse attention layer step",
+    )
+    p.add_argument(
+        "--traffic-counter",
+        type=Path,
+        help="monotonic port counter, sampled after warmup",
+    )
+    p.add_argument("--counter-unit-bytes", type=int, default=1)
+    p.add_argument("--min-traffic-bytes", type=int, default=0)
+    args = p.parse_args()
+    if (
+        min(args.width, args.pages, args.iterations, args.concurrency, args.topk) < 1
+        or args.rows < 2
+        or not 1 <= args.pages_per_step <= args.topk
+        or args.topk > args.rows * args.pages_per_step
+        or (args.pattern == "repeat" and args.pages_per_step > args.pages)
+        or args.warmup < 0
+    ):
+        p.error("invalid workload dimensions")
+    if args.consumer_id and not args.owner_id:
+        p.error("--consumer-id requires --owner-id")
+    if args.owner_id and args.backend != "datasystem":
+        p.error("placement checks require DataSystem")
+    if (
+        args.min_traffic_bytes < 0
+        or args.counter_unit_bytes < 1
+        or (args.min_traffic_bytes and not args.traffic_counter)
+    ):
+        p.error("traffic gate requires a monotonic counter and a positive unit")
+    if args.source == "pinned" and args.device != "cuda":
+        p.error("pinned PCIe baseline requires CUDA")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        p.error("CUDA device requested but unavailable")
+    if args.backend == "fixture" and args.phase in ("prepare", "check", "purge"):
+        p.error("fixture uses process-local memory, use --phase all or bench")
+    if args.device == "cuda":
+        torch.set_float32_matmul_precision("highest")
+        torch.cuda.reset_peak_memory_stats()
+    size = args.rows * args.width * 4
+    if args.backend == "datasystem":
+        if args.config is None:
+            p.error("--config is required for DataSystem")
+        store = open_store(json.loads(args.config.read_text()))
+    else:
+        store = fixture_store(size * args.concurrency)
+    prefix = hashlib.sha256(
+        f"{args.run_id}:{args.rows}:{args.width}:f32:kv-v1".encode()
+    ).hexdigest()
+    result = {
+        "backend": args.backend,
+        "device": args.device,
+        "arch": platform.machine(),
+        "torch": str(torch.__version__),
+        "gpu": torch.cuda.get_device_name() if args.device == "cuda" else None,
+        "run_id": args.run_id,
+        "native_library": os.getenv("HISPARSE_OPS_LIBRARY"),
+        "expected_owner_id": args.owner_id,
+        "rows_per_page": args.rows,
+        "row_width_f32": args.width,
+        "topk": args.topk,
+        "prefix_pages": args.pages,
+    }
+    if args.phase == "purge":
+        keys = [page_name(prefix, i) for i in range(args.pages)]
+        store.purge_offline(
+            [op for key in keys for op in (key, key + "/key", key + "/value")]
+        )
+        if any(store.resolve(keys)):
+            raise AssertionError(
+                "a test manifest is still visible after offline cleanup"
+            )
+        result["purged_test_pages"] = len(keys)
+    if args.phase in ("prepare", "all"):
+        result["prefill"] = prepare(store, args, prefix)
+        result["prefill_pages"] = args.pages
+    if args.phase in ("check", "all"):
+        result["check"] = check(store, args, prefix)
+    if args.phase in ("bench", "all"):
+        result["bench"] = benchmark(store, args, prefix)
+    if store.window_used:
+        raise AssertionError("window still pinned at normal exit")
+    result["sdk_profile"] = store.profile_snapshot()
+    result["process_peak_rss_bytes"] = (
+        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    )
+    result["pinned_budget"] = pinned_budget_stats()
+    if result["pinned_budget"]["reserved_bytes"]:
+        raise AssertionError("pinned memory reservation is still active")
+    if args.device == "cuda":
+        result["cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
+        result["cuda_peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
