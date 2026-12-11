@@ -1,5 +1,6 @@
 import sys
 import unittest
+from contextlib import nullcontext
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from hisparse_onload import open_store
 from onload_tests.fixture import NativeKVFixture, fixture_store
-from onload_tests.local_cluster import probe_store
+from onload_tests.local_cluster import probe_store, probe_workers
 from onload_tests.two_host import benchmark, check, page_name, prepare
 
 
@@ -161,17 +162,61 @@ class TestTwoHostAcceptance(unittest.TestCase):
         local = {"host": "127.0.0.1", "port": 4000}
         owner = {"host": "127.0.0.2", "port": 4001}
         config = {"local": local, "durable": True}
+        owner_id = "8bf97c0a-55fb-4f6b-b3d5-72cf61bfd6df"
         with (
             patch("hisparse_onload.open_store", return_value=store) as opened,
             patch.object(store, "put", wraps=store.put) as put,
+            patch.object(store, "acquire_read", wraps=store.acquire_read) as read,
         ):
-            transport.workers = ["127.0.0.2:4001", "127.0.0.1:4000"]
-            self.assertFalse(probe_store(config, "reader", owner))
-            self.assertFalse(transport.objects)
-            transport.workers.pop()
-            self.assertTrue(probe_store(config, "reader", owner))
+            for locations in ([], [""], [" "], ["wrong"], [owner_id, "another"], [owner_id, owner_id]):
+                with self.subTest(locations=locations):
+                    transport.workers = locations
+                    self.assertFalse(probe_store(config, "reader", owner, expected_id=owner_id))
+                    self.assertFalse(transport.objects)
+            read.assert_not_called()
+            transport.workers = [owner_id]
+            self.assertEqual(probe_store(config, "reader", owner, expected_id=owner_id), owner_id)
+            read.assert_called_once()
             self.assertFalse(transport.objects)
             self.assertFalse(opened.call_args.args[0]["durable"])
-            first, second = (call.args for call in put.call_args_list)
-            self.assertNotEqual(first[0], second[0])
-            self.assertNotEqual(first[1], second[1])
+            all_ops, all_payloads = zip(*(call.args for call in put.call_args_list))
+            self.assertEqual(len(set(all_ops)), put.call_count)
+            self.assertEqual(len(set(all_payloads)), put.call_count)
+
+    def test_probe_fails_on_wrong_bytes_and_propagates_cleanup_errors(self):
+        transport = PlacementFixture()
+        store = fixture_store(64, client=transport)
+        endpoint = {"host": "B", "port": 4001}
+        with patch("hisparse_onload.open_store", return_value=store):
+            with patch.object(store, "acquire_read", return_value=nullcontext(SimpleNamespace(view=b"wrong"))):
+                with self.assertRaisesRegex(ValueError, "incorrect bytes"):
+                    probe_store({"local": endpoint}, "owner", endpoint)
+            self.assertFalse(transport.objects)
+            with patch.object(store, "purge_offline", side_effect=RuntimeError("not ready during cleanup")):
+                with self.assertRaisesRegex(RuntimeError, "not ready during cleanup"):
+                    probe_store({"local": endpoint}, "owner", endpoint)
+
+    def test_both_readers_verify_their_peer_using_discovered_ids(self):
+        transport = PlacementFixture()
+        store = fixture_store(64, client=transport)
+        configs = {
+            role: {"local": {"host": host, "port": 4000}}
+            for role, host in (("owner", "B"), ("consumer", "A"))
+        }
+        processes = {role: Mock(poll=Mock(return_value=None)) for role in configs}
+        ids = {"A": "a8fd09ac-9677-4178-be90-d235f930e26c", "B": "930d9102-5cfe-4eb4-b682-d0e8cbe5f3f8"}
+        connections = []
+
+        def open_probe(config):
+            reader, owner = config["local"]["host"], config["owner"]["host"]
+            connections.append((reader, owner))
+            transport.workers = [ids[owner]]
+            return store
+
+        with patch("hisparse_onload.open_store", side_effect=open_probe):
+            self.assertEqual(probe_workers(configs, processes), {"owner": ids["B"], "consumer": ids["A"]})
+            self.assertEqual(connections, [("B", "B"), ("A", "A"), ("B", "A"), ("A", "B")])
+            ids["A"] = ids["B"]
+            with self.assertRaisesRegex(ValueError, "same directory ID"):
+                probe_workers(configs, processes)
+            self.assertFalse(transport.objects)

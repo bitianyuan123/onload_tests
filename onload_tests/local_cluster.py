@@ -61,8 +61,9 @@ def wait_ready(process, probe, description, timeout=90):
             raise RuntimeError(
                 f"{process.args[0]} exited with {process.returncode} while waiting for {description}"
             )
-        if probe():
-            return
+        result = probe()
+        if result:
+            return result
         time.sleep(0.25)
     raise TimeoutError(f"timeout waiting for {description}")
 
@@ -107,38 +108,54 @@ class WorkerStartupLog:
         return self.ready and self.joined
 
 
-def probe_store(config, role, owner):
+def probe_store(config, role, owner, *, expected_id=None):
     from hisparse_onload import open_store
 
-    try:
-        store = open_store(
-            dict(config, owner=owner, durable=False, namespace=f"readiness-{role}")
-        )
-        challenge = uuid4()
-        ref = store.put(challenge.hex, challenge.bytes)
+    if expected_id is None and owner != config["local"]:
+        raise ValueError("Discover the worker's directory ID at its own endpoint first")
+    with ExitStack() as cleanup:
         try:
-            if owner != config["local"]:
-                size, locations = store.locations([ref])[0]
-                reader = config["local"]
-                if (
-                    size != len(challenge.bytes)
-                    or f"{owner['host']}:{owner['port']}" not in locations
-                    or f"{reader['host']}:{reader['port']}" in locations
-                ):
-                    return False
+            store = open_store(
+                dict(config, owner=owner, durable=False, namespace=f"readiness-{role}")
+            )
+            challenge = uuid4()
+            cleanup.callback(store.purge_offline, [challenge.hex])
+            ref = store.put(challenge.hex, challenge.bytes)
+            (size, locations), = store.locations([ref])
+            if size != len(challenge.bytes) or len(locations) != 1:
+                return False
+            worker_id = locations[0]
+            if not isinstance(worker_id, str) or not worker_id.strip():
+                return False
+            if expected_id is not None and worker_id != expected_id:
+                return False
             with store.acquire_read(ref) as lease:
                 if bytes(lease.view) != challenge.bytes:
                     raise ValueError(f"{role} readiness read returned incorrect bytes")
-        finally:
-            store.purge_offline([challenge.hex])
-    except RuntimeError as exc:
-        if any(
-            marker in str(exc).lower()
-            for marker in ("not ready", "no routable workers")
-        ):
-            return False
-        raise
-    return True
+            return worker_id
+        except RuntimeError as exc:
+            if any(marker in str(exc).lower() for marker in ("not ready", "no routable workers")):
+                return False
+            raise
+
+
+def probe_workers(configs, processes):
+    ids = {}
+    for role, process in processes.items():
+        local = configs[role]["local"]
+        ids[role] = wait_ready(
+            process, partial(probe_store, configs[role], role, local),
+            f"{role} directory ID at {local}",
+        )
+    if ids["owner"] == ids["consumer"]:
+        raise ValueError("Both worker endpoints report the same directory ID")
+    for role, peer in (("owner", "consumer"), ("consumer", "owner")):
+        wait_ready(
+            processes[role],
+            partial(probe_store, configs[role], role, configs[peer]["local"], expected_id=ids[peer]),
+            f"{role} cold read from {peer} directory ID {ids[peer]}",
+        )
+    return ids
 
 
 def start_workers(stack, worker, work, uds_dir, configs, etcd, durable, readiness):
@@ -160,6 +177,12 @@ def start_workers(stack, worker, work, uds_dir, configs, etcd, durable, readines
             "--shared_memory_size_mb=128",
             "--enable_urma=false",
             "--oc_thread_num=8",
+            "--sc_thread_num=2",
+            "--master_sc_thread_num=2",
+            "--sc_scan_thread_num=2",
+            "--remote_send_thread_num=2",
+            "--l2_cache_delete_thread_num=2",
+            "--rocksdb_background_threads=2",
             f"--unix_domain_socket_dir={uds_dir / role}",
             f"--log_dir={node / 'logs'}",
             f"--rocksdb_store_dir={node / 'rocks'}",
@@ -174,20 +197,11 @@ def start_workers(stack, worker, work, uds_dir, configs, etcd, durable, readines
         pending.append((role, process, startup))
     for role, process, startup in pending:
         wait_ready(process, startup, f"{role} worker startup ({readiness})")
-    for role, process, _ in pending:
-        source = configs[role]["local"]
-        if readiness == "peer-readback":
-            peer = "consumer" if role == "owner" else "owner"
-            source = configs[peer]["local"]
-        wait_ready(
-            process,
-            partial(probe_store, configs[role], role, source),
-            f"{role} native KV write/read from {source}",
-        )
-    return [process for _, process, _ in pending]
+    processes = {role: process for role, process, _ in pending}
+    return processes, probe_workers(configs, processes)
 
 
-def test_sdk(work, owner_address, datasystem_source):
+def test_sdk(work, owner_address, datasystem_source, extra_tests):
     test_dir = work / "tests" / "python"
     test_dir.mkdir(parents=True)
     service = work / "output" / "datasystem" / "service"
@@ -206,6 +220,7 @@ def test_sdk(work, owner_address, datasystem_source):
             "unittest",
             "-v",
             "test_kv_cache_client.TestKVClientMethods.test_hisparse_immutable_owner_and_nested_refs",
+            *extra_tests,
         ],
         cwd=test_dir,
         env=dict(os.environ, PYTHONPATH=pythonpath),
@@ -299,13 +314,11 @@ def run_cluster(args, work, uds_dir, cluster):
         configs[role] = config
         (work / f"{role}.json").write_text(json.dumps(config))
     nodes = cluster.enter_context(ExitStack())
-    workers = start_workers(
+    workers, worker_ids = start_workers(
         nodes, args.worker, work, uds_dir, configs, etcd, args.durable, args.readiness
     )
 
-    owner_id, consumer_id = f"{OWNER}:{owner_port}", f"{LOCAL}:{local_port}"
-    placement = [f"--owner-id={owner_id}", f"--consumer-id={consumer_id}"]
-    test_sdk(work, owner_id, args.datasystem_source)
+    test_sdk(work, f"{OWNER}:{owner_port}", args.datasystem_source, args.sdk_test)
 
     def run(module, *flags):
         command = [
@@ -338,21 +351,22 @@ def run_cluster(args, work, uds_dir, cluster):
             *options,
         )
 
-    phase("prepare", "owner", f"--owner-id={owner_id}")
+    phase("prepare", "owner", f"--owner-id={worker_ids['owner']}")
     contested = prefix_race.prepare(configs["consumer"], configs["owner"])
     if args.durable:
         # Graceful shutdown removes the worker from the cluster and retires its metadata.
-        for worker in workers:
+        for worker in workers.values():
             worker.kill()
-        for worker in workers:
+        for worker in workers.values():
             worker.wait(timeout=15)
         nodes.close()
-        start_workers(
+        _, worker_ids = start_workers(
             nodes, args.worker, work, uds_dir, configs, etcd, True, args.readiness
         )
-        phase("check", "consumer", "--verify-all-shards")
-    else:
-        phase("check", "consumer", "--verify-all-shards", *placement)
+    owner_id = worker_ids["owner"]
+    placement = [f"--owner-id={owner_id}", f"--consumer-id={worker_ids['consumer']}"]
+    # A recovered durable shard may have only an SFS copy before its first read.
+    phase("check", "consumer", "--verify-all-shards", *([] if args.durable else placement))
     prefix_race.verify(configs["consumer"], contested)
     prefix_race.verify_interrupted_writer(
         configs["consumer"], work / "candidate-journal"
@@ -394,6 +408,13 @@ def main():
         type=Path,
         default=ROOT / "yuanrong-datasystem",
         help="source checkout matching the installed SDK and worker",
+    )
+    parser.add_argument(
+        "--sdk-test",
+        action="append",
+        default=[],
+        metavar="TEST_ID",
+        help="additional unittest ID from the matching DataSystem tests/python checkout",
     )
     parser.add_argument(
         "--readiness",
