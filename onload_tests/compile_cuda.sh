@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-target=${1:?usage: compile_cuda.sh vllm|sglang OUTPUT_DIRECTORY}
+target=${1:?usage: compile_cuda.sh shared|vllm|sglang OUTPUT_DIRECTORY}
 output=${2:?supply the build output directory}
 mkdir -p "$output"
 root=$(cd "$(dirname "$0")/.." && pwd)
 compiler=${NVCC:-nvcc}
 python_bin=${PYTHON:-python3}
-flags=(-arch=sm_89 -Xcompiler=-fPIC)
+flags=(-gencode=arch=compute_89,code=sm_89 -Xcompiler=-fPIC)
 if [[ -n "${CCCL_INCLUDE:-}" ]]; then flags+=(-I"$CCCL_INCLUDE"); fi
 
 case "$target" in
+    shared)
+        native="$root/hisparse_onload/native"
+        "$compiler" "${flags[@]}" -std=c++17 --cudart=shared --shared \
+            "$native/spans.cpp" "$native/spans.cu" -o "$output/libhisparse_copy.so"
+        ;;
     vllm)
         torch_include=${TORCH_INCLUDE:-$("$python_bin" -c 'import torch; from pathlib import Path; print(Path(torch.__file__).parent / "include")')}
         if [[ -n "${CUBLAS_INCLUDE:-}" ]]; then flags+=(-I"$CUBLAS_INCLUDE"); fi

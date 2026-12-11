@@ -3,6 +3,7 @@ import json
 import os
 from collections import Counter
 from copy import copy
+from importlib import import_module
 from pathlib import Path
 from threading import Lock
 from time import perf_counter_ns
@@ -12,7 +13,6 @@ from .ops import DrainError, _quarantined, gather_rows, write_blocks
 
 def open_store(config, *, require_prefix_candidate=False):
     from yr.datasystem.hisparse import HiSparseStore
-    from yr.datasystem.kv_client import DataPlacementPolicy, KVClient
 
     if require_prefix_candidate and not callable(
         getattr(HiSparseStore, "prefix_candidate", None)
@@ -41,19 +41,34 @@ def open_store(config, *, require_prefix_candidate=False):
     if not isinstance(common, dict):
         raise TypeError("client options must be a JSON object")
 
-    def connect(endpoint, **options):
-        params = dict(common, **endpoint)
-        params.update(options)
-        client = KVClient(**params)
+    kv = import_module("yr.datasystem.kv_client")
+    reader_options = {**common, **local}
+    writer_options = {**common, **owner}
+    placement = getattr(kv, "DataPlacementPolicy", None)
+    if placement is None:
+        for params in (reader_options, writer_options):
+            if (
+                not params.get("host")
+                or not params.get("port")
+                or params.get("service_discovery") is not None
+            ):
+                raise ValueError(
+                    "This DataSystem SDK requires explicit local and owner worker endpoints"
+                )
+            params["enable_cross_node_connection"] = False
+    else:
+        reader_options["enable_local_cache"] = True
+        writer_options.update(
+            enable_local_cache=False, data_placement_policy=placement.REQUIRED_SAME_NODE
+        )
+
+    def connect(params):
+        client = kv.KVClient(**params)
         client.init()
         return client
 
-    reader = connect(local, enable_local_cache=True)
-    writer = connect(
-        owner,
-        enable_local_cache=False,
-        data_placement_policy=DataPlacementPolicy.REQUIRED_SAME_NODE,
-    )
+    reader = connect(reader_options)
+    writer = connect(writer_options)
     return HiSparseStore(
         reader,
         config["window_bytes"],

@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL, OWNER = "127.0.0.1", "127.0.0.2"
@@ -75,8 +76,9 @@ def etcd_ready(url):
 
 
 class WorkerStartupLog:
-    def __init__(self, path):
+    def __init__(self, path, readiness):
         self.path = path
+        self.readiness = readiness
         self.identity, self.offset = None, 0
         if path.is_file():
             stat = path.stat()
@@ -98,23 +100,37 @@ class WorkerStartupLog:
             data = self.trailing + file.read()
             self.offset = file.tell()
             self.trailing = data[-32:]
+        if self.readiness == "peer-readback":
+            return b"Worker start success" in data
         self.ready |= b"WORKER_STARTUP state=READY" in data
         self.joined |= b"member_count=2" in data
         return self.ready and self.joined
 
 
-def probe_store(config, role):
+def probe_store(config, role, owner):
     from hisparse_onload import open_store
 
     try:
         store = open_store(
-            dict(config, owner=config["local"], namespace=f"readiness-{role}")
+            dict(config, owner=owner, durable=False, namespace=f"readiness-{role}")
         )
-        ref = store.put("startup", b"ready")
-        with store.acquire_read(ref) as lease:
-            if bytes(lease.view) != b"ready":
-                raise ValueError(f"{role} readiness read returned incorrect bytes")
-        store.purge_offline(["startup"])
+        challenge = uuid4()
+        ref = store.put(challenge.hex, challenge.bytes)
+        try:
+            if owner != config["local"]:
+                size, locations = store.locations([ref])[0]
+                reader = config["local"]
+                if (
+                    size != len(challenge.bytes)
+                    or f"{owner['host']}:{owner['port']}" not in locations
+                    or f"{reader['host']}:{reader['port']}" in locations
+                ):
+                    return False
+            with store.acquire_read(ref) as lease:
+                if bytes(lease.view) != challenge.bytes:
+                    raise ValueError(f"{role} readiness read returned incorrect bytes")
+        finally:
+            store.purge_offline([challenge.hex])
     except RuntimeError as exc:
         if any(
             marker in str(exc).lower()
@@ -125,7 +141,7 @@ def probe_store(config, role):
     return True
 
 
-def start_workers(stack, worker, work, uds_dir, configs, etcd, durable):
+def start_workers(stack, worker, work, uds_dir, configs, etcd, durable, readiness):
     env = os.environ.copy()
     if "HISPARSE_WORKER_LIBRARY_PATH" in env:
         env["LD_LIBRARY_PATH"] = env["HISPARSE_WORKER_LIBRARY_PATH"]
@@ -134,7 +150,9 @@ def start_workers(stack, worker, work, uds_dir, configs, etcd, durable):
         node = work / role
         endpoint = config["local"]
         address = f"{endpoint['host']}:{endpoint['port']}"
-        startup = WorkerStartupLog(node / "logs" / "datasystem_worker.INFO.log")
+        startup = WorkerStartupLog(
+            node / "logs" / "datasystem_worker.INFO.log", readiness
+        )
         command = [
             worker,
             f"--etcd_address={etcd}",
@@ -155,16 +173,21 @@ def start_workers(stack, worker, work, uds_dir, configs, etcd, durable):
         process = launch(stack, command, node, work / f"{role}.log", env)
         pending.append((role, process, startup))
     for role, process, startup in pending:
-        wait_ready(process, startup, f"{role} worker READY and two-member topology")
+        wait_ready(process, startup, f"{role} worker startup ({readiness})")
+    for role, process, _ in pending:
+        source = configs[role]["local"]
+        if readiness == "peer-readback":
+            peer = "consumer" if role == "owner" else "owner"
+            source = configs[peer]["local"]
         wait_ready(
             process,
-            partial(probe_store, configs[role], role),
-            f"{role} native KV write/read",
+            partial(probe_store, configs[role], role, source),
+            f"{role} native KV write/read from {source}",
         )
     return [process for _, process, _ in pending]
 
 
-def test_sdk(work, owner_address):
+def test_sdk(work, owner_address, datasystem_source):
     test_dir = work / "tests" / "python"
     test_dir.mkdir(parents=True)
     service = work / "output" / "datasystem" / "service"
@@ -172,7 +195,7 @@ def test_sdk(work, owner_address):
     (service / "worker_config.json").write_text(
         json.dumps({"worker_address": {"value": owner_address}})
     )
-    sdk_tests = ROOT / "yuanrong-datasystem" / "tests" / "python"
+    sdk_tests = datasystem_source.resolve() / "tests" / "python"
     pythonpath = os.pathsep.join(
         filter(None, (str(sdk_tests), os.environ.get("PYTHONPATH")))
     )
@@ -277,12 +300,12 @@ def run_cluster(args, work, uds_dir, cluster):
         (work / f"{role}.json").write_text(json.dumps(config))
     nodes = cluster.enter_context(ExitStack())
     workers = start_workers(
-        nodes, args.worker, work, uds_dir, configs, etcd, args.durable
+        nodes, args.worker, work, uds_dir, configs, etcd, args.durable, args.readiness
     )
 
     owner_id, consumer_id = f"{OWNER}:{owner_port}", f"{LOCAL}:{local_port}"
     placement = [f"--owner-id={owner_id}", f"--consumer-id={consumer_id}"]
-    test_sdk(work, owner_id)
+    test_sdk(work, owner_id, args.datasystem_source)
 
     def run(module, *flags):
         command = [
@@ -324,7 +347,9 @@ def run_cluster(args, work, uds_dir, cluster):
         for worker in workers:
             worker.wait(timeout=15)
         nodes.close()
-        start_workers(nodes, args.worker, work, uds_dir, configs, etcd, True)
+        start_workers(
+            nodes, args.worker, work, uds_dir, configs, etcd, True, args.readiness
+        )
         phase("check", "consumer", "--verify-all-shards")
     else:
         phase("check", "consumer", "--verify-all-shards", *placement)
@@ -363,6 +388,18 @@ def main():
     )
     parser.add_argument(
         "--etcd", required=True, type=executable, help="etcd executable"
+    )
+    parser.add_argument(
+        "--datasystem-source",
+        type=Path,
+        default=ROOT / "yuanrong-datasystem",
+        help="source checkout matching the installed SDK and worker",
+    )
+    parser.add_argument(
+        "--readiness",
+        choices=("topology-log", "peer-readback"),
+        default="topology-log",
+        help="use peer-readback with workers that lack the two-member startup log",
     )
     parser.add_argument(
         "--durable",

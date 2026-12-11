@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from hisparse_onload import open_store
 from onload_tests.fixture import NativeKVFixture, fixture_store
+from onload_tests.local_cluster import probe_store
 from onload_tests.two_host import benchmark, check, page_name, prepare
 
 
@@ -59,6 +60,43 @@ class TestTwoHostAcceptance(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 open_store(dict(config, client_options={}))
+
+    def test_fixed_endpoints_without_placement_policy(self):
+        kv = SimpleNamespace(KVClient=Mock())
+        modules = {
+            "yr.datasystem.hisparse": Mock(),
+            "yr.datasystem.kv_client": kv,
+        }
+        config = {
+            "local": {"host": "A", "port": 1},
+            "owner": {"host": "B", "port": 2},
+            "window_bytes": 64,
+            "namespace": "test",
+            "client_options": {"tenant_id": "tenant"},
+        }
+        with patch.dict(sys.modules, modules):
+            open_store(config)
+            self.assertEqual(
+                [c.kwargs for c in kv.KVClient.call_args_list],
+                [
+                    dict(
+                        config[role],
+                        tenant_id="tenant",
+                        enable_cross_node_connection=False,
+                    )
+                    for role in ("local", "owner")
+                ],
+            )
+            for endpoint in (
+                {"host": "B"},
+                {"host": "B", "port": 2, "service_discovery": "auto"},
+            ):
+                with (
+                    self.subTest(endpoint=endpoint),
+                    self.assertRaisesRegex(ValueError, "explicit"),
+                ):
+                    open_store(dict(config, owner=endpoint))
+            self.assertEqual(kv.KVClient.call_count, 2)
 
     def test_multi_page_read_amplification(self):
         args = SimpleNamespace(
@@ -116,3 +154,24 @@ class TestTwoHostAcceptance(unittest.TestCase):
         )
         self.assertEqual(consumer.resolve(names), [None] * args.pages)
         self.assertFalse(transport.objects)
+
+    def test_peer_readback_requires_a_fresh_object_only_at_the_remote_owner(self):
+        transport = PlacementFixture()
+        store = fixture_store(64, client=transport)
+        local = {"host": "127.0.0.1", "port": 4000}
+        owner = {"host": "127.0.0.2", "port": 4001}
+        config = {"local": local, "durable": True}
+        with (
+            patch("hisparse_onload.open_store", return_value=store) as opened,
+            patch.object(store, "put", wraps=store.put) as put,
+        ):
+            transport.workers = ["127.0.0.2:4001", "127.0.0.1:4000"]
+            self.assertFalse(probe_store(config, "reader", owner))
+            self.assertFalse(transport.objects)
+            transport.workers.pop()
+            self.assertTrue(probe_store(config, "reader", owner))
+            self.assertFalse(transport.objects)
+            self.assertFalse(opened.call_args.args[0]["durable"])
+            first, second = (call.args for call in put.call_args_list)
+            self.assertNotEqual(first[0], second[0])
+            self.assertNotEqual(first[1], second[1])
