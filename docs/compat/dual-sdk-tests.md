@@ -1,5 +1,35 @@
 # 稳定版与主线的 SDK 兼容性验证
 
+<a id="field-release"></a>
+
+## 双机实测配套版本与本轮回归
+
+从 onload_tests 的 `compat/hisparse-abbfde3-b089` 分支取得[现场 agent 任务](field-agent-prompt.md)。以下提交组成同一次交付，旧运行数据在本节之后按其原始版本列出。
+
+| 组件 | bty 分支 | 此轮提交 |
+|---|---|---|
+| DataSystem 现场版 0.8.2 / UMDK B089 | `compat/hisparse-abbfde3-b089` | [4526e749d](https://github.com/bitianyuan123/yuanrong-datasystem/commit/4526e749d2b7d9cab66a7a7ad1bc3e7c765fa27e) |
+| DataSystem 较新版 SDK | `feat/hisparse-datasystem-phase1-20261211` | [2b739c65b](https://github.com/bitianyuan123/yuanrong-datasystem/commit/2b739c65b805406f61bb6aefcbb4f793c73cb4e8) |
+| vLLM | `feat/hisparse-datasystem-phase1-20261211` | [8354ee9f7e](https://github.com/bitianyuan123/vllm/commit/8354ee9f7e53865c8241611d6d9cb2aab6b99035) |
+| SGLang | `feat/hisparse-datasystem-phase1-20261211` | [d233a576b2](https://github.com/bitianyuan123/sglang/commit/d233a576b2223b69922fc7c9a9f1d5dcc3c0cdec) |
+
+`HiSparseStore.retain` 新增 `PrefixUnavailableError(KeyError)`。目录确认缺页，或者部分加引用失败而已取得的引用全部成功归还时，框架可以放弃该段共享前缀。全部加引用失败、目录响应不完整及释放失败仍分别报告错误。vLLM 消费者按本请求的 `kv_load_failure_policy` 重算或报错，SGLang 消费者在首个不可保活页截断，两者的写者都保留自己的 KV。设备无法确认排空仍进入隔离。此轮 DataSystem 改动仅涉及 Python SDK、测试及说明。
+
+| 本地检查 | B089 SDK | 较新版 SDK |
+|---|---:|---:|
+| SDK 对象和引用测试 | 23 项通过 | 22 项通过 |
+| vLLM 外部源整套，含同批失败/成功及写者私有回退 | 10 项通过 | 10 项通过 |
+| SGLang 协调器与存储整套，含请求级截断、私有回退和未排空隔离 | 25 项通过 | 25 项通过 |
+| vLLM 调度与首个稀疏读，含已有本地重叠用例 | 2 项通过 | 2 项通过 |
+
+以上各组按版本隔离导入，在 4 核 8 GB 开发机上以 CPU 和内存 fixture 运行。新增 vLLM 用例从五个清单中导入前三页，在第四页缺 indexer 时截断，核对设备容量受限时的恢复指令，按已导入的 indexer 选择两页各一行。传入现场 CUDA 时它改用原生 residency 核，可将实际读页和行数写进 JUnit XML。
+
+另在 x86_64 开发机上复用 `43297f2c4` 的 B089 worker、客户端和 pybind，加载 `4526e749d` 的 Python SDK，在两个独立 worker 间完成双向冷读。owner 写回 4 页（8192 B），独立 consumer 命中 32 个 token，4 个选中行对应 3 个唯一行，8 个分片、合成 attention 和归还后的窗口检查全部通过，SDK 窗口峰值 1024 B。本机这套原生 pybind 面向 CPython 3.11，能运行新 vLLM 多页 pytest 的依赖面向 CPython 3.13。该 pytest 与真实 SDK 的组合待现场在同一 Python ABI 下执行；本轮没有为此重新编译。
+
+SGLang 的现场用例已扩展到真实 DSA `forward_decode`，用可复建的 BF16 源行做精确比较，并用独立的 CPU FP32 attention 计算结果作数值对照。此轮只做了该设备用例的静态检查。物理 URMA、4090 D 上的映射与 Triton JIT、两框架 CUDA 调用和 p99 仍需现场执行。
+
+## 前一轮双版本 SDK 记录
+
 两次回归使用同一份共享 bridge、vLLM `4a96fd5304` 和 SGLang `39b824e6de`。每组使用独立 Python 进程，将 `yr.datasystem.hisparse` 绑定至指定工作树的源码，检查 `__file__` 和测试辅助函数返回的模块身份后再启动测试。稳定版 `hisparse.py` 的 SHA-256 为 `f4694ae41a3823d5d247f0806bafddc05e6ff6b84a8c4cf66ef283cf53b0d6e1`，开发版为 `c71889a76f27225d4e4f3e71a15b36e5fc923a3d59e314cadba1f13dd56cc9f9`。稳定版额外验证普通内存模式遇到未决目录查询时保留候选日志，路由恢复后能完成清理。测试在 x86_64、CPython 3.11、torch 2.14.0+cpu 上执行。
 
 | DataSystem 源码 | SDK 对象、候选发布与恢复 | vLLM 外部源 | SGLang 协调器及存储适配 | 共享 bridge 与验收驱动 |

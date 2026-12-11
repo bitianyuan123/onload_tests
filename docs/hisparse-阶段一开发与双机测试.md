@@ -2,7 +2,7 @@
 
 两台服务器即可验收从远端 DRAM 取稀疏 KV 到 GPU 的数据链。计算机 A 挂一张 4090D，与池节点 B 各运行一个 DataSystem worker。测试生成可重建的 K/V 小矩阵和 indexer 页，不下载模型权重。功能判据是每个选中槽的有效字节、未选区域、前缀命中长度以及一个小 attention 的输出。性能判据使用同一形状、相同并发和相同传输证据比较结果。模型的 TTFT、生成吞吐及长上下文质量需要独立的模型推理实验。
 
-本次接入基线为 vLLM `3e8d2867b4`、SGLang `aa754655a9`、DataSystem `5b4a04f83e`。部署时同步更新 DataSystem 客户端和两侧 worker。持久对象的大小查询使用所属租户的目录元数据，即使当前没有 DRAM 副本也能找到分片；新版 worker 查询时跳过副本登记，避免污染冷放置检查。
+最初的接入基线为 vLLM `3e8d2867b4`、SGLang `aa754655a9`、DataSystem `5b4a04f83e`。当前现场和较新版本的配套提交见[发布清单](compat/dual-sdk-tests.md#field-release)。实测环境可直接使用[双机测试 agent 任务](compat/field-agent-prompt.md)。持久对象的大小查询使用所属租户的目录元数据，即使当前没有 DRAM 副本也能找到分片；新版 worker 查询时跳过副本登记，避免污染冷放置检查。
 
 ## 安装与调用边界
 
@@ -86,10 +86,10 @@ python -m onload_tests.local_cluster --worker "$DS_WORKER" --etcd "$ETCD" --log-
 
 ## 配置两个 worker
 
-两台机器各自设置 `WORKER_IP` 为该节点的服务地址，`ETCD_IP` 指同一协调服务。下面是独立测试集群使用的内存容量示例，按机器可用内存调整。在 B 启动时设置 `POOL_MB=2048`，A 使用 `POOL_MB=512`。先记录两台 worker 的通告地址（`host:port`，位置检查使用的 worker ID）、软件版本、NUMA 节点、GPU/网卡 PCI 地址、URMA 端口号及计数单位。[多机 dscli 配置](../yuanrong-datasystem/docs/source_zh_cn/deployment/dscli.md)
+可复用已配置的测试集群。新建独立实例时，`WORKER_ENDPOINT` 和 `ETCD_ENDPOINT` 均填写现场实际的 `host:port`，两端使用同一协调服务。按可用内存设置容量，例如 B 的 `POOL_MB=2048`，A 为 512。记录通告地址、用下文探针实测的目录 worker ID、软件版本、NUMA 节点、GPU/网卡 PCI 地址、URMA 端口号和计数单位。[多机 dscli 配置](../yuanrong-datasystem/docs/source_zh_cn/deployment/dscli.md)
 
 ```bash
-dscli start -w --worker_address "${WORKER_IP}:31501" --etcd_address "${ETCD_IP}:2379" \
+dscli start -w --worker_address "$WORKER_ENDPOINT" --etcd_address "$ETCD_ENDPOINT" \
   --enable_urma true --enable_transport_fallback false --shared_memory_size_mb "$POOL_MB"
 ```
 

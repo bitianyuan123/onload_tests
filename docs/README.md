@@ -1,6 +1,6 @@
 # HiSparse on DataSystem 设计文档
 
-使用固定的 openEuler SP3、UMDK B089、4090 D / 570.144 环境时，先看[稳定版移植设计与 API](compat/datasystem-b089.md)、[CUDA 12.8 算子验证](compat/cuda-570.md)和[双版本 SDK 回归](compat/dual-sdk-tests.md)。
+使用固定的 openEuler SP3、UMDK B089、4090 D / 570.144 环境时，实测人员可直接使用[双机测试 agent 任务](compat/field-agent-prompt.md)和[配套提交](compat/dual-sdk-tests.md#field-release)。开发者可查阅[稳定版移植设计与 API](compat/datasystem-b089.md)、[CUDA 12.8 算子验证](compat/cuda-570.md)和[双版本 SDK 回归](compat/dual-sdk-tests.md)。
 
 先看[全景视图（离线 HTML）](hisparse-onload-on-datasystem-架构与场景图册.html)。同一页里可以沿一个请求追踪 KV 写回、跨请求复用、远端缺页和取消，查看每个组件持有什么状态，以及 API 和算子交付什么结果。偏好 Markdown 可从[目标架构与模块协作](hisparse-onload-on-datasystem-设计总览.md)开始。
 
@@ -28,6 +28,7 @@ CPU 样例已验证协议。单机 GPU、双机 host URMA + PCIe 和故障域内
 
 ## 设计依据
 
+- **比较已提交的实现。** [两套阶段一实现的源码对照](hisparse-onload-on-datasystem-实现对照.md)核对 vLLM 连续前缀导入、SGLang 精确换入、现场版对象键，以及上游提交前需要修复和实测的项目。
 - **审查本次取舍。** [源码基线与决策](hisparse-onload-on-datasystem-现状盘点与决策记录.md) · [第二版独立设计的采纳与修正](hisparse-onload-on-datasystem-独立方案交叉审视.md)
 - **追索原生实现。** [KV cache 六层模型](llm-kvcache-architecture.html#s14) · [vLLM 源码分析](vllm-hisparse-深度代码分析报告.md) · [SGLang 源码分析](sglang-hisparse-深度代码分析报告.md) · [算子差异](hisparse-算子差异分析.md) · [算子解耦](hisparse-算子归一与解耦设计.md)
 - **评估后续硬件。** [四阶段适用范围](hisparse-onload-on-datasystem-设计总览.md#phases) · [GPU/UB 直通验证设计](gpu_ub_puncture_design.md) · [BoostKit](../kvaf_boostkit/README.md) · [SAC 的 CXL 实验](../paper_research/papers/arxiv/2026/sac-cxl-sparse-attention-kv/paper.pdf)
