@@ -121,8 +121,9 @@ HeteroClient(host, port, connect_timeout_ms=9000, token="", client_public_key=""
 
 | 本项目的部分 | 现在对接到哪里 | 使用的接口 |
 |---|---|---|
-| 参考库与 Python 包，即 `hisparse_onload` | 进程内的参考实现，不调用 DataSystem | 无 |
-| vLLM、SGLang 适配器 | 注入的传输钩子与存储后端，目前是参考实现 | 由钩子的实现调用第 3 节的读取接口 |
+| 参考库的原生部分，即 `hisparse_onload` | 进程内的有界窗口，不调用 DataSystem | 无 |
+| `DataSystemSource`，在 `datasystem_source.py` 里 | 参考库的取页入口：不在窗口里的页从 worker 读回，写好的页先交给 worker。目前只对着内存里的替身运行过 | 第 3.2 节的 `mset`、`mcreate` 与 `mset_buffer`，第 3.3 节的零拷贝读取，第 3.4 节的 `exist` |
+| vLLM、SGLang 适配器 | 设置 `VLLM_HISPARSE_ONLOAD_WORKER` 或 `datasystem_worker` 时使用 `DataSystemSource`，否则使用参考实现 | 同上一行 |
 | 探测脚本 | 真实的 worker | 第 3.2 节的 `set` 与 `mcreate`，第 3.3 节的零拷贝读取，第 4.2 节的两个搬运接口 |
 
 ## 6. 与较新版本的对应

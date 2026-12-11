@@ -30,17 +30,17 @@
 
 | 命令 | 覆盖 | 本次结果 |
 |---|---|---|
-| `make -C yuanrong-datasystem/client/hisparse_onload test` | 布局寻址、两种压缩、行搬运与块写回、页存储协议（租约、淘汰、溢写、重启、并发）、完成队列、设备寻址与主机参考的一致性 | 35 项全部通过 |
-| `python3 -m unittest discover -s yuanrong-datasystem/client/hisparse_onload/pytests` | ctypes 绑定：算子与 numpy 参考一致、协议从 Python 可用；与实现无关的一致性用例；未凑整页的追加、提交、重新指向和容量腾挪 | 23 项全部通过 |
-| `python3 vllm/tests/v1/kv_connector/unit/test_hisparse_onload_adapter.py` | 逐层驻留解析、同一步补齐、失败时只作废可能写了半行的槽、前缀匹配止于首个未发布页、私有尾页、池化交付（本地页、远端页、未绑定页清零、分波）、写入后由同一层读回 | 14 项全部通过 |
-| `python3 sglang/test/registered/unit/mem_cache/test_hisparse_onload_store.py` | 页存储：前缀止于首个未发布页、远端页先取后读、缺页与未完成传输不碰目的缓冲、换入计划按页就绪拆分且保持顺序 | 5 项全部通过 |
+| `make -C yuanrong-datasystem/client/hisparse_onload test` | 布局寻址、两种压缩、行搬运与块写回、页存储协议（租约、淘汰、溢写、重启、并发）、外部存储支撑下的窗口与传输完成、完成队列、设备寻址与主机参考的一致性 | 37 项全部通过 |
+| `python3 -m unittest discover -s yuanrong-datasystem/client/hisparse_onload/pytests` | ctypes 绑定：算子与 numpy 参考一致、协议从 Python 可用；与实现无关的一致性用例；未凑整页的追加、提交、重新指向和容量腾挪；worker 作为页的存储：登记、一次读取、淘汰后重读、窗口不超预算、写入的两条路径 | 30 项全部通过 |
+| `python3 vllm/tests/v1/kv_connector/unit/test_hisparse_onload_adapter.py` | 逐层驻留解析、同一步补齐、失败时只作废可能写了半行的槽、前缀匹配止于首个未发布页、私有尾页、池化交付（本地页、远端页、未绑定页清零、分波）、写入后由同一层读回、只在 worker 里的页被登记后交付 | 15 项全部通过 |
+| `python3 sglang/test/registered/unit/mem_cache/test_hisparse_onload_store.py` | 页存储：前缀止于首个未发布页、远端页先取后读、缺页与未完成传输不碰目的缓冲、换入计划按页就绪拆分且保持顺序；worker 里的页被当作已发布并读回，写好的页先到 worker、淘汰后再读回 | 7 项全部通过 |
 | `tests/real_env/test_kernels_gpu.py --self-check` | 算子差分用的对照数据与 C++ 参考一致（线性 656 B 行、64 行压缩页、带尾部填充的目的块、未对齐源页、越过页水位的计划） | 5 组一致 |
-| `tests/real_env/remote_pages.py --self-check` | 双机脚本在本机回环：分波取页、容量不超预算、缺键、连接中断、淘汰后重新物化、未发布版本被拒绝 | 通过 |
+| `tests/real_env/remote_pages.py --self-check` | 双机脚本在本机回环，TCP 页服务器和 DataSystem 两种传输各跑一遍：分波取页、容量不超预算、缺键、传输失败、淘汰后重新物化、未发布版本被拒绝 | 均通过 |
 | `tests/real_env/test_vllm_pooled_path.py --self-check` | vLLM 池化交付：8 个请求各选 2048 行，共 96 页其中 72 页在远端，结果与对照一致 | 16384 行一致 |
 | `make -C yuanrong-datasystem/client/hisparse_onload bench` | 完成队列与缓存行 | 见下 |
 | `tests/real_env/datasystem_baseline.py --self-check` | 比较测试环境部署的 DataSystem 版本与较新版本的接口差异 | 正确报出五项差异 |
 
-版本依据见[版本基线与兼容性](hisparse-onload-on-datasystem-版本基线与兼容性.md)。测试环境里的 DataSystem 固定在提交 `abbfde3b6`。参考库、Python 包和两个框架的适配器都已经放到该版本上重跑，全部通过：原生库 35 项，Python 侧 23 项，vLLM 适配器 14 项，SGLang 适配器 5 项。适配器的重跑只把 `yr.datasystem` 换成该版本的包目录，适配器自身的代码不变。
+版本依据见[版本基线与兼容性](hisparse-onload-on-datasystem-版本基线与兼容性.md)。测试环境里的 DataSystem 固定在提交 `abbfde3b6`，代码在分支 `hisparse-onload-datasystem-abbfde3b6` 上。参考库、Python 包和两个框架的适配器都在该分支上运行，全部通过：原生库 37 项，Python 侧 30 项，vLLM 适配器 15 项，SGLang 适配器 7 项。
 
 连接真实 worker 的验证在测试环境里执行，入口是同一个脚本的 `--worker` 选项，它做三次整块往返并核对字节。
 
@@ -110,23 +110,31 @@ python3 test_vllm_pooled_path.py --mode timing
 
 拓扑：主机甲挂 4090D，运行推理侧；主机乙保存全部权威页。两台通过 host URMA 互联。
 
+取页脚本是 [remote_pages.py](../yuanrong-datasystem/client/hisparse_onload/tests/real_env/remote_pages.py)。它有两种承载方式，取页的约定相同：登记不在本机的页，完成挂起的传输，发布页清单。
+
+- **由 DataSystem 传输**，这是阶段一采用的方式。两台机器各运行一个 worker，主机乙的 worker 保存全部权威页。推理进程只保留有界的窗口，页被淘汰后再次使用时向 worker 重新读取；不在本机 worker 里的页，由 DataSystem 经 URMA 取回。
+- **由脚本自带的 TCP 页服务器传输**。服务端直接交出页的字节，用于没有 worker 时核对脚本本身和测量方法。
+
 ```
-# 主机乙
+# 由 DataSystem 传输：先在主机乙把权威页写入它的 worker，再在主机甲取页
+python3 remote_pages.py --role seed --worker 乙的地址:31501 --pages 4096 --page-bytes 37440
+python3 remote_pages.py --role client --transport datasystem --worker 甲的地址:31501 --rounds 20 --budget-mib 256
+
+# 由 TCP 页服务器传输
 python3 remote_pages.py --role server --port 9376 --pages 4096 --page-bytes 37440
-# 主机甲
 python3 remote_pages.py --role client --server 乙的地址:9376 --rounds 20 --budget-mib 256
 ```
 
-脚本当前用 TCP 承载取页请求。URMA 接入点只有一个：`RemoteFetcher` 里替换传输方式，取页约定（登记远端副本、完成挂起的传输、发布页清单）不变。换成 URMA 后重跑同一命令即可。
+两种方式在本机都用同一套逻辑跑通过：TCP 方式用回环连接，DataSystem 方式用内存里的替身代替 worker。
 
 | 场景 | 做法 | 记录与通过标准 |
 |---|---|---|
 | 全冷取页 | 每轮把 4096 页各取一次，按本地窗口容量分波，一波读完并释放后再取下一波 | 每页取回延迟的中位数和 99 分位；全部返回成功 |
 | 本地容量上限 | 窗口 256 MiB，小于页总量 | 本地占用始终不超过窗口；后续的波仍能前进 |
 | 淘汰后重新物化 | 读一页并取得绑定，淘汰，再取回，重新绑定 | 新绑定的代次大于旧代次，字节相同 |
-| 未发布的版本 | 请求一个 nobody 发布过的版本 | 被拒绝，本地已有版本不受影响 |
+| 未发布的版本 | 请求一个没有人发布过的版本 | 被拒绝，本地已有版本不受影响 |
 | 缺键 | 请求不存在的页 | 返回未找到，目的缓冲不变 |
-| 连接中断 | 服务端在传输前关闭连接 | 该页的传输以失败结束，不留下半页 |
+| 传输失败 | TCP 方式：服务端在传输前关闭连接。DataSystem 方式：取页期间 worker 不可用 | 该页的传输以失败结束，不留下半页 |
 | 分片发布 | 一页的两个分片分别提交，只发布其中一个 | 未整页发布前不可读；两者都提交后才可见 |
 
 最后一项由 [pytests](../yuanrong-datasystem/client/hisparse_onload/pytests) 中的存储协议测试覆盖，双机环境里只需确认远端取回后发布的页同样满足。
@@ -152,6 +160,6 @@ python3 remote_pages.py --role client --server 乙的地址:9376 --rounds 20 --b
 | vLLM 写回与恢复 | 代码已接入，但依赖 torch 的部分没有在设备上运行 | 在单机上补“先写后读、淘汰后恢复”的对照用例 |
 | vLLM 连续前缀的异步导入 | 连接器尚未接入页目录 | 按页目录实现匹配与导入 |
 | SGLang 精确换入 | 有界主机池的缺页发生在 HiCache 缓冲模式，需要主机槽位配合 | 在该模式的换入口接入计划拆分 |
-| 真实 URMA 传输 | 开发机无 UB 栈 | 替换 `RemoteFetcher` 的传输后重跑第 5 节 |
-| 与真实 DataSystem worker 的对接 | 当前使用进程内参考库 | 以 C API 和 Python 绑定为契约接入 |
+| 真实 URMA 传输 | 开发机没有 UB 软件栈，也没有 worker；取页代码已接入，只用内存里的替身跑通 | 按第 5 节在两台机器上执行 |
+| 适配器连接真实的 worker | 对接代码已按部署版本的接口写好，依赖 torch 的部分也没有在设备上运行 | 给出 worker 的地址后，在 GPU 节点上跑第 4.3 节的对照 |
 | 顶层 CMake 与 Bazel | 本机无 cmake、无 bazel，新增的构建文件未执行过 | 在具备工具链的环境里构建一次 |
