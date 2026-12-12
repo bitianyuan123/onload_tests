@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from collections import Counter
+from contextlib import nullcontext
 from copy import copy
 from importlib import import_module
 from numbers import Integral
@@ -10,8 +11,9 @@ from threading import Lock
 from time import perf_counter_ns
 
 from .layout import compile_spans, merge_adjacent_spans
-from .ops import DrainError, _quarantined, _tensor, gather_rows, write_blocks
-from .providers import resolve_device_read_provider
+from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_rows, write_blocks
+from .providers import open_multirail_provider, resolve_device_read_provider
+from .routing import request_scope
 
 
 class _RH2DUnavailable(NotImplementedError):
@@ -68,7 +70,11 @@ def open_store(config, *, require_prefix_candidate=False):
     options = {}
     mode = _read_mode(config.get("rh2d_mode", "staged"))
     provider = config.get("rh2d_provider")
+    if "rh2d_multirail" in config and provider != "multirail":
+        raise ValueError("rh2d_multirail settings require rh2d_provider=multirail")
     if mode != "staged":
+        if provider == "multirail" and not callable(getattr(HiSparseStore, "device_read_stats", None)):
+            raise RuntimeError("multirail requires a DataSystem SDK with device read plan preflight")
         if callable(getattr(HiSparseStore, "acquire_device_read", None)):
             options["rh2d_mode"] = mode
         elif mode == "required" or provider is not None:
@@ -120,7 +126,12 @@ def open_store(config, *, require_prefix_candidate=False):
 
     reader = connect(reader_options)
     writer = connect(writer_options)
-    if mode != "staged" and provider is not None:
+    profile = config.get("profile", os.getenv("HISPARSE_PROFILE") == "1")
+    if mode != "staged" and provider == "multirail":
+        options["device_read_provider"] = open_multirail_provider(
+            config.get("rh2d_multirail"), reader, writer, profile=profile
+        )
+    elif mode != "staged" and provider is not None:
         options["device_read_provider"] = resolve_device_read_provider(
             provider, reader, writer
         )
@@ -130,7 +141,7 @@ def open_store(config, *, require_prefix_candidate=False):
         owner_client=writer,
         namespace=config["namespace"],
         durable=config.get("durable", False),
-        profile=config.get("profile", os.getenv("HISPARSE_PROFILE") == "1"),
+        profile=profile,
         **options,
     )
 
@@ -139,6 +150,7 @@ class PageTransfer:
     def __init__(self, store, *, mapped=None, profile=None):
         self.store = store
         self.rh2d_mode = _read_mode(getattr(store, "rh2d_mode", "staged"))
+        self.request_affinity = getattr(store, "supports_request_affinity", False) is True
         self.mapped = (
             os.getenv("HISPARSE_MAP_HOST") == "1" if mapped is None else mapped
         )
@@ -167,16 +179,15 @@ class PageTransfer:
             self._counts[direction + "_selected_bytes"] += copied
             self._counts[direction + "_ns"] += perf_counter_ns() - started
 
-    def gather(self, ref, dst_tensor, src_layout, dst_layout, pairs, *, stream=None):
+    def gather(self, ref, dst_tensor, src_layout, dst_layout, pairs, *, stream=None, request_id=None):
         started = perf_counter_ns() if self.profile else 0
         if self.rh2d_mode != "staged":
             if len(pairs) == 0:
                 compile_spans(src_layout, dst_layout, pairs, ref.size, 0)
                 return
             try:
-                self._gather_rh2d(
-                    ref, dst_tensor, src_layout, dst_layout, pairs, stream, started
-                )
+                with request_scope(request_id) if request_id is not None and self.request_affinity else nullcontext():
+                    self._gather_rh2d(ref, dst_tensor, src_layout, dst_layout, pairs, stream, started)
                 return
             except _RH2DUnavailable:
                 if self.rh2d_mode == "required":
@@ -234,9 +245,12 @@ class PageTransfer:
         except NotImplementedError as exc:
             raise _RH2DUnavailable(str(exc)) from exc
         try:
-            prepare = getattr(lease, "prepare_destination", None)
-            if prepare is not None:
-                prepare(destination, stream=stream)
+            if callable(getattr(type(lease), "prepare_plan", None)):
+                lease.prepare_plan(destination, spans, stream=stream)
+            else:
+                prepare = getattr(lease, "prepare_destination", None)
+                if prepare is not None:
+                    prepare(destination, stream=stream)
         except NotImplementedError as exc:
             _release_device_read(lease, destination, stream)
             raise _RH2DUnavailable(str(exc)) from exc
@@ -258,6 +272,9 @@ class PageTransfer:
                 or not 0 <= visible <= expected
             ):
                 raise ValueError("invalid RH2D completion byte count")
+        except DrainedWriteError:
+            _release_device_read(lease, destination, stream)
+            raise
         except BaseException as exc:
             _quarantined.append((lease, destination, spans, stream, done))
             raise DrainError("RH2D transfer did not confirm device visibility") from exc

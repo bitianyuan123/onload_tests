@@ -12,4 +12,4 @@ dependencies = ["numpy>=1.24"]
 packages = ["hisparse_onload"]
 
 [tool.setuptools.package-data]
-hisparse_onload = ["native/*.h", "native/*.cpp", "native/*.cu", "native/CMakeLists.txt"]
+hisparse_onload = ["native/*.h", "native/*.c", "native/*.cpp", "native/*.cu", "native/CMakeLists.txt"]

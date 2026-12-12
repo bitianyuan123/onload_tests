@@ -1,0 +1,121 @@
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from hisparse_onload.multirail import MultiRailProvider
+from hisparse_onload.testing import NativeKVFixture, load_test_sdk
+from onload_tests import rail_field
+from onload_tests.test_multirail import MemorySource, MemoryTransport
+
+
+class TensorSource(MemorySource):
+    def prepare_group(self, destination, *, stream, rails):
+        return super().prepare_group(memoryview(destination.numpy()), stream=stream, rails=rails)
+
+
+class ObjectTransport(MemoryTransport):
+    def __init__(self, client):
+        super().__init__()
+        self.client = client
+
+    def acquire_verified_source(self, key, size, digest):
+        self.data = self.client.objects[key]
+        if len(self.data) != size or hashlib.sha256(self.data).hexdigest() != digest:
+            raise ValueError("bad source")
+        return TensorSource(self)
+
+
+class TestRailField(unittest.TestCase):
+    def setUp(self):
+        self.config = {"rh2d_mode": "required", "rh2d_provider": "multirail",
+                       "rh2d_multirail": {"transport": "field", "rails": ["A", "B"], "queue_depth": 8}}
+
+    def test_config_selects_only_allowed_paths_with_fixed_total_depth(self):
+        scoped = rail_field.select_config(self.config, ["B"], 8)
+        self.assertEqual(scoped["rh2d_multirail"]["rails"], ["B"])
+        self.assertEqual(rail_field.select_config(self.config, ["A", "B"], 8)["rh2d_multirail"]["queue_depth"], 4)
+        self.assertEqual(self.config["rh2d_multirail"]["rails"], ["A", "B"])
+        for names, depth in ((["missing"], 8), (["A", "A"], 8), (["A", "B"], 3), (["A"], 9)):
+            with self.subTest(names=names, depth=depth), self.assertRaises(ValueError):
+                rail_field.select_config(self.config, names, depth)
+
+    def test_two_paths_require_two_physical_counters(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            rail_field.main(["--target", "dram", "--rail", "A", "--rail", "B",
+                             "--traffic-counter", "/one", "--run-id", "incomplete", "--config", "/unused",
+                             "--owner-id", "pool", "--consumer-id", "reader"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_bulk_cpu_exercises_real_planner_and_requires_each_counter(self):
+        client = NativeKVFixture()
+        client.get_object_locations = lambda keys: [(len(client.objects[k]), ["owner"]) for k in keys]
+        transport = ObjectTransport(client)
+        provider = MultiRailProvider(transport, ["A", "B"], stripe_threshold_bytes=8,
+                                     max_wr_bytes=32, max_src_sge=2, queue_depth=2, profile=True)
+        store = load_test_sdk().HiSparseStore(client, 8192, rh2d_mode="required",
+                                               device_read_provider=provider, profile=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            counters = {rail: Path(tmp, rail) for rail in provider.rails}
+            for path in counters.values():
+                path.write_text("0")
+
+            def count(_group, rail, _wr_id):
+                path = counters[rail]
+                path.write_text(str(int(path.read_text()) + 1))
+
+            transport.post_hook = count
+            args = SimpleNamespace(target="dram", message_bytes=72, iterations=3, warmup=1, concurrency=1,
+                                   run_id="unit-data", owner_id="owner", consumer_id="reader",
+                                   traffic_counter=list(counters.values()), min_traffic_bytes=1, counter_unit_bytes=1)
+            result = rail_field.bulk_write(store, args)
+        self.assertEqual(result["requested_row_bytes"], 216)
+        self.assertEqual(store.window_used, 0)
+        self.assertEqual(store.profile_snapshot().get("materializations", 0), 0)
+        self.assertTrue(all(item["start"] > 0 for item in result["port_counters"]))
+        profile = result["rail_profile_measured"]
+        rail_field.check_rails(profile, ["A", "B"], 216)
+        with self.assertRaisesRegex(AssertionError, "multiple source SGEs"):
+            rail_field.check_rails(profile, ["A", "B"], 216, require_sge=True)
+        for key in ("posted_bytes", "completed_wrs", "completed_bytes"):
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                rail_field.check_rails({**profile, "B": {**profile["B"], key: 0}}, ["A", "B"], 216)
+
+    def test_absent_transport_exits_blocked_before_reading_payloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp, "config.json")
+            cfg.write_text(json.dumps(self.config))
+            output = io.StringIO()
+            with (patch.object(rail_field, "entry_points", return_value=[]), redirect_stdout(output),
+                  patch.object(rail_field, "open_store") as opened):
+                code = rail_field.main(["--target", "gpu", "--rail", "A", "--run-id", "unit-none",
+                                        "--owner-id", "pool", "--consumer-id", "local",
+                                        "--traffic-counter", "/unused", "--config", str(cfg)])
+            self.assertEqual(code, 77)
+            self.assertEqual(json.loads(output.getvalue())["status"], "BLOCKED")
+            opened.assert_not_called()
+
+    def test_field_errors_are_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp, "config.json")
+            cfg.write_text(json.dumps(self.config))
+            argv = ["--target", "dram", "--rail", "A", "--run-id", "unit-fail", "--owner-id", "pool",
+                    "--consumer-id", "local", "--traffic-counter", "/unused", "--config", str(cfg)]
+            for error in (PermissionError("denied"), ValueError("invalid source"),
+                          AssertionError("wrong contents"), OSError("WR failed")):
+                output = io.StringIO()
+                with (self.subTest(error=error), redirect_stdout(output),
+                      patch.object(rail_field, "entry_points", return_value=["transport"]),
+                      patch.object(rail_field, "open_store", return_value=Mock()),
+                      patch.object(rail_field, "bulk_write", side_effect=error)):
+                    self.assertEqual(rail_field.main(argv), 1)
+                self.assertEqual(json.loads(output.getvalue())["status"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()

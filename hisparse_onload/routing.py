@@ -1,0 +1,21 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+_request = ContextVar("hisparse_read_request", default=None)
+
+
+def current_request():
+    return _request.get()
+
+
+@contextmanager
+def request_scope(request_id):
+    """Keep short reads from one inference request on the same logical connection."""
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError("request_id must be a nonempty string")
+    token = _request.set(request_id)
+    try:
+        yield
+    finally:
+        _request.reset(token)

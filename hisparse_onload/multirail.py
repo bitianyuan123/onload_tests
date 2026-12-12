@@ -1,0 +1,355 @@
+"""Schedule verified reads across allocation-scoped transport connections."""
+
+import hashlib
+import math
+from collections import Counter, deque
+from dataclasses import dataclass
+from numbers import Integral
+from threading import Condition, Lock
+from time import monotonic
+
+from .ops import DrainedWriteError, DrainError, _quarantined
+from .rail_plan import plan_writes
+from .routing import current_request
+
+
+@dataclass(frozen=True)
+class RailLimits:
+    max_wr_bytes: int
+    max_src_sge: int
+    queue_depth: int
+    independent_byte_writes: bool
+
+
+@dataclass(frozen=True)
+class Completion:
+    wr_id: int
+    rail: str
+    completed_bytes: int
+    status: int = 0
+
+
+class PostRejected(RuntimeError):
+    """The transport guarantees this WR was never enqueued."""
+
+
+def _integer(value):
+    return isinstance(value, Integral) and not isinstance(value, bool)
+
+
+def _positive(value, name):
+    if not _integer(value) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+class MultiRailProvider:
+    def __init__(self, transport, rails, *, stripe_threshold_bytes, max_wr_bytes,
+                 max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
+                 require_queue_depth=False):
+        if isinstance(rails, str):
+            raise ValueError("rails must be a sequence of distinct connection names")
+        self.rails = tuple(rails)
+        if (not self.rails or any(not isinstance(name, str) or not name for name in self.rails)
+                or len(self.rails) != len(set(self.rails))):
+            raise ValueError("rails must be distinct nonempty connection names")
+        self.transport = transport
+        self.threshold = _positive(stripe_threshold_bytes, "stripe_threshold_bytes")
+        self.max_wr_bytes = _positive(max_wr_bytes, "max_wr_bytes")
+        self.max_src_sge = _positive(max_src_sge, "max_src_sge")
+        depth = _positive(queue_depth, "queue_depth")
+        self.timeout = float(completion_timeout_s)
+        if isinstance(completion_timeout_s, bool) or not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("completion_timeout_s must be positive and finite")
+        self.limits = tuple(transport.limits(rail) for rail in self.rails)
+        for limit in self.limits:
+            for field in ("max_wr_bytes", "max_src_sge", "queue_depth"):
+                _positive(getattr(limit, field), field)
+            if type(limit.independent_byte_writes) is not bool:
+                raise ValueError("transport must report independent_byte_writes")
+        self._credits = [min(depth, limit.queue_depth) for limit in self.limits]
+        if type(require_queue_depth) is not bool:
+            raise ValueError("require_queue_depth must be boolean")
+        if require_queue_depth and min(self._credits) < depth:
+            raise NotImplementedError("a rail cannot support the requested comparison queue depth")
+        self._changed = Condition()
+        self._idle = {}
+        self._next = 0
+        self._next_wr_id = 1
+        self._profile = {rail: Counter() for rail in self.rails} if profile else {}
+
+    @property
+    def supports_request_affinity(self):
+        return len(self.rails) > 1
+
+    def _allocate_ids(self, count):
+        with self._changed:
+            first = self._next_wr_id
+            if first + count > 1 << 64:
+                raise OverflowError("transport WR IDs exhausted")
+            self._next_wr_id += count
+            return first
+
+    def acquire_verified_device_read(self, key, size, digest):
+        size = _positive(size, "source size")
+        affinity = current_request()
+        source = self.transport.acquire_verified_source(key, size, digest)
+        return _Lease(self, source, size, affinity)
+
+    def _routes(self, size, affinity):
+        if len(self.rails) == 1:
+            return (0,)
+        if size >= self.threshold and size > 1:
+            return tuple(range(min(size, len(self.rails))))
+        if affinity is not None:
+            digest = hashlib.blake2b(affinity.encode("utf-8"), digest_size=8).digest()
+            return (int.from_bytes(digest, "big") % len(self.rails),)
+        with self._changed:
+            selected = self._next
+            self._next = (selected + 1) % len(self.rails)
+            return (selected,)
+
+    def _reserve(self, queues, wait_for_credit, deadline):
+        while True:
+            with self._changed:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for a free transport credit")
+                if any(queue and self._credits[rail] for rail, queue in queues.items()):
+                    batch = []
+                    for rail, queue in queues.items():
+                        count = min(self._credits[rail], len(queue))
+                        self._credits[rail] -= count
+                        batch.extend(queue.popleft() for _ in range(count))
+                    batch.sort(key=lambda item: item[0])
+                    return batch
+                if not wait_for_credit:
+                    return []
+                peer = next((group for group, rails in self._idle.items()
+                             if any(queues.get(rail) for rail in rails)), None)
+                if peer is None:
+                    self._changed.wait(remaining)
+                    continue
+                del self._idle[peer]
+            peer.reap_idle()
+
+    def _set_idle(self, group, rails):
+        with self._changed:
+            if rails:
+                self._idle[group] = rails
+                self._changed.notify_all()
+            else:
+                self._idle.pop(group, None)
+
+    def _retire(self, rails):
+        with self._changed:
+            for rail in rails:
+                self._credits[rail] += 1
+            self._changed.notify_all()
+
+    def _record(self, counters):
+        if self._profile:
+            with self._changed:
+                for rail, updates in counters.items():
+                    self._profile[rail].update(updates)
+
+    def stats(self):
+        with self._changed:
+            return {rail: dict(counts) for rail, counts in self._profile.items()}
+
+
+class _Lease:
+    def __init__(self, provider, source, size, affinity):
+        self._provider = provider
+        self._source = source
+        self._size = size
+        self._affinity = affinity
+        self._group = None
+        self._done = None
+        self._binding = None
+        self._lock = Lock()
+
+    def _prepare(self, destination, spans, stream):
+        if self._source is None or self._binding is not None:
+            raise ValueError("device lease is closed or already prepared")
+        provider = self._provider
+        routes = provider._routes(int(spans[:, 2].sum()), self._affinity)
+        limits = [provider.limits[i] for i in routes]
+        if len(routes) > 1 and any(not lim.independent_byte_writes for lim in limits):
+            raise NotImplementedError("parallel connections require independent byte writes")
+        requests = plan_writes(
+            spans, source_bytes=self._size, destination_bytes=len(destination), rails=routes,
+            max_wr_bytes=min(provider.max_wr_bytes, *(lim.max_wr_bytes for lim in limits)),
+            max_src_sge=min(provider.max_src_sge, *(lim.max_src_sge for lim in limits)),
+        )
+        names = tuple(provider.rails[i] for i in routes)
+        group = self._source.prepare_group(destination, stream=stream, rails=names)
+        self._binding = destination, spans, stream, requests
+        self._group = group
+
+    def prepare_plan(self, destination, spans, *, stream=None):
+        with self._lock:
+            self._prepare(destination, spans, stream)
+
+    def submit_gather(self, destination, spans, *, stream=None):
+        with self._lock:
+            if self._binding is None:
+                self._prepare(destination, spans, stream)
+            bound_destination, bound_spans, bound_stream, requests = self._binding
+            if (destination is not bound_destination or spans is not bound_spans
+                    or stream is not bound_stream or self._done is not None):
+                raise ValueError("device lease requires its original plan, destination and stream")
+            self._done = _Gather(self, self._provider, self._group, requests)
+            self._done.start()
+            return self._done
+
+    def release(self):
+        with self._lock:
+            if self._done is not None and not self._done.drained:
+                raise BufferError("device writes still own this lease")
+            if self._group is not None:
+                self._group.release()
+                self._group = None
+                self._binding = None
+            if self._source is not None:
+                self._source.release()
+                self._source = None
+
+
+class _Gather:
+    def __init__(self, lease, provider, group, requests):
+        self._lease = lease
+        self._provider = provider
+        self._group = group
+        self._queues = {}
+        for wr_id, request in enumerate(requests, start=provider._allocate_ids(len(requests))):
+            self._queues.setdefault(request.rail, deque()).append((wr_id, request))
+        self._pending = {}
+        self._deadline = monotonic() + provider.timeout
+        self._failure = None
+        self._uncertain = None
+        self._bytes = 0
+        self._ever_posted = False
+        self.drained = False
+        self._wait_lock = Lock()
+
+    def _remaining(self):
+        remaining = self._deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("RH2D completion deadline expired")
+        return remaining
+
+    def _submit(self, *, wait_for_credit):
+        if not any(self._queues.values()):
+            return
+        provider = self._provider
+        try:
+            batch = provider._reserve(self._queues, wait_for_credit, self._deadline)
+        except TimeoutError as exc:
+            self._failure = exc
+            return
+        counters = {}
+        try:
+            for index, (wr_id, request) in enumerate(batch):
+                name = provider.rails[request.rail]
+                self._pending[wr_id] = request
+                try:
+                    result = self._group.post(name, wr_id, request.src_sges, request.dst_offset)
+                    if result is not None:
+                        raise ValueError("post must return None on acceptance")
+                    self._ever_posted = True
+                except BaseException as exc:
+                    unposted = [wr.rail for _, wr in batch[index + 1:]]
+                    if isinstance(exc, PostRejected):
+                        unposted.append(request.rail)
+                        del self._pending[wr_id]
+                        self._failure = exc
+                    provider._retire(unposted)
+                    if self._failure is not None:
+                        break
+                    raise
+                if provider._profile:
+                    counts = counters.setdefault(name, Counter())
+                    counts.update(posted_wrs=1, posted_bytes=request.nbytes, posted_sges=len(request.src_sges))
+        finally:
+            provider._record(counters)
+
+    def start(self):
+        try:
+            self._submit(wait_for_credit=False)
+            self._provider._set_idle(self, {wr.rail for wr in self._pending.values()})
+        except BaseException as exc:
+            self._uncertain = exc
+            _quarantined.append(self._lease)
+            raise DrainError("cannot determine which transport writes were accepted") from exc
+
+    def reap_idle(self):
+        # A caller may wait for a later group before waiting on the one holding its credits.
+        if not self._wait_lock.acquire(blocking=False):
+            return
+        try:
+            if self._pending and self._uncertain is None:
+                try:
+                    self._reap()
+                except BaseException as exc:
+                    self._uncertain = exc
+                    _quarantined.append(self._lease)
+                else:
+                    self._provider._set_idle(self, {wr.rail for wr in self._pending.values()})
+        finally:
+            self._wait_lock.release()
+
+    def _reap(self):
+        batch = tuple(self._group.wait_completions(timeout_s=self._remaining()))
+        if not batch:
+            raise RuntimeError("transport returned an empty completion batch")
+        retired = []
+        counters = {}
+        for cqe in batch:
+            if not _integer(cqe.wr_id) or cqe.wr_id not in self._pending:
+                raise ValueError("unexpected or duplicate WR completion")
+            request = self._pending[cqe.wr_id]
+            name = self._provider.rails[request.rail]
+            if (cqe.rail != name or not _integer(cqe.status)
+                    or not _integer(cqe.completed_bytes) or not 0 <= cqe.completed_bytes <= request.nbytes):
+                raise ValueError("completion does not match its transport write")
+            del self._pending[cqe.wr_id]
+            retired.append(request.rail)
+            failed = cqe.status != 0 or cqe.completed_bytes != request.nbytes
+            if failed and self._failure is None:
+                self._failure = OSError(
+                    f"rail {name} WR {cqe.wr_id}: status {cqe.status}, "
+                    f"completed {cqe.completed_bytes}/{request.nbytes} bytes"
+                )
+            self._bytes += int(cqe.completed_bytes)
+            if self._provider._profile:
+                counts = counters.setdefault(name, Counter())
+                counts.update(completed_wrs=1, completed_bytes=int(cqe.completed_bytes), cq_errors=int(failed))
+        for counts in counters.values():
+            counts["cq_batches"] = 1
+        self._provider._retire(retired)
+        self._provider._record(counters)
+
+    def wait_visible(self):
+        with self._wait_lock:
+            self._provider._set_idle(self, None)
+            if self._uncertain is not None:
+                raise DrainError("device write group is quarantined") from self._uncertain
+            if not self.drained:
+                try:
+                    while self._pending or (not self._failure and any(self._queues.values())):
+                        if self._pending:
+                            self._reap()
+                        if self._failure is None:
+                            self._submit(wait_for_credit=not self._pending)
+                    if self._ever_posted and self._group.wait_visible(timeout_s=self._remaining()) is not None:
+                        raise ValueError("visibility fence did not confirm success")
+                except BaseException as exc:
+                    self._uncertain = exc
+                    _quarantined.append(self._lease)
+                    raise DrainError("transport did not confirm drain and device visibility") from exc
+                self.drained = True
+                self._lease = None
+            if self._failure is not None:
+                raise DrainedWriteError(str(self._failure)) from self._failure
+            return self._bytes

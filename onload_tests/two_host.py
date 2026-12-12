@@ -22,6 +22,7 @@ from hisparse_onload import (
     open_store,
     pinned_budget_stats,
 )
+from hisparse_onload.routing import request_scope
 
 from .fixture import fixture_store
 
@@ -344,7 +345,10 @@ def benchmark(store, args, prefix):
                         (args.topk, width), dtype=torch.float32, pin_memory=True
                     )
             stream = worker.stream
-            with torch.cuda.stream(stream) if stream is not None else nullcontext():
+            with (
+                request_scope(str(i)) if measure_route else nullcontext(),
+                torch.cuda.stream(stream) if stream is not None else nullcontext(),
+            ):
                 slots = [
                     torch.empty((args.topk, width), dtype=torch.float32, device=devices)
                     for _ in range(planes)
@@ -364,6 +368,8 @@ def benchmark(store, args, prefix):
                 pass
             samples = []
             sdk_before = store.profile_snapshot()
+            rail_stats = getattr(store, "device_read_stats", None)
+            rails_before = rail_stats() if callable(rail_stats) else {}
             route_before = transfer.stats() if transfer else {}
             wall_start = time.perf_counter_ns()
             initial_traffic = read_port_counters(counter_paths)
@@ -435,6 +441,10 @@ def benchmark(store, args, prefix):
             "referenced_page_bytes": size * read_pages,
             "leased_page_bytes": size * (read_pages - route_delta.get("read_rh2d_pages", 0)),
             "transfer_profile_measured": route_delta,
+            "rail_profile_measured": {
+                rail: {k: v - rails_before.get(rail, {}).get(k, 0) for k, v in stats.items()}
+                for rail, stats in (rail_stats() if callable(rail_stats) else {}).items()
+            },
             "window_peak_bytes": store.peak_window_bytes,
             "transfer_profile_including_warmup": transfer.stats() if transfer else {},
             "sdk_profile_measured": sdk_delta,

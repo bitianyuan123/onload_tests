@@ -1,0 +1,115 @@
+#include "urma_writes.h"
+
+#include <errno.h>
+#include <string.h>
+
+static int check_lane(const hso_urma_lane *lane)
+{
+    if (!lane || !lane->send || !lane->send->urma_ctx || !lane->peer || !lane->cq)
+        return -EINVAL;
+    if (lane->send->urma_ctx != lane->peer->urma_ctx || lane->send->urma_ctx != lane->cq->urma_ctx ||
+        lane->send->jetty_cfg.jfs_cfg.jfc != lane->cq)
+        return -EXDEV;
+    return 0;
+}
+
+static int slice_base(const hso_urma_slice *slice, urma_context_t *ctx, uint64_t *base)
+{
+    if (!slice || !slice->segment || !slice->size)
+        return -EINVAL;
+    if (slice->segment->urma_ctx != ctx)
+        return -EXDEV;
+    const urma_seg_t *seg = &slice->segment->seg;
+    if (seg->len > UINT64_MAX - seg->ubva.va || slice->offset > seg->len ||
+        slice->size > seg->len - slice->offset)
+        return -ERANGE;
+    *base = seg->ubva.va + slice->offset;
+    return 0;
+}
+
+int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
+                        const hso_urma_slice *destination, uint64_t dst_offset,
+                        const hso_urma_range *src_sges, uint32_t count, uint64_t wr_id,
+                        int *provider_status)
+{
+    if (provider_status)
+        *provider_status = 0;
+    int ret = check_lane(lane);
+    if (ret)
+        return ret;
+    const urma_jfs_cfg_t *jfs = &lane->send->jetty_cfg.jfs_cfg;
+    if (!src_sges || !count || !lane->max_write_bytes || !lane->max_src_sge)
+        return -EINVAL;
+    if (count > HSO_URMA_MAX_SRC_SGE || count > lane->max_src_sge || (jfs->max_sge && count > jfs->max_sge))
+        return -E2BIG;
+    if (jfs->trans_mode != lane->peer->trans_mode ||
+        (jfs->trans_mode != URMA_TM_RM && jfs->trans_mode != URMA_TM_RC))
+        return -EINVAL;
+    if (jfs->trans_mode == URMA_TM_RC && lane->send->remote_jetty != lane->peer)
+        return -EXDEV;
+    urma_context_t *ctx = lane->send->urma_ctx;
+    uint64_t src_base, dst_base;
+    ret = slice_base(source, ctx, &src_base);
+    if (ret)
+        return ret;
+    ret = slice_base(destination, ctx, &dst_base);
+    if (ret)
+        return ret;
+    const urma_ubva_t *local = &source->segment->seg.ubva;
+    const urma_ubva_t *remote = &destination->segment->seg.ubva;
+    if (local->uasid != ctx->uasid || memcmp(local->eid.raw, ctx->eid.raw, URMA_EID_SIZE) ||
+        remote->uasid != lane->peer->id.uasid ||
+        memcmp(remote->eid.raw, lane->peer->id.eid.raw, URMA_EID_SIZE))
+        return -EXDEV;
+    uint32_t access = destination->segment->seg.attr.bs.access;
+    if (!(access & URMA_ACCESS_WRITE) || (access & URMA_ACCESS_LOCAL_ONLY))
+        return -EACCES;
+    urma_sge_t sges[count];
+    uint32_t bytes = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t off = src_sges[i].offset, len = src_sges[i].length;
+        if (!len || off > source->size || len > source->size - off)
+            return -ERANGE;
+        if (len > lane->max_write_bytes - bytes)
+            return -E2BIG;
+        sges[i] = (urma_sge_t){.addr = src_base + off, .len = (uint32_t)len, .tseg = source->segment};
+        bytes += (uint32_t)len;
+    }
+    if (dst_offset > destination->size || bytes > destination->size - dst_offset)
+        return -ERANGE;
+    urma_sge_t dst = {.addr = dst_base + dst_offset, .len = bytes, .tseg = destination->segment};
+    urma_jfs_wr_t wr = {
+        .opcode = URMA_OPC_WRITE, .tjetty = lane->peer, .user_ctx = wr_id,
+        .rw = {.src = {.sge = sges, .num_sge = count}, .dst = {.sge = &dst, .num_sge = 1}},
+    };
+    wr.flag.bs.complete_enable = URMA_COMPLETE_ENABLE;
+    urma_jfs_wr_t *bad_wr = NULL;
+    ret = urma_post_jetty_send_wr(lane->send, &wr, &bad_wr);
+    if (provider_status)
+        *provider_status = ret;
+    return ret == URMA_SUCCESS && !bad_wr ? 0 : HSO_URMA_POST_UNKNOWN;
+}
+
+int hso_urma_poll(const hso_urma_lane *lane, hso_urma_cqe *events, uint32_t capacity)
+{
+    int ret = check_lane(lane);
+    if (ret)
+        return ret;
+    if (!events || !capacity)
+        return -EINVAL;
+    int limit = capacity < HSO_URMA_POLL_BATCH ? (int)capacity : HSO_URMA_POLL_BATCH;
+    urma_cr_t records[HSO_URMA_POLL_BATCH] = {0};
+    int count = urma_poll_jfc(lane->cq, limit, records);
+    if (count > limit)
+        return -EPROTO;
+    for (int i = 0; i < count; ++i) {
+        const urma_cr_t *cr = &records[i];
+        bool send_wr = !cr->flag.bs.s_r && cr->flag.bs.jetty &&
+                       cr->status != URMA_CR_WR_SUSPEND_DONE && cr->status != URMA_CR_WR_FLUSH_ERR_DONE;
+        events[i] = (hso_urma_cqe){
+            .wr_id = send_wr ? cr->user_ctx : 0, .local_id = cr->local_id,
+            .status = (uint32_t)cr->status, .nbytes = cr->completion_len, .is_send_wr = send_wr,
+        };
+    }
+    return count;
+}

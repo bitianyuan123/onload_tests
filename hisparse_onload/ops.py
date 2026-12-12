@@ -87,6 +87,10 @@ class DrainError(RuntimeError):
     """Device accesses may still own the buffers."""
 
 
+class DrainedWriteError(RuntimeError):
+    """All submitted writes drained, but some requested bytes could not be delivered."""
+
+
 _quarantined = []
 
 

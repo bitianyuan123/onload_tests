@@ -2,13 +2,13 @@
 
 这个仓库提供共享行搬运算子 `hisparse_onload`、阶段一 CPU mock、双机功能与性能测试，以及三个模块的设计文档。框架和存储适配分别在 vLLM、SGLang 和 Yuanrong DataSystem 的配套分支开发。[设计文档阅读指南](docs/README.md) · [本机回归与双机验收](docs/hisparse-阶段一开发与双机测试.md)
 
-本分支适配 openEuler SP3、UMDK B089 和驱动 570.144。在本仓根目录检出配套分支后，可以按文档中的相对路径运行测试和查看对应源码。[稳定环境的版本、设计与 API](docs/compat/datasystem-b089.md)
+本分支提供单连接和多 UDMA 连接的 RH2D 调度、池端 WRITE 和双机对照工具。现场基线为 openEuler SP3、UMDK B089 和驱动 570.144。GPU 直写还依赖现场分配注册、认证和消费流可见性绑定。[后端实现与部署边界](docs/hisparse-rh2d-multirail.md) · [双机测试 prompt](docs/compat/rh2d-multirail-field.md) · [稳定环境的版本、设计与 API](docs/compat/datasystem-b089.md)
 
 ```bash
-branch=feat/hisparse-datasystem-phase1-20261211
+branch=codex/rh2d-multirail
 git clone --branch "$branch" git@github.com:bitianyuan123/vllm.git vllm
 git clone --branch "$branch" git@github.com:bitianyuan123/sglang.git sglang
-git clone --branch compat/hisparse-abbfde3-b089 git@github.com:bitianyuan123/yuanrong-datasystem.git yuanrong-datasystem
+git clone --branch codex/rh2d-multirail-b089 git@github.com:bitianyuan123/yuanrong-datasystem.git yuanrong-datasystem
 ```
 
 ## 在开发机上验证改动
