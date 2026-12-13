@@ -24,7 +24,9 @@
 | DataSystem | [worker 与客户端的改动](hisparse-onload-on-datasystem-DataSystem改造.md#ds-changes) · [各 API 的输入、处理与输出](hisparse-onload-on-datasystem-DataSystem改造.md#ds-api) | [用合成分片验证发布、放置、租约和恢复](hisparse-onload-on-datasystem-阶段一并行任务清单.md#pool-tasks) |
 | 搬运算子 | [两种搬运、两种压缩、兼容回滚和两个框架钩子](hisparse-onload-on-datasystem-算子设计.md#op-catalog) · [源码修改点](hisparse-onload-on-datasystem-算子设计.md#op-changes) | [用静态计划逐字节核对布局、目的槽与异步完成](hisparse-onload-on-datasystem-阶段一并行任务清单.md#operator-tasks) |
 
-CPU 样例已验证协议。单机 GPU、双机 host URMA + PCIe 和故障域内恢复仍待实测。[集成验收的配置与判据](hisparse-onload-on-datasystem-阶段一并行任务清单.md#integration-gates)
+2026-12 的双机主存池验收已覆盖合成 KV 的远端读、前缀复用及稀疏换入。SGLang 同进程组合 CUDA 路径、原生 resolver 的完整运行与故障恢复仍需现场复验。[集成验收的配置与判据](hisparse-onload-on-datasystem-阶段一并行任务清单.md#integration-gates)
+
+2026-12-13 现场实测与接续调优见[主存池验收与数据复核](compat/field-results-20261213.md)及[给原现场会话的测试任务](compat/stage-agent-20261213.md)。
 
 ## 设计依据
 

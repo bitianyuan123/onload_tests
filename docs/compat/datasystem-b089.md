@@ -44,9 +44,13 @@
 | `prefix_candidate(page_key, roles=...)`，`candidate.publish(..., required_roles=...)` | 必需的 KV、Indexer 等分片 → 获胜清单 | 分片全部确认后才能发布。并发写者核对全部角色的摘要；请求可保留自己的私有历史。中断写者可用候选日志在排空后对账。 |
 | `resolve(keys)`，`retain(page_key)`，`locations(refs)` | 有序清单或缺页、带逻辑引用的清单、目录位置 | 框架取首个缺口前的连续完整页，恢复必需的常驻状态。查位置本身不取数据，owner 校验需使用真实 worker ID。 |
 | `acquire_read(ref)` 或 `prefetch(ref, executor=...)` | 引用 → 读租约或异步票据 | 校验页长度和摘要，窗口不足时报告资源约束；搬运读的是租约绑定的数据。共享算子在搬运完成后释放，无法确认排空时隔离租约。 |
+| `acquire_reads(refs)` | 同一读作用域内的引用序列 → 等长、同序的读租约列表 | 按唯一引用预留窗口并合并在途读取。重复引用分别持有可独立归还的租约。任一引用失败时释放本次调用的全部占额。私有请求和已接管快照仍校验访问范围。 |
+| `PageTransfer.gather_batch(items, stream=...)` | 各项为页引用、目的张量、源布局、目的布局、行对 → 完成所选行复制 | 主存池模式批读并校验整页，逐项复制后释放。若预算不足且尚未提交，允许拆成较小批次。关闭批读或使用旧 SDK 时回到逐项读取。 |
 | `private_request()`，`seal_handoff`，`claim_handoff`，`ack/abort` | 请求私有尾页 → 带角色、版本和有效行数的交接快照 | 接收者先复制到自己的私有版本，再确认接管。私有尾页不进入跨请求共享前缀。 |
 
 SDK 原生绑定使用 `set_immutable`、`query_object_sizes`、`get_object_locations`、`increase_refs/decrease_refs` 和 `get_read_only_buffers`。接口完整示例及异常后回收见配套版本的开发说明。[稳定版 SDK API](https://github.com/bitianyuan123/yuanrong-datasystem/blob/43297f2c437ba0762d7db58a4492c26f9f5f0337/docs/source_zh_cn/best_practices/hisparse_host_pool.md)
+
+`HISPARSE_BATCH_ACQUIRE=0|1` 控制共享层批读；基准参数 `HISPARSE_BATCH_PLAN=plane|step` 控制 K/V 在哪一层组合。SDK 设置 `profile=true` 可读取 `read_native_calls/read_native_keys`。双机测量和计数口径见[本轮现场任务](field-results-20261213.md)。
 
 ## 编译与验收入口
 
