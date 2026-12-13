@@ -13,6 +13,8 @@ from .ops import DrainError, _quarantined, gather_rows, write_blocks
 
 
 def open_store(config, *, require_prefix_candidate=False):
+    if config.get("rh2d_mode", "staged") != "staged" or any(k in config for k in ("rh2d_provider", "rh2d_multirail")):
+        raise ValueError("This B089 staged bridge supports host onload only; use the RH2D branch for device routes")
     from yr.datasystem.hisparse import HiSparseStore
 
     if require_prefix_candidate and not callable(

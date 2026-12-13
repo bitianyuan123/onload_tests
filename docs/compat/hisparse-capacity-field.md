@@ -41,6 +41,8 @@ cat "$CGROUP/memory.max" "$CGROUP/memory.swap.max"
 
 先做一次小尺寸的 `--verify` 正确性轮，检查每层结果；正式计时使用 `--no-verify`。先在额外的原生本地部署中复验选定的最快策略：A 只运行回放 client，使用相同内存限额、CPU 亲和性与 GPU，核对 cgroup 进程清单。记录该轮本地读策略（`LOCAL_COPY=packed` 或 `spans`）和 pinned 内存条件。这一结果用于评估实际部署的取舍。另跑三组均带 A worker 的对照，以便归因到换入路径。
 
+两个 pool 轮使用同一份现场制品清单和比较密钥。命令中的 `DEPLOYMENT_MANIFEST`、`EVIDENCE_KEY_FILE` 按[生成并核对现场身份](hisparse-performance-optimization.md#field-identity)准备；两组 A/B 端点、CPU 亲和性和启用的链路保持一致。本地直读组只需要其原有的环境和资源记录。每次以 capture 直接启动本轮 replay。
+
 以下每次只运行一组，环境变量在新 scope 中传入或设置。令 `ARM` 为 local-low、pool-low 或 pool-high，`A_WORKER_PID` 是本轮**实际** A worker PID，`ENV_ID` 指向本轮共用的软件、网络、GPU、内存及绑核清单。常规三组均启动同配置的 A worker，本地组保持空闲；额外本地轮令 `ARM=local-low LOCAL_CLIENT_ONLY=1`，在新 scope 中仅启动 client。A_CONFIG 指向 A 读 B 的测试实例，并设置 plan 所用的 `window_bytes`。B 上检查池内存足够、磁盘 spill 和 L2 是否符合目标。URMA 主存池选 staged 并确认真实 worker 路径。RH2D 选 required 并另按硬件直写方案验证零 A 端物化及设备可见性。
 
 ```bash
@@ -60,7 +62,9 @@ case "$ARM" in
   pool-low|pool-high)
     active=2
     if [[ $ARM == pool-high ]]; then active=4; fi
-    source_args=(--backend datasystem --config "${A_CONFIG:?}" --owner-id "${B_ID:?}" --consumer-id "${A_ID:?}") ;;
+    source_args=(--backend datasystem --config "${A_CONFIG:?}" --owner-id "${B_ID:?}" --consumer-id "${A_ID:?}"
+                 --mode "${MODE:-staged}" --deployment-manifest "${DEPLOYMENT_MANIFEST:?}"
+                 --evidence-key-file "${EVIDENCE_KEY_FILE:?}") ;;
   *) exit 2 ;;
 esac
 python -m onload_tests.replay_pressure capture --arm "$ARM" --output "$result" \

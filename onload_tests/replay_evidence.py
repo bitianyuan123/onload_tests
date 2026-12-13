@@ -1,0 +1,166 @@
+"""Identify a field replay's actual software and private configuration without publishing either."""
+
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import sys
+
+
+ROUTE_FIELDS = ("rh2d_mode", "rh2d_provider", "rh2d_multirail")
+SOFTWARE_FIELDS = ("worker_a_sha256", "worker_b_sha256", "driver_version", "cuda_runtime_version",
+                   "ub_version", "provider_build", "bindings_build")
+DEPLOYMENT_FIELDS = ("worker_a_common_flags_sha256", "worker_b_common_flags_sha256",
+                     "topology_id", "placement_id", "observer_profile_id")
+_DIGEST = re.compile(r"[a-fA-F0-9]{64}\Z")
+_TUNING_VARIABLES = (
+    "HISPARSE_BATCH_ACQUIRE", "HISPARSE_BATCH_PLAN", "HISPARSE_MAP_HOST", "HISPARSE_PROFILE",
+    "HISPARSE_STAGING_BYTES", "HISPARSE_MAX_PINNED_BYTES", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS", "CUDA_VISIBLE_DEVICES", "CUDA_LAUNCH_BLOCKING", "CUDA_MODULE_LOADING",
+)
+
+
+def resolve_client_options(config):
+    """Freeze external SDK options once, before constructing either client."""
+    if not isinstance(config, dict):
+        raise ValueError("DataSystem config must be a JSON object")
+    if "client_options_file" not in config:
+        return dict(config)
+    if "client_options" in config:
+        raise ValueError("configure only one client options source")
+    inline = dict(config)
+    try:
+        options = json.loads(Path(inline.pop("client_options_file")).read_bytes())
+    except (OSError, ValueError, TypeError):
+        raise ValueError("could not load external client options") from None
+    if not isinstance(options, dict):
+        raise ValueError("client options must be a JSON object")
+    inline["client_options"] = options
+    return inline
+
+
+def _file_sha(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _module_sha(name):
+    module = sys.modules.get(name)
+    if module is None and getattr(getattr(sys.modules.get("__main__"), "__spec__", None), "name", None) == name:
+        module = sys.modules["__main__"]
+    return _file_sha(module.__file__)
+
+
+def _datasystem_library_sha():
+    # B089 pybind loads a separate client DSO. Identify the actual mapping, including inode.
+    matches = {}
+    with Path("/proc/self/maps").open() as mappings:
+        for line in mappings:
+            fields = line.rstrip().split(maxsplit=5)
+            if len(fields) != 6:
+                continue
+            path = fields[5]
+            if re.fullmatch(r"libdatasystem\.so(?:\.[0-9]+)*", Path(path.removesuffix(" (deleted)")).name):
+                if path.endswith(" (deleted)"):
+                    raise ValueError("mapped client library was deleted")
+                matches[path] = (fields[3], int(fields[4]))
+    if len(matches) != 1:
+        raise ValueError("expected one mapped DataSystem client library")
+    path, (device, inode) = next(iter(matches.items()))
+    stat = Path(path).stat()
+    major, minor = (int(part, 16) for part in device.split(":"))
+    if (os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino) != (major, minor, inode):
+        raise ValueError("mapped client library was replaced")
+    return _file_sha(path)
+
+
+def _runtime_identity(store):
+    modules = ("onload_tests.replay", "onload_tests.replay_kv", "onload_tests.replay_workload",
+               "onload_tests.replay_evidence", "hisparse_onload.bridge", "hisparse_onload.layout",
+               "hisparse_onload.ops", "yr.datasystem.kv_client", "yr.datasystem.lib.libds_client_py")
+    code = {name: _module_sha(name) for name in modules}
+    code["active_sdk"] = _module_sha(type(store).__module__)
+    code["datasystem_dso"] = _datasystem_library_sha()
+    native = os.environ.get("HISPARSE_OPS_LIBRARY")
+    code["copy_library"] = _file_sha(native) if native else None
+    # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
+    base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
+    for name in ("multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner"):
+        source = base / (name + ".py")
+        code[name] = _file_sha(source) if source.is_file() else None
+    torch = sys.modules["torch"]
+    return dict(code=code, python=platform.python_version(), machine=platform.machine(),
+                torch=str(torch.__version__), cuda=torch.version.cuda, numpy=sys.modules["numpy"].__version__)
+
+
+def _valid_section(section, fields):
+    if not isinstance(section, dict):
+        return False
+    for name in fields:
+        value = section.get(name)
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if name.endswith("_sha256") and _DIGEST.fullmatch(value) is None:
+            return False
+    return True
+
+
+def _sealed(key, tag, value):
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hmac.new(key, ("hisparse-replay-v1/" + tag + "\0" + payload).encode(), hashlib.sha256).hexdigest()
+
+
+def collect_evidence(*, config, manifest_path=None, key_file=None, store=None):
+    """Return keyed, comparable IDs. Missing evidence is explicit and does not stop the workload."""
+    gaps = []
+    result = dict(software_id=None, common_config_id=None, placement_id=None, route_config_id=None, evidence_gaps=gaps)
+    try:
+        key = Path(key_file).read_bytes() if key_file is not None else b""
+    except (OSError, TypeError, ValueError):
+        key = b""
+    if len(key) < 32:
+        gaps.append("missing or invalid site comparison key (at least 32 random bytes)")
+        return result
+
+    try:
+        manifest = json.loads(Path(manifest_path).read_bytes()) if manifest_path is not None else None
+    except (OSError, TypeError, ValueError):
+        manifest = None
+    if not isinstance(manifest, dict) or type(manifest.get("schema")) is not int or manifest["schema"] != 1:
+        gaps.append("missing or unsupported site deployment manifest")
+        manifest = {}
+    software = manifest.get("software")
+    deployment = manifest.get("deployment")
+    if not _valid_section(software, SOFTWARE_FIELDS):
+        gaps.append("incomplete site worker, driver, transport or binding build evidence")
+    else:
+        try:
+            result["software_id"] = _sealed(key, "software", [software, _runtime_identity(store)])
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            gaps.append("actual replay, shared operator or DataSystem SDK files could not be identified")
+
+    if not _valid_section(deployment, DEPLOYMENT_FIELDS):
+        gaps.append("incomplete site flags, topology, placement or observer evidence")
+        deployment = {}
+    else:
+        result["placement_id"] = _sealed(key, "placement", [deployment["topology_id"], deployment["placement_id"]])
+
+    try:
+        config = resolve_client_options(config)
+        route = {k: config[k] for k in ROUTE_FIELDS if k in config}
+        route["rh2d_mode"] = config.pop("rh2d_mode", "staged")
+        result["route_config_id"] = _sealed(key, "route", route)
+        if deployment:
+            flags = {k: v for k, v in deployment.items() if k not in ("topology_id", "placement_id")}
+            environment = {k: os.environ.get(k) for k in _TUNING_VARIABLES}
+            affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+            result["common_config_id"] = _sealed(key, "common", [config, flags, environment, affinity])
+    except (OSError, TypeError, ValueError):
+        gaps.append("effective DataSystem config could not be identified")
+    return result

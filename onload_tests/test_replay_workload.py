@@ -64,6 +64,44 @@ class TestReplay(unittest.TestCase):
         self.assertIsNone(metric["tpot_ms"])
         self.assertAlmostEqual(metric["tokens_per_s"], 2 / .033)
 
+    def test_trace_matches_token_clock_and_records_batch_once(self):
+        spec = ReplaySpec(requests=2, steps=2, layers=1, context_rows=12, topk=3, hot_rows=3,
+                          pattern="controlled", miss_count=0, repeats=1)
+        events = []
+        backend = Backend()
+        backend.time = 123_000_000
+        summary = backend.run(spec, layer_trace=events.append)
+        self.assertEqual(summary["run_start_ns"], 123_000_000)
+        original = Backend().run(spec)
+        self.assertNotIn("run_start_ns", original)
+        self.assertEqual(summary["trace_id"], original["trace_id"])
+        self.assertEqual([r["event"] for r in events], ["layer_start", "layer_end"] * 2)
+        for step, (begin, end) in enumerate(zip(events[::2], events[1::2])):
+            self.assertEqual(begin["run_start_ns"], 123_000_000)
+            self.assertEqual(begin["start_ns"], end["start_ns"])
+            self.assertEqual(begin["clock"], "monotonic_ns")
+            self.assertEqual(end["end_ns"] - begin["start_ns"], 1_000_000)
+            self.assertEqual((end["layer"], end["phase"], end["status"]), (0, "complete", "ok"))
+            self.assertIsNone(end["onload_ns"])
+            self.assertEqual(begin["requests"], [dict(request_id=i, step=step, miss_rows=None) for i in range(2)])
+            self.assertEqual(end["requests"], [dict(request_id=i, step=step, miss_rows=0 if step else 2)
+                                               for i in range(2)])
+            for request in summary["per_request"]:
+                self.assertEqual(request["token_ms"][step], (end["end_ns"] - end["run_start_ns"]) / 1e6)
+
+    def test_planning_failure_keeps_layer_and_request_identity(self):
+        spec = ReplaySpec(requests=1, steps=1, layers=1, context_rows=4, topk=1, hot_rows=1, pattern="recorded")
+        events = []
+        backend = Backend()
+        with self.assertRaises(ValueError):
+            backend.run(spec, row_trace=np.array([[[[9]]]]), layer_trace=events.append)
+        self.assertFalse(backend.live)
+        self.assertEqual([r["event"] for r in events], ["layer_start", "layer_end"])
+        end = events[-1]
+        self.assertEqual((end["status"], end["phase"], end["error_type"]), ("error", "planning", "ValueError"))
+        self.assertEqual(end["requests"], [dict(request_id=0, step=0, miss_rows=None)])
+        self.assertIsNone(end["planning_ns"])
+
     def test_policy_invariant_trace_with_controlled_misses_and_duplicates(self):
         for pattern in ("hotspot", "window", "uniform", "controlled"):
             spec = ReplaySpec(requests=5, steps=8, layers=3, context_rows=48, topk=8, hot_rows=10,

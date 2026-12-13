@@ -1,11 +1,14 @@
 """Replay layer-level sparse KV misses under a measured request arrival schedule."""
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import resource
 import sys
+from uuid import uuid4
 
 from .replay_workload import ReplaySpec, run_replay
 
@@ -38,6 +41,11 @@ def parser(argv):
     p.add_argument("--backend", choices=("local", "fixture", "datasystem"), default="local")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cpu")
     p.add_argument("--config", type=Path)
+    p.add_argument("--mode", choices=("staged", "required"),
+                   help="override only the DataSystem read route in this configuration")
+    p.add_argument("--deployment-manifest", type=Path, help="site artifact, configuration and topology manifest")
+    p.add_argument("--evidence-key-file", type=Path, help="shared private HMAC key for comparing field runs")
+    p.add_argument("--layer-trace", type=Path, help="create a new diagnostic JSONL file of layer timings")
     p.add_argument("--owner-id")
     p.add_argument("--consumer-id")
     p.add_argument("--output", type=Path, help="write the same successful JSON as stdout")
@@ -101,25 +109,32 @@ def execute(a):
     result = dict(case=a.case, workload=asdict(spec), shape=asdict(shape), backend=a.backend, device=a.device,
                   max_active=a.max_active, batch_size=a.batch_size, io_workers=a.io_workers, verify=a.verify, request_kv_bytes=initial_bytes,
                   max_active_history_bytes=min(a.requests, a.max_active) * initial_bytes)
+    if a.mode and a.backend != "datasystem":
+        raise ValueError("--mode applies only to DataSystem")
+    if a.output and a.layer_trace and a.output.resolve() == a.layer_trace.resolve():
+        raise ValueError("result JSON and layer trace require separate files")
     if a.describe:
         return {**result, "status": "PLAN"}
     import numpy as np
     import torch
     from hisparse_onload import open_store
     from .fixture import fixture_store
+    from .replay_evidence import collect_evidence, resolve_client_options
 
     if a.device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA device unavailable")
     store = None
+    config = None
     mode = a.backend
     if a.backend == "datasystem":
         if not a.config or not a.owner_id or not a.consumer_id or a.owner_id == a.consumer_id:
             raise ValueError("DataSystem capacity replay requires a config and distinct owner/consumer IDs")
-        config = json.loads(a.config.read_text())
-        mode = config.get("rh2d_mode", "staged")
+        config = resolve_client_options(json.loads(a.config.read_text()))
+        mode = a.mode or config.get("rh2d_mode", "staged")
+        config = {**config, "profile": True, "rh2d_mode": mode}
         if mode not in ("staged", "required"):
             raise ValueError("use an explicit staged or required route for performance comparisons")
-        store = open_store({**config, "profile": True})
+        store = open_store(config)
         if getattr(store, "rh2d_mode", "staged") != mode:
             raise ValueError("installed SDK or bridge does not support the requested route")
     elif a.config or a.owner_id or a.consumer_id:
@@ -137,11 +152,22 @@ def execute(a):
     if a.device == "cuda":
         torch.cuda.reset_peak_memory_stats()
     row_trace = np.load(a.row_trace, mmap_mode="r", allow_pickle=False) if a.row_trace else None
+    run_id = uuid4().hex
+    provenance = collect_evidence(config=config, manifest_path=a.deployment_manifest,
+                                  key_file=a.evidence_key_file, store=store)
+    rail_snapshot = getattr(store, "device_read_stats", None) if mode == "required" else None
+    before = rail_snapshot() if callable(rail_snapshot) else {}
     data = ReplayKV(shape, context_rows=a.context_rows, layers=a.layers, hot_rows=a.hot_rows,
                     device=a.device, store=store, owner_id=a.owner_id, consumer_id=a.consumer_id,
                     verify=a.verify, local_pinned=pinned, local_copy=a.local_copy or "packed", io_workers=a.io_workers)
     try:
-        replay = run_replay(spec, data, max_active=a.max_active, batch_size=a.batch_size, row_trace=row_trace)
+        with a.layer_trace.open("x", encoding="utf-8") if a.layer_trace else nullcontext() as trace:
+            def write_layer(event):
+                trace.write(json.dumps({"run_id": run_id, **event}, allow_nan=False) + "\n")
+                trace.flush()
+
+            replay = run_replay(spec, data, max_active=a.max_active, batch_size=a.batch_size,
+                                row_trace=row_trace, layer_trace=write_layer if trace else None)
     finally:
         data.close()
     if a.ttft_slo_ms is not None:
@@ -151,13 +177,21 @@ def execute(a):
                          "met_requests": passed, "total_requests": a.requests,
                          "good_requests_per_s": replay["requests_per_s"] * passed / a.requests}
     stats = data.stats()
+    after = rail_snapshot() if callable(rail_snapshot) else {}
+    names = config.get("rh2d_multirail", {}).get("rails", ()) if config else ()
+    stats["rail_profile"] = {
+        f"rail_{i}": {key: value - before.get(rail, {}).get(key, 0) for key, value in after[rail].items()}
+        for i, rail in enumerate(dict.fromkeys([*names, *sorted(after)])) if rail in after
+    }
     capacity = {k: replay[k] for k in ("trace_id", "observed_peak_active", "completed_requests", "generated_tokens")}
     capacity.update({k: stats.get(k) for k in ("owner_checked_pages", "owner_only_pages_at_admission",
                                              "consumer_replica_pages_after_read", "post_read_checked_pages")})
     capacity["initial_kv_bytes_per_request"] = initial_bytes
     if store is not None and store.window_used:
         raise RuntimeError("read or write window still leased at run end")
-    return {**result, "status": "OK", "mode": mode, "torch": str(torch.__version__),
+    return {**result, "status": "OK", "run_id": run_id, "capture_id": os.getenv("HISPARSE_CAPTURE_ID"),
+            "mode": mode, "layer_trace_enabled": bool(a.layer_trace),
+            "provenance": provenance, "torch": str(torch.__version__),
             "local_memory": ("pinned" if pinned else "pageable") if a.backend == "local" else None,
             "local_copy": (a.local_copy or "packed") if pinned else None,
             "capacity": capacity, "replay": replay, "data": stats,

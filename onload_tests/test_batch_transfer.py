@@ -22,6 +22,12 @@ class BatchTest(unittest.TestCase):
         self.items = [(ref, self.dst, self.layout, self.layout, [(3, i + 1)])
                       for i, ref in enumerate(self.refs)]
 
+    def test_device_routes_fail_before_connecting_on_host_only_bridge(self):
+        for config in ({"rh2d_mode": "required"}, {"rh2d_mode": "auto"}, {"rh2d_provider": "multirail"},
+                       {"rh2d_mode": "staged", "rh2d_multirail": {}}):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "staged bridge"):
+                bridge.open_store(config)
+
     def test_disabled_and_older_sdk_preserve_scalar_path(self):
         old = SimpleNamespace(acquire_read=self.store.acquire_read)
         for base, gate in ((old, "1"), (self.store, "0")):

@@ -1,5 +1,7 @@
 # 给 URMA 主存池现场 agent 的接续任务
 
+本轮优先关闭主存池的功能缺口，建立可交接的性能基线；记录高并发受限内存的收益或负收益。现场 agent 遇到可复现瓶颈时可直接从基线建分支、改代码、回归并提交最小补丁。逐轮验收、慢 token 诊断和补丁保留条件见[现场性能优化步骤](hisparse-performance-optimization.md)。
+
 长上下文、多个 decode 步及 A 主存受限时，使用[业务负载回放](hisparse-workload-replay.md)和[同轨迹三组容量对照](hisparse-capacity-field.md)。
 
 **建议继续原现场会话。** 该会话已掌握两台机器、B089 构建缓存、测试实例、原始日志与失败复现条件。复用现有基础设施，在干净的检出目录和新测试命名空间开始。目标是缩短实际 decode 稀疏读 p99，同时校验每个输出字节、前缀隔离和读窗口归还。[实测基线和口径](field-results-20261213.md) · [原有双机验收命令](field-agent-prompt.md)
