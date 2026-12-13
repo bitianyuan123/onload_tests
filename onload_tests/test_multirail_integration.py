@@ -1,6 +1,7 @@
 import hashlib
 import sys
 import unittest
+from copy import copy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -19,10 +20,12 @@ class OwnerTransport(MemoryTransport):
         self.owner = owner
 
     def acquire_verified_source(self, key, size, digest):
-        self.data = self.owner.objects[key]
-        if len(self.data) != size or hashlib.sha256(self.data).hexdigest() != digest:
+        payload = self.owner.objects[key]
+        if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
             raise ValueError("corrupt source")
-        source = MemorySource(self)
+        source_transport = copy(self)
+        source_transport.data = payload
+        source = MemorySource(source_transport)
         self.sources.append(source)
         return source
 

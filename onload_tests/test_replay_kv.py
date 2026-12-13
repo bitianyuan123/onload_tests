@@ -37,6 +37,10 @@ class TestReplayKV(unittest.TestCase):
             ends = [r for r in events if r["event"] == "layer_end"]
             self.assertEqual([r["issued_shards"] for r in ends], [8, 0])
             self.assertEqual([r["selected_onload_bytes"] for r in ends], [4 * shape.row_bytes, 0])
+            distribution = data.stats()["batch_layer_onload_ns"]
+            for group, event in zip(("with_misses", "all_hits"), ends):
+                self.assertEqual(distribution[group]["samples"], 1)
+                self.assertEqual(distribution[group]["quantiles"]["p99"], event["onload_ns"])
             for r in ends:
                 durations = [r[key] for key in ("planning_ns", "onload_ns", "attention_ns", "verification_ns")]
                 self.assertTrue(all(t >= 0 for t in durations))

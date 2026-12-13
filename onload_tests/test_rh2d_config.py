@@ -1,6 +1,10 @@
+import io
+import json
 import sys
+import tempfile
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,6 +13,7 @@ from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from hisparse_onload.bridge import PageTransfer, _rh2d_destination, open_store
 from hisparse_onload.testing import NativeKVFixture, load_test_sdk
+from onload_tests import two_host
 from onload_tests.test_rh2d import OwnerProvider
 
 
@@ -34,10 +39,16 @@ class TestRH2DConfig(unittest.TestCase):
         )
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.dict(sys.modules, {
+        modules = {
             "yr.datasystem.hisparse": load_test_sdk(),
             "yr.datasystem.kv_client": SimpleNamespace(KVClient=self.kv),
-        }))
+        }
+        for name, module in modules.items():
+            if name in sys.modules:
+                stack.callback(sys.modules.__setitem__, name, sys.modules[name])
+            else:
+                stack.callback(sys.modules.pop, name, None)
+            sys.modules[name] = module
         self.entries = stack.enter_context(patch("hisparse_onload.providers.entry_points"))
 
     def test_provider_binds_per_initialized_session(self):
@@ -90,6 +101,70 @@ class TestRH2DConfig(unittest.TestCase):
         self.entries.return_value = []
         with self.assertRaisesRegex(RuntimeError, "found 0"):
             open_store(dict(self.config, rh2d_mode="auto", rh2d_provider="missing"))
+
+    def test_metadata_session_shares_config_without_opening_device_backend(self):
+        config = dict(self.config, rh2d_mode="required", rh2d_provider="missing-provider")
+        self.entries.return_value = []
+        metadata = open_store(config, host_only=True, require_prefix_candidate=True)
+        self.assertEqual(metadata.rh2d_mode, "staged")
+        self.assertEqual(metadata.resolve(["cold"]), [None])
+        self.entries.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "rh2d_mode"):
+            open_store(dict(config, rh2d_mode="unknown"), host_only=True)
+        with self.assertRaisesRegex(RuntimeError, "found 0"):
+            open_store(config)
+
+    def test_required_native_session_checks_reader_at_open(self):
+        config = dict(self.config, rh2d_mode="required")
+        with self.assertRaisesRegex(RuntimeError, "verified device reads"):
+            open_store(config)
+        with patch.object(EndpointKV, "acquire_verified_device_read", Mock(), create=True):
+            self.assertEqual(open_store(config).rh2d_mode, "required")
+
+    def test_explicit_route_cannot_change_when_binding_a_private_or_claimed_store(self):
+        for mode, other in (("required", "staged"), ("required", "auto"), ("staged", "required")):
+            transfer = PageTransfer(SimpleNamespace(rh2d_mode=mode))
+            with self.subTest(mode=mode, other=other), self.assertRaisesRegex(ValueError, "cannot bind"):
+                transfer.for_store(SimpleNamespace(rh2d_mode=other))
+            self.assertEqual(transfer.for_store(SimpleNamespace()).rh2d_mode, mode)
+
+    def test_two_host_explicit_modes_use_one_config(self):
+        config = dict(self.config, rh2d_mode="auto", rh2d_provider="missing-provider")
+        # The CPU loopback shares the owner's backing; require both roles to initialize normally.
+        client = EndpointKV()
+        self.kv.side_effect = lambda **options: client
+        self.entries.return_value = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "config.json")
+            path.write_text(json.dumps(config))
+            base = ["--backend", "datasystem", "--config", str(path), "--run-id", "mode-proof",
+                    "--rows", "4", "--pages", "2", "--width", "1", "--topk", "2",
+                    "--iterations", "3", "--warmup", "1", "--bench-workload", "attention"]
+            out = io.StringIO()
+            with redirect_stdout(out):
+                two_host.main([*base, "--device", "cpu", "--mode", "staged"])
+            report = json.loads(out.getvalue())
+            stats = report["bench"]["transfer_profile_measured"]
+            self.assertEqual(report["rh2d_mode"], "staged")
+            self.assertEqual(report["check"]["attention"], "passed")
+            self.assertEqual((stats["read_host_pages"], stats["read_selected_bytes"]), (6, 48))
+            self.assertGreater(report["bench"]["sdk_profile_measured"]["materializations"], 0)
+            for phase in ("prepare", "purge"):
+                with self.subTest(phase=phase), redirect_stdout(io.StringIO()) as admin:
+                    two_host.main([*base, "--phase", phase, "--device", "cpu", "--mode", "required"])
+                result = json.loads(admin.getvalue())
+                self.assertEqual((result["requested_mode"], result["rh2d_mode"]), ("required", "staged"))
+                self.assertFalse(result["require_rh2d"])
+            self.entries.assert_not_called()
+            gpu = [*base, "--phase", "bench", "--device", "cuda", "--owner-id", "B", "--consumer-id", "A"]
+            with (patch.object(torch.cuda, "is_available", return_value=True),
+                  patch.object(torch.cuda, "reset_peak_memory_stats"),
+                  patch.object(torch, "set_float32_matmul_precision"),
+                  self.assertRaisesRegex(RuntimeError, "found 0")):
+                two_host.main([*gpu, "--mode", "required"])
+            self.assertEqual(json.loads(path.read_text()), config)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                two_host.main([*gpu, "--mode", "staged", "--require-rh2d"])
 
     def test_legacy_sdk_auto_uses_existing_constructor(self):
         class LegacyStore:

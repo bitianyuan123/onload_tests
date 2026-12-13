@@ -160,6 +160,26 @@ def _quantiles(values):
     return result
 
 
+def miss_batch_layer_latency(data):
+    groups = data.get("batch_layer_onload_ns")
+    if groups is None:
+        return None
+    total = 0
+    for name in ("with_misses", "all_hits"):
+        n, quantiles = groups[name]["samples"], groups[name]["quantiles"]
+        if type(n) is not int or n < 0 or (n == 0) != (quantiles is None):
+            raise ValueError("invalid batch-layer latency samples")
+        if n:
+            values = [quantiles[f"p{p}"] for p in (50, 95, 99)]
+            if not all(type(v) in (float, int) and math.isfinite(v) and v >= 0 for v in values) or values != sorted(values):
+                raise ValueError("invalid batch-layer latency quantiles")
+        total += n
+    miss = groups["with_misses"]
+    if total != data["attention_batches"] or bool(miss["samples"]) != bool(data["miss_rows"]):
+        raise ValueError("batch-layer latency counts disagree with the executed work")
+    return {"samples": miss["samples"], "p99_ms": miss["quantiles"]["p99"] / 1e6 if miss["samples"] else None}
+
+
 def request_latency_samples(rows, workload):
     requests, steps = workload["requests"], workload["steps"]
     if min(requests, steps) < 1 or len(rows) != requests or {r["request_id"] for r in rows} != set(range(requests)):
@@ -234,6 +254,7 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
     ready = deque()
     next_rid = peak_active = peak_batch = decode_ns = 0
     batches = Counter()
+    schedule = hashlib.sha256()
     start = clock_ns()
 
     def elapsed():
@@ -268,6 +289,7 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
                 continue
 
             batch = [ready.popleft() for _ in range(min(len(ready), batch_size))]
+            schedule.update(struct.pack(f"<{1 + len(batch)}Q", len(batch), *batch))
             peak_batch = max(peak_batch, len(batch))
             batches[len(batch)] += 1
             sweep_start = elapsed()
@@ -316,7 +338,7 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
         metrics["run_start_ns"] = start
     return dict(**metrics, itl_ms=_quantiles(all_itl), per_request=per_request,
                 observed_peak_active=peak_active, peak_batch=peak_batch, batches_by_size=dict(batches),
-                trace_id=trace.hexdigest(), wall_s=wall_s, decode_active_s=decode_s,
+                trace_id=trace.hexdigest(), batch_schedule_id=schedule.hexdigest(), wall_s=wall_s, decode_active_s=decode_s,
                 decode_active_tokens_per_s=total_tokens / decode_s if decode_s else None, completed_requests=spec.requests,
                 generated_tokens=total_tokens, tokens_per_s=total_tokens / wall_s if wall_s else None,
                 requests_per_s=spec.requests / wall_s if wall_s else None,

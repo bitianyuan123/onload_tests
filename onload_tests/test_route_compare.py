@@ -29,7 +29,7 @@ def capture(mode, *, rep, verified=False, requests=256):
         "capacity": {"trace_id": "trace", "completed_requests": requests, "generated_tokens": tokens,
                      "observed_peak_active": 2, "owner_checked_pages": shards, "owner_only_pages_at_admission": shards,
                      "post_read_checked_pages": 16, "consumer_replica_pages_after_read": 8 if mode == "staged" else 0},
-        "replay": {"trace_id": "trace", "per_request": rows, "tokens_per_s": 20 / spacing,
+        "replay": {"trace_id": "trace", "batch_schedule_id": "same-batches", "per_request": rows, "tokens_per_s": 20 / spacing,
                    "requests_per_s": 20 / (spacing * steps), "decode_active_tokens_per_s": 24 / spacing,
                    "batches_by_size": {"2": tokens // 2}},
         "data": {"transfer": xfer, "sdk": sdk, "issued_shards": shards, "miss_rows": shards,
@@ -53,6 +53,44 @@ def pair(rep, verified=False, requests=256):
 
 
 class TestRouteComparison(unittest.TestCase):
+    def test_actual_batch_membership_and_miss_latency_evidence(self):
+        p = pair(0)
+        for timing_ns, record in zip((200_000, 180_000), p):
+            data = record["run"]["data"]
+            data["batch_layer_onload_ns"] = {
+                "with_misses": {"samples": data["attention_batches"],
+                                "quantiles": {"p50": 100_000, "p95": 150_000, "p99": timing_ns}},
+                "all_hits": {"samples": 0, "quantiles": None},
+            }
+        result = compare([p])["rounds"][0]
+        self.assertAlmostEqual(result["required_minus_staged_miss_batch_p99_ms"], -0.02)
+        self.assertEqual(result["staged"]["materialized_bytes_per_selected_byte"], 4)
+        p[1]["run"]["replay"]["batch_schedule_id"] = "different-members"
+        result = compare([p])
+        self.assertTrue(any("schedule" in reason for reason in result["evidence_gaps"]))
+        self.assertIsNone(result["rounds"][0]["required_minus_staged_miss_batch_p99_ms"])
+        p[1]["run"]["data"]["batch_layer_onload_ns"]["with_misses"]["samples"] -= 1
+        with self.assertRaisesRegex(ValueError, "latency counts"):
+            compare([p])
+
+    def test_multirail_conservation_allows_an_idle_member(self):
+        p = pair(0)
+        for record in p:
+            record["run"]["data"]["configured_rail_count"] = 2
+        direct = p[1]["run"]["data"]
+        size = direct["selected_onload_bytes"]
+        counts = dict(posted_wrs=2, posted_sges=3, posted_bytes=size, completed_bytes=size, completed_wrs=2, cq_errors=0)
+        direct["rail_profile"] = {"rail_0": counts, "rail_1": {}}
+        self.assertFalse(any("rail" in msg for msg in compare([p])["evidence_gaps"]))
+        for key, wrong in (("completed_wrs", 1), ("posted_sges", 1), ("completed_bytes", 1), ("cq_errors", 1)):
+            with self.subTest(key=key), patch.dict(counts, {key: wrong}), self.assertRaisesRegex(ValueError, "rail"):
+                compare([p])
+        with patch.dict(counts, {"posted_bytes": size - 1, "completed_bytes": size - 1}):
+            with self.assertRaisesRegex(ValueError, "sparse payload"):
+                compare([p])
+        del direct["rail_profile"]["rail_1"]
+        self.assertTrue(any("rail counters" in msg for msg in compare([p])["evidence_gaps"]))
+
     def test_reports_independent_rounds_with_observed_samples(self):
         result = compare([pair(rep) for rep in range(3)], pair("check", True))
         self.assertEqual(result["status"], "MATCHED_ROUTE_REPLAY")

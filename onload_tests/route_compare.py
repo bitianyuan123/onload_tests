@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from .replay_pressure import capture_gaps
-from .replay_workload import _quantiles, request_latency_samples
+from .replay_workload import _quantiles, miss_batch_layer_latency, request_latency_samples
 
 
 TIMING_PAIRS = 3
@@ -18,6 +18,45 @@ _MISSING = object()
 
 def _finite(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def _check_rails(data, mode, gaps):
+    count, rails = data.get("configured_rail_count", 0), data.get("rail_profile", {})
+    if mode == "staged":
+        if rails:
+            raise ValueError("staged replay recorded device rail activity")
+        return
+    if type(count) is not int or count < 0:
+        raise ValueError("invalid configured rail count")
+    if not count:
+        return
+    expected = {f"rail_{i}" for i in range(count)}
+    if rails.keys() - expected:
+        raise ValueError("unconfigured device rail in replay counters")
+    complete = rails.keys() == expected
+    if not complete:
+        gaps.append("missing configured logical rail counters")
+    completed = 0
+    for counters in rails.values():
+        if not counters:
+            continue
+        if counters.get("cq_errors", 0):
+            raise ValueError("device rail recorded a completion error")
+        fields = ("posted_wrs", "posted_sges", "posted_bytes", "completed_wrs", "completed_bytes", "cq_errors")
+        if not all(k in counters for k in fields):
+            gaps.append("incomplete device rail WR, SGE or completion counters")
+            complete = False
+            continue
+        if (any(type(counters[k]) is not int or counters[k] < 0 for k in fields)
+                or counters["posted_wrs"] != counters["completed_wrs"]
+                or counters["posted_bytes"] != counters["completed_bytes"]
+                or counters["posted_sges"] < counters["posted_wrs"]
+                or bool(counters["posted_bytes"]) != bool(counters["posted_wrs"])):
+            raise ValueError("inconsistent device rail delivery")
+        completed += counters["completed_bytes"]
+    payload = data["selected_onload_bytes"]
+    if completed > payload or (complete and completed != payload):
+        raise ValueError("device rail bytes differ from sparse payload")
 
 
 def _route(record, mode, verify, gaps):
@@ -78,6 +117,7 @@ def _route(record, mode, verify, gaps):
         raise ValueError("required: found staged activity or missing direct completions")
     if mode == "staged" and (direct or staged != shards or (shards and (mats <= 0 or host_bytes <= 0))):
         raise ValueError("staged: missing host materialization or CUDA staged delivery evidence")
+    _check_rails(data, mode, gaps)
     samples = request_latency_samples(replay["per_request"], workload)
     counts = {k: len(v) for k, v in samples.items()}
     latency = {k: _quantiles(v)["p99"] if v else None for k, v in samples.items()}
@@ -88,6 +128,8 @@ def _route(record, mode, verify, gaps):
             "shards": shards, "selected_bytes": nbytes, "materializations": mats, "materialized_bytes": host_bytes,
             "post_read_a_replicas": replicas, "post_read_sample_size": checked,
             "onload_ns": data.get("onload_ns"), "attention_ns": data.get("attention_ns"),
+            "miss_batch_layer": miss_batch_layer_latency(data),
+            "materialized_bytes_per_selected_byte": host_bytes / nbytes if nbytes else None,
             "sdk_read_native_calls": sdk.get("read_native_calls", 0),
             "logical_rails": data.get("rail_profile", {}), "observed_peak_active": cap["observed_peak_active"],
             "a_scope_peak_bytes": after.get("lifetime_peak_bytes"), "a_scope_events": record.get("event_deltas"),
@@ -115,6 +157,7 @@ def _conditions(record):
         result[key] = limits.get(key, _MISSING)
     for key in ("environment_id", "worker_count", "arm"):
         result[key] = record.get(key)
+    result["configured_rail_count"] = run["data"].get("configured_rail_count", _MISSING)
     return result
 
 
@@ -186,11 +229,19 @@ def compare(pairs, check_pair=None):
             checked = {mode: summary["capture_id"] for mode, summary in summaries.items()}
             continue
         a, b = summaries["staged"], summaries["required"]
+        schedules = [rec["run"]["replay"].get("batch_schedule_id") for rec in pair]
+        schedule_matches = bool(schedules[0]) and schedules[0] == schedules[1]
+        if not schedule_matches:
+            evidence.append("actual decode batch schedule missing or different between modes")
         if (a["decode_batch_counts"] != b["decode_batch_counts"]
                 or pair[0]["run"]["capacity"]["observed_peak_active"] != pair[1]["run"]["capacity"]["observed_peak_active"]):
             evidence.append("achieved admission or batch distribution differs between the two modes")
+        left, right = a["miss_batch_layer"], b["miss_batch_layer"]
+        qualified_miss = (schedule_matches and left and right and left["samples"] == right["samples"]
+                          and left["samples"] >= P99_SAMPLES)
         rounds.append({
             "pair": len(rounds) + 1, **summaries,
+            "required_minus_staged_miss_batch_p99_ms": right["p99_ms"] - left["p99_ms"] if qualified_miss else None,
             "required_minus_staged_p99_ms": {key: b["p99"][key] - a["p99"][key] if a["p99"][key] is not None else None
                                              for key in a["p99"]},
             "required_over_staged_tokens_per_s": b["tokens_per_s"] / a["tokens_per_s"],

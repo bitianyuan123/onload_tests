@@ -98,15 +98,29 @@ def verify_owner(store, refs, args):
 
 
 def verify_direct_reads(profiles, *, pages, selected_bytes, materializations):
+    verify_read_route("required", "cuda", profiles, pages=pages, selected_bytes=selected_bytes,
+                      materializations=materializations)
+
+
+def verify_read_route(mode, device, profiles, *, pages, selected_bytes, materializations):
     def total(key):
         return sum(profile.get(key, 0) for profile in profiles)
 
-    reads = (total("read_rh2d_pages"), total("read_pages"), total("read_selected_bytes"))
-    if pages <= 0 or selected_bytes <= 0 or reads != (pages, pages, selected_bytes) or materializations:
-        raise AssertionError(
-            "RH2D gate requires all selected bytes via direct reads "
-            "and zero SDK payload materializations"
-        )
+    gpu_staged = sum(total(f"read_{path}_pages") for path in ("mapped", "staging", "mixed"))
+    direct = total("read_rh2d_pages")
+    host = total("read_host_pages")
+    if (pages <= 0 or selected_bytes <= 0 or total("read_pages") != pages
+            or total("read_selected_bytes") != selected_bytes or total("read_rh2d_fallback_pages")):
+        raise AssertionError(f"{mode} route did not deliver the expected pages and bytes")
+    if mode == "required":
+        if direct != pages or host or gpu_staged or materializations:
+            raise AssertionError("RH2D requires direct reads and zero SDK payload materializations")
+    elif mode == "staged":
+        delivered = (host, gpu_staged) if device == "cpu" else (gpu_staged, host)
+        if delivered != (pages, 0) or direct or materializations <= 0:
+            raise AssertionError("staged reads require host materialization and delivery to the requested device")
+    else:
+        raise ValueError("route proof requires staged or required mode")
 
 
 def read_port_counters(paths):
@@ -194,22 +208,22 @@ def check(store, args, prefix):
 
 
 def check_decode(store, args, hits):
-    required = getattr(args, "require_rh2d", False)
-    profile = True if required else None
+    mode = "required" if getattr(args, "require_rh2d", False) else getattr(args, "mode", None)
+    profile = True if mode else None
     public = PageTransfer(store, profile=profile)
     layout = RowLayout.linear(args.rows, 4 * args.width)
     private = store.private_request()
     tail = PageTransfer(private.store, profile=profile)
     selected = [(args.pages - 1, args.rows - 1), (0, 1), (args.pages, 0), (0, 1)]
     outputs, references = [], []
-    before = store.profile_snapshot().get("materializations", 0) if required else 0
+    before = store.profile_snapshot().get("materializations", 0) if mode else 0
     with closing_request(private):
         for plane, name in enumerate(("key", "value")):
             row = kv_page(args.pages, args.rows, args.width, plane)[:1].to(args.device)
             ref = tail.write(
                 "decode/" + name, row, layout, layout, [(0, 0)], layout.page_bytes
             )
-            if required:
+            if mode:
                 verify_owner(private.store, [ref], args)
             if store.resolve(["decode/" + name]) != [None]:
                 raise AssertionError("decode page became visible to prefix lookup")
@@ -241,9 +255,9 @@ def check_decode(store, args, hits):
             rtol=1e-5,
             atol=1e-5,
         )
-    if required:
-        verify_direct_reads(
-            (public.stats(), tail.stats()),
+    if mode:
+        verify_read_route(
+            mode, args.device, (public.stats(), tail.stats()),
             pages=2 * len({p for p, _ in selected}),
             selected_bytes=2 * len(selected) * args.width * 4,
             materializations=store.profile_snapshot().get("materializations", 0) - before,
@@ -276,8 +290,9 @@ def benchmark(store, args, prefix):
     if batch_plan not in ("plane", "step"):
         raise ValueError("HISPARSE_BATCH_PLAN must be plane or step")
     owner = store.private_request() if args.source == "pool" else None
+    mode = "required" if getattr(args, "require_rh2d", False) else getattr(args, "mode", None)
     measure_route = getattr(store, "rh2d_mode", "staged") != "staged"
-    transfer = PageTransfer(owner.store, profile=True if measure_route else None) if owner else None
+    transfer = PageTransfer(owner.store, profile=True if mode or measure_route else None) if owner else None
     if not owner:
         batch_plan = "local"
     elif not transfer.batch_acquire:
@@ -441,9 +456,9 @@ def benchmark(store, args, prefix):
             for key, value in (transfer.stats() if transfer else {}).items()
         }
         read_pages = args.iterations * step_pages * planes if owner else 0
-        if getattr(args, "require_rh2d", False):
-            verify_direct_reads(
-                (route_delta,), pages=read_pages, selected_bytes=useful,
+        if mode:
+            verify_read_route(
+                mode, args.device, (route_delta,), pages=read_pages, selected_bytes=useful,
                 materializations=sdk_delta.get("materializations", 0),
             )
         return {
@@ -480,13 +495,15 @@ def benchmark(store, args, prefix):
         }
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--backend", choices=("fixture", "datasystem"), required=True)
     p.add_argument(
         "--phase", choices=("prepare", "check", "bench", "all", "purge"), default="all"
     )
     p.add_argument("--config", type=Path)
+    p.add_argument("--mode", choices=("staged", "required"),
+                   help="use this DataSystem read mode and verify it during pool check/bench")
     p.add_argument(
         "--verify-all-shards",
         action="store_true",
@@ -536,7 +553,14 @@ def main():
         "--require-rh2d", action="store_true",
         help="require direct reads for every measured gather and zero reader-side SDK payload materializations",
     )
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.mode and (args.backend != "datasystem" or args.source != "pool"):
+        p.error("--mode requires a DataSystem pool source")
+    if args.mode == "staged" and args.require_rh2d:
+        p.error("--mode staged conflicts with --require-rh2d")
+    host_only = args.phase in ("prepare", "purge")
+    if args.mode == "required" and not host_only:
+        args.require_rh2d = True
     if (
         min(args.width, args.pages, args.iterations, args.concurrency, args.topk) < 1
         or args.rows < 2
@@ -549,13 +573,15 @@ def main():
     if args.consumer_id and not args.owner_id:
         p.error("--consumer-id requires --owner-id")
     if args.require_rh2d and not (
-        args.backend == "datasystem" and args.device == "cuda" and args.phase in ("check", "bench")
+        args.backend == "datasystem" and args.device == "cuda"
+        and (args.phase in ("check", "bench") or (args.phase == "all" and args.mode == "required"))
         and args.source == "pool" and args.owner_id and args.consumer_id
         and args.owner_id != args.consumer_id and not args.verify_all_shards
     ):
         p.error(
-            "--require-rh2d requires a CUDA DataSystem pool check/bench with distinct owner "
-            "and consumer IDs. Run full-shard verification separately."
+            "RH2D read verification requires a CUDA DataSystem pool check/bench with distinct "
+            "owner and consumer IDs (--mode required also supports --phase all). "
+            "Run full-shard verification separately."
         )
     if args.owner_id and args.backend != "datasystem":
         p.error("placement checks require DataSystem")
@@ -581,11 +607,16 @@ def main():
         if args.config is None:
             p.error("--config is required for DataSystem")
         config = json.loads(args.config.read_text())
-        if args.require_rh2d:
-            if config.get("rh2d_mode") != "required":
-                p.error("--require-rh2d requires rh2d_mode=required in the configuration")
+        if args.mode:
+            config["rh2d_mode"] = args.mode
+        if args.require_rh2d and config.get("rh2d_mode") != "required":
+            p.error("--require-rh2d requires rh2d_mode=required in the configuration")
+        if args.mode or args.require_rh2d:
             config["profile"] = True
-        store = open_store(config)
+        store = open_store(config, host_only=host_only)
+        expected_mode = "staged" if host_only else ("required" if args.require_rh2d else args.mode)
+        if expected_mode and getattr(store, "rh2d_mode", "staged") != expected_mode:
+            raise RuntimeError(f"DataSystem session did not select {expected_mode} mode")
     else:
         store = fixture_store(size * args.concurrency)
     prefix = hashlib.sha256(
@@ -594,6 +625,7 @@ def main():
     result = {
         "backend": args.backend,
         "rh2d_mode": getattr(store, "rh2d_mode", "staged"),
+        "requested_mode": args.mode,
         "require_rh2d": args.require_rh2d,
         "device": args.device,
         "arch": platform.machine(),

@@ -31,6 +31,45 @@ class TestOptimizationPairs(unittest.TestCase):
         self.assertIn("good_requests_per_s", out["ab"][0]["guard_difference"])
         self.assertTrue(out["warnings"])
 
+    def test_miss_batch_p99_uses_noise_from_matching_schedules_only(self):
+        a, b, c, d = copy.deepcopy(self.records)
+        for r, timing_ns in zip((a, b, c, d), (1_000_000, 1_200_000, 1_100_000, 800_000)):
+            r["workload"]["layers"] = 100
+            r["data"]["attention_batches"] = sum(r["replay"]["batches_by_size"].values()) * 100
+            r["data"]["batch_layer_onload_ns"] = {
+                "with_misses": {"samples": r["data"]["attention_batches"],
+                                "quantiles": {"p50": 1_000, "p95": 2_000, "p99": timing_ns}},
+                "all_hits": {"samples": 0, "quantiles": None},
+            }
+        def report():
+            return compare([(a, b)], [(c, d)])["ab"][0]
+
+        good = report()["miss_batch_layer"]
+        self.assertEqual(good["samples"], [300, 300])
+        self.assertAlmostEqual(good["aa_absolute_noise_ms"], .2)
+        self.assertAlmostEqual(good["p99_difference_ms"], -.3)
+        self.assertTrue(good["outside_observed_aa_noise"])
+        for record in (c, d):
+            record["replay"]["batch_schedule_id"] = "different-matched-members"
+        self.assertIsNone(report()["miss_batch_layer"]["p99_difference_ms"])
+        self.assertIsNone(report()["miss_batch_layer"]["outside_observed_aa_noise"])
+        d["replay"]["batch_schedule_id"] = "different-right-arm"
+        self.assertIsNone(report()["miss_batch_layer"]["batch_schedule_id"])
+        self.assertIn("itl_ms_p99", report()["difference"])
+        c["replay"]["batch_schedule_id"] = d["replay"]["batch_schedule_id"] = a["replay"]["batch_schedule_id"]
+        for r in (c, d):
+            groups = r["data"]["batch_layer_onload_ns"]
+            groups["with_misses"]["samples"] = 255
+            groups["all_hits"] = {"samples": 45, "quantiles": {"p50": 10., "p95": 20., "p99": 30.}}
+        self.assertIsNone(report()["miss_batch_layer"]["p99_difference_ms"])
+        del c["data"]["batch_layer_onload_ns"]
+        del c["replay"]["batch_schedule_id"]
+        self.assertIsNone(report()["miss_batch_layer"]["samples"][0])
+        self.assertIsNotNone(report()["token_rate_ratio"])
+        d["data"]["batch_layer_onload_ns"]["with_misses"]["samples"] = 254
+        with self.assertRaisesRegex(ValueError, "latency counts"):
+            report()
+
     def test_incompatible_or_reused_runs(self):
         a, b, c, d = self.records
         with self.assertRaisesRegex(ValueError, "reused"):

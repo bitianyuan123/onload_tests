@@ -75,6 +75,7 @@ class TestReplay(unittest.TestCase):
         original = Backend().run(spec)
         self.assertNotIn("run_start_ns", original)
         self.assertEqual(summary["trace_id"], original["trace_id"])
+        self.assertEqual(summary["batch_schedule_id"], original["batch_schedule_id"])
         self.assertEqual([r["event"] for r in events], ["layer_start", "layer_end"] * 2)
         for step, (begin, end) in enumerate(zip(events[::2], events[1::2])):
             self.assertEqual(begin["run_start_ns"], 123_000_000)
@@ -106,7 +107,7 @@ class TestReplay(unittest.TestCase):
         for pattern in ("hotspot", "window", "uniform", "controlled"):
             spec = ReplaySpec(requests=5, steps=8, layers=3, context_rows=48, topk=8, hot_rows=10,
                               repeats=2, pattern=pattern, miss_count=3 if pattern == "controlled" else None)
-            runs = []
+            runs, schedules = [], []
             for cap, batch in ((1, 1), (4, 2)):
                 b = Backend()
                 result = b.run(spec, max_active=cap, batch_size=batch)
@@ -116,7 +117,9 @@ class TestReplay(unittest.TestCase):
                 if pattern == "controlled":
                     self.assertEqual(result["miss_histogram_by_step"], [{6: 15}] + [{3: 15}] * 7)
                 runs.append(result["trace_id"])
+                schedules.append(result["batch_schedule_id"])
             self.assertEqual(*runs)
+            self.assertNotEqual(*schedules)
 
     def test_recorded_hits_are_protected_even_if_misses_appear_first(self):
         spec = ReplaySpec(requests=1, steps=3, layers=1, context_rows=8, topk=3, hot_rows=2, pattern="recorded")

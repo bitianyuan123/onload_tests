@@ -6,11 +6,12 @@ import sys
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from hisparse_onload import PageTransfer, testing
+from hisparse_onload import PageTransfer, open_store, testing
 from onload_tests.test_rh2d import OwnerProvider, cpu_destination
 
 
@@ -41,10 +42,16 @@ class TestFrameworkReadRoutes(unittest.TestCase):
 
     def store(self, client, window, mode):
         self.provider = OwnerProvider(client)
-        options = {} if mode == "staged" else {"rh2d_mode": mode}
-        return testing.load_test_sdk().HiSparseStore(
-            client, window, device_read_provider=self.provider, profile=True, **options
-        )
+        config = dict(local=dict(host="reader.test", port=1001), namespace="framework",
+                      window_bytes=window, rh2d_mode=mode, rh2d_provider="field", profile=True)
+        modules = {"yr.datasystem.hisparse": testing.load_test_sdk(),
+                   "yr.datasystem.kv_client": SimpleNamespace(KVClient=lambda **kw: client)}
+        with (patch.dict(sys.modules, modules), patch.object(client, "init", create=True),
+              patch("hisparse_onload.bridge.resolve_device_read_provider", return_value=self.provider) as bind):
+            store = open_store(config)
+        self.assertEqual(store.rh2d_mode, mode)
+        self.assertEqual(bind.call_count, int(mode == "required"))
+        return store
 
     def assert_route(self, transfer, mode):
         counters = transfer.stats()
@@ -134,6 +141,27 @@ class TestFrameworkReadRoutes(unittest.TestCase):
                             )
                             self.assertEqual(len(self.provider.leases), 1)
                 self.assertEqual(self.assert_route(c.transfer, mode), (1, 3))
+
+    def test_sglang_hicache_whole_pages_stay_on_host_with_shared_required_config(self):
+        suite = self.load_framework_test("sglang/test/manual/mem_cache/test_hisparse_datasystem_cpu.py")
+        sdk, _, cache, storage = suite["cpu_modules"]()
+        client = testing.NativeKVFixture()
+        modules = {"yr.datasystem.hisparse": sdk,
+                   "yr.datasystem.kv_client": SimpleNamespace(KVClient=lambda **kw: client)}
+        settings = dict(local=dict(host="reader.test", port=1001), namespace="hicache", window_bytes=256,
+                        rh2d_mode="required", rh2d_provider="not-installed")
+        config = cache.HiCacheStorageConfig(0, 1, 0, 1, 0, 1, True, False, True, "test",
+                                           extra_config={"datasystem": settings, "compatibility_id": "m1"})
+        with (patch.dict(sys.modules, modules), patch.object(client, "init", create=True),
+              patch("hisparse_onload.providers.entry_points", return_value=[]) as entries):
+            plugin = storage.DataSystemStorage(config)
+            entries.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "found 0"):
+                open_store(settings)
+        page = torch.arange(16, dtype=torch.uint8)
+        self.assertTrue(plugin.set("prefix", page))
+        self.assertTrue(torch.equal(plugin.get("prefix"), page))
+        self.assertEqual(plugin.store.rh2d_mode, "staged")
 
 
 if __name__ == "__main__":

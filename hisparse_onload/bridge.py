@@ -57,7 +57,8 @@ def _release_device_read(lease, destination, stream):
         raise RuntimeError("RH2D lease release was not confirmed") from exc
 
 
-def open_store(config, *, require_prefix_candidate=False):
+def open_store(config, *, require_prefix_candidate=False, host_only=False):
+    """Open a session; host-only metadata and whole-page clients need no device provider."""
     from yr.datasystem.hisparse import HiSparseStore
 
     if require_prefix_candidate and not callable(
@@ -72,6 +73,8 @@ def open_store(config, *, require_prefix_candidate=False):
     provider = config.get("rh2d_provider")
     if "rh2d_multirail" in config and provider != "multirail":
         raise ValueError("rh2d_multirail settings require rh2d_provider=multirail")
+    if host_only:
+        mode = "staged"
     if mode != "staged":
         if provider == "multirail" and not callable(getattr(HiSparseStore, "device_read_stats", None)):
             raise RuntimeError("multirail requires a DataSystem SDK with device read plan preflight")
@@ -125,6 +128,10 @@ def open_store(config, *, require_prefix_candidate=False):
         return client
 
     reader = connect(reader_options)
+    if mode == "required" and provider is None and not callable(
+        getattr(reader, "acquire_verified_device_read", None)
+    ):
+        raise RuntimeError("RH2D required: configure rh2d_provider or use a reader with verified device reads")
     writer = connect(writer_options)
     profile = config.get("profile", os.getenv("HISPARSE_PROFILE") == "1")
     if mode != "staged" and provider == "multirail":
@@ -135,7 +142,7 @@ def open_store(config, *, require_prefix_candidate=False):
         options["device_read_provider"] = resolve_device_read_provider(
             provider, reader, writer
         )
-    return HiSparseStore(
+    store = HiSparseStore(
         reader,
         config["window_bytes"],
         owner_client=writer,
@@ -144,6 +151,9 @@ def open_store(config, *, require_prefix_candidate=False):
         profile=profile,
         **options,
     )
+    if mode == "required" and getattr(store, "rh2d_mode", None) != mode:
+        raise RuntimeError("DataSystem SDK did not enable required RH2D reads")
+    return store
 
 
 class PageTransfer:
@@ -162,9 +172,12 @@ class PageTransfer:
         self._lock = Lock()
 
     def for_store(self, store):
+        mode = _read_mode(getattr(store, "rh2d_mode", self.rh2d_mode))
+        if self.rh2d_mode != "auto" and mode != self.rh2d_mode:
+            raise ValueError(f"{self.rh2d_mode} transfer cannot bind a {mode} store")
         transfer = copy(self)
         transfer.store = store
-        transfer.rh2d_mode = _read_mode(getattr(store, "rh2d_mode", self.rh2d_mode))
+        transfer.rh2d_mode = mode
         return transfer
 
     def stats(self):

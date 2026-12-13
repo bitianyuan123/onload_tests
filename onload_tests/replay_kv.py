@@ -1,5 +1,6 @@
 """Materialized KV pages and a batched sparse attention consumer for request replay."""
 
+from array import array
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
@@ -14,6 +15,7 @@ import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, Segment, gather_rows
 from hisparse_onload.layout import compile_spans, merge_adjacent_spans
 from hisparse_onload.ops import _quarantined
+from .replay_workload import _quantiles
 
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
@@ -127,6 +129,11 @@ def _attention(kv, query):
     return (scores.softmax(dim=1).unsqueeze(-1) * v).sum(dim=1)
 
 
+def _validate_direct_destination(device, owner_id):
+    if device.type != "cuda" or not owner_id:
+        raise ValueError("required RH2D needs a CUDA destination and verified worker IDs")
+
+
 class ReplayKV:
     def __init__(self, shape, *, context_rows, layers, hot_rows, device="cpu", store=None,
                  owner_id=None, consumer_id=None, verify=True, local_pinned=False, local_copy="packed", io_workers=1):
@@ -142,8 +149,8 @@ class ReplayKV:
         if store is not None and shape.max_object_bytes > store.window_bytes:
             raise ValueError("an individual KV object exceeds the SDK window")
         self.direct = getattr(store, "rh2d_mode", "staged") == "required"
-        if self.direct and (self.device.type != "cuda" or not owner_id):
-            raise ValueError("required RH2D needs a CUDA destination and verified worker IDs")
+        if self.direct:
+            _validate_direct_destination(self.device, owner_id)
         self.shape, self.context_rows, self.layers, self.hot_rows = shape, context_rows, layers, hot_rows
         if local_copy not in ("packed", "spans"):
             raise ValueError("local_copy must be packed or spans")
@@ -151,6 +158,7 @@ class ReplayKV:
         self.store, self.owner_id, self.consumer_id = store, owner_id, consumer_id
         self.requests = {}
         self.counts = Counter()
+        self.onload_samples = {"with_misses": array("Q"), "all_hits": array("Q")}
         self.layouts = shape.layouts(hot_rows)
         self.transfer = PageTransfer(store, profile=True) if store is not None else None
         self.sdk_start = store.profile_snapshot() if store is not None else {}
@@ -334,6 +342,7 @@ class ReplayKV:
             self.counts["miss_rows"] += len(s.misses)
         onload_ns = perf_counter_ns() - start
         self.counts["onload_ns"] += onload_ns
+        self.onload_samples["with_misses" if pages else "all_hits"].append(onload_ns)
         if detail is not None:
             detail.update(phase="attention", onload_ns=onload_ns, issued_shards=pages * len(self.layouts),
                           selected_onload_bytes=sum(len(s.misses) for s in selections) * self.shape.row_bytes)
@@ -428,6 +437,8 @@ class ReplayKV:
         ) else 0
         return {
             **stats, "local_copy": self.local_copy if self.local_pinned else None,
+            "batch_layer_onload_ns": {kind: {"samples": len(samples), "quantiles": _quantiles(samples)}
+                                      for kind, samples in self.onload_samples.items()},
             "peak_pinned_pack_scratch_bytes": scratch, "peak_device_pack_scratch_bytes": scratch,
             "miss_rows": c["miss_rows"], "issued_shards": c["issued_shards"],
             "hot_hit_unique_rows": c["unique_selected_rows"] - c["miss_rows"],

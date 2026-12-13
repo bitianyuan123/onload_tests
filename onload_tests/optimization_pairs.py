@@ -7,7 +7,7 @@ import math
 import sys
 from pathlib import Path
 
-from .replay_workload import _quantiles, request_latency_samples
+from .replay_workload import _quantiles, miss_batch_layer_latency, request_latency_samples
 
 
 def _number(value):
@@ -87,12 +87,42 @@ def _observations(record, seen, warnings):
         ids.get(k) for k in ("software_id", "route_config_id", "common_config_id"))
 
 
+def _miss_comparison(left, right, group, aa_deltas, warnings):
+    runs = [record.get("run", record) for record in (left, right)]
+    latencies = [miss_batch_layer_latency(r["data"]) for r in runs]
+    counts = [latency["samples"] if latency else None for latency in latencies]
+    schedules = [r["replay"].get("batch_schedule_id") for r in runs]
+    matched = isinstance(schedules[0], str) and bool(schedules[0]) and schedules[0] == schedules[1]
+    result = dict(batch_schedule_id=schedules[0] if matched else None, samples=counts,
+                  p99_difference_ms=None, aa_absolute_noise_ms=None, matching_aa_pairs=0,
+                  outside_observed_aa_noise=None)
+    if not matched:
+        warnings.add("Miss-batch layer p99 omitted for a pair with a missing or differing batch schedule.")
+    elif counts[0] is None or counts[0] != counts[1] or counts[0] < 256:
+        warnings.add("Miss-batch layer p99 requires matching counts and at least 256 miss batch/layer samples per run.")
+    else:
+        key = (schedules[0], counts[0])
+        delta = latencies[1]["p99_ms"] - latencies[0]["p99_ms"]
+        if group == "aa":
+            aa_deltas.setdefault(key, []).append(delta)
+            result["p99_difference_ms"] = delta
+        elif key in aa_deltas:
+            noise = max(abs(value) for value in aa_deltas[key])
+            result.update(p99_difference_ms=delta, aa_absolute_noise_ms=noise,
+                          matching_aa_pairs=len(aa_deltas[key]), outside_observed_aa_noise=abs(delta) > noise)
+            if len(aa_deltas[key]) < 3:
+                warnings.add("Miss-batch layer noise uses fewer than three matched A/A pairs.")
+        else:
+            warnings.add("Miss-batch layer p99 omitted for A/B: no A/A pair with the same batch schedule and miss count.")
+    return result
+
+
 def compare(aa, ab):
     if not aa or not ab:
         raise ValueError("at least one A/A and one A/B pair are required")
     seen, warnings, side_ids = set(), set(), {}
     fixed = None
-    groups = {}
+    groups, aa_miss_deltas = {}, {}
     for group, pairs in (("aa", aa), ("ab", ab)):
         rounds = groups[group] = []
         for left, right in pairs:
@@ -112,6 +142,7 @@ def compare(aa, ab):
                             for k in guard_a}
             rounds.append(dict(base=a, repeat_or_candidate=b, difference={k: b[k] - a[k] for k in a},
                                token_rate_ratio=b["tokens_per_s"] / a["tokens_per_s"],
+                               miss_batch_layer=_miss_comparison(left, right, group, aa_miss_deltas, warnings),
                                guard_base=guard_a, guard_repeat_or_candidate=guard_b, guard_difference=guard_change))
     noise = {k: max(abs(r["difference"][k]) for r in groups["aa"]) for k in groups["aa"][0]["difference"]}
     guard_noise = {}

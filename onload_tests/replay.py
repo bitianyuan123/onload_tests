@@ -155,6 +155,7 @@ def execute(a):
     run_id = uuid4().hex
     provenance = collect_evidence(config=config, manifest_path=a.deployment_manifest,
                                   key_file=a.evidence_key_file, store=store)
+    multirail = (config or {}).get("rh2d_provider") == "multirail"
     rail_snapshot = getattr(store, "device_read_stats", None) if mode == "required" else None
     before = rail_snapshot() if callable(rail_snapshot) else {}
     data = ReplayKV(shape, context_rows=a.context_rows, layers=a.layers, hot_rows=a.hot_rows,
@@ -178,7 +179,12 @@ def execute(a):
                          "good_requests_per_s": replay["requests_per_s"] * passed / a.requests}
     stats = data.stats()
     after = rail_snapshot() if callable(rail_snapshot) else {}
-    names = config.get("rh2d_multirail", {}).get("rails", ()) if config else ()
+    settings = (config or {}).get("rh2d_multirail")
+    names = settings.get("rails", ()) if multirail and isinstance(settings, dict) else ()
+    names = names if isinstance(names, list) and all(isinstance(n, str) for n in names) else ()
+    stats["configured_rail_count"] = len(names)
+    if not multirail and not (isinstance(after, dict) and all(isinstance(v, dict) for v in after.values())):
+        after = {}
     stats["rail_profile"] = {
         f"rail_{i}": {key: value - before.get(rail, {}).get(key, 0) for key, value in after[rail].items()}
         for i, rail in enumerate(dict.fromkeys([*names, *sorted(after)])) if rail in after
