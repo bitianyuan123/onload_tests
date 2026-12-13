@@ -59,6 +59,45 @@ class BatchTest(unittest.TestCase):
             self.transfer.gather_batch(self.items)
         scalar.assert_not_called()
 
+    def test_window_contention_splits_without_replaying_completed_half(self):
+        fourth = self.store.put("fourth", bytes([3]) * 4)
+        items = [*self.items, (fourth, self.dst, self.layout, self.layout, [(3, 4)])]
+        refs = [item[0] for item in items]
+        pressure = self.store.begin_write("unrelated", self.store.window_bytes - 8)
+        self.addCleanup(self.store.abort, pressure)
+
+        acquire = self.store.acquire_reads
+        for block_second_half in (False, True):
+            with self.subTest(block_second_half=block_second_half):
+                self.dst[:] = bytes([255]) * len(self.dst)
+                held = []
+                def read(part):
+                    if block_second_half and part == refs[2:]:
+                        held.append(self.store.begin_write("remaining", 8))
+                    return acquire(part)
+
+                try:
+                    with (patch.object(self.store, "acquire_reads", side_effect=read) as batches,
+                          patch.object(self.client, "get_read_only_buffers",
+                                       wraps=self.client.get_read_only_buffers) as native):
+                        if block_second_half:
+                            with self.assertRaises(self.sdk.ReadWindowFull):
+                                self.transfer.gather_batch(items)
+                        else:
+                            self.transfer.gather_batch(items)
+                    self.assertEqual([call.args[0] for call in batches.call_args_list],
+                                     [refs, refs[:2], refs[2:]])
+                    expected = [refs[:2]] if block_second_half else [refs[:2], refs[2:]]
+                    self.assertEqual([call.args[0] for call in native.call_args_list],
+                                     [[ref.key for ref in group] for group in expected])
+                    self.assertEqual(self.dst, bytes([255, 0, 1, 255, 255] if block_second_half
+                                                     else [255, 0, 1, 2, 3]))
+                finally:
+                    for lease in held:
+                        self.store.abort(lease)
+                self.assertEqual(self.store.window_used, self.store.window_bytes - 8)
+        self.assertEqual(self.transfer.stats()["read_window_splits"], 3)
+
     def test_copy_failure_releases_unused_leases_without_replay(self):
         submit = bridge.gather_rows
         for error in (BufferError("pinned quota"), DrainError("device lost")):
@@ -94,6 +133,10 @@ class BatchTest(unittest.TestCase):
                 self.assertEqual(stats["read_native_keys"], 8)
                 self.assertEqual(stats["materialized_bytes"], 128)
                 self.assertEqual(result["requested_row_bytes"], 64)
+                self.assertGreater(result["measured_wall_ns"], result["verification_ns"])
+                self.assertAlmostEqual(
+                    result["wall_useful_MiB_per_s"] * result["measured_wall_ns"] * 2**20 / 1e9, 64
+                )
                 self.assertEqual(self.store.window_used, 0)
 
     def test_device_modes_never_enter_staged_batch(self):
