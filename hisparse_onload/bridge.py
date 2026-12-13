@@ -148,6 +148,90 @@ class PageTransfer:
                 times,
             )
 
+    def gather_batch(self, items, *, stream=None):
+        """Gather several refs whose read leases come from one native batch read.
+
+        items: sequence of (ref, dst_tensor, src_layout, dst_layout, pairs).
+        Refs are acquired in window-sized chunks so the batched path stays
+        within the same read-window budget as the per-object path.
+        """
+        items = list(items)
+        if not items:
+            return
+        # Use half the window per batch so two concurrent readers can never
+        # exhaust it between them; contention beyond that falls back below.
+        window = getattr(self.store, "window_bytes", None)
+        if window:
+            window = window // 2
+        for chunk in self._window_chunks(items, window):
+            try:
+                self._gather_one_batch(chunk, stream=stream)
+            except BufferError:
+                # Read window is contended; fall back to the per-object path,
+                # which acquires leases one page at a time.
+                for item in chunk:
+                    self.gather(*item, stream=stream)
+
+    @staticmethod
+    def _window_chunks(items, window):
+        if not window:
+            yield items
+            return
+        chunk = []
+        budget = window
+        for item in items:
+            size = item[0].size
+            if chunk and size > budget:
+                yield chunk
+                chunk = []
+                budget = window
+            chunk.append(item)
+            budget -= size
+        if chunk:
+            yield chunk
+
+    def _gather_one_batch(self, items, *, stream=None):
+        started = perf_counter_ns() if self.profile else 0
+        leases = self.store.acquire_reads([item[0] for item in items])
+        try:
+            acquired = perf_counter_ns() if self.profile else 0
+            amortized_acquire = (acquired - started) // len(items)
+            for item, lease in zip(items, leases):
+                ref, dst, src_layout, dst_layout, pairs = item
+                item_started = perf_counter_ns() if self.profile else 0
+                done = gather_rows(
+                    lease.view,
+                    dst,
+                    src_layout,
+                    dst_layout,
+                    pairs,
+                    stream=stream,
+                    mapped=self.mapped,
+                )
+                submitted = perf_counter_ns() if self.profile else 0
+                done.wait()
+                lease.release()
+                if self.profile:
+                    self._record(
+                        "read",
+                        item_started,
+                        ref.size,
+                        done.copied_bytes,
+                        done.path,
+                        {
+                            "acquire_ns": amortized_acquire,
+                            "gather_submit_ns": submitted - item_started,
+                            "gather_drain_release_ns": perf_counter_ns() - submitted,
+                        },
+                    )
+        except DrainError:
+            _quarantined.extend(leases)
+            raise
+        except BaseException:
+            for lease in leases:
+                lease.release()
+            raise
+
     def write(
         self,
         op_id,

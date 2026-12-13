@@ -203,6 +203,10 @@ def benchmark(store, args, prefix):
     page_count = jobs * step_pages if first_read else min(args.pages, jobs * step_pages)
     owner = store.private_request() if args.source == "pool" else None
     transfer = PageTransfer(owner.store) if owner else None
+    batch_acquire = (
+        os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
+        and (transfer is None or hasattr(transfer, "gather_batch"))
+    )
     objects = {}
     devices = torch.device(args.device)
     worker = local()
@@ -243,6 +247,15 @@ def benchmark(store, args, prefix):
             plans.append(groups)
 
         def copy_plane(plan, plane, dst, stream):
+            if owner and batch_acquire and len(plan) > 1:
+                transfer.gather_batch(
+                    (
+                        (objects[page, plane], dst, layout, layout, pairs)
+                        for page, pairs in plan
+                    ),
+                    stream=stream,
+                )
+                return
             for page, pairs in plan:
                 obj = objects[page, plane]
                 if owner:
