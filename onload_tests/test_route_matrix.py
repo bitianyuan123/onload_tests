@@ -48,8 +48,9 @@ class TestRouteMatrix(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.out = Path(temp.name) / "port 0"
 
-    def run_args(self, phase="check", mode="staged", cell="split"):
-        return ["run", "--out", str(self.out), "--cell", cell, "--phase", phase, "--mode", mode,
+    def run_args(self, phase="check", mode="staged", cell="split", action="run"):
+        phase_args = ["--phase", phase] if action == "run" else []
+        return [action, "--out", str(self.out), "--cell", cell, *phase_args, "--mode", mode,
                 "--config", "A config.json", "--owner-id", "B", "--consumer-id", "A", "--environment-id", "b089",
                 "--cgroup", "/sys/fs/cgroup/field-test", "--a-worker-pid", "7",
                 "--deployment-manifest", "deployment.json", "--evidence-key-file", "key"]
@@ -123,6 +124,76 @@ class TestRouteMatrix(unittest.TestCase):
             rc, _, error = self.cli(self.run_args(mode="required"))
             self.assertEqual((rc, json.loads(error)["status"]), (1, "FAILED"))
             self.assertTrue(matrix.capture_path(self.out, "split", "check", "required").exists())
+
+    def test_diagnose_forwards_selected_cell_and_keeps_separate_traces(self):
+        cell = "diagnostic-fixture"
+        overrides = dict(requests=2, steps=3, layers=1, context_rows=16, hot_rows=4,
+                         page_rows=4, heads=1, head_dim=4, topk=2, miss_count=1,
+                         batch_size=1, max_active=2, io_workers=1)
+
+        def cpu_capture(group, workers, command, environment, arm, *, local_client_only):
+            self.assertEqual((group, workers, environment, arm, local_client_only),
+                             (Path("/sys/fs/cgroup/field-test"), [7], "b089", "pool-low", False))
+            self.assertEqual(command[:3], [sys.executable, "-m", "onload_tests.replay"])
+            flags = command[3:]
+            args = replay.parser(flags).parse_args(flags)
+            self.assertEqual((args.backend, args.device, args.mode, args.config, args.owner_id, args.consumer_id,
+                              args.verify, args.ttft_slo_ms, args.tpot_slo_ms),
+                             ("datasystem", "cuda", "required", Path("A config.json"), "B", "A", False, 25, 4))
+            for name, value in matrix.parameters(cell).items():
+                self.assertEqual(getattr(args, name), value)
+            self.assertEqual(args.layer_trace.name, "layers.jsonl")
+            self.assertEqual(args.layer_trace.parent.parent, self.out / "diagnostics")
+            args.backend, args.device, args.mode = "fixture", "cpu", None
+            args.owner_id = args.consumer_id = args.config = None
+            args.deployment_manifest = args.evidence_key_file = None
+            record = capture("required", rep=1, requests=2)
+            record["run"] = replay.execute(args)
+            record["run"]["capture_id"] = record["capture_id"]
+            record["evidence_gaps"] = ["CPU fixture"]
+            return record
+
+        args = self.run_args(mode="required", cell=cell, action="diagnose")
+        args += ["--ttft-slo-ms", "25", "--tpot-slo-ms", "4"]
+        timing = matrix.capture_path(self.out, cell, "r1", "required")
+        timing.parent.mkdir(parents=True)
+        timing.write_bytes(b"independent timing capture")
+        traces = {}
+        with (patch.dict(matrix.CELLS, {cell: ("test", overrides)}),
+              patch.object(matrix.replay_pressure, "capture", side_effect=cpu_capture)):
+            for _ in range(2):
+                rc, stdout, stderr = self.cli(args)
+                self.assertEqual(rc, 0, stderr)
+                result = json.loads(stdout)
+                self.assertEqual(result["status"], "DIAGNOSTIC")
+                self.assertIn("CPU fixture", result["evidence_gaps"])
+                directory = Path(result["directory"])
+                self.assertNotIn(directory, traces)
+                raw = json.loads((directory / "capture.json").read_text())["run"]
+                self.assertTrue(raw["layer_trace_enabled"])
+                trace = (directory / "layers.jsonl").read_bytes()
+                self.assertEqual({json.loads(row)["run_id"] for row in trace.splitlines()}, {raw["run_id"]})
+                traces[directory] = trace
+                for metric in ("itl", "ttft"):
+                    tails = json.loads((directory / f"{metric}.json").read_text())
+                    self.assertEqual((tails["metric"], tails["completed_layers"]), (metric, 6))
+                    self.assertTrue(tails["tails"])
+        for directory, original in traces.items():
+            self.assertEqual((directory / "layers.jsonl").read_bytes(), original)
+        self.assertEqual(timing.read_bytes(), b"independent timing capture")
+
+    def test_diagnose_keeps_failed_capture_without_writing_tail_reports(self):
+        args = self.run_args(action="diagnose")
+        with (patch.object(matrix.replay_pressure, "capture", return_value={"returncode": 1}),
+              patch.object(matrix.replay_diagnose, "diagnose") as attribute):
+            rc, stdout, _ = self.cli(args)
+        result = json.loads(stdout)
+        self.assertEqual((rc, result["status"]), (1, "FAILED"))
+        dest = Path(result["capture"])
+        self.assertEqual(json.loads(dest.read_text()), {"returncode": 1})
+        self.assertFalse((dest.parent / "itl.json").exists())
+        self.assertFalse((dest.parent / "ttft.json").exists())
+        attribute.assert_not_called()
 
     def test_comparison_requires_the_planned_cell_and_all_eight_captures(self):
         cell = "split"

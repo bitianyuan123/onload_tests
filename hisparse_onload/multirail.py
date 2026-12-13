@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from inspect import getattr_static
 from numbers import Integral
 from threading import Condition, Lock
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
 from .ops import DrainedWriteError, DrainError, _quarantined
 from .rail_plan import plan_writes
@@ -55,7 +55,7 @@ def _positive(value, name):
 class MultiRailProvider:
     def __init__(self, transport, rails, *, stripe_threshold_bytes, max_wr_bytes,
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
-                 require_queue_depth=False, batch_control=True):
+                 require_queue_depth=False, batch_control=True, time_control_calls=False):
         if isinstance(rails, str):
             raise ValueError("rails must be a sequence of distinct connection names")
         self.rails = tuple(rails)
@@ -65,6 +65,9 @@ class MultiRailProvider:
         if type(batch_control) is not bool:
             raise ValueError("batch_control must be boolean")
         self.batch_control = batch_control
+        if type(time_control_calls) is not bool or (time_control_calls and not profile):
+            raise ValueError("time_control_calls requires boolean configuration and profiling")
+        self.time_control_calls = time_control_calls
         self.transport = transport
         self.threshold = _positive(stripe_threshold_bytes, "stripe_threshold_bytes")
         self.max_wr_bytes = _positive(max_wr_bytes, "max_wr_bytes")
@@ -105,8 +108,9 @@ class MultiRailProvider:
     def acquire_verified_device_read(self, key, size, digest):
         size = _positive(size, "source size")
         affinity = current_request()
+        start = perf_counter_ns() if self.time_control_calls else None
         source = self.transport.acquire_verified_source(key, size, digest)
-        return _Lease(self, source, size, affinity)
+        return _Lease(self, source, size, affinity, perf_counter_ns() - start if start is not None else None)
 
     def _routes(self, size, affinity):
         if len(self.rails) == 1:
@@ -171,11 +175,13 @@ class MultiRailProvider:
 
 
 class _Lease:
-    def __init__(self, provider, source, size, affinity):
+    def __init__(self, provider, source, size, affinity, acquire_ns):
         self._provider = provider
         self._source = source
         self._size = size
         self._affinity = affinity
+        self._acquire_ns = acquire_ns
+        self._timing_rail = None
         self._group = None
         self._done = None
         self._binding = None
@@ -195,9 +201,14 @@ class _Lease:
             max_src_sge=min(provider.max_src_sge, *(lim.max_src_sge for lim in limits)),
         )
         names = tuple(provider.rails[i] for i in routes)
+        start = perf_counter_ns() if provider.time_control_calls else None
         group = self._source.prepare_group(destination, stream=stream, rails=names)
         self._binding = destination, spans, stream, requests
         self._group = group
+        if start is not None:
+            self._timing_rail = names[0]
+            provider._record({names[0]: {"source_acquire_ns": self._acquire_ns,
+                                         "export_and_bind_ns": perf_counter_ns() - start}})
 
     def prepare_plan(self, destination, spans, *, stream=None):
         with self._lock:
@@ -219,6 +230,7 @@ class _Lease:
         with self._lock:
             if self._done is not None and not self._done.drained:
                 raise BufferError("device writes still own this lease")
+            start = perf_counter_ns() if self._timing_rail is not None else None
             if self._group is not None:
                 self._group.release()
                 self._group = None
@@ -226,6 +238,9 @@ class _Lease:
             if self._source is not None:
                 self._source.release()
                 self._source = None
+            if start is not None:
+                self._provider._record({self._timing_rail: {"release_ns": perf_counter_ns() - start}})
+                self._timing_rail = None
 
 
 class _Gather:
@@ -271,6 +286,7 @@ class _Gather:
                 name = provider.rails[request.rail]
                 self._pending[wr_id] = request
                 try:
+                    start = perf_counter_ns() if provider.time_control_calls else None
                     result = self._group.post(name, wr_id, request.src_sges, request.dst_offset)
                     if result is not None:
                         raise ValueError("post must return None on acceptance")
@@ -287,6 +303,8 @@ class _Gather:
                     raise
                 if provider._profile:
                     counts = counters.setdefault(name, Counter())
+                    if start is not None:
+                        counts["post_ack_ns"] += perf_counter_ns() - start
                     counts.update(posted_wrs=1, posted_bytes=request.nbytes, posted_sges=len(request.src_sges))
         finally:
             provider._record(counters)
@@ -296,7 +314,9 @@ class _Gather:
         writes = [(provider.rails[wr.rail], wr_id, wr.src_sges, wr.dst_offset)
                   for wr_id, wr in batch]
         # A lost RPC reply leaves the entire reserved prefix potentially in flight.
+        start = perf_counter_ns() if provider.time_control_calls else None
         accepted, rejection = post(writes)
+        elapsed = perf_counter_ns() - start if start is not None else None
         if (not _integer(accepted) or not 0 <= accepted <= len(batch)
                 or (accepted == len(batch) and rejection is not None)
                 or (accepted < len(batch) and not isinstance(rejection, str))):
@@ -313,7 +333,10 @@ class _Gather:
             self._failure = PostRejected(rejection)
             provider._retire(wr.rail for _, wr in batch[accepted:])
         if provider._profile:
-            counters.setdefault(writes[0][0], Counter())["post_batch_calls"] += 1
+            first = counters.setdefault(writes[0][0], Counter())
+            first["post_batch_calls"] += 1
+            if elapsed is not None:
+                first["post_ack_ns"] += elapsed
             provider._record(counters)
 
     def start(self):
@@ -346,7 +369,9 @@ class _Gather:
         if self._failure is not None or not any(self._queues.values()):
             finish = self._finish
         wait = finish or self._group.wait_completions
+        start = perf_counter_ns() if self._provider.time_control_calls else None
         batch = tuple(wait(timeout_s=self._remaining()))
+        elapsed = perf_counter_ns() - start if start is not None else None
         if not batch:
             raise RuntimeError("transport returned an empty completion batch")
         retired = []
@@ -375,6 +400,8 @@ class _Gather:
             counts["cq_batches"] = 1
         if finish and counters:
             counters[batch[0].rail]["finish_cq_calls"] += 1
+        if elapsed is not None:
+            counters[batch[0].rail]["cq_wait_ns"] += elapsed
         self._provider._retire(retired)
         self._provider._record(counters)
 
@@ -390,8 +417,12 @@ class _Gather:
                             self._reap()
                         if self._failure is None:
                             self._submit(wait_for_credit=not self._pending)
-                    if self._ever_posted and self._group.wait_visible(timeout_s=self._remaining()) is not None:
-                        raise ValueError("visibility fence did not confirm success")
+                    if self._ever_posted:
+                        start = perf_counter_ns() if self._provider.time_control_calls else None
+                        if self._group.wait_visible(timeout_s=self._remaining()) is not None:
+                            raise ValueError("visibility fence did not confirm success")
+                        if start is not None:
+                            self._provider._record({self._lease._timing_rail: {"visibility_ns": perf_counter_ns() - start}})
                 except BaseException as exc:
                     self._uncertain = exc
                     _quarantined.append(self._lease)

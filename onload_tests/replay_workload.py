@@ -254,6 +254,8 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
     ready = deque()
     next_rid = peak_active = peak_batch = decode_ns = 0
     batches = Counter()
+    residency_epoch = 0
+    residency_itls = {"unchanged": [], "admit_or_release": []}
     schedule = hashlib.sha256()
     start = clock_ns()
 
@@ -279,6 +281,7 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
                 admitted = elapsed()
                 backend.admit(rid)
                 backing_ready = elapsed()
+                residency_epoch += 1
                 active[rid] = [_LayerCache(spec, rid, layer) for layer in range(spec.layers)]
                 records.append(dict(arrival=arrivals[rid], admit=admitted, backing_ready=backing_ready, tokens=[]))
                 ready.append(rid)
@@ -300,11 +303,18 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
                     _traced_layer(layer_trace, clock_ns, start, layer, batch, records, plan, backend)
             issued = elapsed()
             decode_ns += issued - sweep_start
+            issued_epoch = residency_epoch
             for rid in batch:
-                records[rid]["tokens"].append(issued)
-                if len(records[rid]["tokens"]) == spec.steps:
+                record = records[rid]
+                if record["tokens"]:
+                    cohort = "unchanged" if issued_epoch == record["last_epoch"] else "admit_or_release"
+                    residency_itls[cohort].append((issued - record["tokens"][-1]) / 1e6)
+                record["last_epoch"] = issued_epoch
+                record["tokens"].append(issued)
+                if len(record["tokens"]) == spec.steps:
                     del active[rid]
                     backend.release(rid)
+                    residency_epoch += 1
                 else:
                     ready.append(rid)
     finally:
@@ -336,7 +346,9 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
     decode_s = decode_ns / 1e9
     if layer_trace is not None:
         metrics["run_start_ns"] = start
-    return dict(**metrics, itl_ms=_quantiles(all_itl), per_request=per_request,
+    cohort_itl = {name: {"samples": len(values), "quantiles_ms": _quantiles(values)}
+                  for name, values in residency_itls.items()}
+    return dict(**metrics, itl_ms=_quantiles(all_itl), itl_by_residency=cohort_itl, per_request=per_request,
                 observed_peak_active=peak_active, peak_batch=peak_batch, batches_by_size=dict(batches),
                 trace_id=trace.hexdigest(), batch_schedule_id=schedule.hexdigest(), wall_s=wall_s, decode_active_s=decode_s,
                 decode_active_tokens_per_s=total_tokens / decode_s if decode_s else None, completed_requests=spec.requests,

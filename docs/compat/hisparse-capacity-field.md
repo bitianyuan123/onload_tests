@@ -10,6 +10,79 @@
 
 **固定批大小上限、IO 并行度、shape、布局、dtype、行选择、到达队列、步数及 GPU。** 允许实际批大小随可准入请求数改变，记录每批活跃数。使用同一 worker、CPU/NUMA 绑核、GPU 时钟、驱动和网络连接，性能轮采用相同 PROF 开关。分三类到达强度复测，例如突发、稳定低速和接近饱和。每种负载均为独立的三组对照。利用小规模实验在 `--local-copy packed`、`spans` 以及实际框架的本地换入中校准已可用的最快本地策略，记录选择与额外 scratch、CPU 开销，再固定它测试容量。额外部署一组放宽 A 上限的 local-high，可估计给本机增加 DRAM 的上界收益，因预算不同，单列结果。
 
+## 在 RH 分支生成并执行容量扫描
+
+下例扫描单请求历史行数和池化目标并发的组合。计划器只使用 Python 标准库，保留每个点的页布局、真实对象大小、选行参数和六个变体；4C8G 开发机可直接运行 plan。现场先在已校验的单口拓扑和独立测试实例上采集。以下 26 GiB A 上限、5 GiB A 非 KV 预留、48 GiB B KV 可用预算、64 MiB SDK 窗口均为示例，请先按实际加载的驱动/worker、预留及池占用替换。[规划与单次采集工具](../../onload_tests/capacity_sweep.py)
+
+```bash
+set -euo pipefail
+: "${CAP_OUT:?使用新的结果目录}"
+mkdir -p "$CAP_OUT"
+python -S -m onload_tests.capacity_sweep plan --out "$CAP_OUT" \
+  --host-limit-bytes 27917287424 --a-non-kv-reserve-bytes 5368709120 \
+  --pool-budget-bytes 51539607552 --pool-window-bytes 67108864 \
+  --context-rows 16384 --context-rows 32768 --context-rows 65536 \
+  --active-high 2 --active-high 4 --requests 8 --steps 8 >"$CAP_OUT/plan.json"
+```
+
+保持页大小 256 行、每行 K + V 为 4,096 B、40 层，三种 context 分别实际创建每请求 2.5、5、10 GiB 历史。单请求 10 GiB 点在高并发 4 时，**同时驻留**的目标为 40 GiB；一轮 8 个请求**累计创建**80 GiB；实际生命周期重叠量用 `data.max_live_requests × request_kv_bytes` 核实，两者分开作图。A 预算先扣非 KV 预留；packed 本地策略再计入拼接行和索引的 pinned 缓冲。低并发默认取预算能容纳的整请求数与高并发减一的较小值。若现场 B 确认有充足可用空间，还可增加 `--context-rows 98304`，获得 15 GiB/请求；四路高准入单计同时在用的历史便需 60 GiB，48 GiB 示例预算仅允许其中两路。在所有请求本可驻留的控制点，规划的低并发表示选定的对照。要验证压力提升，必须在真实测量中看到高并发活跃历史字节超过 A 的整个硬限额。建议单独复验相邻可行的 `--active-low` 和可用的 `--local-copy packed|spans`，避免把人为降低的本地并发当作上限。
+
+每个点的 `point.json` 包含六组配置，四阶段的执行顺序由 plan 输出的 `order` 给出。`local-serial` 使用一个完整本地 pinned 历史、batch=1、IO=1。另五组使用同一 batch 大小和 IO 上限；`local-low`、`staged-low` 和 `required-low` 准入相同，`staged-high` 和 `required-high` 一同升高。同一个高低配对中的访存轨迹、每个请求的真实历史、SDK 窗口和形状保持一致。计划将不满足本地 pinned、A 窗口或 B 历史预算的组标为 blocked。B 的预算是现场可用于 KV 载荷的容量，须用实测占用、位置、回收/掉盘情况核对；推理层的预计活跃字节不能代替物理链路和内存计数。
+
+在现场一次执行一个变体。A 端如前所述须为本轮新建 scope 并自启动时将 A worker 与采集进程放入该 scope。先做 `check` 核对逐行数据和 attention，再按 `r1/r2/r3` 交错执行同条件独立计时。使用同一份 `A_CONFIG`、身份清单与 HMAC 密钥。本地变体显式使用 pinned 历史，A worker 在场以对齐记账。`--print-command` 可在无 GPU 时检查展开的参数；现场通过原 `run` 入口执行，分配前它会核对实际 A 限额、worker 归属以及配置中的窗大小。[部署与证据准备](hisparse-route-comparison.md#准备现场清单与私钥)
+
+```bash
+: "${PHASE:?check/r1/r2/r3}" "${VARIANT:?}" "${A_CONFIG:?}" "${A_WORKER_PID:?}"
+POINT="$CAP_OUT/ctx-65536-high-4/point.json"
+CGROUP="/sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup)"
+python -m onload_tests.capacity_sweep run --point "$POINT" --phase "$PHASE" --variant "$VARIANT" \
+  --config "$A_CONFIG" --owner-id "$B_ID" --consumer-id "$A_ID" --environment-id "$ENV_ID" \
+  --deployment-manifest "$DEPLOYMENT_MANIFEST" --evidence-key-file "$EVIDENCE_KEY_FILE" \
+  --cgroup "$CGROUP" --a-worker-pid "$A_WORKER_PID"
+```
+
+运行产物位于同一个 point 目录，名称形如 `check-staged-low.json` 或 `r2-local-serial.json`。更换配置、策略或样本数时另设 `CAP_OUT`。8 请求用于高成本容量闭环；正式 p99 至少需要每个计时轮次 256 个对应指标的样本，随报告给出实际样本数及三个独立轮次。例如每请求 10 GiB、256 请求时，每变体每轮累计生成 2.5 TiB 的历史数据，必须单列历史准备成本和 decode 结果。现场资源不支持该规模时，可以保留 10 GiB 的容量与吞吐结果，在较小规模做正式尾延迟验证。
+
+### 批量执行和只完成 staged 时的分析
+
+现场 agent 取得相同发布物、拓扑和配置的单口 readiness.json 后，在专用结果目录执行下列命令。`SCOPE_RUNNER` 每轮新建有限 A cgroup，从启动时将 A worker 和采集程序置于其中，待采集完成后回收本次实例。gate 的 staged 已通过而 required 受阻时设 `ROUTES=staged`；两臂都通过时设 `ROUTES=both`。配置或制品改变时在新目录重做 gate 与采集。
+
+```bash
+set -euo pipefail
+: "${SCOPE_RUNNER:?}" "${ROUTES:?staged 或 both}" "${GATE:?本次 readiness.json}"
+python -m onload_tests.capacity_campaign --plan "$CAP_OUT/plan.json" --gate "$GATE" \
+  --scope-runner "$SCOPE_RUNNER" --routes "$ROUTES" --config "$A_CONFIG" \
+  --owner-id "$B_ID" --consumer-id "$A_ID" --environment-id "$ENV_ID" \
+  --deployment-manifest "$DEPLOYMENT_MANIFEST" --evidence-key-file "$EVIDENCE_KEY_FILE"
+```
+
+批量入口核对冻结的阶段和变体顺序，把发布物、配置、scope 启停程序与计划固定在 `capacity-campaign.json`，并跳过对应预算下不可行的变体。每个 capture 开始前写同名 `.pending`；采集程序、worker 回收都成功且证据经过复核后，保存包含原始 JSON 的 SHA-256 的 `.scope-ok` 并清除 pending。恢复执行时仅复用摘要匹配且没有 pending 的 capture。若遇进程异常退出、启停程序失败或缺少回收确认，先对账在途 WR/租约、worker 和 scope，保留整个原目录，再在新目录复跑。有遗留 capture、pending 或不匹配的回执时不会自动补发。人工逐次 run 可用于故障诊断；批实验的归档采用此入口以记录 scope 的最终状态。
+
+当 required 缺少现场 provider，仍可对已完成的本地与 staged 逐轮比较。需要同一 workload 的三份成功 capture。下面**一轮对应三个不同且受相同预算约束的 scope**。收集 check 与三个计时重复后先核对逐字节/attention、工作量、轨迹和正确性，再比较每轮结果。
+
+```bash
+set -euo pipefail
+POINT_DIR="$CAP_OUT/ctx-65536-high-4"
+python - "$POINT_DIR" <<'PYRECEIPTS'
+from pathlib import Path
+import sys
+from onload_tests.capacity_sweep import verify_receipt
+for phase in ("check", "r1", "r2", "r3"):
+    for variant in ("local-low", "staged-low", "staged-high"):
+        verify_receipt(Path(sys.argv[1]) / f"{phase}-{variant}.json")
+PYRECEIPTS
+for phase in r1 r2 r3; do
+  rc=0
+  python -m onload_tests.replay_pressure compare \
+    --local-low "$POINT_DIR/$phase-local-low.json" --pool-low "$POINT_DIR/$phase-staged-low.json" \
+    --pool-high "$POINT_DIR/$phase-staged-high.json" --require-pressure \
+    >"$POINT_DIR/$phase-staged-pressure.json" || rc=$?
+  case "$rc" in 0|77) ;; *) exit "$rc" ;; esac
+done
+```
+
+`BOUNDED_HOST_REPLAY` 支持该轮同 A 限额下的三臂容量结论。`FUNCTIONAL_ONLY`（77）输出缺失的物理压力、放置或计量证据，在本来就能全部驻留的小规模控制点是预期结果。每份 8 请求的结果可用于容量和吞吐诊断；正式 p99 另达到相应样本数。local-serial 改变了 batch、IO 以及准入，单列为串行部署基线；三臂容量判读用 local-low 保持这些控制相同。缺 required 时汇报其能力缺项与待测指标，已有 staged 容量结果可独立归档。
+
 ## 用实际分配核算规模
 
 在两分支的共享仓库根目录均可运行。以下是现场示例，10 GiB 模型形状仅在显式执行回放时物化。开发机先用 `--describe` 查看尺寸。

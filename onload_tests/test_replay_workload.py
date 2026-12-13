@@ -53,6 +53,9 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(metric["decode_active_tokens_per_s"], 500)
         self.assertEqual(metric["per_request"][2]["queue_ms"], 9)
         self.assertEqual(metric["wall_s"], 0.018)
+        cohort = metric["itl_by_residency"]
+        self.assertEqual((cohort["unchanged"]["samples"], cohort["admit_or_release"]["samples"]), (2, 1))
+        self.assertEqual(cohort["admit_or_release"]["quantiles_ms"]["p50"], 6)
 
     def test_open_loop_arrivals_and_single_token(self):
         b = Backend()
@@ -62,6 +65,7 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(metric["observed_peak_active"], 1)
         self.assertIsNone(metric["itl_ms"])
         self.assertIsNone(metric["tpot_ms"])
+        self.assertEqual(metric["itl_by_residency"]["unchanged"], {"samples": 0, "quantiles_ms": None})
         self.assertAlmostEqual(metric["tokens_per_s"], 2 / .033)
 
     def test_trace_matches_token_clock_and_records_batch_once(self):

@@ -54,6 +54,8 @@ RPC 代理仅在确实收到本次 bind 的“已拒绝且无注册”应答时�
 | B089 SDK `9c214434f`、较新 SDK `e7f465d0b` | 分别启动各自的预编译双 worker 和 etcd，串行固定单核。各用一份指向已安装 registered 工厂、缺现场 owner 插件的配置；staged 生成 9 个 token、核对 18 个 attention 输出、跨请求命中 24 token，选中 2,304 B、物化 14,848 B、窗口归零。required 在工厂加载处明确失败，未回退。预编译 worker 分别为 `43297f2c4`、`5b4a04f83`，此次验证针对两种 SDK 接线。 |
 | 原生数据面与共享包 | B089 头文件编译 ctypes/C 夹具，覆盖真实 capsule ABI、分散 SGE、两连接乱序 CQE、错误子范围、共享 CQ 拒绝、撤销失败保活及哨兵。armv9-a 编译的 C fixture 在 QEMU 通过；离线构建 wheel 并在独立 Python 环境从包元数据加载 registered 工厂成功。两套 SDK 各运行 193 个共享仓回归用例，190 项通过、3 项依赖 CUDA 的用例跳过。实际 GPU、端口和两臂硬件 p99 留给下列现场实验。 |
 
+完整任务的自动化命令和接续提示见[RH2D 现场验收与性能分析](rh2d-campaign.md)。以下步骤可用于逐项定位 provider 接入问题。
+
 ## 给现场 agent 的 prompt
 
 请在独立 RH2D 会话完成下列任务。目标是用同一套 RH 制品、同一份 A 配置和相同的 B 源分布，验证 staged 与 required 的稀疏换入正确性，并量出相同 miss 负载下的 p99。主存池验收若正在用同一设备，先做版本、插件和命令预检，另约空闲窗口采集性能。记录共享仓提交、B089 worker/SDK 制品、GPU/UB 版本、allocator 类型及物理端口。独立测试命名空间和输出目录留在现场。

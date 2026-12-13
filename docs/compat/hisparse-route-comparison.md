@@ -1,6 +1,6 @@
 # 在同一发布物上对比主存池和 RH2D
 
-现场第一次对接 required 时，先做[安装预检、GPU 子视图与消费流验收](rh2d-provider-field.md)，通过后再采集下文的配对 p99。
+现场自动执行、断点接续和生成曲线见[从单口准入到性能报告](rh2d-campaign.md)。第一次对接 required 时，先做[安装预检、GPU 子视图与消费流验收](rh2d-provider-field.md)，通过后再采集下文的配对 p99。
 
 先在 `compat/hisparse-abbfde3-b089` 上完成主存池验收，保存可复现的 staged 基线。再在 `codex/rh2d-multirail` 用同一路径复测，确认迁移影响，最后只切换读路径做 staged 与 required 的配对试验。两项现场工作可使用独立会话、实例和结果目录；在同一对主机上测性能时错开运行。[主存容量试验](hisparse-capacity-field.md) · [RH2D 端点预检与故障处理](rh2d-field-20261213.md)
 
@@ -75,7 +75,7 @@ PY
 
 ## 先选负载，再进现场 scope
 
-在开发机可以列出全部 19 个用例，只使用 Python 标准库。每个用例给出形状、轨迹、行宽、准入和 batch 参数；`order` 列出一对独立逐字节校验与三对交错计时的顺序。现场先做 `split`，按瓶颈选择相邻用例。每个端口配置使用各自的结果目录、真实端点参数及清单。容量和物理端口归因另有独立对照。[矩阵实现](../../onload_tests/route_matrix.py)
+在开发机可以列出全部 31 个用例，只使用 Python 标准库。每个用例给出形状、轨迹、行宽、准入和 batch 参数；`order` 列出一对独立逐字节校验与三对交错计时的顺序。现场先做 `split`，按瓶颈选择相邻用例。每个端口配置使用各自的结果目录、真实端点参数及清单。容量和物理端口归因另有独立对照。[矩阵实现](../../onload_tests/route_matrix.py)
 
 ```bash
 python -S -m onload_tests.route_matrix plan
@@ -141,6 +141,6 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m unittest \
 |---|---|
 | 真实 B089 双 worker、同一份配置 | 预设 required、双连接和一个未安装的 transport；覆盖为 staged 后，在 CPU 上完成 3 请求、9 token、18 个 attention 输出；29 个主机分片、2,304 B 有效载荷、14,848 B 物化，窗口归零。required 使用同一配置报告缺少该插件。相同配置的 `two_host --mode staged --phase all` 跑通 prefill、连续 24 token 前缀和私有 decode 换入。 |
 | 同轨迹双协议 | 5 种实际页布局，各在 staged、单连接 required、双连接 required 完成相同 2 请求 × 3 步 × 2 层；私有读、重复行、跨页和全命中步均核对 attention。测试以 CPU 模拟授权目的和设备完成协议；核对乱序 CQE、单路终态失败后排空、fence 超时保留源和热槽，以及失败后没有发出 token 或 host 回退。正常入口仍要求 CUDA 目的和真实 provider。 |
-| 可执行现场矩阵 | 所有 19 个用例的命令均与实际 replay 参数解析及 `--describe` 一致。各保留物理布局与选行、缩至 2 请求 × 3 步 × 2 层后在 staged CPU fixture 共验证 228 个 attention 输出。大行分散/同页两组同选 3,145,728 B，分别交付 48/12 个源分片。单源规模是否转化成双设备并行，要在真实连接上测。 |
+| 可执行现场矩阵 | 首批 19 个用例的命令均与实际 replay 参数解析及 `--describe` 一致。各保留物理布局与选行、缩至 2 请求 × 3 步 × 2 层后在 staged CPU fixture 共验证 228 个 attention 输出。大行分散/同页两组同选 3,145,728 B，分别交付 48/12 个源分片。单源规模是否转化成双设备并行，要在真实连接上测。 |
 
 现场使用已安装、能授权 B 源并导出**本次框架实际 GPU 分配**的 provider，再验证端到端逐行结果、GPU 消费流 fence、进程间故障排空、真实 A 限额及成员口计数。若端点只支持特定分配，记录受限的分配类型、失败阶段和可用配置。本轮的 CPU 数值用于复验协议、负载和证据采集；带宽、硬件 p99 与容量下的服务收益由独立现场轮次给出。

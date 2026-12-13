@@ -134,6 +134,8 @@ def execute(a):
         config = {**config, "profile": True, "rh2d_mode": mode}
         if mode not in ("staged", "required"):
             raise ValueError("use an explicit staged or required route for performance comparisons")
+        if a.layer_trace and mode == "required" and config.get("rh2d_provider") == "multirail":
+            config["rh2d_multirail"] = {**config["rh2d_multirail"], "time_control_calls": True}
         store = open_store(config)
         if getattr(store, "rh2d_mode", "staged") != mode:
             raise ValueError("installed SDK or bridge does not support the requested route")

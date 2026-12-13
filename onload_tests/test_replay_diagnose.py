@@ -81,6 +81,8 @@ class TestReplayDiagnose(unittest.TestCase):
                 for row in result["tails"]:
                     total = row["own_batch_ns"] + row["other_batch_ns"] + row["outside_layers_ns"]
                     self.assertAlmostEqual(total / 1e6, row["latency_ms"])
+                    self.assertEqual(sum(row["own_layer_phases_ns"].values()) + row["other_own_layer_ns"],
+                                     row["own_batch_ns"])
                     self.assertIsNotNone(row["slowest_own_layer"]["onload_ns"])
             with redirect_stderr(StringIO()):
                 self.assertEqual(replay_main(args), 1)

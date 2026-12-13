@@ -317,10 +317,25 @@ class ReplayKV:
     def layer(self, layer_id, selections):
         self.layer_with_diagnostics(layer_id, selections, None)
 
+    def _transfer_counters(self):
+        counters = Counter(self.transfer.stats())
+        stats = getattr(self.store, "device_read_stats", None)
+        rails = stats() if self.direct and callable(stats) else None
+        if isinstance(rails, dict):
+            for rail in rails.values():
+                if isinstance(rail, dict):
+                    counters.update({key: value for key, value in rail.items() if key in (
+                        "source_acquire_ns", "export_and_bind_ns", "post_ack_ns", "cq_wait_ns",
+                        "visibility_ns", "release_ns", "posted_wrs", "posted_sges", "cq_batches")})
+        return counters
+
     @torch.inference_mode()
     def layer_with_diagnostics(self, layer_id, selections, detail):
+        before = None
         if detail is not None:
             detail["phase"] = "onload"
+            if self.transfer is not None:
+                before = self._transfer_counters()
         stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
         start = perf_counter_ns()
         if self.pool is None:
@@ -346,6 +361,8 @@ class ReplayKV:
         if detail is not None:
             detail.update(phase="attention", onload_ns=onload_ns, issued_shards=pages * len(self.layouts),
                           selected_onload_bytes=sum(len(s.misses) for s in selections) * self.shape.row_bytes)
+            if before is not None:
+                detail["transfer_deltas"] = dict(self._transfer_counters() - before)
         start = perf_counter_ns()
         selected = torch.stack([
             self.requests[s.request_id].hot[layer_id].index_select(0, torch.tensor(s.slots, dtype=torch.long, device=self.device))

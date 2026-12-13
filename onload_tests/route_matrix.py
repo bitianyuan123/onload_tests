@@ -7,8 +7,9 @@ import math
 from pathlib import Path
 import shlex
 import sys
+from uuid import uuid4
 
-from . import replay_pressure, route_compare
+from . import replay_diagnose, replay_pressure, route_compare
 from .replay_workload import ReplaySpec
 
 
@@ -27,13 +28,27 @@ CELLS = {
     "warm": ("Cold first step, then all hits", dict(miss_count=0)),
     "one-miss": ("One new row per step after the first", dict(miss_count=1)),
     "cold": ("Every unique selected row misses", dict(miss_count=4)),
+    "three-miss": ("Three new rows per steady-state selection", dict(miss_count=3)),
     "repeated": ("Duplicate selections in one top-k", dict(repeats=1)),
     "hotspot": ("Stationary hot region", dict(pattern="hotspot", miss_count=None, locality_rows=16)),
+    "hotspot-50": ("50% expected selections in the same hot region",
+                   dict(pattern="hotspot", miss_count=None, locality_rows=16, hotspot_fraction=0.5)),
+    "hotspot-95": ("95% expected selections in the same hot region",
+                   dict(pattern="hotspot", miss_count=None, locality_rows=16, hotspot_fraction=0.95)),
     "window": ("Moving hot region", dict(pattern="window", miss_count=None, locality_rows=16)),
     "single-reader": ("Serialize IO within the same decode batch", dict(io_workers=1)),
+    "readers-four": ("Four read workers with the same batch and admission", dict(io_workers=4)),
+    "batch-two": ("Batch two with unchanged IO workers and admission", dict(batch_size=2)),
+    "batch-one-fixed-io": ("Batch one with unchanged IO workers and admission", dict(batch_size=1)),
+    "active-two": ("Two admitted with the same batch ceiling and IO workers", dict(max_active=2)),
+    "active-eight": ("Eight admitted with the same batch ceiling and IO workers", dict(max_active=8)),
     "batch-one": ("One request per tick with four admitted", dict(batch_size=1, io_workers=1)),
     "serial": ("One request admitted at a time", dict(max_active=1, batch_size=1, io_workers=1)),
     "fp32": ("Twice as many bytes per selected row", dict(dtype="float32")),
+    "shape-h4": ("Double the KV head count at fixed head dimension", dict(heads=4)),
+    "shape-w16": ("Half the head dimension at fixed KV head count", dict(head_dim=16)),
+    "shape-w64": ("Double the head dimension at fixed KV head count", dict(head_dim=64)),
+    "shape-h4-w16": ("Four narrower heads at the same physical row bytes", dict(heads=4, head_dim=16)),
     "wide-cold": ("256 KiB selected across up to four fused K/V objects per request/layer/step", WIDE),
     "wide-one-page": ("Exactly one source lease delivers 256 KiB for each request/layer/step",
                       {**WIDE, "page_rows": 256}),
@@ -97,6 +112,24 @@ def capture_arguments(args, dest):
             *replay_flags, "--verify" if args.phase == "check" else "--no-verify"]
 
 
+def diagnose(args):
+    directory = args.out / "diagnostics" / f"{args.cell}-{args.mode}-{uuid4().hex}"
+    capture, trace = directory / "capture.json", directory / "layers.jsonl"
+    command = capture_arguments(args, capture) + ["--layer-trace", str(trace)]
+    directory.mkdir(parents=True, mode=0o700)
+    rc = replay_pressure.main(command)
+    if rc:
+        return rc, dict(status="FAILED", capture=str(capture))
+    record = json.loads(capture.read_bytes())
+    gaps = replay_pressure.capture_gaps(record) + replay_pressure.pool_read_gaps(record["run"])
+    gaps.extend(record["run"].get("provenance", {}).get("evidence_gaps", ["missing replay provenance"]))
+    for metric in ("itl", "ttft"):
+        with trace.open() as source:
+            tails = replay_diagnose.diagnose(record, (json.loads(line) for line in source), metric)
+        (directory / f"{metric}.json").write_text(json.dumps(tails, indent=2, allow_nan=False) + "\n")
+    return 0, dict(status="DIAGNOSTIC", evidence_gaps=gaps, directory=str(directory))
+
+
 def read_capture(out, cell, phase, mode):
     path = capture_path(out, cell, phase, mode)
     record = json.loads(path.read_text())
@@ -130,30 +163,46 @@ def summarize(out, cell):
     return {**specification(cell), **route_compare.compare(timing, check_pair=check)}
 
 
+def arm_gaps(record, mode, verified):
+    gaps = []
+    route_compare._route(record, mode, verified, gaps)
+    provenance = record["run"].get("provenance", {})
+    if not all(provenance.get(k) for k in ("software_id", "common_config_id", "placement_id", "route_config_id")):
+        gaps.append("missing release, configuration or placement identity")
+    return sorted(set(gaps))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="action", required=True)
     view = commands.add_parser("plan")
     view.add_argument("--cell", choices=CELLS)
     run = commands.add_parser("run", help="capture one arm in the current test scope")
+    diag = commands.add_parser("diagnose", help="trace the selected route and attribute slow token intervals")
+    diag.set_defaults(phase="diagnostic")
     summary = commands.add_parser("summarize")
-    for sub in (run, summary):
+    for sub in (run, diag, summary):
         sub.add_argument("--cell", choices=CELLS, required=True)
         sub.add_argument("--out", type=Path, required=True, help="distinct directory per topology and deployment")
     run.add_argument("--phase", choices=PHASES, required=True)
-    run.add_argument("--mode", choices=MODES, required=True)
-    for name in ("config", "deployment-manifest", "evidence-key-file", "cgroup"):
-        run.add_argument("--" + name, type=Path, required=True)
-    for name in ("owner-id", "consumer-id", "environment-id"):
-        run.add_argument("--" + name, required=True)
-    run.add_argument("--a-worker-pid", type=int, action="append", required=True)
-    run.add_argument("--ttft-slo-ms", type=float)
-    run.add_argument("--tpot-slo-ms", type=float)
+    for sub in (run, diag):
+        sub.add_argument("--mode", choices=MODES, required=True)
+        for name in ("config", "deployment-manifest", "evidence-key-file", "cgroup"):
+            sub.add_argument("--" + name, type=Path, required=True)
+        for name in ("owner-id", "consumer-id", "environment-id"):
+            sub.add_argument("--" + name, required=True)
+        sub.add_argument("--a-worker-pid", type=int, action="append", required=True)
+        sub.add_argument("--ttft-slo-ms", type=float)
+        sub.add_argument("--tpot-slo-ms", type=float)
     run.add_argument("--print-command", action="store_true", help="print the equivalent capture command and exit")
     args = p.parse_args(argv)
     try:
         if args.action == "plan":
             result = plan(args.cell)
+        elif args.action == "diagnose":
+            code, result = diagnose(args)
+            print(json.dumps(result, allow_nan=False))
+            return code
         elif args.action == "summarize":
             result = summarize(args.out, args.cell)
         else:
@@ -169,8 +218,7 @@ def main(argv=None):
                 print(json.dumps({"status": "FAILED", "capture": str(dest)}), file=sys.stderr)
                 return code
             record = read_capture(args.out, args.cell, args.phase, args.mode)
-            gaps = replay_pressure.capture_gaps(record) + replay_pressure.pool_read_gaps(record["run"])
-            gaps.extend(record["run"].get("provenance", {}).get("evidence_gaps", ["missing provenance"]))
+            gaps = arm_gaps(record, args.mode, args.phase == "check")
             result = dict(cell=args.cell, phase=args.phase, mode=args.mode, capture=str(dest),
                           status="FUNCTIONAL_ONLY" if gaps else "CAPTURED", evidence_gaps=gaps)
         print(json.dumps(result, allow_nan=False))

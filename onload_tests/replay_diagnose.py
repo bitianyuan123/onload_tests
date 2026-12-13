@@ -7,7 +7,7 @@ import sys
 
 
 def diagnose(report, events, metric="itl", limit=5):
-    if not isinstance(report, dict):
+    if not isinstance(report, dict) or ("run" in report and report.get("returncode", 0) != 0):
         raise ValueError("expected a replay result or capture object")
     run = report.get("run", report)
     if (not isinstance(run, dict) or not run.get("run_id")
@@ -30,7 +30,8 @@ def diagnose(report, events, metric="itl", limit=5):
 
     tails = [
         dict(request_id=rid, step=step, latency_ms=duration, start_ns=start, end_ns=end,
-             own_batch_ns=0, other_batch_ns=0, slowest_own_layer=None)
+             own_batch_ns=0, other_batch_ns=0, slowest_own_layer=None, own_layer_phases_ns={},
+             phases_complete=True, transfer_deltas={})
         for duration, rid, step, start, end in heapq.nlargest(limit, intervals())
     ]
     opened, previous_end, completed = None, 0, 0
@@ -52,6 +53,13 @@ def diagnose(report, events, metric="itl", limit=5):
         end = record["end_ns"] - origin
         if end < start:
             raise ValueError("invalid layer interval")
+        phases = {k: record.get(k) for k in ("planning_ns", "onload_ns", "attention_ns", "verification_ns")}
+        timed = [n for n in phases.values() if n is not None]
+        if any(type(n) is not int or n < 0 for n in timed) or sum(timed) > end - start:
+            raise ValueError("invalid layer phase durations for wall interval")
+        counters = record.get("transfer_deltas") or {}
+        if not isinstance(counters, dict) or any(type(n) is not int or n < 0 for n in counters.values()):
+            raise ValueError("invalid transfer counter delta")
         previous_end, opened, completed = end, None, completed + 1
         selections = {(r["request_id"], r["step"]): r for r in record["requests"]}
         if not selections or len({r["request_id"] for r in record["requests"]}) != len(record["requests"]):
@@ -76,14 +84,22 @@ def diagnose(report, events, metric="itl", limit=5):
                 tail["other_batch_ns"] += overlap
                 continue
             tail["own_batch_ns"] += overlap
+            for phase, value in phases.items():
+                if value is None:
+                    tail["phases_complete"] = False
+                else:
+                    totals = tail["own_layer_phases_ns"]
+                    totals[phase] = totals.get(phase, 0) + value
+            for name, value in counters.items():
+                totals = tail["transfer_deltas"]
+                totals[name] = totals.get(name, 0) + value
             slow = tail["slowest_own_layer"]
             if slow is None or slow["interval_overlap_ns"] < overlap:
-                phases = ("planning_ns", "onload_ns", "attention_ns", "verification_ns",
-                          "issued_shards", "selected_onload_bytes")
+                keys = (*phases, "issued_shards", "selected_onload_bytes", "transfer_deltas")
                 tail["slowest_own_layer"] = dict(layer=record["layer"], batch_size=len(selections),
                                                  request_miss_rows=selection["miss_rows"],
                                                  interval_overlap_ns=overlap,
-                                                 **{k: record.get(k) for k in phases})
+                                                 **{k: record.get(k) for k in keys})
     expected = sum(replay["batches_by_size"].values()) * layers
     if (opened is not None or completed != expected
             or any(n != len(by_request[rid]["token_ms"]) * layers for rid, n in progress.items())):
@@ -91,6 +107,10 @@ def diagnose(report, events, metric="itl", limit=5):
     for tail in tails:
         duration = tail.pop("end_ns") - tail.pop("start_ns")
         tail["outside_layers_ns"] = duration - tail["own_batch_ns"] - tail["other_batch_ns"]
+        residual = tail["own_batch_ns"] - sum(tail["own_layer_phases_ns"].values())
+        if residual < 0:
+            raise ValueError("layer phases exceed their traced wall interval")
+        tail["other_own_layer_ns"] = residual if tail.pop("phases_complete") else None
     return {"metric": metric, "completed_layers": completed, "tails": tails}
 
 

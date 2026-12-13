@@ -117,6 +117,21 @@ class MultiRailTest(unittest.TestCase):
         lease.prepare_plan(dst, spans)
         return lease, dst, spans, self.transport.sources[-1]
 
+    def test_diagnostic_control_timings_account_once_across_rails(self):
+        with self.assertRaises(ValueError):
+            self.provider(profile=False, time_control_calls=True)
+        provider = self.provider(time_control_calls=True)
+        lease, dst, spans, _ = self.prepare(provider, [(8, 0, 16)])
+        done = lease.submit_gather(dst, spans)
+        self.assertEqual(done.wait_visible(), 16)
+        lease.release()
+        snapshot = provider.stats()
+        for key in ("source_acquire_ns", "export_and_bind_ns", "post_ack_ns",
+                    "cq_wait_ns", "visibility_ns", "release_ns"):
+            self.assertGreater(sum(counts.get(key, 0) for counts in snapshot.values()), 0, key)
+        lease.release()
+        self.assertEqual(snapshot, provider.stats())
+
     def test_two_devices_coalesce_sparse_sges_and_wait_for_all_reversed_cqes(self):
         provider = self.provider()
         slab = bytearray([255] * 32)
