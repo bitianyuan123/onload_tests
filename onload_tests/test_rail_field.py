@@ -3,7 +3,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -85,6 +85,60 @@ class TestRailField(unittest.TestCase):
         for key in ("posted_bytes", "completed_wrs", "completed_bytes"):
             with self.subTest(key=key), self.assertRaises(AssertionError):
                 rail_field.check_rails({**profile, "B": {**profile["B"], key: 0}}, ["A", "B"], 216)
+
+    def test_isolated_view_uses_one_gather_and_exact_stripes(self):
+        client = NativeKVFixture()
+        client.get_object_locations = lambda keys: [(len(client.objects[k]), ["owner"]) for k in keys]
+        transport = ObjectTransport(client)
+        provider = MultiRailProvider(transport, ["A", "B"], stripe_threshold_bytes=8,
+                                     max_wr_bytes=32, max_src_sge=2, queue_depth=2, profile=True)
+        store = load_test_sdk().HiSparseStore(client, 8192, rh2d_mode="required",
+                                               device_read_provider=provider, profile=True)
+        args = SimpleNamespace(message_bytes=73, rail=["A", "B"], run_id="unit-one-view", owner_id="owner",
+                               traffic_counter=[], min_traffic_bytes=1, counter_unit_bytes=1)
+        with (patch.object(rail_field.torch.cuda, "Stream", return_value=SimpleNamespace(device="cpu")),
+              patch.object(rail_field.torch.cuda, "stream", side_effect=lambda _: nullcontext()),
+              patch("hisparse_onload.bridge._rh2d_destination", side_effect=lambda dst, stream: (dst, stream)),
+              patch.object(transport, "acquire_verified_source", wraps=transport.acquire_verified_source) as reads):
+            result = rail_field.single_gpu_view(store, args)
+            reads.assert_called_once()
+            proof = result["single_gpu_view"]
+            self.assertEqual(proof["expected_bytes_by_rail"], {"A": 37, "B": 36})
+            self.assertEqual(proof["read_rh2d_pages"], 1)
+            self.assertEqual(proof["checked_guard_bytes"], 128)
+            self.assertEqual((proof["window_bytes"], proof["materialized_bytes"], proof["fallback_pages"]), (0, 0, 0))
+            self.assertEqual([result["rail_profile_measured"][r]["completed_bytes"] for r in args.rail], [37, 36])
+            self.assertNotIn("latency_us", result)
+            original = rail_field._gpu_readback
+
+            def corrupt(*args):
+                snapshot, view_id = original(*args)
+                snapshot[0] = 1
+                return snapshot, view_id
+
+            with patch.object(rail_field, "_gpu_readback", side_effect=corrupt), self.assertRaisesRegex(
+                AssertionError, "guard was overwritten"
+            ):
+                rail_field.single_gpu_view(store, args)
+            with patch.object(provider, "_routes", return_value=(0,)), self.assertRaisesRegex(
+                AssertionError, "incomplete WRITE accounting for B"
+            ):
+                rail_field.single_gpu_view(store, args)
+
+    def test_single_gpu_view_rejects_unstriped_size_or_multi_request_accounting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp, "config.json")
+            cfg.write_text(json.dumps(self.config))
+            argv = ["--target", "gpu", "--rail", "A", "--rail", "B", "--single-gpu-view", "--config", str(cfg),
+                    "--owner-id", "pool", "--consumer-id", "reader", "--run-id", "test", "--endpoint-only"]
+            out = io.StringIO()
+            with patch.object(rail_field, "open_store") as opened, redirect_stdout(out):
+                self.assertEqual(rail_field.main(argv + ["--message-bytes", "32"]), 1)
+                self.assertEqual(json.loads(out.getvalue())["status"], "FAIL")
+                opened.assert_not_called()
+            for flag, value in (("--iterations", "2"), ("--warmup", "1"), ("--concurrency", "2")):
+                with self.subTest(flag=flag), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    rail_field.main(argv + [flag, value])
 
     def test_endpoint_only_requires_correct_logical_counters_without_a_port_verdict(self):
         with tempfile.TemporaryDirectory() as work:

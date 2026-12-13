@@ -1,6 +1,7 @@
 """Field-only B-to-A WRITE checks. A hardware trace is needed to attest the route."""
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -17,9 +18,9 @@ import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, open_store
 from hisparse_onload.bridge import _release_device_read
 from hisparse_onload.ops import DrainedWriteError, _quarantined
-from hisparse_onload.providers import MissingProviderEntry
+from hisparse_onload.providers import MissingProviderEntry, multirail_settings
 from hisparse_onload.routing import request_scope
-from . import two_host
+from . import provider_view_probe, two_host
 
 
 def select_config(base, rails, total_depth=None):
@@ -56,6 +57,72 @@ def check_rails(profile, rails, selected_bytes, require_sge=False):
         raise AssertionError("rail WRITE byte totals differ from selected bytes")
     if require_sge and not used_multi_sge:
         raise AssertionError("no measured WRITE combined multiple source SGEs")
+
+
+def rail_deltas(before, after):
+    return {rail: {k: v - before.get(rail, {}).get(k, 0) for k, v in counts.items()}
+            for rail, counts in after.items()}
+
+
+def _gpu_readback(reader, ref, run_id, guard):
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        slab = torch.full((ref.size + 2 * guard,), 255, dtype=torch.uint8, device=stream.device)
+        view = slab.narrow(0, guard, ref.size)
+        view_id = hashlib.sha256(f"{run_id}\0gpu-view\0{view.data_ptr():x}\0{view.numel()}".encode()).hexdigest()
+        layout = RowLayout.linear(1, ref.size)
+        reader.gather(ref, view, layout, layout, [(0, 0)], stream=stream, request_id=run_id)
+        consumed = torch.bitwise_not(slab)
+        return consumed.cpu(), view_id
+
+
+def single_gpu_view(store, args):
+    if store.rh2d_mode != "required":
+        raise AssertionError("GPU subview requires a direct-read session")
+    seed = int.from_bytes(hashlib.sha256(args.run_id.encode()).digest()[:8], "little")
+    size, guard = args.message_bytes, 64
+    expected = torch.from_numpy(np.random.default_rng(seed).integers(0, 255, size=size, dtype=np.uint8))
+    request = store.private_request()
+    with two_host.closing_request(request):
+        ref = request.put(args.run_id, expected.numpy())
+        if provider_view_probe._holders(request.store, ref) != {args.owner_id}:
+            raise AssertionError("new source must be solely on the expected owner")
+        source_id = hashlib.sha256(f"{args.run_id}\0source-key\0{ref.key}".encode()).hexdigest()
+        reader = PageTransfer(request.store, profile=True)
+        sdk_before = store.profile_snapshot()
+        before = store.device_read_stats()
+        initial = two_host.read_port_counters(args.traffic_counter)
+        consumed, view_id = _gpu_readback(reader, ref, args.run_id, guard)
+        final = two_host.read_port_counters(args.traffic_counter)
+        profile = rail_deltas(before, store.device_read_stats())
+        sdk_after = store.profile_snapshot()
+        if consumed.numel() != size + guard * 2 or not torch.equal(consumed[guard:-guard], expected.bitwise_not()):
+            raise AssertionError("consumer stream observed incorrect GPU payload")
+        if consumed[:guard].any() or consumed[-guard:].any():
+            raise AssertionError("GPU subview guard was overwritten")
+        materializations = sdk_after.get("materializations", 0) - sdk_before.get("materializations", 0)
+        materialized = sdk_after.get("materialized_bytes", 0) - sdk_before.get("materialized_bytes", 0)
+        stats = reader.stats()
+        two_host.verify_direct_reads([stats], pages=1, selected_bytes=size, materializations=materializations)
+        if materialized or provider_view_probe._holders(request.store, ref) != {args.owner_id}:
+            raise AssertionError("GPU probe found receiver materialization or unexpected replica")
+        check_rails(profile, args.rail, size)
+        base, extra = divmod(size, len(args.rail))
+        shares = {rail: base + int(i < extra) for i, rail in enumerate(args.rail)}
+        if any(profile[rail]["completed_bytes"] != n for rail, n in shares.items()):
+            raise AssertionError("per-rail completed bytes differ from the planned single-view stripes")
+    if store.window_used:
+        raise AssertionError("private request left reader window occupied")
+    return dict(message_bytes=size, requested_row_bytes=size, rail_profile_measured=profile,
+                port_counters=two_host.port_counter_deltas(initial, final, unit_bytes=args.counter_unit_bytes,
+                                                          min_bytes=args.min_traffic_bytes),
+                single_gpu_view=dict(subview_offset_bytes=guard, subview_bytes=size, guard_bytes_each=guard,
+                                     checked_guard_bytes=guard * 2, expected_bytes_by_rail=shares,
+                                     read_rh2d_pages=stats["read_rh2d_pages"],
+                                     fallback_pages=stats.get("read_rh2d_fallback_pages", 0),
+                                     materialized_bytes=materialized, owner_only_before_and_after=True,
+                                     consumer_kernel_checked=True, window_bytes=store.window_used,
+                                     source_key_id=source_id, destination_view_id=view_id))
 
 
 def host_gather(store, ref, dst, spans):
@@ -131,8 +198,7 @@ def bulk_write(store, args):
             final = two_host.read_port_counters(args.traffic_counter)
             wall_ns = time.perf_counter_ns() - start
         totals = store.device_read_stats()
-        profile = {rail: {k: v - rails_before.get(rail, {}).get(k, 0) for k, v in counts.items()}
-                   for rail, counts in totals.items()}
+        profile = rail_deltas(rails_before, totals)
         if store.profile_snapshot().get("materializations", 0) != sdk_before:
             raise AssertionError("receiver SDK materialized payload during measurement")
         delivered = args.iterations * size
@@ -161,13 +227,21 @@ def main(argv=None):
     p.add_argument("--counter-unit-bytes", type=int, default=1)
     p.add_argument("--min-traffic-bytes", type=int, default=1)
     p.add_argument("--message-bytes", type=int, default=1 << 20)
+    p.add_argument("--single-gpu-view", action="store_true",
+                   help="verify one directly written guarded GPU view through one or two rails")
     p.add_argument("--require-sge", action="store_true", help="require an onload WR with multiple source SGEs")
     p.add_argument("--batch-control", choices=("on", "off"), help="batch owner control calls when supported")
-    p.add_argument("--iterations", type=int, default=256)
-    p.add_argument("--warmup", type=int, default=8)
-    p.add_argument("--concurrency", type=int, default=2)
+    p.add_argument("--iterations", type=int)
+    p.add_argument("--warmup", type=int)
+    p.add_argument("--concurrency", type=int)
     p.add_argument("--total-depth", type=int, help="divide this in-flight WR budget across selected rails")
     args = p.parse_args(argv)
+    if args.single_gpu_view and (args.target != "gpu" or len(args.rail) not in (1, 2)
+            or args.iterations not in (None, 1) or args.warmup not in (None, 0) or args.concurrency not in (None, 1)):
+        p.error("--single-gpu-view requires GPU, one or two rails, one iteration, no warmup and concurrency one")
+    for name, default, probe in (("iterations", 256, 1), ("warmup", 8, 0), ("concurrency", 2, 1)):
+        if getattr(args, name) is None:
+            setattr(args, name, probe if args.single_gpu_view else default)
     if args.require_sge and args.target != "onload":
         p.error("--require-sge measures the sparse onload workload")
     if (args.owner_id == args.consumer_id or min(args.message_bytes, args.iterations, args.counter_unit_bytes,
@@ -179,6 +253,10 @@ def main(argv=None):
               "physical_counters_requested": not args.endpoint_only}
     try:
         config = select_config(json.loads(args.config.read_text()), args.rail, args.total_depth)
+        if args.single_gpu_view and len(args.rail) > 1:
+            _, _, _, options = multirail_settings(config["rh2d_multirail"])
+            if args.message_bytes < max(len(args.rail), options["stripe_threshold_bytes"]):
+                raise ValueError("dual GPU probe message must reach stripe_threshold_bytes and cover both rails")
         if args.batch_control:
             config["rh2d_multirail"]["batch_control"] = args.batch_control == "on"
         record["batch_control"] = config["rh2d_multirail"].get("batch_control", True)
@@ -195,6 +273,10 @@ def main(argv=None):
             raise NotImplementedError(f"required SDK or transport module unavailable: {exc.name}") from exc
         if not callable(getattr(store, "device_read_stats", None)):
             raise NotImplementedError("installed DataSystem SDK does not expose multirail counters")
+        if args.single_gpu_view:
+            result = single_gpu_view(store, args)
+            print(json.dumps({**record, "status": "GPU_VIEW_VERIFIED", "result": result}))
+            return 0
         if args.target == "onload":
             torch.set_float32_matmul_precision("highest")
             args.device = "cuda"

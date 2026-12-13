@@ -1,16 +1,30 @@
 # RH2D 现场验收、性能归因与请求时延
 
-主存池基线完成并释放设备后，就可以检验 RH2D。**可以开始配对计时的条件是两条读路径在同一 RH 发布物上分别通过实物检查。** compat 的 staged 成绩用于复核迁移；配对结果取自 RH 分支上重新采集的 staged 和 required。先单口，再换双口或 bond 的拓扑和清单重新验收。开发机没有现场 GPU 和 provider，不提供这两条链路的硬件 p99。
+主存池基线完成并释放设备后，就可以检验 RH2D。**可以开始配对计时的条件是两条读路径在同一 RH 发布物上分别通过实物检查。** compat 的 staged 成绩用于复核迁移；配对结果取自 RH 分支上重新采集的 staged 和 required。若要验证双 UDMA，任务开始时就在同一空闲窗口做短拓扑探针，再决定在哪些拓扑展开完整矩阵。物理成员、bond、两条逻辑连接分别登记。开发机没有现场 GPU 和 provider，不提供这两条链路的硬件 p99。
 
 ## 给现场 agent 的 prompt
 
 **继续原 URMA 会话（建议）**。直接复制以下内容。
 
-> 完成本轮 compat 验收、保存原始结果和制品标识，释放 A/B 测试实例后，在独立 checkout、租户和结果目录检出 bty/onload_tests 的 codex/rh2d-multirail，记录提交。按 docs/compat/rh2d-campaign.md 从“单口准入”执行到“结果与优化”。沿用已确认的 B089 部署和现场知识，在 RH 发布物先复验 staged，再做 required 实物准入。双臂均通过才跑同条件矩阵、六组容量实验和曲线；缺 required 时独立完成可用的 staged/本地实验，提交具体缺项。对最大尾延迟复现、拆解、改一个变量、重新验收；对可运行的真实引擎执行流式校准。最终交付每轮样本与证据、曲线、优化前后及尚未实测的结论。避免影响正在服务的实例。
+> 完成本轮 compat 验收、保存原始结果和制品标识，释放 A/B 测试实例后，在独立 checkout、租户和结果目录检出 bty/onload_tests 的 codex/rh2d-multirail，记录提交。按 docs/compat/rh2d-campaign.md 从“先验双 UDMA 能力”执行到“结果与优化”。沿用已确认的 B089 部署和现场知识。先采两口分别及共同写主存、写同一 GPU 子视图的短探针，归档逐口、逐 WR 和设备重叠证据。随后在已通的拓扑复验 staged 和 required 实物准入。双口受阻时继续验收单口。双臂均通过才跑同条件矩阵、六组容量实验和曲线；缺 required 时独立完成可用的 staged/本地实验，提交具体缺项。对最大尾延迟复现、拆解、改一个变量、重新验收；对可运行的真实引擎执行流式校准。最终交付每轮样本与证据、曲线、优化前后及尚未实测的结论。避免影响正在服务的实例。
 
 **新开会话**。没有前序结果时，直接复制以下内容。
 
-> 你负责双机 HiSparse onload 现场验收。A 挂 GPU，B 经 URMA 持有 DataSystem 完整 KV。目标是验证远端源页能否写入 A 调用方的 GPU 热槽，以及当 10 GiB/请求的工作集装不进 A 时，多接请求节省的排队是否值得。共享仓为 git@github.com:bitianyuan123/onload_tests.git，分支 codex/rh2d-multirail。现场稳定栈为 openEuler、UMDK B089、GPU driver 570.144；DataSystem 现场 RH 版为 bitianyuan123/yuanrong-datasystem 的 codex/rh2d-multirail-b089，提交 9c214434f0。框架配套提交 vLLM f7870928de、SGLang d38692bebe，仅在真引擎校准时需要。请取得先前 compat/hisparse-abbfde3-b089 的脱敏结果和私有部署资料，核对现场实际版本。先读本仓 docs/compat/rh2d-campaign.md、rh2d-provider-field.md 和 hisparse-capacity-field.md。环境仍占用时先做离线计划。设备空闲后执行本篇命令，验证 B 独占、A 的真实 GPU 子视图、完成可见性及稀疏结果；再做单口双模式配对、受限 A 主存的六组实验、必要的双口测试和真实请求校准。自行定位、修复和复测证据明确的瓶颈，按文末要求产出脱敏报告。独立工具成功、CPU fixture、缺少 provider 或样本不足时，明确标记相应未测项。
+> 你负责双机 HiSparse onload 现场验收。A 挂 GPU，B 经 URMA 持有 DataSystem 完整 KV。目标是验证远端源页能否写入 A 调用方的 GPU 热槽，以及当 10 GiB/请求的工作集装不进 A 时，多接请求节省的排队是否值得。共享仓为 git@github.com:bitianyuan123/onload_tests.git，分支 codex/rh2d-multirail。现场稳定栈为 openEuler、UMDK B089、GPU driver 570.144；DataSystem 现场 RH 版为 bitianyuan123/yuanrong-datasystem 的 codex/rh2d-multirail-b089，提交 9c214434f0。框架配套提交 vLLM f7870928de、SGLang d38692bebe，仅在真引擎校准时需要。请取得先前 compat/hisparse-abbfde3-b089 的脱敏结果和私有部署资料，核对现场实际版本。先读本仓 docs/compat/rh2d-campaign.md、rh2d-provider-field.md 和 hisparse-capacity-field.md。环境仍占用时先做离线计划。设备空闲后先按 rh2d-multirail-field.md 运行六个短探针，现场核实两块物理 UDMA 同次写入一块 GPU 子视图及设备活动能否重叠；缺 provider 时按该指南独立验证已有驱动能力。再执行本篇命令，验证 B 独占、A 的真实 GPU 子视图、完成可见性及稀疏结果；再做单口双模式配对、受限 A 主存的六组实验、必要的双口测试和真实请求校准。自行定位、修复和复测证据明确的瓶颈，按文末要求产出脱敏报告。独立工具成功、CPU fixture、缺少 provider 或样本不足时，明确标记相应未测项。
+
+## 先验双 UDMA 能力
+
+先按现场枚举登记 A/B 的物理端口映射。如果只有一条可用连接，直接开始单口验收并记录第二路的缺项。两路可用时，在独立测试实例上先运行 `onload_tests.rail_probe_campaign plan`、`run`。详细命令含所需变量、计数器与异常处置。它依次试第一口、第二口和两口共同从 B WRITE 到 A 主存，再对 GPU 重复这三组；每组一次操作，GPU 每次使用一个带边界哨兵的实际子视图。两个单口均通过才尝试该目标的双口，主存专用注册接口缺失时仍可试 GPU。双口短探针以同一次分片交付区分“大块跨口”和“小块请求分流”。单个样本只作功能验收。[六个短探针与独立驱动测试](rh2d-multirail-field.md)
+
+判断双口需要把证据放回**同一操作**。用 `gpu-both.json` 关联源租约、同一目的分配/区间及消费流的结果，再用 `onload_tests.rail_overlap` 对照 B 的 WR/CQE、两侧真实成员口和可用设备活动记录。若只观察到两个 WR 同时等待软件收割，可报告在途重叠；设备载荷活动区间有可靠时钟并出现重叠，才给物理同时传输结论。区分两块独立 UDMA、同一设备多端口和 bond。通过功能验收的单口可进入下列业务测试；双口仅有应用证据时可继续定位，报告标明其证据范围。某一臂出现错写、哨兵破坏或完成不明，先处理该测试实例并确认终态。[逐 WR 和设备记录格式与判定](rh2d-rail-overlap.md)
+
+| 现场 agent 可执行的工作 | 入口和产出 |
+|---|---|
+| 驱动与拓扑 | 无 DataSystem 绑定时也能做独立 UDMA 主存 WRITE、复核已支持路径上的单口 GPU 写回。如原生工具只支持一个注册/连接，可在隔离的测试分支扩展同一分配的双设备注册和不相交分片，留存分配类型和版本。由此取得的结果归入驱动层。 |
+| DataSystem 与算子正确性 | 用 `field_campaign gate` 验 prefill、连续前缀复用、私有 decode 页、流可见性和归还窗口。用两端原生计数核对成员口负载、大包分片、小包按请求分流、每 WR 的源 SGE 和每次收割的 CQE。 |
+| 受控异常 | 使用测试端点支持的故障注入，验证乱序 CQE、单口终态失败、部分提交和迟到完成。检查已受理写的排空、热槽发布与租约回收。无现场注入能力的项目保留 CPU 回归结果，实际故障路径标为待验。 |
+| 业务负载与容量 | 先单口跑下文 31 个用例，实测稳定的多口拓扑再用相同 trace、总队深与 GPU 条件配对。六组容量实验独立控制 A 主存、准入和 batch。先在 10 GiB/请求点验实际驻留，再选有差异的点扩样。 |
+| 定位、优化和真实请求 | 选一个最慢 token 对齐控制消息、onload 和 attention，按 A/A 波动复测一个改动。交付改善点、退化点和硬件限制。能启动真实引擎时另跑流式客户端，给出该模型的 TTFT、TPOT 和请求总耗时。 |
 
 ## 单口准入
 
@@ -106,7 +120,7 @@ done
 
 **真实请求另测。** 回放覆盖多步、多层、实际 gather/attention 和排队。其 TTFT 会包含人为准备大历史的时间；另看活跃请求集合稳定期间的 ITL。回放省略完整模型 prefill、投影/FFN、并行通信、采样和对外响应。按[流式客户端与独立轮校准](hisparse-request-timing.md)固定模型、真实输入和到达，以客户端发送、首个 token、末 token 和 DONE 实测 TTFT、逐请求 TPOT、端到端，再用留出轮报告误差。若 4090D 仅能跑小模型，报告该模型的客户端结果及其实际路由，将目标长上下文模型的服务时延列为未测。
 
-**开发机验证。** 在 4C8G 开发机固定单核，分别加载 B089 和较新 DataSystem SDK 运行共享仓回归。两套各 232 项，均通过 229 项，跳过 3 项 CUDA 用例。用真实命令执行现场 gate，开发机两臂均因缺 CUDA 停于 preflight（77）。流式客户端以本地 HTTP/SSE 服务验证。
+**开发机验证。** 在 4C8G 开发机固定单核，分别加载 B089 和较新 DataSystem SDK 运行共享仓回归。加入双 UDMA 探针后，两套各 245 项，均通过 242 项，跳过 3 项 CUDA 用例。现场 gate 在开发机因缺 CUDA 停于 preflight（77）。另用确实缺少 transport 的配置执行拓扑 run，四次单口尝试均返回缺能力，对应双口未启动，保留结果及依赖状态。流式客户端以本地 HTTP/SSE 服务验证。
 
 **曲线示例。** 单核、CPU 普通内存与进程内 DataSystem fixture 在行宽、稳态 miss 和 batch 三个轴分别做了三点扫描，共 54 次独立计时。每个条件另核对 128 个 attention 输出。行宽 256 B、batch 上限 2 时，稳态 miss 从 1 增到 4，本地有 miss 批次层的 p50 从 0.200 增至 0.547 ms，fixture 从 0.359 增至 0.812 ms（均取三轮 p50 的中位数）。可对照现场图表阅读口径。[三轴曲线 PDF](results/cpu-replay/onload.pdf) · [逐轮数据 CSV](results/cpu-replay/rounds.csv)
 

@@ -101,7 +101,8 @@ def gate(args):
         raise ValueError("deployment or configuration changed during live checks")
     statuses = [arm["status"] for arm in arms.values()]
     status = "FAILED" if "FAILED" in statuses else "BLOCKED" if "BLOCKED" in statuses else "PAIRED_FUNCTIONAL_READY"
-    result = dict(status=status, condition_id=identity, modes=arms, report=str(directory / "readiness.json"))
+    result = dict(status=status, condition_id=identity, modes=arms, device_payload_overlap="UNASSESSED",
+                  report=str(directory / "readiness.json"))
     Path(result["report"]).write_text(json.dumps(result, indent=2) + "\n")
     return result
 
