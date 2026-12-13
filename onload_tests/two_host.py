@@ -272,9 +272,16 @@ def benchmark(store, args, prefix):
     counter_paths = args.traffic_counter or ()
     if isinstance(counter_paths, Path):
         counter_paths = (counter_paths,)
+    batch_plan = os.getenv("HISPARSE_BATCH_PLAN", "step")
+    if batch_plan not in ("plane", "step"):
+        raise ValueError("HISPARSE_BATCH_PLAN must be plane or step")
     owner = store.private_request() if args.source == "pool" else None
     measure_route = getattr(store, "rh2d_mode", "staged") != "staged"
     transfer = PageTransfer(owner.store, profile=True if measure_route else None) if owner else None
+    if not owner:
+        batch_plan = "local"
+    elif not transfer.batch_acquire:
+        batch_plan = "scalar"
     objects = {}
     devices = torch.device(args.device)
     worker = local()
@@ -307,7 +314,13 @@ def benchmark(store, args, prefix):
                 groups.append((page, pairs))
             plans.append(groups)
 
+        def pool_items(plan, plane, dst):
+            return ((objects[page, plane], dst, layout, layout, pairs) for page, pairs in plan)
+
         def copy_plane(plan, plane, dst, stream):
+            if batch_plan == "plane":
+                transfer.gather_batch(pool_items(plan, plane, dst), stream=stream)
+                return
             for page, pairs in plan:
                 obj = objects[page, plane]
                 if owner:
@@ -354,8 +367,14 @@ def benchmark(store, args, prefix):
                     for _ in range(planes)
                 ]
                 start = time.perf_counter_ns()
-                for plane, dst in enumerate(slots):
-                    copy_plane(plans[i], plane, dst, stream)
+                if batch_plan == "step":
+                    transfer.gather_batch(
+                        (item for plane, dst in enumerate(slots) for item in pool_items(plans[i], plane, dst)),
+                        stream=stream,
+                    )
+                else:
+                    for plane, dst in enumerate(slots):
+                        copy_plane(plans[i], plane, dst, stream)
                 result = sparse_attention(*slots) if planes == 2 else None
                 if result is not None and stream is not None:
                     complete = torch.cuda.Event(blocking=True)
@@ -447,6 +466,7 @@ def benchmark(store, args, prefix):
             },
             "window_peak_bytes": store.peak_window_bytes,
             "transfer_profile_including_warmup": transfer.stats() if transfer else {},
+            "batch_plan": batch_plan,
             "sdk_profile_measured": sdk_delta,
             "iterations": args.iterations,
             "pages_per_step": step_pages,

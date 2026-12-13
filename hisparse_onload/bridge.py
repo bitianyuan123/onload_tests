@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import copy
 from importlib import import_module
 from numbers import Integral
@@ -157,6 +157,7 @@ class PageTransfer:
         self.profile = (
             os.getenv("HISPARSE_PROFILE") == "1" if profile is None else profile
         )
+        self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
         self._counts = Counter()
         self._lock = Lock()
 
@@ -196,16 +197,14 @@ class PageTransfer:
                     with self._lock:
                         self._counts["read_rh2d_fallback_pages"] += 1
         lease = self.store.acquire_read(ref)
+        acquired = perf_counter_ns() if self.profile else 0
+        self._copy_read(lease, (ref, dst_tensor, src_layout, dst_layout, pairs), stream, started, acquired)
+
+    def _copy_read(self, lease, item, stream, started, acquired):
+        ref, dst, src_layout, dst_layout, pairs = item
         try:
-            acquired = perf_counter_ns() if self.profile else 0
             done = gather_rows(
-                lease.view,
-                dst_tensor,
-                src_layout,
-                dst_layout,
-                pairs,
-                stream=stream,
-                mapped=self.mapped,
+                lease.view, dst, src_layout, dst_layout, pairs, stream=stream, mapped=self.mapped
             )
             submitted = perf_counter_ns() if self.profile else 0
             done.wait()
@@ -213,23 +212,80 @@ class PageTransfer:
             _quarantined.append(lease)
             raise
         except BaseException:
-            lease.release()
+            self._release_read(lease)
             raise
-        lease.release()
+        self._release_read(lease)
         if self.profile:
-            times = {
+            self._record("read", started, ref.size, done.copied_bytes, done.path, {
                 "acquire_ns": acquired - started,
                 "gather_submit_ns": submitted - acquired,
                 "gather_drain_release_ns": perf_counter_ns() - submitted,
-            }
-            self._record(
-                "read",
-                started,
-                ref.size,
-                done.copied_bytes,
-                done.path,
-                times,
-            )
+            })
+
+    @staticmethod
+    def _release_read(lease):
+        try:
+            lease.release()
+        except BaseException as exc:
+            _quarantined.append(lease)
+            raise DrainError("source read lease release was not confirmed") from exc
+
+    def gather_batch(self, items, *, stream=None, request_id=None):
+        """Copy ordered (reference, destination, source layout, destination layout, pairs) entries."""
+        if (
+            self.rh2d_mode != "staged"
+            or not self.batch_acquire
+            or not callable(getattr(self.store, "acquire_reads", None))
+        ):
+            for item in items:
+                self.gather(*item, stream=stream, request_id=request_id)
+            return
+
+        for chunk in self._window_chunks(items, self.store.window_bytes):
+            if len(chunk) == 1:
+                self.gather(*chunk[0], stream=stream, request_id=request_id)
+                continue
+            started = perf_counter_ns() if self.profile else 0
+            try:
+                leases = self.store.acquire_reads([item[0] for item in chunk])
+            except BufferError as exc:
+                if getattr(exc, "window_reservation_failed", False) is not True:
+                    raise
+                for item in chunk:
+                    self.gather(*item, stream=stream, request_id=request_id)
+                continue
+
+            acquired = perf_counter_ns() if self.profile else 0
+            remaining = iter(leases)
+            try:
+                if len(leases) != len(chunk):
+                    raise RuntimeError("SDK returned an incomplete batch of read leases")
+                for item in chunk:
+                    self._copy_read(next(remaining), item, stream, started, acquired)
+                    if self.profile:
+                        # Charge the shared acquire once, to the first copy.
+                        started = acquired = perf_counter_ns()
+            except BaseException:
+                with ExitStack() as cleanup:
+                    for lease in remaining:
+                        cleanup.callback(self._release_read, lease)
+                raise
+
+    @staticmethod
+    def _window_chunks(items, window):
+        budget = max(1, window // 2)
+        chunk, seen, used = [], set(), 0
+        for item in items:
+            ref = item[0]
+            if chunk and ref not in seen and used + ref.size > budget:
+                yield chunk
+                chunk, seen, used = [], set(), 0
+            if ref not in seen:
+                used += ref.size
+                seen.add(ref)
+            chunk.append(item)
+        if chunk:
+            yield chunk
 
     def _gather_rh2d(self, ref, tensor, src_layout, dst_layout, pairs, stream, started):
         destination, stream = _rh2d_destination(tensor, stream)
