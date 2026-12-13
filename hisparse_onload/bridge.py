@@ -156,25 +156,24 @@ class PageTransfer:
             return
 
         for chunk in self._window_chunks(items, self.store.window_bytes):
-            if len(chunk) == 1:
-                self.gather(*chunk[0], stream=stream, request_id=request_id)
-                continue
-            started = perf_counter_ns() if self.profile else 0
-            try:
-                leases = self.store.acquire_reads([item[0] for item in chunk])
-            except BufferError as exc:
-                if getattr(exc, "window_reservation_failed", False) is not True:
-                    raise
-                for item in chunk:
-                    self.gather(*item, stream=stream, request_id=request_id)
-                continue
+            self._gather_chunk(chunk, stream, request_id)
 
+    def _gather_chunk(self, items, stream, request_id):
+        if len(items) == 1:
+            return self.gather(*items[0], stream=stream, request_id=request_id)
+        started = perf_counter_ns() if self.profile else 0
+        try:
+            leases = self.store.acquire_reads([item[0] for item in items])
+        except BufferError as exc:
+            if getattr(exc, "window_reservation_failed", False) is not True:
+                raise
+        else:
             acquired = perf_counter_ns() if self.profile else 0
             remaining = iter(leases)
             try:
-                if len(leases) != len(chunk):
+                if len(leases) != len(items):
                     raise RuntimeError("SDK returned an incomplete batch of read leases")
-                for item in chunk:
+                for item in items:
                     self._copy_read(next(remaining), item, stream, started, acquired)
                     if self.profile:
                         # Charge the shared acquire once, to the first copy.
@@ -184,6 +183,14 @@ class PageTransfer:
                     for lease in remaining:
                         cleanup.callback(self._release_read, lease)
                 raise
+            return
+
+        if self.profile:
+            with self._lock:
+                self._counts["read_window_splits"] += 1
+        mid = len(items) // 2
+        self._gather_chunk(items[:mid], stream, request_id)
+        self._gather_chunk(items[mid:], stream, request_id)
 
     @staticmethod
     def _window_chunks(items, window):

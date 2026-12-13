@@ -318,8 +318,9 @@ def benchmark(store, args, prefix):
             for _ in pool.map(one, range(args.warmup)):
                 pass
             samples = []
-            initial_traffic = counter()
             sdk_before = store.profile_snapshot()
+            wall_start = time.perf_counter_ns()
+            initial_traffic = counter()
             start = time.perf_counter_ns()
             # Rotate bounded groups so validation and outputs never grow with the run length.
             verification_ns = 0
@@ -349,8 +350,10 @@ def benchmark(store, args, prefix):
                         )
                     samples.append(elapsed * 1e-3)
                 verification_ns += time.perf_counter_ns() - check_start
-            seconds = (time.perf_counter_ns() - start - verification_ns) / 1e9
+            end = time.perf_counter_ns()
             end_traffic = counter()
+            wall_ns = time.perf_counter_ns() - wall_start
+            seconds = (end - start - verification_ns) / 1e9
             sdk_delta = {
                 k: value - sdk_before.get(k, 0)
                 for k, value in store.profile_snapshot().items()
@@ -370,6 +373,9 @@ def benchmark(store, args, prefix):
             "latency_us": percentiles(samples),
             "ops_per_s": args.iterations / seconds,
             "useful_MiB_per_s": useful / seconds / 2**20,
+            "measured_wall_ns": wall_ns,
+            "verification_ns": verification_ns,
+            "wall_useful_MiB_per_s": useful * 1e9 / (wall_ns * 2**20),
             "requested_row_bytes": useful,
             "observed_counter_bytes": traffic,
             "traffic_counter": str(args.traffic_counter)
