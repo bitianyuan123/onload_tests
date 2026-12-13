@@ -65,6 +65,17 @@ sequenceDiagram
 
 **现场设备绑定的三个接点。** 一是认证传输服务把源租约和组操作路由至 B，并为每个会话分配独立的对象句柄，维持连接上异步 WR 的顺序及状态。二是 A 的 `export_destination(dst, stream=…, rails=…)` 返回限定分配范围的 `descriptor`、`wait_visible` 和 `release`，为实际 allocator 提供写前依赖和写后可见性。三是 B 的 `bind_registered_group(read_view, descriptor, rails=…)` 经认证后导入导出描述，并在各设备的上下文分别注册本地源，返回的组可直接组合 `RegisteredWriteQueue` 与 `OwnerWriteGroup`。原生接口接收受信扩展签发的具名 PyCapsule，C 端复核连接、源/目的上下文、端点身份、写权限、子范围与硬件上限。这里不传递跨进程裸指针。B089 发行版及本次开发机均未提供可直接安装的、满足这些条件的双设备 GPU 绑定。[Python/C 接口](../hisparse_onload/urma_owner.py) · [胶囊布局](../hisparse_onload/native/urma_binding.h) · [URMA WRITE 实现](../hisparse_onload/native/urma_writes.c)
 
+## 现场批读结果对 RH2D 的影响（2026-12-13）
+
+主存池实验在 4 页、并发 2 的 first-read 上将客户端读取按平面合并，p50 从 27.41 ms 降到 13.26 ms。此前每个源分片需要整页经过 A 的主存。RH2D 直接读取保持每个授权源的独立租约，只有 staged 模式在 A 上使用批量 host acquire。对于控制调用昂贵的端点，新增可选的 `rh2d_multirail.batch_control`，默认开启。
+
+| 池端注册组 RPC | 提供的保证 |
+|---|---|
+| `post_batch(writes)` | 一次送达当前在途预算内的有序 WR 列表，各 WR 仍各自签发、各有 CQE。返回 `(受理前缀长度, 拒绝原因或 None)`。丢失应答保留整波受影响额度与注册。 |
+| `finish_completions(timeout_s=…)` | 最后一波收割返回 `(本批终态 CQE, 池端是否已排空)`。所有 WR 均有记录且 B 的 fence 成功后才确认排空。A 再确认本地消费流可见。 |
+
+两个方法由已绑定代理显式提供。旧代理维持逐 WR 提交及独立 fence 的行为。一次 SDK/CPU 模拟比较中，1 个 WR 的 post、CQ、池端 fence 三类控制调用合计从 3 次降到 2 次，4 个 WR 从 6 次降到 2 次。这个计数只覆盖这三类方法。本机 B089 两个原生 worker 配 CPU 模拟双路也取得了一个有效批提交应答和一个末批完成应答。现场需单独测量绑定、释放、授权及 CUDA fence 的成本。单路掉线或只得到部分完成时，仍保留逐 WR 的错误归属。[测试命令、计数解释与部署边界](compat/rh2d-field-20261213.md)
+
 ## 完成、失败与开销
 
 - 每个 WR 要求完成记录，一个 provider 会话内的 WR ID 单调分配。原生端每次轮询至多读 16 个 CQE，通过 `local_jetty_id`、发送标志和 WR ID 定位。调度器支持一批 CQE 跨连接、跨批次乱序到达，逐个核对状态和实际字节。B089 的 UDMA 实现从硬件 CQE 的 `byte_cnt` 构造 `completion_len`。需现场确认具体 TX WRITE 路径能返回有效长度，软件不能将 0 自行补成计划长度。
@@ -86,10 +97,10 @@ cmake --build /tmp/hisparse-urma-build --target hisparse_urma_writes -j1
 | 仓库 | 本次分支 | 交付 |
 |---|---|---|
 | onload_tests | `codex/rh2d-multirail` | 分片、提交与完成、池与设备适配、C 数据面、双机测试与本设计 |
-| yuanrong-datasystem 现场版 | [`codex/rh2d-multirail-b089`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/83dc12ab10276f6de652b8a980d2dd887c751468) | B089 兼容 SDK，私有源预检、请求亲和与每连接统计 |
-| yuanrong-datasystem 较新版 | [`codex/rh2d-multirail-mainline`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/9e68affac44231a42d092f49e32b860bff83f98d) | 同一接口的上游开发基线 |
-| vLLM | [`codex/rh2d-multirail`](https://github.com/bitianyuan123/vllm/commit/a192fc2b3484175234c85999914fa3caae2ccc36) | 前缀和 decode 紧凑换入计划中的请求身份 |
-| SGLang | [`codex/rh2d-multirail`](https://github.com/bitianyuan123/sglang/commit/249d7f4ae2cf79574fe52b1b67ee413c625b2b9d) | 请求身份贯穿前缀恢复、精确换入和 PD 交接 |
+| yuanrong-datasystem 现场版 | [`codex/rh2d-multirail-b089`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/9c214434f077b3e817774f74bfa3bc2821bda9c9) | B089 兼容 SDK、主存池批读与不确定写隔离；RH2D 保留私有源预检与每连接统计 |
+| yuanrong-datasystem 较新版 | [`codex/rh2d-multirail-mainline`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/e7f465d0b4dbda2bd9c0e2a40faaeaca4fdf5a48) | 同一 SDK 接口及事件重布修复。原生传输沿用该版本的多连接实现 |
+| vLLM | [`codex/rh2d-multirail`](https://github.com/bitianyuan123/vllm/commit/74e2d19dc018eba905b10513d0ed4861450a15ae) | 按请求身份对前缀与 decode 的连续读取批量提交 |
+| SGLang | [`codex/rh2d-multirail`](https://github.com/bitianyuan123/sglang/commit/3818e9feddfeae2d71dd6b58124c96fded96ef88) | 前缀恢复和精确换入按同一请求与 transfer 批量提交，保留 PD 交接隔离 |
 
 在可导入对应版本 SDK、NumPy、CPU PyTorch 的 Python 环境，从共享仓库运行以下命令。原生 ABI 用例使用标准 URMA 头文件和普通 C 编译器，模拟设备 post/poll，实际经过 Python ctypes、C 的 SGE 构造和 CQE 解码。可分别指定 B089 和较新版头文件目录。没有可用头或编译器时该组会标记跳过。
 

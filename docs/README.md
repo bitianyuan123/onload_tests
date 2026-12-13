@@ -24,7 +24,9 @@
 | DataSystem | [worker 与客户端的改动](hisparse-onload-on-datasystem-DataSystem改造.md#ds-changes) · [各 API 的输入、处理与输出](hisparse-onload-on-datasystem-DataSystem改造.md#ds-api) | [用合成分片验证发布、放置、租约和恢复](hisparse-onload-on-datasystem-阶段一并行任务清单.md#pool-tasks) |
 | 搬运算子 | [两种搬运、两种压缩、兼容回滚和两个框架钩子](hisparse-onload-on-datasystem-算子设计.md#op-catalog) · [源码修改点](hisparse-onload-on-datasystem-算子设计.md#op-changes) | [用静态计划逐字节核对布局、目的槽与异步完成](hisparse-onload-on-datasystem-阶段一并行任务清单.md#operator-tasks) |
 
-CPU 样例已验证协议。单机 GPU、双机 host URMA + PCIe 和故障域内恢复仍待实测。[集成验收的配置与判据](hisparse-onload-on-datasystem-阶段一并行任务清单.md#integration-gates)
+2026-12 的双机 URMA 主存池已完成合成 KV 验收。RH2D 的双物理成员向同一 GPU 分配写入，以及框架消费流可见性与故障恢复，仍待现场验证。[集成验收的配置与判据](hisparse-onload-on-datasystem-阶段一并行任务清单.md#integration-gates)
+
+本次双机迭代的变更、A/B 开关与验收方法见 [RH2D 现场接续任务](compat/rh2d-field-20261213.md)。
 
 ## 设计依据
 
