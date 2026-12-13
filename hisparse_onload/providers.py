@@ -32,7 +32,7 @@ def open_multirail_provider(settings, reader, owner, *, profile):
     if len(set(rails)) != len(rails):
         raise ValueError("each rails entry must identify a distinct connection")
     defaults = dict(stripe_threshold_bytes=65536, max_wr_bytes=262144, max_src_sge=8,
-                    queue_depth=8, completion_timeout_s=30.0, require_queue_depth=False)
+                    queue_depth=8, completion_timeout_s=30.0, require_queue_depth=False, batch_control=True)
     if options.keys() - defaults.keys():
         raise ValueError(f"unknown rh2d_multirail settings: {sorted(options.keys() - defaults.keys())}")
     factory = _installed_factory("hisparse_onload.rail_transports", transport_name)

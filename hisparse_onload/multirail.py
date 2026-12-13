@@ -4,6 +4,7 @@ import hashlib
 import math
 from collections import Counter, deque
 from dataclasses import dataclass
+from inspect import getattr_static
 from numbers import Integral
 from threading import Condition, Lock
 from time import monotonic
@@ -33,6 +34,14 @@ class PostRejected(RuntimeError):
     """The transport guarantees this WR was never enqueued."""
 
 
+def _optional_method(obj, name):
+    # RPC proxies may synthesize callable stubs for methods the server never advertised.
+    if getattr_static(obj, name, None) is None:
+        return None
+    method = getattr(obj, name)
+    return method if callable(method) else None
+
+
 def _integer(value):
     return isinstance(value, Integral) and not isinstance(value, bool)
 
@@ -46,13 +55,16 @@ def _positive(value, name):
 class MultiRailProvider:
     def __init__(self, transport, rails, *, stripe_threshold_bytes, max_wr_bytes,
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
-                 require_queue_depth=False):
+                 require_queue_depth=False, batch_control=True):
         if isinstance(rails, str):
             raise ValueError("rails must be a sequence of distinct connection names")
         self.rails = tuple(rails)
         if (not self.rails or any(not isinstance(name, str) or not name for name in self.rails)
                 or len(self.rails) != len(set(self.rails))):
             raise ValueError("rails must be distinct nonempty connection names")
+        if type(batch_control) is not bool:
+            raise ValueError("batch_control must be boolean")
+        self.batch_control = batch_control
         self.transport = transport
         self.threshold = _positive(stripe_threshold_bytes, "stripe_threshold_bytes")
         self.max_wr_bytes = _positive(max_wr_bytes, "max_wr_bytes")
@@ -221,6 +233,8 @@ class _Gather:
         self._lease = lease
         self._provider = provider
         self._group = group
+        self._post_many = _optional_method(group, "post_batch") if provider.batch_control else None
+        self._finish = _optional_method(group, "wait_final_completions") if provider.batch_control else None
         self._queues = {}
         for wr_id, request in enumerate(requests, start=provider._allocate_ids(len(requests))):
             self._queues.setdefault(request.rail, deque()).append((wr_id, request))
@@ -248,6 +262,9 @@ class _Gather:
         except TimeoutError as exc:
             self._failure = exc
             return
+        if self._post_many is not None and len(batch) > 1:
+            self._post_batch(batch, self._post_many)
+            return
         counters = {}
         try:
             for index, (wr_id, request) in enumerate(batch):
@@ -272,6 +289,31 @@ class _Gather:
                     counts = counters.setdefault(name, Counter())
                     counts.update(posted_wrs=1, posted_bytes=request.nbytes, posted_sges=len(request.src_sges))
         finally:
+            provider._record(counters)
+
+    def _post_batch(self, batch, post):
+        provider = self._provider
+        writes = [(provider.rails[wr.rail], wr_id, wr.src_sges, wr.dst_offset)
+                  for wr_id, wr in batch]
+        # A lost RPC reply leaves the entire reserved prefix potentially in flight.
+        accepted, rejection = post(writes)
+        if (not _integer(accepted) or not 0 <= accepted <= len(batch)
+                or (accepted == len(batch) and rejection is not None)
+                or (accepted < len(batch) and not isinstance(rejection, str))):
+            raise ValueError("invalid owner post acknowledgement")
+        counters = {}
+        for wr_id, wr in batch[:accepted]:
+            self._pending[wr_id] = wr
+            if provider._profile:
+                counts = counters.setdefault(provider.rails[wr.rail], Counter())
+                counts.update(posted_wrs=1, posted_bytes=wr.nbytes, posted_sges=len(wr.src_sges))
+        if accepted:
+            self._ever_posted = True
+        if accepted < len(batch):
+            self._failure = PostRejected(rejection)
+            provider._retire(wr.rail for _, wr in batch[accepted:])
+        if provider._profile:
+            counters.setdefault(writes[0][0], Counter())["post_batch_calls"] += 1
             provider._record(counters)
 
     def start(self):
@@ -300,7 +342,11 @@ class _Gather:
             self._wait_lock.release()
 
     def _reap(self):
-        batch = tuple(self._group.wait_completions(timeout_s=self._remaining()))
+        finish = None
+        if self._failure is not None or not any(self._queues.values()):
+            finish = self._finish
+        wait = finish or self._group.wait_completions
+        batch = tuple(wait(timeout_s=self._remaining()))
         if not batch:
             raise RuntimeError("transport returned an empty completion batch")
         retired = []
@@ -327,6 +373,8 @@ class _Gather:
                 counts.update(completed_wrs=1, completed_bytes=int(cqe.completed_bytes), cq_errors=int(failed))
         for counts in counters.values():
             counts["cq_batches"] = 1
+        if finish and counters:
+            counters[batch[0].rail]["finish_cq_calls"] += 1
         self._provider._retire(retired)
         self._provider._record(counters)
 

@@ -79,7 +79,7 @@ class OwnerManager(BaseManager):
     pass
 
 
-OwnerManager.register("group", callable=None, exposed=("post", "wait_completions", "wait_visible", "release"),
+OwnerManager.register("group", callable=None, exposed=("post", "post_batch", "wait_completions", "finish_completions", "wait_visible", "release"),
                       create_method=False)
 OwnerManager.register("source", callable=None, exposed=("bind", "release"),
                       method_to_typeid={"bind": "group"}, create_method=False)
@@ -146,6 +146,8 @@ def verify(owner_config, consumer_config, owner_id, consumer_id):
             placement()
             assert visibility == ["visible", "released"]
             counters = store.device_read_stats()
+            assert sum(s.get("post_batch_calls", 0) for s in counters.values()) == 1
+            assert sum(s.get("finish_cq_calls", 0) for s in counters.values()) == 1
             for rail in RAILS:
                 assert counters[rail]["completed_bytes"] == 5 and counters[rail]["completed_wrs"] == 1
                 assert counters[rail]["posted_sges"] == 2

@@ -86,6 +86,24 @@ class TestRailField(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(AssertionError):
                 rail_field.check_rails({**profile, "B": {**profile["B"], key: 0}}, ["A", "B"], 216)
 
+    def test_endpoint_only_requires_correct_logical_counters_without_a_port_verdict(self):
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work, "config.json")
+            config.write_text(json.dumps(self.config))
+            stats = dict(posted_bytes=8, completed_bytes=8, posted_wrs=1, completed_wrs=1)
+            result = {"requested_row_bytes": 16, "rail_profile_measured": {"A": stats, "B": stats}}
+            out = io.StringIO()
+            with (patch.object(rail_field, "entry_points", return_value=["site"]),
+                  patch.object(rail_field, "open_store", return_value=Mock()),
+                  patch.object(rail_field, "bulk_write", return_value=result), redirect_stdout(out)):
+                code = rail_field.main(["--target", "dram", "--rail", "A", "--rail", "B",
+                                        "--owner-id", "pool", "--consumer-id", "reader", "--run-id", "diagnose",
+                                        "--endpoint-only", "--config", str(config)])
+            self.assertEqual(code, 0)
+            record = json.loads(out.getvalue())
+            self.assertEqual(record["status"], "FUNCTIONAL_ONLY")
+            self.assertFalse(record["physical_counters_requested"])
+
     def test_absent_transport_exits_blocked_before_reading_payloads(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp, "config.json")

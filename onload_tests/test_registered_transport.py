@@ -1,10 +1,13 @@
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
 from types import SimpleNamespace
 
 import numpy as np
 
-from hisparse_onload.multirail import MultiRailProvider, RailLimits
-from hisparse_onload.registered_transport import DataSystemPoolEndpoint, RegisteredRailTransport
+from hisparse_onload.multirail import MultiRailProvider, PostRejected, RailLimits
+from hisparse_onload.ops import DrainedWriteError, DrainError
+from hisparse_onload.registered_transport import DataSystemPoolEndpoint, RegisteredRailTransport, _PoolGroup, _RegisteredGroup
 from hisparse_onload.testing import NativeKVFixture, fixture_store
 from onload_tests.test_multirail import MemoryTransport, MemoryWrites
 
@@ -60,6 +63,68 @@ class TestRegisteredTransport(unittest.TestCase):
         self.assertEqual(self.buf.count(255), 56)
         self.assertEqual(self.calls, ["visible on A", "release B", "revoke A"])
         self.assertEqual(self.owner.window_used, 0)
+
+    def test_control_calls_keep_every_cqe_and_consumer_fence(self):
+        for size in (3, 16):
+            for enabled in (False, True):
+                with self.subTest(size=size, enabled=enabled), ExitStack() as stack:
+                    counts = {}
+                    for method in ("post", "post_batch", "wait_completions", "finish_completions", "wait_visible"):
+                        original = getattr(_PoolGroup, method)
+                        counts[method] = stack.enter_context(patch.object(_PoolGroup, method, autospec=True,
+                                                                         side_effect=original))
+                    provider = MultiRailProvider(self.transport, ("a", "b"), stripe_threshold_bytes=8,
+                                                 max_wr_bytes=4, max_src_sge=4, queue_depth=2,
+                                                 profile=True, batch_control=enabled)
+                    spans = np.array([[1, 2, size]])
+                    lease = provider.acquire_verified_device_read(self.ref.key, self.ref.size, self.ref.digest)
+                    done = lease.submit_gather(self.buf, spans, stream="stream")
+                    self.assertEqual(done.wait_visible(), size)
+                    lease.release()
+                    wrs = 1 if size == 3 else 4
+                    self.assertEqual(sum(c["completed_wrs"] for c in provider.stats().values() if c), wrs)
+                    self.assertEqual(sum(c.call_count for c in counts.values()), 2 if enabled else wrs + 2)
+                    self.assertEqual(self.buf[2:2+size], bytes(range(1, 1+size)))
+                    self.assertEqual(self.calls[-3:], ["visible on A", "release B", "revoke A"])
+
+    def test_old_remote_proxy_does_not_advertise_synthesized_methods(self):
+        class OldProxy:
+            def __getattr__(self, name):
+                raise AssertionError(f"probed an unadvertised RPC: {name}")
+        group = _RegisteredGroup(OldProxy(), None)
+        self.assertIsNone(group.post_batch)
+        self.assertIsNone(group.wait_final_completions)
+
+    def test_batch_refusal_drains_the_accepted_prefix(self):
+        spans = np.array([[1, 2, 12]])
+        post = MemoryWrites.post
+        def reject_right(group, rail, *args):
+            if rail == "b":
+                raise PostRejected("rail b refused")
+            return post(group, rail, *args)
+
+        with patch.object(MemoryWrites, "post", reject_right):
+            lease = self.provider.acquire_verified_device_read(self.ref.key, self.ref.size, self.ref.digest)
+            done = lease.submit_gather(self.buf, spans, stream="stream")
+            with self.assertRaisesRegex(DrainedWriteError, "rail b refused"):
+                done.wait_visible()
+            lease.release()
+        self.assertEqual(self.buf[2:8], bytes(range(1, 7)))
+        self.assertEqual(self.buf[8:14], bytes([255])*6)
+        self.assertEqual(self.owner.window_used, 0)
+        self.assertEqual(self.calls, ["visible on A", "release B", "revoke A"])
+
+    def test_lost_batch_reply_holds_registration_and_source(self):
+        def lost(backend, writes):
+            backend.post(*writes[0])
+            raise TimeoutError("test lost response")
+        lease = self.provider.acquire_verified_device_read(self.ref.key, self.ref.size, self.ref.digest)
+        with patch.object(_PoolGroup, "post_batch", lost), self.assertRaises(DrainError):
+            lease.submit_gather(self.buf, np.array([[1, 2, 16]]), stream="stream")
+        with self.assertRaises(BufferError):
+            lease.release()
+        self.assertEqual(self.owner.window_used, self.ref.size)
+        self.assertEqual(self.calls, [])
 
     def test_owner_guards_scope_read_integrity_and_failure_before_post(self):
         with self.assertRaises(PermissionError):

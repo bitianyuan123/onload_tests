@@ -3,7 +3,7 @@
 from threading import Lock
 from time import monotonic
 
-from .multirail import PostRejected
+from .multirail import PostRejected, _optional_method
 from .ops import DrainError, _quarantined
 
 
@@ -68,40 +68,69 @@ class _PoolGroup:
 
     def post(self, rail, wr_id, src_sges, dst_offset):
         with self._source._lock:
-            if self._backend is None or self._uncertain or wr_id in self._pending:
-                raise PostRejected("invalid pool write group or WR ID")
-            try:
-                if self._backend.post(rail, wr_id, src_sges, dst_offset) is not None:
-                    raise DrainError("pool WR acceptance was not confirmed")
-            except PostRejected:
-                raise
-            except BaseException:
-                self._uncertain = True
-                raise
-            self._pending[wr_id] = rail
-            self._drained = False
+            self._post(rail, wr_id, src_sges, dst_offset)
+
+    def post_batch(self, writes):
+        with self._source._lock:
+            for i, (rail, wr_id, src_sges, dst_offset) in enumerate(writes):
+                try:
+                    self._post(rail, wr_id, src_sges, dst_offset)
+                except PostRejected as exc:
+                    return i, str(exc)
+            return len(writes), None
+
+    def _post(self, rail, wr_id, src_sges, dst_offset):
+        if self._backend is None or self._uncertain or wr_id in self._pending:
+            raise PostRejected("invalid pool write group or WR ID")
+        try:
+            if self._backend.post(rail, wr_id, src_sges, dst_offset) is not None:
+                raise DrainError("pool WR acceptance was not confirmed")
+        except PostRejected:
+            raise
+        except BaseException:
+            self._uncertain = True
+            raise
+        self._pending[wr_id] = rail
+        self._drained = False
 
     def wait_completions(self, *, timeout_s):
         with self._source._lock:
-            if not self._pending or self._uncertain:
-                raise DrainError("pool write group has no known completions to reap")
-            try:
-                batch = tuple(self._backend.wait_completions(timeout_s=timeout_s))
-                for event in batch:
-                    if self._pending.pop(event.wr_id) != event.rail:
-                        raise ValueError("unexpected rail in pool completion")
-                return batch
-            except BaseException:
-                self._uncertain = True
-                raise
+            return self._reap(timeout_s)
+
+    def finish_completions(self, *, timeout_s):
+        deadline = monotonic() + timeout_s
+        with self._source._lock:
+            batch = self._reap(timeout_s)
+            if not self._pending:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("owner drain deadline expired")
+                self._fence(remaining)
+            return batch, self._drained
+
+    def _reap(self, timeout_s):
+        if not self._pending or self._uncertain:
+            raise DrainError("pool write group has no known completions to reap")
+        try:
+            batch = tuple(self._backend.wait_completions(timeout_s=timeout_s))
+            for event in batch:
+                if self._pending.pop(event.wr_id) != event.rail:
+                    raise ValueError("unexpected rail in pool completion")
+            return batch
+        except BaseException:
+            self._uncertain = True
+            raise
 
     def wait_visible(self, *, timeout_s):
         with self._source._lock:
-            if self._pending or self._uncertain:
-                raise DrainError("pool WRs have not drained")
-            if self._backend.wait_visible(timeout_s=timeout_s) is not None:
-                raise DrainError("pool transport fence did not confirm delivery")
-            self._drained = True
+            self._fence(timeout_s)
+
+    def _fence(self, timeout_s):
+        if self._pending or self._uncertain:
+            raise DrainError("pool WRs have not drained")
+        if self._backend.wait_visible(timeout_s=timeout_s) is not None:
+            raise DrainError("pool transport fence did not confirm delivery")
+        self._drained = True
 
     def release(self):
         with self._source._lock:
@@ -137,16 +166,23 @@ class _SourceProxy:
 
     def prepare_group(self, destination, *, stream, rails):
         target = self._export(destination, stream=stream, rails=rails)
+        remote = None
         try:
             remote = self._source.bind(target.descriptor, rails=rails)
+            return _RegisteredGroup(remote, target)
         except BaseException:
+            if remote is not None:
+                try:
+                    remote.release()
+                except BaseException:
+                    _quarantined.append((remote, target, self))
+                    raise DrainError("bound group cleanup could not be confirmed")
             try:
                 target.release()
             except BaseException:
                 _quarantined.append(target)
                 raise RuntimeError("destination export release was not confirmed")
             raise
-        return _RegisteredGroup(remote, target)
 
     def release(self):
         self._source.release()
@@ -156,8 +192,25 @@ class _RegisteredGroup:
     def __init__(self, remote, target):
         self._remote = remote
         self._target = target
+        self._owner_drained = False
+        self._post_many = _optional_method(remote, "post_batch")
+        self.post_batch = self._post_batch if callable(self._post_many) else None
+        self._finish = _optional_method(remote, "finish_completions")
+        self.wait_final_completions = self._finish_completions if callable(self._finish) else None
+
+    def _finish_completions(self, *, timeout_s):
+        batch, drained = self._finish(timeout_s=timeout_s)
+        if type(drained) is not bool:
+            raise DrainError("invalid owner drain acknowledgement")
+        self._owner_drained = drained
+        return batch
+
+    def _post_batch(self, writes):
+        self._owner_drained = False
+        return self._post_many(writes)
 
     def post(self, rail, wr_id, src_sges, dst_offset):
+        self._owner_drained = False
         return self._remote.post(rail, wr_id, src_sges, dst_offset)
 
     def wait_completions(self, *, timeout_s):
@@ -165,7 +218,7 @@ class _RegisteredGroup:
 
     def wait_visible(self, *, timeout_s):
         deadline = monotonic() + timeout_s
-        if self._remote.wait_visible(timeout_s=timeout_s) is not None:
+        if not self._owner_drained and self._remote.wait_visible(timeout_s=timeout_s) is not None:
             raise RuntimeError("owner transport drain was not confirmed")
         remaining = deadline - monotonic()
         if remaining <= 0:

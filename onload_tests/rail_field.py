@@ -154,11 +154,14 @@ def main(argv=None):
     p.add_argument("--consumer-id", required=True)
     p.add_argument("--run-id", required=True)
     p.add_argument("--rail", action="append", required=True)
-    p.add_argument("--traffic-counter", action="append", type=Path, required=True)
+    p.add_argument("--traffic-counter", action="append", type=Path, default=[])
+    p.add_argument("--endpoint-only", action="store_true",
+                   help="diagnose allocation/queue behavior without a physical-port verdict")
     p.add_argument("--counter-unit-bytes", type=int, default=1)
     p.add_argument("--min-traffic-bytes", type=int, default=1)
     p.add_argument("--message-bytes", type=int, default=1 << 20)
     p.add_argument("--require-sge", action="store_true", help="require an onload WR with multiple source SGEs")
+    p.add_argument("--batch-control", choices=("on", "off"), help="batch owner control calls when supported")
     p.add_argument("--iterations", type=int, default=256)
     p.add_argument("--warmup", type=int, default=8)
     p.add_argument("--concurrency", type=int, default=2)
@@ -168,12 +171,16 @@ def main(argv=None):
         p.error("--require-sge measures the sparse onload workload")
     if (args.owner_id == args.consumer_id or min(args.message_bytes, args.iterations, args.counter_unit_bytes,
                                                 args.min_traffic_bytes, args.concurrency) <= 0
-            or args.warmup < 0 or len(args.traffic_counter) != len(args.rail)):
+            or args.warmup < 0 or len(args.traffic_counter) != (0 if args.endpoint_only else len(args.rail))):
         p.error("distinct workers, one physical counter per rail and positive measurement dimensions are required")
     record = {"run_id": args.run_id, "target": args.target, "rails": args.rail,
-              "iterations": args.iterations, "warmup": args.warmup, "concurrency": args.concurrency}
+              "iterations": args.iterations, "warmup": args.warmup, "concurrency": args.concurrency,
+              "physical_counters_requested": not args.endpoint_only}
     try:
         config = select_config(json.loads(args.config.read_text()), args.rail, args.total_depth)
+        if args.batch_control:
+            config["rh2d_multirail"]["batch_control"] = args.batch_control == "on"
+        record["batch_control"] = config["rh2d_multirail"].get("batch_control", True)
         transport = config["rh2d_multirail"]["transport"]
         record["transport"] = transport
         record["per_rail_depth"] = config["rh2d_multirail"].get("queue_depth")
@@ -200,7 +207,8 @@ def main(argv=None):
         else:
             result = bulk_write(store, args)
         check_rails(result["rail_profile_measured"], args.rail, result["requested_row_bytes"], args.require_sge)
-        print(json.dumps({**record, "status": "MEASURED", "result": result}))
+        print(json.dumps({**record, "status": "FUNCTIONAL_ONLY" if args.endpoint_only else "MEASURED",
+                          "result": result}))
         return 0
     except NotImplementedError as exc:
         print(json.dumps({**record, "status": "BLOCKED", "reason": str(exc)}))
