@@ -1,4 +1,4 @@
-#include "urma_writes.h"
+#include "urma_binding.h"
 
 #include <errno.h>
 #include <string.h>
@@ -24,6 +24,38 @@ static int slice_base(const hso_urma_slice *slice, urma_context_t *ctx, uint64_t
         slice->size > seg->len - slice->offset)
         return -ERANGE;
     *base = seg->ubva.va + slice->offset;
+    return 0;
+}
+
+int hso_urma_validate_bindings(const hso_urma_binding *const *bindings, uint32_t count,
+                               uint64_t source_size, uint64_t destination_size)
+{
+    if (!bindings || !count || !source_size || !destination_size)
+        return -EINVAL;
+    for (uint32_t i = 0; i < count; i++) {
+        const hso_urma_binding *b = bindings[i];
+        if (!b)
+            return -EINVAL;
+        int ret = check_lane(b->lane);
+        if (ret)
+            return ret;
+        if (b->local_jetty_id != b->lane->send->jetty_id.id)
+            return -EXDEV;
+        uint64_t base;
+        urma_context_t *ctx = b->lane->send->urma_ctx;
+        ret = slice_base(b->source, ctx, &base);
+        if (ret)
+            return ret;
+        ret = slice_base(b->destination, ctx, &base);
+        if (ret)
+            return ret;
+        if (b->source->size != source_size || b->destination->size != destination_size)
+            return -ERANGE;
+        for (uint32_t j = 0; j < i; j++) {
+            if (bindings[j]->lane->cq == b->lane->cq)
+                return -EINVAL;
+        }
+    }
     return 0;
 }
 

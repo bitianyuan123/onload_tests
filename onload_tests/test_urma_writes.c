@@ -131,6 +131,13 @@ int main(void)
     dest.seg.attr.bs.access = URMA_ACCESS_WRITE;
     dest.seg.ubva.uasid = peer.id.uasid;
     hso_urma_slice a = {&source, 3, 16}, b = {&dest, 5, 17};
+    hso_urma_binding binding = {&lane, &a, &b, 42};
+    const hso_urma_binding *connections[] = {&binding, &binding};
+    assert(hso_urma_validate_bindings(connections, 1, a.size, b.size) == 0);
+    assert(hso_urma_validate_bindings(connections, 2, a.size, b.size) == -EINVAL);
+    assert(hso_urma_validate_bindings(connections, 1, a.size + 1, b.size) == -ERANGE);
+    binding.local_jetty_id++;
+    assert(hso_urma_validate_bindings(connections, 1, a.size, b.size) == -EXDEV);
     const hso_urma_range gather[] = {{2, 2}, {0, 3}, {2, 2}};
     int raw_status;
     assert(hso_urma_post_write(&lane, &a, &b, 1, gather, 3, 81, &raw_status) == 0 && !raw_status);

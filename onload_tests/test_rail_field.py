@@ -124,6 +124,11 @@ class TestRailField(unittest.TestCase):
             cfg.write_text(json.dumps(self.config))
             argv = ["--target", "dram", "--rail", "A", "--run-id", "unit-fail", "--owner-id", "pool",
                     "--consumer-id", "local", "--traffic-counter", "/unused", "--config", str(cfg)]
+            out = io.StringIO()
+            with (redirect_stdout(out), patch.object(rail_field, "entry_points", return_value=["registered"]),
+                  patch.object(rail_field, "open_store", side_effect=rail_field.MissingProviderEntry("owner missing"))):
+                self.assertEqual(rail_field.main(argv), 77)
+            self.assertEqual(json.loads(out.getvalue())["status"], "BLOCKED")
             for error in (PermissionError("denied"), ValueError("invalid source"),
                           AssertionError("wrong contents"), OSError("WR failed")):
                 output = io.StringIO()

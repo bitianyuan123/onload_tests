@@ -1,5 +1,7 @@
 # 在同一发布物上对比主存池和 RH2D
 
+现场第一次对接 required 时，先做[安装预检、GPU 子视图与消费流验收](rh2d-provider-field.md)，通过后再采集下文的配对 p99。
+
 先在 `compat/hisparse-abbfde3-b089` 上完成主存池验收，保存可复现的 staged 基线。再在 `codex/rh2d-multirail` 用同一路径复测，确认迁移影响，最后只切换读路径做 staged 与 required 的配对试验。两项现场工作可使用独立会话、实例和结果目录；在同一对主机上测性能时错开运行。[主存容量试验](hisparse-capacity-field.md) · [RH2D 端点预检与故障处理](rh2d-field-20261213.md)
 
 ## 哪些组件可以共用

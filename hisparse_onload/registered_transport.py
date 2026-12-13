@@ -11,6 +11,19 @@ _registered_groups = set()
 _registered_lock = Lock()
 
 
+def _confirm_release(release):
+    if release() is not None:
+        raise DrainError("release was not confirmed")
+
+
+class BindRejected(PermissionError):
+    """Owner acknowledged refusal and holds no registration for this attempt."""
+
+
+class BindUnsupported(NotImplementedError):
+    """Owner confirmed this capability is unavailable before creating a group."""
+
+
 class DataSystemPoolEndpoint:
     """Instantiate on B for one authenticated client session and its allowed rails."""
 
@@ -36,14 +49,24 @@ class _PinnedSource:
         self._read = read
         self._lock = Lock()
         self._group = None
+        self._uncertain = False
 
     def bind(self, export, *, rails):
         if not rails or len(set(rails)) != len(rails) or set(rails) - self._endpoint._limits.keys():
-            raise PermissionError("connections outside this owner session")
+            raise BindRejected("connections outside this owner session")
         with self._lock:
-            if self._read is None or self._group is not None:
-                raise ValueError("source lease is closed or already bound")
-            backend = self._endpoint._bind(self._read.view, export, rails=rails)
+            if self._read is None or self._group is not None or self._uncertain:
+                raise DrainError("source lease is closed or already bound")
+            try:
+                backend = self._endpoint._bind(self._read.view, export, rails=rails)
+            except NotImplementedError as exc:
+                raise BindUnsupported(str(exc)) from exc
+            except (PermissionError, ValueError, TypeError, PostRejected) as exc:
+                raise BindRejected(str(exc)) from exc
+            except BaseException as exc:
+                self._uncertain = True
+                _quarantined.append(self)
+                raise DrainError("pool registration outcome is unresolved") from exc
             self._group = _PoolGroup(self, backend)
             with _registered_lock:
                 _registered_groups.add(self._group)
@@ -51,10 +74,15 @@ class _PinnedSource:
 
     def release(self):
         with self._lock:
-            if self._group is not None:
+            if self._group is not None or self._uncertain:
                 raise BufferError("pool source still has a registered write group")
             if self._read is not None:
-                self._read.release()
+                try:
+                    _confirm_release(self._read.release)
+                except BaseException:
+                    self._uncertain = True
+                    _quarantined.append(self)
+                    raise
                 self._read = None
 
 
@@ -138,7 +166,11 @@ class _PoolGroup:
                 return
             if self._uncertain or not self._drained:
                 raise BufferError("cannot release the pool registration before drain")
-            self._backend.release()
+            try:
+                _confirm_release(self._backend.release)
+            except BaseException:
+                self._uncertain = True
+                raise
             self._backend = None
             self._source._group = None
             with _registered_lock:
@@ -163,36 +195,68 @@ class _SourceProxy:
     def __init__(self, source, export):
         self._source = source
         self._export = export
+        self._uncertain = False
 
     def prepare_group(self, destination, *, stream, rails):
+        if self._uncertain:
+            raise DrainError("owner binding outcome is unresolved")
+        if self._source is None:
+            raise ValueError("owner source has been released")
         target = self._export(destination, stream=stream, rails=rails)
         remote = None
         try:
-            remote = self._source.bind(target.descriptor, rails=rails)
-            return _RegisteredGroup(remote, target)
+            descriptor = getattr(target, "descriptor", None)
+            if descriptor is None or not all(callable(getattr(target, method, None))
+                                             for method in ("wait_visible", "release")):
+                raise TypeError("export_destination must return a descriptor, wait_visible and release")
+            try:
+                remote = self._source.bind(descriptor, rails=rails)
+                if remote is None:
+                    raise DrainError("owner did not acknowledge the registered group")
+            except (BindRejected, BindUnsupported):
+                raise
+            except BaseException as exc:
+                self._uncertain = True
+                _quarantined.append((self, target, destination, stream))
+                raise DrainError("owner binding outcome is unresolved") from exc
+            return _RegisteredGroup(remote, target, destination, stream)
         except BaseException:
+            if self._uncertain:
+                raise
             if remote is not None:
                 try:
-                    remote.release()
+                    _confirm_release(remote.release)
                 except BaseException:
-                    _quarantined.append((remote, target, self))
+                    self._uncertain = True
+                    _quarantined.append((remote, target, destination, stream, self))
                     raise DrainError("bound group cleanup could not be confirmed")
             try:
-                target.release()
+                _confirm_release(target.release)
             except BaseException:
-                _quarantined.append(target)
+                _quarantined.append((target, destination, stream))
                 raise RuntimeError("destination export release was not confirmed")
             raise
 
     def release(self):
-        self._source.release()
+        if self._uncertain:
+            raise BufferError("cannot release a source with an unresolved binding")
+        if self._source is not None:
+            try:
+                _confirm_release(self._source.release)
+            except BaseException:
+                self._uncertain = True
+                _quarantined.append(self)
+                raise
+            self._source = None
 
 
 class _RegisteredGroup:
-    def __init__(self, remote, target):
+    def __init__(self, remote, target, destination=None, stream=None):
         self._remote = remote
         self._target = target
         self._owner_drained = False
+        self._release_failed = False
+        self._allocation = destination, stream
         self._post_many = _optional_method(remote, "post_batch")
         self.post_batch = self._post_batch if callable(self._post_many) else None
         self._finish = _optional_method(remote, "finish_completions")
@@ -206,12 +270,18 @@ class _RegisteredGroup:
         return batch
 
     def _post_batch(self, writes):
+        self._require_registered()
         self._owner_drained = False
         return self._post_many(writes)
 
     def post(self, rail, wr_id, src_sges, dst_offset):
+        self._require_registered()
         self._owner_drained = False
         return self._remote.post(rail, wr_id, src_sges, dst_offset)
+
+    def _require_registered(self):
+        if self._remote is None or self._release_failed:
+            raise PostRejected("registered group is unavailable")
 
     def wait_completions(self, *, timeout_s):
         return self._remote.wait_completions(timeout_s=timeout_s)
@@ -226,7 +296,17 @@ class _RegisteredGroup:
         return self._target.wait_visible(timeout_s=remaining)
 
     def release(self):
-        if self._remote is not None:
-            self._remote.release()
-            self._remote = None
-        self._target.release()
+        if self._release_failed:
+            raise DrainError("registered group release is unresolved")
+        try:
+            if self._remote is not None:
+                _confirm_release(self._remote.release)
+                self._remote = None
+            if self._target is not None:
+                _confirm_release(self._target.release)
+                self._target = None
+        except BaseException:
+            self._release_failed = True
+            _quarantined.append(self)
+            raise
+        self._allocation = None

@@ -17,6 +17,7 @@ import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, open_store
 from hisparse_onload.bridge import _release_device_read
 from hisparse_onload.ops import DrainedWriteError, _quarantined
+from hisparse_onload.providers import MissingProviderEntry
 from hisparse_onload.routing import request_scope
 from . import two_host
 
@@ -30,7 +31,7 @@ def select_config(base, rails, total_depth=None):
     selected = {**options, "rails": rails}
     if total_depth is not None:
         depth, remainder = divmod(total_depth, len(rails))
-        if remainder or not 0 < depth <= options["queue_depth"]:
+        if remainder or not 0 < depth <= options.get("queue_depth", 8):
             raise ValueError("split total depth evenly within the configured per-rail depth")
         selected["queue_depth"] = depth
         selected["require_queue_depth"] = True
@@ -210,7 +211,7 @@ def main(argv=None):
         print(json.dumps({**record, "status": "FUNCTIONAL_ONLY" if args.endpoint_only else "MEASURED",
                           "result": result}))
         return 0
-    except NotImplementedError as exc:
+    except (NotImplementedError, MissingProviderEntry) as exc:
         print(json.dumps({**record, "status": "BLOCKED", "reason": str(exc)}))
         return 77
     except Exception as exc:

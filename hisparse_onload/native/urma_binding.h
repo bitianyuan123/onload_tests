@@ -11,3 +11,14 @@ typedef struct {
     const hso_urma_slice *destination;
     uint32_t local_jetty_id;
 } hso_urma_binding;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int hso_urma_validate_bindings(const hso_urma_binding *const *bindings, uint32_t count,
+                               uint64_t source_size, uint64_t destination_size);
+
+#ifdef __cplusplus
+}
+#endif

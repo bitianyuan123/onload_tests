@@ -30,7 +30,7 @@
 
 2026-12 的双机 URMA 主存池已完成合成 KV 验收。RH2D 的双物理成员向同一 GPU 分配写入，以及框架消费流可见性与故障恢复，仍待现场验证。[集成验收的配置与判据](hisparse-onload-on-datasystem-阶段一并行任务清单.md#integration-gates)
 
-本次双机迭代的变更、A/B 开关与验收方法见 [RH2D 现场接续任务](compat/rh2d-field-20261213.md)。
+对接现场 RH2D provider 先读[交付物对照、两端 API 与可执行测试 prompt](compat/rh2d-provider-field.md)。控制开关与多口诊断见 [RH2D 现场接续任务](compat/rh2d-field-20261213.md)。
 
 ## 设计依据
 

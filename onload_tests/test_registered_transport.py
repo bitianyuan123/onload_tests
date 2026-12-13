@@ -1,6 +1,6 @@
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 import numpy as np
@@ -95,6 +95,75 @@ class TestRegisteredTransport(unittest.TestCase):
         self.assertIsNone(group.post_batch)
         self.assertIsNone(group.wait_final_completions)
 
+    def test_group_requires_separate_owner_and_export_revoke_acks(self):
+        for owner_ack, export_ack in ((False, None), (None, -1)):
+            with self.subTest(owner_ack=owner_ack), patch("hisparse_onload.registered_transport._quarantined", []) as retained:
+                remote, target = Mock(), Mock()
+                remote.release.return_value, target.release.return_value = owner_ack, export_ack
+                group = _RegisteredGroup(remote, target, self.buf, "stream")
+                for _ in range(2):
+                    with self.assertRaises(DrainError):
+                        group.release()
+                remote.release.assert_called_once_with()
+                self.assertEqual(target.release.call_count, int(owner_ack is None))
+                self.assertIs(retained[0], group)
+                self.assertEqual(group._allocation, (self.buf, "stream"))
+                with self.assertRaises(PostRejected):
+                    group.post("a", 1, ((0, 1),), 0)
+                remote.post.assert_not_called()
+
+    def test_remote_cleanup_failure_holds_target_even_before_any_wr(self):
+        source = self.transport.acquire_verified_source(self.ref.key, self.ref.size, self.ref.digest)
+        remote = SimpleNamespace(release=Mock(return_value=False))
+        with (patch.object(source._source, "bind", return_value=remote),
+              patch("hisparse_onload.registered_transport._RegisteredGroup", side_effect=TypeError),
+              patch("hisparse_onload.registered_transport._quarantined", []) as retained):
+            with self.assertRaises(DrainError):
+                source.prepare_group(self.buf, stream="stream", rails=("a",))
+            self.assertEqual(len(retained), 1)
+            self.assertIn(self.buf, retained[0])
+            with self.assertRaises(BufferError):
+                source.release()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.owner.window_used, self.ref.size)
+        remote.release.assert_called_once_with()
+
+    def test_cleanup_after_local_validation_failure_retains_unconfirmed_target(self):
+        source = self.transport.acquire_verified_source(self.ref.key, self.ref.size, self.ref.digest)
+        target = SimpleNamespace(descriptor=None, release=Mock(return_value=False))
+        with (patch.object(source, "_export", return_value=target),
+              patch("hisparse_onload.registered_transport._quarantined", []) as retained):
+            with self.assertRaisesRegex(RuntimeError, "release was not confirmed"):
+                source.prepare_group(self.buf, stream="stream", rails=("a",))
+            self.assertEqual(retained, [(target, self.buf, "stream")])
+        source.release()
+        self.assertEqual(self.owner.window_used, 0)
+
+    def test_owner_backend_revoke_refusal_keeps_source_pin(self):
+        source = self.endpoint.acquire_verified_source(self.ref.key, self.ref.size, self.ref.digest)
+        group = source.bind("granted-allocation", rails=("a",))
+        with patch.object(group._backend, "release", return_value=-1) as revoke:
+            with self.assertRaises(DrainError):
+                group.release()
+            with self.assertRaises(BufferError):
+                group.release()
+            revoke.assert_called_once_with()
+        with self.assertRaises(BufferError):
+            source.release()
+        self.assertEqual(self.owner.window_used, self.ref.size)
+
+    def test_each_source_release_waits_for_its_own_ack(self):
+        for layer in ("sdk", "rpc"):
+            with self.subTest(layer=layer):
+                source = self.transport.acquire_verified_source(self.ref.key, self.ref.size, self.ref.digest)
+                resource = source._source._read if layer == "sdk" else source._source
+                with patch.object(resource, "release", return_value=False) as release:
+                    with self.assertRaises(DrainError):
+                        source.release()
+                    with self.assertRaises(BufferError):
+                        source.release()
+                    release.assert_called_once_with()
+
     def test_batch_refusal_drains_the_accepted_prefix(self):
         spans = np.array([[1, 2, 12]])
         post = MemoryWrites.post
@@ -156,3 +225,22 @@ class TestRegisteredTransport(unittest.TestCase):
         group.release()
         source.release()
         self.assertEqual(self.owner.window_used, 0)
+
+    def test_lost_bind_response_keeps_target_and_pin(self):
+        for error in (TimeoutError, ValueError):
+            with self.subTest(error=error):
+                source = self.transport.acquire_verified_source(self.ref.key, self.ref.size, self.ref.digest)
+                bind = source._source.bind
+
+                def lose_response(*args, **kwargs):
+                    bind(*args, **kwargs)
+                    raise error("lost or undecodable owner bind response")
+
+                with patch.object(source._source, "bind", lose_response), self.assertRaises(DrainError):
+                    source.prepare_group(self.buf, stream="stream", rails=("a",))
+                with self.assertRaises(BufferError):
+                    source.release()
+                with self.assertRaises(DrainError):
+                    source.prepare_group(self.buf, stream="stream", rails=("a",))
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.owner.window_used, self.ref.size)

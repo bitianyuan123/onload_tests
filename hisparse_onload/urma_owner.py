@@ -1,11 +1,14 @@
 """Pool-process data plane for a transport service with registered allocation handles."""
 
 import ctypes as C
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from operator import index
 from time import monotonic
 
 from .multirail import Completion, PostRejected
-from .ops import DrainError
+from .ops import DrainError, _quarantined
+from .registered_transport import DataSystemPoolEndpoint, _confirm_release
 
 
 class _Binding(C.Structure):
@@ -92,6 +95,50 @@ class RegisteredWriteQueue:
         return result
 
 
+@dataclass(frozen=True)
+class OwnerRegistration:
+    """Returned by the B-side registrar after verifying the destination grant."""
+
+    bindings: Mapping[str, object]
+    destination_bytes: int
+    wait_activity: Callable
+    confirm_drained: Callable
+    release: Callable
+
+
+def open_registered_pool_endpoint(limits, *, resolve_object, register_slices, write_library):
+    """Create one authenticated owner endpoint using its native, allocation-scoped registrar."""
+    check = write_library.hso_urma_validate_bindings
+    check.argtypes = [C.POINTER(C.POINTER(_Binding)), C.c_uint32, C.c_uint64, C.c_uint64]
+    check.restype = C.c_int
+
+    def bind(view, descriptor, *, rails):
+        if not view.readonly or not view.c_contiguous:
+            raise ValueError("expected a pinned, contiguous, immutable owner view")
+        reg = register_slices(view, descriptor, rails=rails)
+        try:
+            if set(reg.bindings) != set(rails):
+                raise ValueError("registration must bind exactly the requested connections")
+            if not all(callable(f) for f in (reg.wait_activity, reg.confirm_drained, reg.release)):
+                raise TypeError("registration requires queue wakeup, drain and release callbacks")
+            queues = [RegisteredWriteQueue(write_library, name, reg.bindings[name]) for name in rails]
+            pointers = (C.POINTER(_Binding) * len(queues))(*(C.pointer(q._binding) for q in queues))
+            rc = check(pointers, len(queues), view.nbytes, _uint64(reg.destination_bytes))
+            if rc:
+                raise ValueError(f"invalid registered slices or completion queues: {rc}")
+            return OwnerWriteGroup(queues, wait_activity=reg.wait_activity, confirm_visible=reg.confirm_drained,
+                                   release=lambda: reg.release())
+        except BaseException:
+            try:
+                _confirm_release(reg.release)
+            except BaseException as exc:
+                _quarantined.append(reg)
+                raise DrainError("invalid registration could not be revoked") from exc
+            raise
+
+    return DataSystemPoolEndpoint(limits, resolve_object=resolve_object, bind_registered_group=bind)
+
+
 class OwnerWriteGroup:
     """Service-side implementation for queues exclusively assigned to this group.
 
@@ -106,14 +153,19 @@ class OwnerWriteGroup:
         self._wait_activity = wait_activity
         self._confirm_visible = confirm_visible
         self._release = release
+        self._release_failed = False
 
     def post(self, rail, wr_id, src_sges, dst_offset):
+        if self._release_failed:
+            raise PostRejected("queue registration release is unresolved")
         queue = self._queues.get(rail)
         if queue is None:
             raise PostRejected(f"no bound write queue for {rail}")
         queue.post(wr_id, src_sges, dst_offset)
 
     def wait_completions(self, *, timeout_s):
+        if self._release_failed or not self._queues:
+            raise DrainError("write queues are unavailable")
         deadline = monotonic() + timeout_s
         while True:
             events = [event for queue in self._queues.values() for event in queue.poll()]
@@ -125,9 +177,18 @@ class OwnerWriteGroup:
             self._wait_activity(timeout_s=remaining)
 
     def wait_visible(self, *, timeout_s):
+        if self._release_failed or not self._queues:
+            raise DrainError("write queues are unavailable")
         return self._confirm_visible(timeout_s=timeout_s)
 
     def release(self):
+        if self._release_failed:
+            raise DrainError("queue registration release is unresolved")
         if self._queues:
-            self._release()
+            try:
+                _confirm_release(self._release)
+            except BaseException:
+                self._release_failed = True
+                _quarantined.append(self)
+                raise
             self._queues.clear()

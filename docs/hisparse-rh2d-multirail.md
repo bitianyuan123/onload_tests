@@ -63,6 +63,8 @@ sequenceDiagram
 
 **已提供可复用的两端实现。** A 上在设备工厂里返回 `RegisteredRailTransport(owner_proxy, export_destination)`。B 上按已认证会话建立 `DataSystemPoolEndpoint(limits, resolve_object=…, bind_registered_group=…)`。`resolve_object(key)` 根据服务端已有的租户和授权记录返回 B 本地的 `(store, ref)`，SDK 的 `acquire_read(ref)` 在受限窗口内读取、校验并持有源。短行仍会承担首次整页校验的代价，评估 p99 应区分源命中和冷读。连接中断时，B 保留尚未释放的注册组和源页。服务清理需先取得能够证明 WR 已终止的设备结果。[两端实现](../hisparse_onload/registered_transport.py) · [租约回归](../onload_tests/test_registered_transport.py)
 
+采用内置 `registered` 工厂时，A 装配已安装的 owner 代理和 GPU exporter；B 的 `open_registered_pool_endpoint` 将租约、已验证的每路 capsule、WRITE 和 CQ 收割接到同一会话。[现场交付物、完整 API 与配对验收](compat/rh2d-provider-field.md)
+
 **现场设备绑定的三个接点。** 一是认证传输服务把源租约和组操作路由至 B，并为每个会话分配独立的对象句柄，维持连接上异步 WR 的顺序及状态。二是 A 的 `export_destination(dst, stream=…, rails=…)` 返回限定分配范围的 `descriptor`、`wait_visible` 和 `release`，为实际 allocator 提供写前依赖和写后可见性。三是 B 的 `bind_registered_group(read_view, descriptor, rails=…)` 经认证后导入导出描述，并在各设备的上下文分别注册本地源，返回的组可直接组合 `RegisteredWriteQueue` 与 `OwnerWriteGroup`。原生接口接收受信扩展签发的具名 PyCapsule，C 端复核连接、源/目的上下文、端点身份、写权限、子范围与硬件上限。这里不传递跨进程裸指针。B089 发行版及本次开发机均未提供可直接安装的、满足这些条件的双设备 GPU 绑定。[Python/C 接口](../hisparse_onload/urma_owner.py) · [胶囊布局](../hisparse_onload/native/urma_binding.h) · [URMA WRITE 实现](../hisparse_onload/native/urma_writes.c)
 
 ## 现场批读结果对 RH2D 的影响（2026-12-13）
