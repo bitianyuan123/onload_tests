@@ -1,0 +1,188 @@
+"""Replay layer-level sparse KV misses under a measured request arrival schedule."""
+
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import resource
+import sys
+
+from .replay_workload import ReplaySpec, run_replay
+
+
+CASES = {
+    "smoke": {},
+    "all-hot": dict(pattern="controlled", miss_count=0),
+    "one-miss": dict(pattern="controlled", miss_count=1),
+    "all-cold": dict(pattern="controlled", miss_count=4),
+    "repeated": dict(pattern="controlled", repeats=2, miss_count=1),
+    "hotspot": dict(pattern="hotspot", context_rows=1024, steps=32),
+    "sliding": dict(pattern="window", context_rows=1024, steps=32),
+    "padded": dict(layout="padded", page_rows=32, heads=4, head_dim=36, dtype="float16"),
+    "head-major": dict(layout="head-major", page_rows=32, heads=4, head_dim=36, dtype="float16"),
+    "planes": dict(layout="plane-major", page_rows=64, heads=1, head_dim=144),
+    "split": dict(layout="split-kv", page_rows=64, heads=1, head_dim=144),
+    "wide": dict(page_rows=64, heads=8, head_dim=128, dtype="bfloat16", topk=8),
+    "capacity-10g": dict(context_rows=65536, layers=40, heads=8, head_dim=128,
+                         dtype="float16", page_rows=256, requests=8, steps=8,
+                         hot_rows=64, topk=16, pattern="hotspot"),
+}
+
+
+def parser(argv):
+    select = argparse.ArgumentParser(add_help=False)
+    select.add_argument("--case", choices=CASES, default="smoke")
+    case = select.parse_known_args(argv)[0].case
+    p = argparse.ArgumentParser(parents=[select], description=__doc__)
+    p.add_argument("--describe", action="store_true", help="print dimensions without allocating KV or opening workers")
+    p.add_argument("--backend", choices=("local", "fixture", "datasystem"), default="local")
+    p.add_argument("--device", choices=("cuda", "cpu"), default="cpu")
+    p.add_argument("--config", type=Path)
+    p.add_argument("--owner-id")
+    p.add_argument("--consumer-id")
+    p.add_argument("--output", type=Path, help="write the same successful JSON as stdout")
+    p.add_argument("--local-memory", choices=("auto", "pageable", "pinned"), default="auto",
+                   help="auto uses pinned local history on CUDA and pageable on CPU")
+    p.add_argument("--local-copy", choices=("packed", "spans"),
+                   help="pinned local transfer strategy (default: packed)")
+    p.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True,
+                   help="validate selected data and attention against a reference")
+    p.add_argument("--page-rows", type=int, default=16)
+    p.add_argument("--heads", type=int, default=2)
+    p.add_argument("--head-dim", type=int, default=8)
+    p.add_argument("--dtype", choices=("float32", "float16", "bfloat16"), default="float32")
+    p.add_argument("--layout", choices=("linear", "padded", "plane-major", "head-major", "split-kv"), default="linear")
+    p.add_argument("--io-workers", type=int, default=1, help="parallel request gathers within a decode mini-batch")
+    p.add_argument("--requests", type=int, default=4)
+    p.add_argument("--steps", type=int, default=4)
+    p.add_argument("--layers", type=int, default=2)
+    p.add_argument("--context-rows", type=int, default=64)
+    p.add_argument("--topk", type=int, default=4)
+    p.add_argument("--hot-rows", type=int, default=8)
+    p.add_argument("--pattern", choices=("uniform", "hotspot", "window", "controlled", "recorded"), default="uniform")
+    p.add_argument("--miss-count", type=int, default=None, help="steady-state unique misses for controlled selection")
+    p.add_argument("--repeats", type=int, default=0, help="repeated selections within one top-k")
+    p.add_argument("--locality-rows", type=int, help="hot region or moving window width")
+    p.add_argument("--hotspot-fraction", type=float, help="share of selections drawn from the hot region")
+    p.add_argument("--row-trace", type=Path, help="recorded .npy integer [request, step, layer, topk] source rows")
+    p.add_argument("--arrival-offsets", type=Path, help="JSON list of request arrival times in ms from run start")
+    p.add_argument("--ttft-slo-ms", type=float)
+    p.add_argument("--tpot-slo-ms", type=float)
+    p.add_argument("--arrival-interval-ms", type=float, default=0)
+    p.add_argument("--seed", type=int, default=2026)
+    p.add_argument("--max-active", type=int, default=2, help="resident request admission limit")
+    p.add_argument("--batch-size", type=int, default=2, help="maximum requests per decode tick")
+    p.set_defaults(**CASES[case])
+    return p
+
+
+def execute(a):
+    from .replay_kv import KVShape, ReplayKV
+
+    shape = KVShape(a.page_rows, a.heads, a.head_dim, dtype=a.dtype, layout=a.layout)
+    optional = {k: getattr(a, k) for k in ("miss_count", "locality_rows", "hotspot_fraction")
+                if getattr(a, k) is not None}
+    if a.arrival_offsets:
+        optional["arrival_offsets_ms"] = tuple(json.loads(a.arrival_offsets.read_text()))
+    if (a.pattern == "recorded") != (a.row_trace is not None):
+        raise ValueError("--pattern recorded requires --row-trace and vice versa")
+    if (a.ttft_slo_ms is None) != (a.tpot_slo_ms is None):
+        raise ValueError("supply both synthetic SLO thresholds together")
+    if a.ttft_slo_ms is not None:
+        from math import isfinite
+        if not all(isfinite(t) and t > 0 for t in (a.ttft_slo_ms, a.tpot_slo_ms)) or a.steps < 2:
+            raise ValueError("SLO comparison needs finite positive thresholds and at least two steps")
+    spec = ReplaySpec(requests=a.requests, steps=a.steps, layers=a.layers, context_rows=a.context_rows,
+                      topk=a.topk, hot_rows=a.hot_rows, pattern=a.pattern, repeats=a.repeats,
+                      arrival_interval_ms=a.arrival_interval_ms, seed=a.seed, **optional)
+    if min(a.max_active, a.batch_size, a.io_workers) < 1:
+        raise ValueError("max-active, batch-size and io-workers must be positive")
+    initial_bytes = shape.request_bytes(a.context_rows, a.layers)
+    result = dict(case=a.case, workload=asdict(spec), shape=asdict(shape), backend=a.backend, device=a.device,
+                  max_active=a.max_active, batch_size=a.batch_size, io_workers=a.io_workers, verify=a.verify, request_kv_bytes=initial_bytes,
+                  max_active_history_bytes=min(a.requests, a.max_active) * initial_bytes)
+    if a.describe:
+        return {**result, "status": "PLAN"}
+    import numpy as np
+    import torch
+    from hisparse_onload import open_store
+    from .fixture import fixture_store
+
+    if a.device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA device unavailable")
+    store = None
+    mode = a.backend
+    if a.backend == "datasystem":
+        if not a.config or not a.owner_id or not a.consumer_id or a.owner_id == a.consumer_id:
+            raise ValueError("DataSystem capacity replay requires a config and distinct owner/consumer IDs")
+        config = json.loads(a.config.read_text())
+        mode = config.get("rh2d_mode", "staged")
+        if mode not in ("staged", "required"):
+            raise ValueError("use an explicit staged or required route for performance comparisons")
+        store = open_store({**config, "profile": True})
+        if getattr(store, "rh2d_mode", "staged") != mode:
+            raise ValueError("installed SDK or bridge does not support the requested route")
+    elif a.config or a.owner_id or a.consumer_id:
+        raise ValueError("worker settings apply only to DataSystem runs")
+    elif a.backend == "fixture":
+        store = fixture_store(max(shape.page_bytes * 8, 1 << 16))
+    if a.local_memory != "auto" and a.backend != "local":
+        raise ValueError("--local-memory applies only to local history")
+    pinned = a.backend == "local" and (a.local_memory == "pinned" or
+                                       (a.local_memory == "auto" and a.device == "cuda"))
+    if a.local_copy is not None and not pinned:
+        raise ValueError("--local-copy requires pinned local CUDA history")
+    if pinned and a.device != "cuda":
+        raise ValueError("pinned local history requires the CUDA run")
+    if a.device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    row_trace = np.load(a.row_trace, mmap_mode="r", allow_pickle=False) if a.row_trace else None
+    data = ReplayKV(shape, context_rows=a.context_rows, layers=a.layers, hot_rows=a.hot_rows,
+                    device=a.device, store=store, owner_id=a.owner_id, consumer_id=a.consumer_id,
+                    verify=a.verify, local_pinned=pinned, local_copy=a.local_copy or "packed", io_workers=a.io_workers)
+    try:
+        replay = run_replay(spec, data, max_active=a.max_active, batch_size=a.batch_size, row_trace=row_trace)
+    finally:
+        data.close()
+    if a.ttft_slo_ms is not None:
+        passed = sum(r["ttft_proxy_ms"] <= a.ttft_slo_ms and r["tpot_ms"] <= a.tpot_slo_ms
+                     for r in replay["per_request"])
+        replay["slo"] = {"ttft_proxy_limit_ms": a.ttft_slo_ms, "tpot_limit_ms": a.tpot_slo_ms,
+                         "met_requests": passed, "total_requests": a.requests,
+                         "good_requests_per_s": replay["requests_per_s"] * passed / a.requests}
+    stats = data.stats()
+    capacity = {k: replay[k] for k in ("trace_id", "observed_peak_active", "completed_requests", "generated_tokens")}
+    capacity.update({k: stats.get(k) for k in ("owner_checked_pages", "owner_only_pages_at_admission",
+                                             "consumer_replica_pages_after_read", "post_read_checked_pages")})
+    capacity["initial_kv_bytes_per_request"] = initial_bytes
+    if store is not None and store.window_used:
+        raise RuntimeError("read or write window still leased at run end")
+    return {**result, "status": "OK", "mode": mode, "torch": str(torch.__version__),
+            "local_memory": ("pinned" if pinned else "pageable") if a.backend == "local" else None,
+            "local_copy": (a.local_copy or "packed") if pinned else None,
+            "capacity": capacity, "replay": replay, "data": stats,
+            "window_bytes": store.window_bytes if store is not None else None,
+            "peak_window_bytes": store.peak_window_bytes if store is not None else None,
+            "sdk_profile": store.profile_snapshot() if store is not None else None,
+            "process_maxrss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+            "gpu": torch.cuda.get_device_name() if a.device == "cuda" else None,
+            "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated() if a.device == "cuda" else None}
+
+
+def main(argv=None):
+    p = parser(argv)
+    args = p.parse_args(argv)
+    try:
+        result = execute(args)
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(json.dumps({"status": "FAIL", "error": str(exc)}), file=sys.stderr)
+        return 1
+    message = json.dumps(result, allow_nan=False)
+    if args.output:
+        args.output.write_text(message + "\n")
+    print(message)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

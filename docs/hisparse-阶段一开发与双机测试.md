@@ -2,6 +2,8 @@
 
 两台服务器即可验收从远端 DRAM 取稀疏 KV 到 GPU 的数据链。计算机 A 挂一张 4090D，与池节点 B 各运行一个 DataSystem worker。测试生成可重建的 K/V 小矩阵和 indexer 页，不下载模型权重。功能判据是每个选中槽的有效字节、未选区域、前缀命中长度以及一个小 attention 的输出。性能判据使用同一形状、相同并发和相同传输证据比较结果。模型的 TTFT、生成吞吐及长上下文质量需要独立的模型推理实验。
 
+长上下文、多个 decode 步及 A 主存受限时，使用[业务负载回放](compat/hisparse-workload-replay.md)和[同轨迹三组容量对照](compat/hisparse-capacity-field.md)。
+
 最初的接入基线为 vLLM `3e8d2867b4`、SGLang `aa754655a9`、DataSystem `5b4a04f83e`。当前现场和较新版本的配套提交见[发布清单](compat/dual-sdk-tests.md#field-release)。实测环境可直接使用[双机测试 agent 任务](compat/field-agent-prompt.md)。持久对象的大小查询使用所属租户的目录元数据，即使当前没有 DRAM 副本也能找到分片；新版 worker 查询时跳过副本登记，避免污染冷放置检查。
 
 ## 安装与调用边界
