@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 
 ARMS = ("local-low", "pool-low", "pool-high")
@@ -81,10 +82,48 @@ def check_limits(group, leaves, limit):
                     raise ValueError("a tighter ancestor or leaf memory.max can bias the comparison")
 
 
+def capture_gaps(record):
+    """Check the saved boundaries again when consuming a field or historical capture."""
+    gaps = list(record.get("evidence_gaps", ["missing capture checks"]))
+    tag = record.get("capture_id")
+    echo = record["run"].get("capture_id")
+    if not tag or not echo or not record["run"].get("run_id"):
+        gaps.append("missing capture/replay identity or child acknowledgement")
+    elif echo != tag:
+        raise ValueError("replay belongs to a different capture")
+    if not record.get("cgroup_inode") or not record.get("environment_id"):
+        gaps.append("missing physical scope or deployment identity")
+    before, after = record.get("before", {}), record.get("after", {})
+    limit = before.get("limit_bytes")
+    if type(limit) is not int or limit <= 0 or after.get("limit_bytes") != limit:
+        gaps.append("missing or unstable finite memory.max")
+    if "high_bytes" not in before or "high_bytes" not in after or before["high_bytes"] != after["high_bytes"]:
+        gaps.append("missing or unstable memory.high")
+    for state in (before, after):
+        if state.get("swap_bytes") != 0 or state.get("swap_limit_bytes") != 0:
+            gaps.append("swap was not shown disabled and empty")
+        if not isinstance(state.get("hugetlb_bytes"), dict) or any(state["hugetlb_bytes"].values()):
+            gaps.append("missing or nonempty explicit HugeTLB accounting")
+        current, peak = state.get("current_bytes"), state.get("lifetime_peak_bytes")
+        if (type(current) is not int or current < 0 or type(peak) is not int or peak < current
+                or (state is after and peak == 0)):
+            gaps.append("missing or inconsistent cgroup current/peak")
+    old, new, delta = before.get("events"), after.get("events"), record.get("event_deltas")
+    if not all(isinstance(d, dict) for d in (old, new, delta)) or not {"oom", "oom_kill"} <= old.keys():
+        gaps.append("missing raw memory.events or captured deltas")
+    elif (new.keys() != old.keys() or delta != {k: new[k] - old[k] for k in old}
+          or any(n < 0 for n in delta.values())):
+        gaps.append("inconsistent cgroup event deltas")
+    elif any(delta.get(k, 0) for k in ("oom", "oom_kill", "oom_group_kill")):
+        gaps.append("OOM during the replay")
+    return sorted(set(gaps))
+
+
 def capture(group, worker_pids, command, environment_id, arm, *, local_client_only=False):
     if local_client_only and (arm != "local-low" or worker_pids):
         raise ValueError("--local-client-only requires local-low with no A worker PID")
-    report = {"local_client_only": local_client_only, "arm": arm, "environment_id": environment_id, "evidence_gaps": [], "worker_count": len(worker_pids)}
+    report = {"capture_id": uuid4().hex, "local_client_only": local_client_only, "arm": arm,
+              "environment_id": environment_id, "evidence_gaps": [], "worker_count": len(worker_pids)}
     gaps = report["evidence_gaps"]
     if not group:
         gaps.append("no dedicated A cgroup supplied")
@@ -108,7 +147,8 @@ def capture(group, worker_pids, command, environment_id, arm, *, local_client_on
         except (OSError, ValueError, StopIteration) as exc:
             gaps.append(f"pre-run cgroup check: {exc}")
     with tempfile.TemporaryFile() as output:
-        with subprocess.Popen(command, stdout=output) as process:
+        env = {**os.environ, "HISPARSE_CAPTURE_ID": report["capture_id"]}
+        with subprocess.Popen(command, env=env, stdout=output) as process:
             if group:
                 try:
                     member(process.pid, group)
@@ -117,7 +157,9 @@ def capture(group, worker_pids, command, environment_id, arm, *, local_client_on
             rc = process.wait()
         output.seek(0)
         try:
-            report["run"] = json.load(output)
+            run = report["run"] = json.load(output)
+            if not isinstance(run, dict) or run.get("capture_id") != report["capture_id"]:
+                gaps.append("child did not acknowledge this capture")
         except (ValueError, UnicodeError):
             gaps.append("replay produced no complete JSON result")
             rc = rc or 1
@@ -125,6 +167,8 @@ def capture(group, worker_pids, command, environment_id, arm, *, local_client_on
     if group:
         try:
             after = report["after"] = snapshot(group)
+            if report.get("cgroup_inode") != group.stat().st_ino:
+                gaps.append("A cgroup changed during the replay")
             if any(member(pid, group) != identity for pid, identity in initial_workers.items()):
                 gaps.append("A worker changed process or cgroup")
             before = report.get("before")
@@ -148,6 +192,28 @@ def capture(group, worker_pids, command, environment_id, arm, *, local_client_on
     return report
 
 
+def pool_read_gaps(run):
+    data = run["data"]
+    reads, sdk = data.get("transfer", {}), data.get("sdk", {})
+    shards, payload = data.get("issued_shards"), data.get("selected_onload_bytes")
+    if (not shards or not payload or reads.get("read_pages") != shards
+            or reads.get("read_selected_bytes") != payload or not sdk.get("commits")
+            or sdk["commits"] != data.get("created_objects") or data.get("sdk_current_window_bytes") != 0):
+        return ["missing or inconsistent pool delivery, SDK profiling or window evidence"]
+    direct = reads.get("read_rh2d_pages", 0)
+    host = sum(reads.get(f"read_{source}_pages", 0) for source in ("staging", "mixed", "mapped"))
+    if reads.get("read_rh2d_fallback_pages"):
+        return ["pool used an unexpected fallback"]
+    if run["mode"] == "staged":
+        if direct or host != shards or not sdk.get("materializations") or not sdk.get("materialized_bytes"):
+            return ["missing host materialization or mixed pool read paths"]
+    elif run["mode"] == "required":
+        if (host or direct != shards or sdk.get("materializations") or sdk.get("materialized_bytes")
+                or run["capacity"].get("consumer_replica_pages_after_read") != 0):
+            return ["required route lacks clean direct delivery or has A replicas"]
+    return []
+
+
 def compare(records):
     runs = {}
     gaps = []
@@ -160,7 +226,9 @@ def compare(records):
             raise ValueError("local-low must use real local backing")
         if arm != "local-low" and run["backend"] not in ("fixture", "datasystem"):
             raise ValueError(f"{arm}: expected a pool backend")
-        gaps.extend(f"{arm}: {reason}" for reason in record["evidence_gaps"])
+        gaps.extend(f"{arm}: {reason}" for reason in capture_gaps(record))
+        if run.get("layer_trace_enabled"):
+            gaps.append(f"{arm}: diagnostic layer trace enabled on a timing run")
         if run["device"] != "cuda":
             gaps.append(f"{arm}: CUDA consumption not measured")
         if arm != "local-low" and run["backend"] != "datasystem":
@@ -193,6 +261,21 @@ def compare(records):
         gaps.append("the pool route is not fixed")
     if len({r["environment_id"] for r in records.values()}) != 1:
         raise ValueError("deployment identities differ")
+    for label, ids in (("capture", [r.get("capture_id") for r in records.values()]),
+                       ("replay", [r.get("run_id") for r in runs.values()])):
+        present = [tag for tag in ids if tag]
+        if len(set(present)) != len(present):
+            raise ValueError(f"duplicate {label} ID across admission arms")
+    before, after = (r.get("provenance") or {} for r in (matched, high))
+    for key in ("software_id", "common_config_id", "route_config_id", "placement_id"):
+        if not before.get(key) or not after.get(key):
+            gaps.append(f"pool arms: missing {key} for matched settings")
+        elif before[key] != after[key]:
+            raise ValueError(f"pool arms differ in {key}")
+    for arm in ARMS[1:]:
+        run = runs[arm]
+        gaps.extend(f"{arm}: {g}" for g in (run.get("provenance") or {}).get("evidence_gaps", []))
+        gaps.extend(f"{arm}: {g}" for g in pool_read_gaps(run))
     local_only = records["local-low"].get("local_client_only", False)
     if any(records[a].get("local_client_only", False) for a in ARMS[1:]):
         raise ValueError("pool arms require an A worker")

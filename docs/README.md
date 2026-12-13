@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+现场验收先完成 B089 主存池，再在同一 RH2D 发布物比较 staged 与 required。按[现场性能定位与改动验收](compat/hisparse-performance-optimization.md)选择负载、诊断慢 token、复验证据。跨版本迁移和测量命令见[两种读路径的配对验收](compat/hisparse-route-comparison.md)。
+
 长上下文、多个 decode 步及 A 主存受限时，使用[业务负载回放](compat/hisparse-workload-replay.md)和[同轨迹三组容量对照](compat/hisparse-capacity-field.md)。
 
 使用固定的 openEuler SP3、UMDK B089、4090 D / 570.144 环境时，实测人员可直接使用[双机测试 agent 任务](compat/field-agent-prompt.md)和[配套提交](compat/dual-sdk-tests.md#field-release)。开发者可查阅[稳定版移植设计与 API](compat/datasystem-b089.md)、[CUDA 12.8 算子验证](compat/cuda-570.md)和[双版本 SDK 回归](compat/dual-sdk-tests.md)。

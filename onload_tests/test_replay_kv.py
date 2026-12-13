@@ -9,6 +9,7 @@ from hisparse_onload import DrainError
 from hisparse_onload.ops import _quarantined
 from onload_tests.fixture import NativeKVFixture, fixture_store
 from onload_tests.replay_kv import DTYPES, LAYOUTS, KVShape, ReplayKV
+from onload_tests.replay_workload import ReplaySpec, run_replay
 
 
 def select(rid, rows, slots, misses, step=0):
@@ -24,6 +25,43 @@ class PlacementKV(NativeKVFixture):
 
 
 class TestReplayKV(unittest.TestCase):
+    def test_layer_trace_times_each_batch_and_counts_real_shards(self):
+        spec = ReplaySpec(requests=2, layers=1, steps=2, context_rows=8, topk=3, hot_rows=2,
+                          pattern="controlled", miss_count=0, repeats=1)
+        shape = KVShape(1, 1, 2, layout="split-kv")
+        for verify in (False, True):
+            data = ReplayKV(shape, context_rows=8, layers=1, hot_rows=2, io_workers=2, verify=verify)
+            self.addCleanup(data.close)
+            events = []
+            run_replay(spec, data, max_active=2, batch_size=2, layer_trace=events.append)
+            ends = [r for r in events if r["event"] == "layer_end"]
+            self.assertEqual([r["issued_shards"] for r in ends], [8, 0])
+            self.assertEqual([r["selected_onload_bytes"] for r in ends], [4 * shape.row_bytes, 0])
+            for r in ends:
+                durations = [r[key] for key in ("planning_ns", "onload_ns", "attention_ns", "verification_ns")]
+                self.assertTrue(all(t >= 0 for t in durations))
+                self.assertLessEqual(sum(durations), r["end_ns"] - r["start_ns"])
+                self.assertEqual(r["verification_ns"] > 0, verify)
+            for key in ("onload_ns", "attention_ns", "verification_ns", "issued_shards", "selected_onload_bytes"):
+                self.assertEqual(sum(r[key] for r in ends), data.stats()[key])
+
+    def test_backend_failure_preserves_completed_phase_timing(self):
+        data = ReplayKV(KVShape(2, 1, 3), context_rows=8, layers=1, hot_rows=2)
+        self.addCleanup(data.close)
+        spec = ReplaySpec(requests=1, steps=1, layers=1, context_rows=8, topk=2, hot_rows=2)
+        events = []
+        with patch("onload_tests.replay_kv._attention", side_effect=ValueError("private diagnostic detail")):
+            with self.assertRaises(ValueError):
+                run_replay(spec, data, max_active=1, batch_size=1, layer_trace=events.append)
+        self.assertFalse(data.requests)
+        end = events[-1]
+        self.assertEqual((end["status"], end["phase"], end["error_type"]), ("error", "attention", "ValueError"))
+        self.assertGreater(end["onload_ns"], 0)
+        self.assertEqual(end["requests"], [dict(request_id=0, step=0, miss_rows=2)])
+        self.assertIsNone(end["attention_ns"])
+        self.assertIsNone(end["verification_ns"])
+        self.assertNotIn("private diagnostic detail", str(end))
+
     def test_layout_dtype_batched_attention_and_actual_backing(self):
         for layout, dtype, pooled in product(LAYOUTS, DTYPES, (False, True)):
             with self.subTest(layout=layout, dtype=dtype, pooled=pooled):

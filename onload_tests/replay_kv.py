@@ -306,8 +306,13 @@ class ReplayKV:
                 self._sync(stream, (selection,))
         return count
 
-    @torch.inference_mode()
     def layer(self, layer_id, selections):
+        self.layer_with_diagnostics(layer_id, selections, None)
+
+    @torch.inference_mode()
+    def layer_with_diagnostics(self, layer_id, selections, detail):
+        if detail is not None:
+            detail["phase"] = "onload"
         stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
         start = perf_counter_ns()
         if self.pool is None:
@@ -327,7 +332,11 @@ class ReplayKV:
             self.counts["topk_rows"] += len(s.rows)
             self.counts["unique_selected_rows"] += len(set(s.rows))
             self.counts["miss_rows"] += len(s.misses)
-        self.counts["onload_ns"] += perf_counter_ns() - start
+        onload_ns = perf_counter_ns() - start
+        self.counts["onload_ns"] += onload_ns
+        if detail is not None:
+            detail.update(phase="attention", onload_ns=onload_ns, issued_shards=pages * len(self.layouts),
+                          selected_onload_bytes=sum(len(s.misses) for s in selections) * self.shape.row_bytes)
         start = perf_counter_ns()
         selected = torch.stack([
             self.requests[s.request_id].hot[layer_id].index_select(0, torch.tensor(s.slots, dtype=torch.long, device=self.device))
@@ -336,8 +345,11 @@ class ReplayKV:
         result = _attention(selected, self.query)
         if stream is not None:
             self._sync(stream, selections)
-        self.counts["attention_ns"] += perf_counter_ns() - start
+        attention_ns = perf_counter_ns() - start
+        self.counts["attention_ns"] += attention_ns
         self.counts["attention_batches"] += 1
+        if detail is not None:
+            detail.update(phase="verification", attention_ns=attention_ns, verification_ns=None if self.verify else 0)
         if self.verify:
             start = perf_counter_ns()
             reference = torch.stack([self.shape.values(s.request_id, layer_id, s.rows) for s in selections])
@@ -345,7 +357,10 @@ class ReplayKV:
                 raise AssertionError("hot KV differs from independently generated source rows")
             torch.testing.assert_close(result.cpu(), _attention(reference, self.cpu_query), atol=2e-5, rtol=2e-5)
             self.counts["verified_attention_outputs"] += len(selections)
-            self.counts["verification_ns"] += perf_counter_ns() - start
+            verification_ns = perf_counter_ns() - start
+            self.counts["verification_ns"] += verification_ns
+            if detail is not None:
+                detail["verification_ns"] = verification_ns
 
     def release(self, request_id):
         state = self.requests[request_id]

@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -13,6 +14,12 @@ def run(*argv):
 
 
 class TestReplayCommand(unittest.TestCase):
+    def test_echoes_capture_identity_in_actual_replay(self):
+        with patch.dict("os.environ", HISPARSE_CAPTURE_ID="test-capture"):
+            result = run("--backend", "local", "--requests", "1", "--steps", "1", "--layers", "1")
+        self.assertEqual(result["capture_id"], "test-capture")
+        self.assertNotEqual(result["capture_id"], result["run_id"])
+
     def test_capacity_plan_never_opens_workers(self):
         result = run("--case", "capacity-10g", "--backend", "datasystem", "--describe")
         self.assertEqual(result["status"], "PLAN")

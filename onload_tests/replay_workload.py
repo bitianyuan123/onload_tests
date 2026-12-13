@@ -160,8 +160,61 @@ def _quantiles(values):
     return result
 
 
-def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, clock_ns=time.monotonic_ns, sleep=time.sleep):
-    """Measure a synchronous backend. Only a gap before a scheduled arrival permits sleep."""
+def request_latency_samples(rows, workload):
+    requests, steps = workload["requests"], workload["steps"]
+    if min(requests, steps) < 1 or len(rows) != requests or {r["request_id"] for r in rows} != set(range(requests)):
+        raise ValueError("incomplete request samples")
+
+    def timestamp(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    samples = {"ttft_proxy_ms": [], "tpot_ms": [], "itl_ms": [], "request_latency_ms": []}
+    for row in rows:
+        tokens, arrival = row["token_ms"], row["arrival_ms"]
+        if len(tokens) != steps or not timestamp(arrival) or not all(map(timestamp, tokens)):
+            raise ValueError("incomplete token samples")
+        gaps = [b - a for a, b in zip(tokens, tokens[1:])]
+        if tokens[0] < arrival or any(t < 0 for t in gaps):
+            raise ValueError("invalid token chronology")
+        samples["ttft_proxy_ms"].append(tokens[0] - arrival)
+        samples["request_latency_ms"].append(tokens[-1] - arrival)
+        samples["itl_ms"].extend(gaps)
+        if gaps:
+            samples["tpot_ms"].append((tokens[-1] - tokens[0]) / len(gaps))
+    return samples
+
+
+def _traced_layer(emit, clock_ns, run_start, layer, batch, records, plan, backend):
+    requests = [{"request_id": rid, "step": len(records[rid]["tokens"]), "miss_rows": None} for rid in batch]
+    frame = dict(clock="monotonic_ns", run_start_ns=run_start, start_ns=clock_ns(), layer=layer)
+    emit(dict(frame, event="layer_start", requests=requests))
+    detail = dict(phase="planning", planning_ns=None, onload_ns=None, attention_ns=None, verification_ns=None,
+                  issued_shards=None, selected_onload_bytes=None)
+    try:
+        planning_start = clock_ns()
+        selections = plan(layer, batch)
+        detail["planning_ns"] = clock_ns() - planning_start
+        requests = [{"request_id": s.request_id, "step": s.step, "miss_rows": len(s.misses)} for s in selections]
+        detail["phase"] = "backend"
+        run_with_timing = getattr(backend, "layer_with_diagnostics", None)
+        if run_with_timing is None:
+            backend.layer(layer, selections)
+        else:
+            run_with_timing(layer, selections, detail)
+    except BaseException as error:
+        try:
+            emit(dict(frame, **detail, requests=requests, event="layer_end", status="error",
+                      error_type=type(error).__name__, end_ns=clock_ns()))
+        except Exception as sink_error:
+            raise error from sink_error
+        raise
+    detail["phase"] = "complete"
+    emit(dict(frame, **detail, requests=requests, event="layer_end", status="ok", end_ns=clock_ns()))
+
+
+def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_trace=None,
+               clock_ns=time.monotonic_ns, sleep=time.sleep):
+    """Call layer_trace(record) synchronously for diagnostic runs. Layer timing spans the whole batch."""
     if any(type(value) is not int or value <= 0 for value in (max_active, batch_size)):
         raise ValueError("max_active and batch_size must be positive integers")
     if spec.pattern == "recorded":
@@ -186,6 +239,17 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, clock_n
     def elapsed():
         return clock_ns() - start
 
+    def plan(layer, batch):
+        selections = []
+        for rid in batch:
+            step = len(records[rid]["tokens"])
+            source = None if row_trace is None else row_trace[rid, step, layer]
+            choice = active[rid][layer].select(spec, rid, step, source)
+            selections.append(choice)
+            per_step[step][len(choice.misses)] += 1
+            hashes[rid].update(row_vector.pack(*choice.rows))
+        return selections
+
     try:
         while next_rid < spec.requests or ready:
             while (len(active) < max_active and next_rid < spec.requests
@@ -208,15 +272,10 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, clock_n
             batches[len(batch)] += 1
             sweep_start = elapsed()
             for layer in range(spec.layers):
-                selected = []
-                for rid in batch:
-                    step = len(records[rid]["tokens"])
-                    source = None if row_trace is None else row_trace[rid, step, layer]
-                    choice = active[rid][layer].select(spec, rid, step, source)
-                    selected.append(choice)
-                    per_step[step][len(choice.misses)] += 1
-                    hashes[rid].update(row_vector.pack(*choice.rows))
-                backend.layer(layer, selected)
+                if layer_trace is None:
+                    backend.layer(layer, plan(layer, batch))
+                else:
+                    _traced_layer(layer_trace, clock_ns, start, layer, batch, records, plan, backend)
             issued = elapsed()
             decode_ns += issued - sweep_start
             for rid in batch:
@@ -253,6 +312,8 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, clock_n
     for digest in hashes:
         trace.update(digest.digest())
     decode_s = decode_ns / 1e9
+    if layer_trace is not None:
+        metrics["run_start_ns"] = start
     return dict(**metrics, itl_ms=_quantiles(all_itl), per_request=per_request,
                 observed_peak_active=peak_active, peak_batch=peak_batch, batches_by_size=dict(batches),
                 trace_id=trace.hexdigest(), wall_s=wall_s, decode_active_s=decode_s,
