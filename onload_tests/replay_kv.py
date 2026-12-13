@@ -1,0 +1,434 @@
+"""Materialized KV pages and a batched sparse attention consumer for request replay."""
+
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from itertools import islice
+from threading import local
+from time import perf_counter_ns
+
+import numpy as np
+import torch
+
+from hisparse_onload import DrainError, PageTransfer, RowLayout, Segment, gather_rows
+from hisparse_onload.layout import compile_spans, merge_adjacent_spans
+from hisparse_onload.ops import _quarantined
+
+
+DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+LAYOUTS = ("linear", "padded", "plane-major", "head-major", "split-kv")
+
+
+@dataclass(frozen=True)
+class KVShape:
+    page_rows: int
+    heads: int
+    head_dim: int
+    dtype: str = "float32"
+    layout: str = "linear"
+
+    def __post_init__(self):
+        if min(self.page_rows, self.heads, self.head_dim) <= 0:
+            raise ValueError("page rows, heads and head dimension must be positive")
+        if self.dtype not in DTYPES or self.layout not in LAYOUTS:
+            raise ValueError("unsupported KV dtype or layout")
+
+    @property
+    def plane_bytes(self):
+        return self.heads * self.head_dim * (4 if self.dtype == "float32" else 2)
+
+    @property
+    def row_bytes(self):
+        return 2 * self.plane_bytes
+
+    @property
+    def stride(self):
+        return self.row_bytes + 64 if self.layout == "padded" else self.row_bytes
+
+    @property
+    def page_bytes(self):
+        return self.stride * self.page_rows
+
+    @property
+    def max_object_bytes(self):
+        return self.page_bytes // 2 if self.layout == "split-kv" else self.page_bytes
+
+    def request_bytes(self, context_rows, layers):
+        return ((context_rows + self.page_rows - 1) // self.page_rows) * self.page_bytes * layers
+
+    def layouts(self, hot_rows):
+        n, b = self.page_rows, self.plane_bytes
+        if self.layout == "split-kv":
+            return [
+                (RowLayout.linear(n, b), RowLayout(hot_rows, hot_rows * 2 * b, (Segment(i * b, 2 * b, b),)))
+                for i in range(2)
+            ]
+        if self.layout == "head-major":
+            head = b // self.heads
+            segments = range(2 * self.heads)
+            src = RowLayout(n, self.page_bytes, tuple(Segment(i * n * head, head, head) for i in segments))
+            dst = RowLayout(hot_rows, hot_rows * 2 * b, tuple(Segment(i * head, 2 * b, head) for i in segments))
+            return [(src, dst)]
+        if self.layout == "plane-major":
+            src = RowLayout(n, self.page_bytes, (Segment(0, b, b), Segment(n * b, b, b)))
+            dst = RowLayout(hot_rows, hot_rows * 2 * b, (Segment(0, 2 * b, b), Segment(b, 2 * b, b)))
+            return [(src, dst)]
+        src = RowLayout(n, self.page_bytes, (Segment(0, self.stride, 2 * b),))
+        return [(src, RowLayout.linear(hot_rows, 2 * b))]
+
+    def values(self, request_id, layer, rows):
+        # A stateless integer hash gives exactly representable values in all three dtypes.
+        width = 2 * self.heads * self.head_dim
+        row = np.asarray(rows, dtype=np.uint32)[:, None]
+        salt = (request_id * 0x9E3779B1 + layer * 0x85EBCA6B) & 0xFFFFFFFF
+        x = (row * np.uint32(0x27D4EB2D) + np.uint32(salt)) ^ np.arange(width, dtype=np.uint32)
+        x ^= x >> 16
+        x *= np.uint32(0x85EBCA6B)
+        x ^= x >> 13
+        x *= np.uint32(0xC2B2AE35)
+        x ^= x >> 16
+        v = ((x & 255).astype(np.float32) - 128) / 128
+        return torch.from_numpy(v).to(DTYPES[self.dtype]).reshape(-1, 2, self.heads, self.head_dim)
+
+    def objects(self, rid, layer, page):
+        first = page * self.page_rows
+        values = self.values(rid, layer, range(first, first + self.page_rows))
+        if self.layout == "split-kv":
+            return [values[:, i].contiguous().view(torch.uint8).reshape(-1) for i in range(2)]
+        if self.layout == "plane-major":
+            values = values.transpose(0, 1).contiguous()
+        elif self.layout == "head-major":
+            values = values.permute(1, 2, 0, 3).contiguous()
+        raw = values.view(torch.uint8).reshape(self.page_rows, -1)
+        if self.layout == "padded":
+            padded = torch.full((self.page_rows, self.stride), 0xA5, dtype=torch.uint8)
+            padded[:, :self.row_bytes].copy_(raw)
+            raw = padded
+        return [raw.reshape(-1)]
+
+
+@dataclass
+class _Request:
+    scope: object
+    hot: torch.Tensor
+    pages: dict = field(default_factory=dict)
+    sampled: dict = field(default_factory=dict)
+    quarantined: bool = False
+    packed: torch.Tensor | None = None
+    packed_device: torch.Tensor | None = None
+    indices: torch.Tensor | None = None
+    indices_device: torch.Tensor | None = None
+
+
+def _attention(kv, query):
+    k, v = kv.float().unbind(dim=2)  # [batch, top-k, head, dimension]
+    scores = (k * query).sum(dim=-1) / k.shape[-1] ** 0.5
+    return (scores.softmax(dim=1).unsqueeze(-1) * v).sum(dim=1)
+
+
+class ReplayKV:
+    def __init__(self, shape, *, context_rows, layers, hot_rows, device="cpu", store=None,
+                 owner_id=None, consumer_id=None, verify=True, local_pinned=False, local_copy="packed", io_workers=1):
+        if min(context_rows, layers, hot_rows) <= 0:
+            raise ValueError("context, layers and hot slots must be positive")
+        if io_workers < 1:
+            raise ValueError("I/O worker count must be positive")
+        self.device = torch.device(device)
+        if local_pinned and (store is not None or self.device.type != "cuda"):
+            raise ValueError("pinned local KV requires local backing and a CUDA destination")
+        if bool(owner_id) != bool(consumer_id) or (owner_id and (owner_id == consumer_id or store is None)):
+            raise ValueError("placement checks require a store and two distinct worker IDs")
+        if store is not None and shape.max_object_bytes > store.window_bytes:
+            raise ValueError("an individual KV object exceeds the SDK window")
+        self.direct = getattr(store, "rh2d_mode", "staged") == "required"
+        if self.direct and (self.device.type != "cuda" or not owner_id):
+            raise ValueError("required RH2D needs a CUDA destination and verified worker IDs")
+        self.shape, self.context_rows, self.layers, self.hot_rows = shape, context_rows, layers, hot_rows
+        if local_copy not in ("packed", "spans"):
+            raise ValueError("local_copy must be packed or spans")
+        self.local_pinned, self.local_copy, self.verify = local_pinned, local_copy, verify
+        self.store, self.owner_id, self.consumer_id = store, owner_id, consumer_id
+        self.requests = {}
+        self.counts = Counter()
+        self.layouts = shape.layouts(hot_rows)
+        self.transfer = PageTransfer(store, profile=True) if store is not None else None
+        self.sdk_start = store.profile_snapshot() if store is not None else {}
+        self.cpu_query = torch.linspace(-0.5, 0.5, shape.head_dim)
+        self.query = self.cpu_query.to(self.device)
+        self.peak_count = 0
+        self.io_workers = io_workers
+        self.pool = ThreadPoolExecutor(io_workers) if io_workers > 1 else None
+        self.threads = local()
+
+    def _check_placement(self, state, refs, initial):
+        if not self.owner_id:
+            return
+        start = perf_counter_ns()
+        refs = iter(refs)
+        while group := list(islice(refs, 64)):
+            locations = state.scope.store.locations(group)
+            if len(locations) != len(group):
+                raise AssertionError("incomplete worker placement response")
+            for ref, (size, workers) in zip(group, locations):
+                if ref.size != size or self.owner_id not in workers:
+                    raise AssertionError("KV shard missing from intended owner")
+                if initial:
+                    self.counts["owner_checked_pages"] += 1
+                    if set(workers) != {self.owner_id}:
+                        raise AssertionError("new cold KV shard has replicas outside its owner")
+                    self.counts["owner_only_pages_at_admission"] += 1
+                else:
+                    self.counts["post_read_checked_pages"] += 1
+                    self.counts["consumer_replica_pages_after_read"] += self.consumer_id in workers
+                    if self.direct and self.consumer_id in workers:
+                        raise AssertionError("required RH2D created a consumer-side object replica")
+        self.counts["placement_ns"] += perf_counter_ns() - start
+
+    def admit(self, request_id):
+        if request_id in self.requests:
+            raise ValueError("request is already resident")
+        hot = torch.empty((self.layers, self.hot_rows, 2, self.shape.heads, self.shape.head_dim),
+                          dtype=DTYPES[self.shape.dtype], device=self.device)
+        scope = self.store.private_request() if self.store is not None else None
+        state = _Request(scope, hot)
+        try:
+            if self.local_pinned and self.local_copy == "packed":
+                state.packed = torch.empty((self.hot_rows, self.shape.row_bytes), dtype=torch.uint8, pin_memory=True)
+                state.packed_device = torch.empty_like(state.packed, device=self.device)
+                state.indices = torch.empty(self.hot_rows, dtype=torch.int64, pin_memory=True)
+                state.indices_device = torch.empty_like(state.indices, device=self.device)
+            n = (self.context_rows + self.shape.page_rows - 1) // self.shape.page_rows
+            for layer in range(self.layers):
+                for page in range(n):
+                    start = perf_counter_ns()
+                    objects = self.shape.objects(request_id, layer, page)
+                    self.counts["build_payload_ns"] += perf_counter_ns() - start
+                    start = perf_counter_ns()
+                    for i, raw in enumerate(objects):
+                        key = (layer, page, i)
+                        if scope is not None:
+                            state.pages[key] = scope.put(f"{layer}/{page}/{i}", raw.numpy())
+                        else:
+                            state.pages[key] = raw.pin_memory() if self.local_pinned else raw
+                        self.counts["created_object_bytes"] += raw.numel()
+                        self.counts["created_objects"] += 1
+                    self.counts["publish_ns"] += perf_counter_ns() - start
+                    del objects, raw
+            self._check_placement(state, state.pages.values(), True)
+        except BaseException:
+            if scope is not None:
+                scope.close()
+            raise
+        self.requests[request_id] = state
+        self.peak_count = max(self.peak_count, len(self.requests))
+
+    def _pack_local(self, state, layer, pages):
+        count = 0
+        for page, pairs in pages.items():
+            rows, slots = torch.as_tensor(pairs, dtype=torch.int64).unbind(1)
+            end = count + len(rows)
+            state.indices[count:end].copy_(slots)
+            for i, (src_layout, dst_layout) in enumerate(self.layouts):
+                raw = state.pages[layer, page, i]
+                for src, dst in zip(src_layout.segments, dst_layout.segments):
+                    plane = raw.as_strided((self.shape.page_rows, src.length), (src.stride, 1),
+                                           raw.storage_offset() + src.offset)
+                    packed = state.packed[count:end, dst.offset:dst.offset + dst.length]
+                    torch.index_select(plane, 0, rows, out=packed)
+            count = end
+        return count
+
+    def _fill(self, state, layer, selection, stream):
+        pages = defaultdict(list)
+        for row, slot in selection.misses:
+            page, offset = divmod(row, self.shape.page_rows)
+            pages[page].append((offset, slot))
+        if not pages:
+            return 0
+        dest = state.hot[layer]
+        if state.packed is not None:
+            count = self._pack_local(state, layer, pages)
+            packed = state.packed_device[:count]
+            slots = state.indices_device[:count]
+            packed.copy_(state.packed[:count], non_blocking=True)
+            slots.copy_(state.indices[:count], non_blocking=True)
+            dest.view(torch.uint8).reshape(self.hot_rows, -1).index_copy_(0, slots, packed)
+            return len(pages)
+        items = []
+        for page, pairs in pages.items():
+            for i, (src_layout, dst_layout) in enumerate(self.layouts):
+                source = state.pages[layer, page, i]
+                if state.scope is not None:
+                    items.append((source, dest, src_layout, dst_layout, pairs))
+                    if self.owner_id and len(state.sampled) < 16:
+                        state.sampled[source.key] = source
+                elif self.local_pinned:
+                    raw = dest.view(torch.uint8).reshape(-1)
+                    spans = compile_spans(src_layout, dst_layout, pairs, len(source), raw.numel())
+                    for start, target, size in merge_adjacent_spans(spans):
+                        raw[target:target + size].copy_(source[start:start + size], non_blocking=True)
+                else:
+                    gather_rows(source, dest, src_layout, dst_layout, pairs, stream=stream).wait()
+        if items:
+            self.transfer.for_store(state.scope.store).gather_batch(items, stream=stream, request_id=str(selection.request_id))
+        return len(pages)
+
+    def _read_selection(self, layer, selection, stream):
+        state = self.requests[selection.request_id]
+        try:
+            return self._fill(state, layer, selection, stream)
+        except DrainError:
+            state.quarantined = True
+            raise
+        except BaseException:
+            if stream is not None:
+                self._sync(stream, (selection,))
+            raise
+
+    def _sync(self, stream, selections):
+        try:
+            stream.synchronize()
+        except BaseException as exc:
+            for s in selections:
+                self.requests[s.request_id].quarantined = True
+            raise DrainError("replay stream completion is unknown") from exc
+
+    def _fill_on_worker(self, layer, selection, ready):
+        if not hasattr(self.threads, "stream"):
+            self.threads.stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
+        stream = self.threads.stream
+        with torch.inference_mode(), torch.cuda.stream(stream) if stream is not None else nullcontext():
+            if ready is not None:
+                stream.wait_event(ready)
+            count = self._read_selection(layer, selection, stream)
+            if stream is not None:
+                self._sync(stream, (selection,))
+        return count
+
+    @torch.inference_mode()
+    def layer(self, layer_id, selections):
+        stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+        start = perf_counter_ns()
+        if self.pool is None:
+            try:
+                pages = sum(self._read_selection(layer_id, s, stream) for s in selections)
+            finally:
+                if stream is not None and self.local_pinned:
+                    self._sync(stream, selections)
+        else:
+            ready = stream.record_event() if stream is not None else None
+            jobs = [self.pool.submit(self._fill_on_worker, layer_id, s, ready) for s in selections]
+            wait(jobs)
+            pages = sum(job.result() for job in jobs)
+        self.counts["issued_shards"] += pages * len(self.layouts)
+        self.counts["referenced_shard_bytes"] += pages * self.shape.page_bytes
+        for s in selections:
+            self.counts["topk_rows"] += len(s.rows)
+            self.counts["unique_selected_rows"] += len(set(s.rows))
+            self.counts["miss_rows"] += len(s.misses)
+        self.counts["onload_ns"] += perf_counter_ns() - start
+        start = perf_counter_ns()
+        selected = torch.stack([
+            self.requests[s.request_id].hot[layer_id].index_select(0, torch.tensor(s.slots, dtype=torch.long, device=self.device))
+            for s in selections
+        ])
+        result = _attention(selected, self.query)
+        if stream is not None:
+            self._sync(stream, selections)
+        self.counts["attention_ns"] += perf_counter_ns() - start
+        self.counts["attention_batches"] += 1
+        if self.verify:
+            start = perf_counter_ns()
+            reference = torch.stack([self.shape.values(s.request_id, layer_id, s.rows) for s in selections])
+            if not torch.equal(selected.cpu().view(torch.uint8), reference.view(torch.uint8)):
+                raise AssertionError("hot KV differs from independently generated source rows")
+            torch.testing.assert_close(result.cpu(), _attention(reference, self.cpu_query), atol=2e-5, rtol=2e-5)
+            self.counts["verified_attention_outputs"] += len(selections)
+            self.counts["verification_ns"] += perf_counter_ns() - start
+
+    def release(self, request_id):
+        state = self.requests[request_id]
+        if state.quarantined:
+            _quarantined.append(state)
+            del self.requests[request_id]
+            return
+        if state.scope is None:
+            del self.requests[request_id]
+            return
+        try:
+            self._check_placement(state, state.sampled.values(), False)
+        except BaseException as probe_error:
+            try:
+                self._close_scope(request_id, state)
+            except BaseException as cleanup_error:
+                raise probe_error from cleanup_error
+            raise
+        self._close_scope(request_id, state)
+
+    def _close_scope(self, request_id, state):
+        start = perf_counter_ns()
+        try:
+            state.scope.close()
+        except BaseException:
+            _quarantined.append(state)
+            raise
+        finally:
+            self.counts["release_pool_ns"] += perf_counter_ns() - start
+            del self.requests[request_id]
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+        failed = None
+        for rid in tuple(self.requests):
+            try:
+                self.release(rid)
+            except BaseException as exc:
+                if failed is None:
+                    failed = exc
+        if failed is not None:
+            raise failed
+
+    def stats(self):
+        c = self.counts
+        per_request = self.shape.request_bytes(self.context_rows, self.layers)
+        selected_bytes = c["miss_rows"] * self.shape.row_bytes
+        stats = dict(c)
+        for key in ("owner_checked_pages", "owner_only_pages_at_admission", "consumer_replica_pages_after_read",
+                    "post_read_checked_pages"):
+            stats[key] = c[key] if self.owner_id else None
+        transfer = self.transfer.stats() if self.transfer is not None else {}
+        sdk = {}
+        if self.store is not None:
+            sdk = {k: n - self.sdk_start.get(k, 0) for k, n in self.store.profile_snapshot().items()}
+        if self.direct and c["issued_shards"] and (
+            sdk.get("commits", 0) == 0 or sdk.get("materializations", 0)
+            or transfer.get("read_rh2d_pages", 0) != c["issued_shards"]
+            or transfer.get("read_selected_bytes", 0) != selected_bytes
+        ):
+            raise AssertionError("required RH2D needs profiled zero materializations and exact direct pages/bytes")
+        scratch = (self.shape.row_bytes + 8) * self.hot_rows * self.peak_count if (
+            self.local_pinned and self.local_copy == "packed"
+        ) else 0
+        return {
+            **stats, "local_copy": self.local_copy if self.local_pinned else None,
+            "peak_pinned_pack_scratch_bytes": scratch, "peak_device_pack_scratch_bytes": scratch,
+            "miss_rows": c["miss_rows"], "issued_shards": c["issued_shards"],
+            "hot_hit_unique_rows": c["unique_selected_rows"] - c["miss_rows"],
+            "duplicate_selections": c["topk_rows"] - c["unique_selected_rows"],
+            "selected_onload_bytes": selected_bytes, "attention_input_bytes": c["topk_rows"] * self.shape.row_bytes,
+            "context_kv_bytes_per_request": per_request, "max_live_requests": self.peak_count,
+            "peak_local_source_bytes": per_request * self.peak_count if self.store is None else 0,
+            "peak_pool_source_bytes": per_request * self.peak_count if self.store is not None else 0,
+            "live_local_source_bytes": per_request * len(self.requests) if self.store is None else 0,
+            "peak_hot_slot_bytes": self.peak_count * self.hot_rows * self.layers * self.shape.row_bytes,
+            "hot_shape_per_request": [self.layers, self.hot_rows, 2, self.shape.heads, self.shape.head_dim],
+            "source_segments_by_object": [[[s.offset, s.stride, s.length] for s in src.segments] for src, _ in self.layouts],
+            "page_bytes": self.shape.page_bytes, "max_object_bytes": self.shape.max_object_bytes,
+            "local_backing": ("pinned" if self.local_pinned else "pageable") if self.store is None else None,
+            "transfer": transfer, "sdk": sdk, "placement_unit": "object_shards",
+            "verification_ns": c["verification_ns"], "placement_ns": c["placement_ns"],
+            "sdk_peak_window_bytes": self.store.peak_window_bytes if self.store is not None else None,
+            "sdk_current_window_bytes": self.store.window_used if self.store is not None else None,
+        }

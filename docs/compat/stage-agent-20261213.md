@@ -1,5 +1,7 @@
 # 给 URMA 主存池现场 agent 的接续任务
 
+长上下文、多个 decode 步及 A 主存受限时，使用[业务负载回放](hisparse-workload-replay.md)和[同轨迹三组容量对照](hisparse-capacity-field.md)。
+
 **建议继续原现场会话。** 该会话已掌握两台机器、B089 构建缓存、测试实例、原始日志与失败复现条件。复用现有基础设施，在干净的检出目录和新测试命名空间开始。目标是缩短实际 decode 稀疏读 p99，同时校验每个输出字节、前缀隔离和读窗口归还。[实测基线和口径](field-results-20261213.md) · [原有双机验收命令](field-agent-prompt.md)
 
 本轮配套源码为 [yuanrong-datasystem `153e3f226b`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/153e3f226b2602a402864ca40fbe04332464406a)、[vllm `35beec236f`](https://github.com/bitianyuan123/vllm/commit/35beec236f7289b5615d09d196b71e2244e396a1)、[sglang `cc34151240`](https://github.com/bitianyuan123/sglang/commit/cc34151240ed0655f2cbf0482d5cb3e12c333eda)。

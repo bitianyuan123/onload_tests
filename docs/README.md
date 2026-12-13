@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+长上下文、多个 decode 步及 A 主存受限时，使用[业务负载回放](compat/hisparse-workload-replay.md)和[同轨迹三组容量对照](compat/hisparse-capacity-field.md)。
+
 使用固定的 openEuler SP3、UMDK B089、4090 D / 570.144 环境时，实测人员可直接使用[双机测试 agent 任务](compat/field-agent-prompt.md)和[配套提交](compat/dual-sdk-tests.md#field-release)。开发者可查阅[稳定版移植设计与 API](compat/datasystem-b089.md)、[CUDA 12.8 算子验证](compat/cuda-570.md)和[双版本 SDK 回归](compat/dual-sdk-tests.md)。
 
 先看[全景视图（离线 HTML）](hisparse-onload-on-datasystem-架构与场景图册.html)。同一页里可以沿一个请求追踪 KV 写回、跨请求复用、远端缺页和取消，查看每个组件持有什么状态，以及 API 和算子交付什么结果。偏好 Markdown 可从[目标架构与模块协作](hisparse-onload-on-datasystem-设计总览.md)开始。
