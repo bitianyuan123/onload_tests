@@ -61,6 +61,8 @@ def _check_rails(data, mode, gaps):
 
 def _route(record, mode, verify, gaps):
     run = record["run"]
+    if (run.get("host_cache_policy") or {}).get("capacity_bytes"):
+        raise ValueError("use the host-cache matrix for explicitly mixed read paths")
     if (record["returncode"] != 0 or run["status"] != "OK" or run["mode"] != mode
             or run["verify"] is not verify or run["device"] != "cuda" or run["backend"] != "datasystem"
             or record["arm"] not in ("pool-low", "pool-high") or record.get("local_client_only")):

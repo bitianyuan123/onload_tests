@@ -1,0 +1,329 @@
+{
+  "test": "native B089 CPU host-cache functional comparison",
+  "backend": "two prebuilt DataSystem workers and etcd on loopback",
+  "worker_executable_sha256": "23842610ebef994147f2f9b4a12da0c91804c929dd5068e8b751d5d2a972b4d3",
+  "host_copy_library_sha256": "9a046ecc04966dc81a8bc84fe1e60b178c44b7eaf887915f6a1bc0e651f73019",
+  "measurement": "One independent client process per arm, A/B kv_resource.log cumulative oc_hit_num snapshots bracket the whole client run after cluster readiness. They include operations outside sparse payload reads.",
+  "device": "x86_64 CPU, one logical core, one BLAS/OMP thread, pageable cache slab, no CUDA, no URMA",
+  "workload": {
+    "requests": 3,
+    "steps": 12,
+    "layers": 2,
+    "context_rows": 96,
+    "topk": 4,
+    "hot_rows": 4,
+    "pattern": "recorded",
+    "miss_count": null,
+    "repeats": 0,
+    "arrival_interval_ms": 0,
+    "seed": 2026,
+    "locality_rows": null,
+    "hotspot_fraction": 0.8,
+    "arrival_offsets_ms": null
+  },
+  "shape": {
+    "page_rows": 8,
+    "heads": 2,
+    "head_dim": 8,
+    "dtype": "float16",
+    "layout": "plane-major"
+  },
+  "request_kv_bytes": 12288,
+  "sdk_window_bytes": 2097152,
+  "mode": "staged",
+  "max_active": 2,
+  "batch_size": 2,
+  "io_workers": 1,
+  "warmup_steps": 2,
+  "sample_worker_placement": true,
+  "trace": "At request r, step s, layer l, select four consecutive rows beginning at 8*(l+r+int(s in (3,9)))+4*(s%2). All indices zero-based.",
+  "row_trace_sha256": "98d6383fed69c1522f7eed23011c4c91850cdec3f52a53fde0ae4b8f075a0b2d",
+  "trace_id": "e7e5efc989882b321d21a2e3d46cba4ba61890baa0dc44f7137ca51bf21d7fda",
+  "schedule_id": "ae8dca58b3fb2a89ba3516281382895eea52bc3ded36bd256eb1a41c41e98dac",
+  "limits": "A small deterministic workload with genuine backing workers. Logical HBM hot slots reside in CPU RAM. Timing from this correctness run is unsuitable for hardware latency claims.",
+  "independent_worker_counter_observer_check": {
+    "worker": "fresh B089 consumer A, selected by writable file descriptor among the two native worker PIDs",
+    "workload": "staged one-miss replay, 2 requests x 3 steps x 2 layers, 12 verified attention outputs",
+    "tool": "onload_tests.worker_cache_rates.observe",
+    "result": "passed",
+    "fresh_sample_interval_seconds": 10.008462,
+    "total_worker_events": 32,
+    "counter_delta": {
+      "mem_hit_num": 1,
+      "disk_hit_num": 0,
+      "l2_hit_num": 0,
+      "remote_hit_num": 31,
+      "miss_num": 0
+    }
+  },
+  "arms": {
+    "off": {
+      "host_cache_policy": {
+        "capacity_bytes": 0,
+        "admission_hits": 2,
+        "hint": "none",
+        "group_lookahead": false,
+        "warmup_steps": 2
+      },
+      "verified_attention_outputs": 72,
+      "demand_shards": 72,
+      "selected_bytes": 18432,
+      "resident_lookup_hits": 0,
+      "resident_selected_bytes": 0,
+      "sdk_materializations": 72,
+      "sdk_materialized_bytes": 36864,
+      "worker_global_counters": {
+        "owner": {
+          "before": {
+            "mem_hit_num": 12,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 2,
+            "miss_num": 0
+          },
+          "after": {
+            "mem_hit_num": 157,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 2,
+            "miss_num": 0
+          },
+          "delta": {
+            "mem_hit_num": 145,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 0,
+            "miss_num": 0
+          }
+        },
+        "consumer": {
+          "before": {
+            "mem_hit_num": 12,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 2,
+            "miss_num": 0
+          },
+          "after": {
+            "mem_hit_num": 73,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 86,
+            "miss_num": 0
+          },
+          "delta": {
+            "mem_hit_num": 61,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 84,
+            "miss_num": 0
+          }
+        }
+      },
+      "phases": {
+        "initial": {
+          "shard_demands": 12,
+          "selected_bytes": 3072,
+          "host_cache_hit_pages": 0,
+          "read_host_cache_pages": 0,
+          "already_on_a_objects": 6,
+          "sampled_demand_objects": 12
+        },
+        "later": {
+          "shard_demands": 60,
+          "selected_bytes": 15360,
+          "host_cache_hit_pages": 0,
+          "read_host_cache_pages": 0,
+          "already_on_a_objects": 54,
+          "sampled_demand_objects": 60
+        }
+      }
+    },
+    "admit": {
+      "host_cache_policy": {
+        "capacity_bytes": 4096,
+        "admission_hits": 2,
+        "hint": "none",
+        "group_lookahead": false,
+        "warmup_steps": 2
+      },
+      "verified_attention_outputs": 72,
+      "demand_shards": 72,
+      "selected_bytes": 18432,
+      "resident_lookup_hits": 48,
+      "resident_selected_bytes": 12288,
+      "sdk_materializations": 24,
+      "sdk_materialized_bytes": 12288,
+      "worker_global_counters": {
+        "owner": {
+          "before": {
+            "mem_hit_num": 157,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 2,
+            "miss_num": 0
+          },
+          "after": {
+            "mem_hit_num": 302,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 2,
+            "miss_num": 0
+          },
+          "delta": {
+            "mem_hit_num": 145,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 0,
+            "miss_num": 0
+          }
+        },
+        "consumer": {
+          "before": {
+            "mem_hit_num": 73,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 86,
+            "miss_num": 0
+          },
+          "after": {
+            "mem_hit_num": 86,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 170,
+            "miss_num": 0
+          },
+          "delta": {
+            "mem_hit_num": 13,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 84,
+            "miss_num": 0
+          }
+        }
+      },
+      "phases": {
+        "initial": {
+          "shard_demands": 12,
+          "selected_bytes": 3072,
+          "host_cache_hit_pages": 0,
+          "read_host_cache_pages": 0,
+          "already_on_a_objects": 6,
+          "sampled_demand_objects": 12
+        },
+        "later": {
+          "shard_demands": 60,
+          "selected_bytes": 15360,
+          "host_cache_hit_pages": 48,
+          "read_host_cache_pages": 48,
+          "already_on_a_objects": 54,
+          "sampled_demand_objects": 60
+        }
+      },
+      "cache": {
+        "used_bytes": 0,
+        "peak_used_bytes": 4096,
+        "prefetch_submitted": 0,
+        "prefetch_completed": 0,
+        "prefetch_fill_bytes": 0,
+        "prefetch_useful_hits": 0,
+        "prefetch_wasted_pages": 0,
+        "pending_prefetch": 0,
+        "active_leases": 0
+      }
+    },
+    "hint": {
+      "host_cache_policy": {
+        "capacity_bytes": 4096,
+        "admission_hits": 2,
+        "hint": "next-layer",
+        "group_lookahead": false,
+        "warmup_steps": 2
+      },
+      "verified_attention_outputs": 72,
+      "demand_shards": 72,
+      "selected_bytes": 18432,
+      "resident_lookup_hits": 46,
+      "resident_selected_bytes": 11776,
+      "sdk_materializations": 31,
+      "sdk_materialized_bytes": 15872,
+      "worker_global_counters": {
+        "owner": {
+          "before": {
+            "mem_hit_num": 302,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 2,
+            "miss_num": 0
+          },
+          "after": {
+            "mem_hit_num": 447,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 2,
+            "miss_num": 0
+          },
+          "delta": {
+            "mem_hit_num": 145,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 0,
+            "miss_num": 0
+          }
+        },
+        "consumer": {
+          "before": {
+            "mem_hit_num": 86,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 170,
+            "miss_num": 0
+          },
+          "after": {
+            "mem_hit_num": 103,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 257,
+            "miss_num": 0
+          },
+          "delta": {
+            "mem_hit_num": 17,
+            "disk_hit_num": 0,
+            "l2_hit_num": 0,
+            "remote_hit_num": 87,
+            "miss_num": 0
+          }
+        }
+      },
+      "phases": {
+        "initial": {
+          "shard_demands": 12,
+          "selected_bytes": 3072,
+          "host_cache_hit_pages": 0,
+          "read_host_cache_pages": 0,
+          "already_on_a_objects": 6,
+          "sampled_demand_objects": 12
+        },
+        "later": {
+          "shard_demands": 60,
+          "selected_bytes": 15360,
+          "host_cache_hit_pages": 46,
+          "read_host_cache_pages": 46,
+          "already_on_a_objects": 54,
+          "sampled_demand_objects": 60
+        }
+      },
+      "cache": {
+        "used_bytes": 0,
+        "peak_used_bytes": 4096,
+        "prefetch_submitted": 5,
+        "prefetch_completed": 5,
+        "prefetch_fill_bytes": 2560,
+        "prefetch_useful_hits": 0,
+        "prefetch_wasted_pages": 5,
+        "pending_prefetch": 0,
+        "active_leases": 0
+      }
+    }
+  }
+}

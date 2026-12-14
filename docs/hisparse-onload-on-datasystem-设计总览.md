@@ -1,5 +1,7 @@
 # HiSparse on DataSystem · 全景设计
 
+读路径可在消费端增加比 GPU 热槽大、比全量活跃 KV 小的 pinned 缓存。A worker 的对象副本和推理进程的就绪页分别计量；完整 KV 的发布与持久化仍由 DataSystem 负责。[架构、API 与验收](compat/hisparse-host-cache.md)
+
 长上下文并发时，即使 GPU 只保存热门 KV 行，每个推理节点仍可能因为保存所有活动请求的历史 KV 而耗尽本机 DRAM。阶段一把历史页放在 DataSystem 管理的 host 池。计算节点只保留受预算约束的写入缓冲、读取窗口和 GPU 热槽。一次预取猜错可以推迟当前层，但每个有效 top-k 位置仍须参与本层 attention。
 
 [在一个页面看架构、场景时序、对象关系和接口表](hisparse-onload-on-datasystem-架构与场景图册.html) · [按开发职责选文档](README.md)

@@ -136,7 +136,9 @@ def _validate_direct_destination(device, owner_id):
 
 class ReplayKV:
     def __init__(self, shape, *, context_rows, layers, hot_rows, device="cpu", store=None,
-                 owner_id=None, consumer_id=None, verify=True, local_pinned=False, local_copy="packed", io_workers=1):
+                 owner_id=None, consumer_id=None, verify=True, local_pinned=False, local_copy="packed", io_workers=1,
+                 cache_bytes=0, admission_hits=2, hint="none", warmup_steps=0, sample_placement=False,
+                 group_lookahead=True):
         if min(context_rows, layers, hot_rows) <= 0:
             raise ValueError("context, layers and hot slots must be positive")
         if io_workers < 1:
@@ -160,7 +162,20 @@ class ReplayKV:
         self.counts = Counter()
         self.onload_samples = {"with_misses": array("Q"), "all_hits": array("Q")}
         self.layouts = shape.layouts(hot_rows)
-        self.transfer = PageTransfer(store, profile=True) if store is not None else None
+        self.cache = None
+        self.cache_quarantined = False
+        self.hint, self.warmup_steps, self.sample_placement = hint, warmup_steps, sample_placement
+        self.phase_counts = defaultdict(Counter)
+        self.phase_latencies = defaultdict(lambda: array("Q"))
+        if cache_bytes:
+            from hisparse_onload.host_cache import HostPageCache
+            if store is None:
+                raise ValueError("bounded host cache requires pool backing")
+            self.cache = HostPageCache(cache_bytes, pin_memory=self.device.type == "cuda")
+            self.transfer = PageTransfer(store, profile=True, host_cache=self.cache, admission_hits=admission_hits,
+                                         allow_required_hits=self.direct, group_lookahead=group_lookahead)
+        else:
+            self.transfer = PageTransfer(store, profile=True) if store is not None else None
         self.sdk_start = store.profile_snapshot() if store is not None else {}
         self.cpu_query = torch.linspace(-0.5, 0.5, shape.head_dim)
         self.query = self.cpu_query.to(self.device)
@@ -189,7 +204,7 @@ class ReplayKV:
                 else:
                     self.counts["post_read_checked_pages"] += 1
                     self.counts["consumer_replica_pages_after_read"] += self.consumer_id in workers
-                    if self.direct and self.consumer_id in workers:
+                    if self.direct and self.cache is None and self.consumer_id in workers:
                         raise AssertionError("required RH2D created a consumer-side object replica")
         self.counts["placement_ns"] += perf_counter_ns() - start
 
@@ -329,6 +344,31 @@ class ReplayKV:
                         "visibility_ns", "release_ns", "posted_wrs", "posted_sges", "cq_batches")})
         return counters
 
+    def _next_layer_hints(self, layer, selections):
+        if self.hint != "next-layer" or layer + 1 >= self.layers:
+            return
+        for selection in selections:
+            state = self.requests[selection.request_id]
+            pages = dict.fromkeys(row // self.shape.page_rows for row in selection.rows)
+            refs = [state.pages[layer + 1, page, i] for page in pages for i in range(len(self.layouts))]
+            self.transfer.for_store(state.scope.store).prefetch(refs)
+
+    def _sample_replicas(self, layer, selections, phase):
+        for selection in selections:
+            state = self.requests[selection.request_id]
+            pages = dict.fromkeys(row // self.shape.page_rows for row, _ in selection.misses)
+            refs = [state.pages[layer, page, i] for page in pages for i in range(len(self.layouts))]
+            if not refs:
+                continue
+            locations = state.scope.store.locations(refs)
+            if len(locations) != len(refs):
+                raise ValueError("missing pre-demand placement information")
+            for ref, (size, workers) in zip(refs, locations):
+                if ref.size != size or self.owner_id not in workers:
+                    raise ValueError("owner or size changed before demand")
+                self.phase_counts[phase]["sampled_demand_objects"] += 1
+                self.phase_counts[phase]["already_on_a_objects"] += int(self.consumer_id in workers)
+
     @torch.inference_mode()
     def layer_with_diagnostics(self, layer_id, selections, detail):
         before = None
@@ -337,7 +377,15 @@ class ReplayKV:
             if self.transfer is not None:
                 before = self._transfer_counters()
         stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+        phase = None
+        if self.warmup_steps or self.sample_placement:
+            early = [s.step < self.warmup_steps for s in selections]
+            phase = "initial" if all(early) else "later" if not any(early) else "mixed_steps"
+            phase_before = self.transfer.stats() if self.transfer else {}
+            if self.sample_placement:
+                self._sample_replicas(layer_id, selections, phase)
         start = perf_counter_ns()
+        self._next_layer_hints(layer_id, selections)
         if self.pool is None:
             try:
                 pages = sum(self._read_selection(layer_id, s, stream) for s in selections)
@@ -356,6 +404,21 @@ class ReplayKV:
             self.counts["unique_selected_rows"] += len(set(s.rows))
             self.counts["miss_rows"] += len(s.misses)
         onload_ns = perf_counter_ns() - start
+        if phase:
+            tally = self.phase_counts[phase]
+            tally["batch_layers"] += 1
+            tally["request_layers"] += len(selections)
+            tally["selected_rows"] += sum(len(set(s.rows)) for s in selections)
+            misses = sum(len(s.misses) for s in selections)
+            tally["hbm_miss_rows"] += misses
+            tally["selected_bytes"] += misses * self.shape.row_bytes
+            tally["shard_demands"] += pages * len(self.layouts)
+            after = self.transfer.stats() if self.transfer else {}
+            for key in ("host_cache_hit_pages", "host_cache_hit_selected_bytes", "read_host_cache_pages",
+                        "read_host_cache_selected_bytes", "read_rh2d_pages"):
+                tally[key] += after.get(key, 0) - phase_before.get(key, 0)
+            if misses:
+                self.phase_latencies[phase].append(onload_ns)
         self.counts["onload_ns"] += onload_ns
         self.onload_samples["with_misses" if pages else "all_hits"].append(onload_ns)
         if detail is not None:
@@ -391,12 +454,21 @@ class ReplayKV:
     def release(self, request_id):
         state = self.requests[request_id]
         if state.quarantined:
-            _quarantined.append(state)
+            self.cache_quarantined = self.cache is not None
+            _quarantined.append((state, self.cache) if self.cache is not None else state)
             del self.requests[request_id]
             return
         if state.scope is None:
             del self.requests[request_id]
             return
+        if self.cache is not None:
+            try:
+                self.transfer.for_store(state.scope.store).discard_host_cache()
+            except BaseException:
+                self.cache_quarantined = True
+                _quarantined.append((state, self.cache))
+                del self.requests[request_id]
+                raise
         try:
             self._check_placement(state, state.sampled.values(), False)
         except BaseException as probe_error:
@@ -428,6 +500,8 @@ class ReplayKV:
             except BaseException as exc:
                 if failed is None:
                     failed = exc
+        if self.cache is not None and not self.cache_quarantined:
+            self.cache.close()
         if failed is not None:
             raise failed
 
@@ -443,17 +517,27 @@ class ReplayKV:
         sdk = {}
         if self.store is not None:
             sdk = {k: n - self.sdk_start.get(k, 0) for k, n in self.store.profile_snapshot().items()}
-        if self.direct and c["issued_shards"] and (
+        if self.direct and self.cache is None and c["issued_shards"] and (
             sdk.get("commits", 0) == 0 or sdk.get("materializations", 0)
             or transfer.get("read_rh2d_pages", 0) != c["issued_shards"]
             or transfer.get("read_selected_bytes", 0) != selected_bytes
         ):
             raise AssertionError("required RH2D needs profiled zero materializations and exact direct pages/bytes")
+        if self.cache is not None and self.direct:
+            hits = transfer.get("read_host_cache_pages", 0)
+            if (hits + transfer.get("read_rh2d_pages", 0) != c["issued_shards"]
+                    or transfer.get("read_selected_bytes", 0) != selected_bytes
+                    or transfer.get("read_rh2d_fallback_pages", 0)):
+                raise AssertionError("cache hits and direct cold reads do not account for delivered work")
+        phases = {name: {**counts, "miss_batch_samples": len(self.phase_latencies[name]),
+                         "miss_batch_onload_ns": _quantiles(self.phase_latencies[name])}
+                  for name, counts in self.phase_counts.items()}
         scratch = (self.shape.row_bytes + 8) * self.hot_rows * self.peak_count if (
             self.local_pinned and self.local_copy == "packed"
         ) else 0
         return {
-            **stats, "local_copy": self.local_copy if self.local_pinned else None,
+            **stats, "host_cache": self.cache.stats() if self.cache is not None else None, "cache_phases": phases,
+            "local_copy": self.local_copy if self.local_pinned else None,
             "batch_layer_onload_ns": {kind: {"samples": len(samples), "quantiles": _quantiles(samples)}
                                       for kind, samples in self.onload_samples.items()},
             "peak_pinned_pack_scratch_bytes": scratch, "peak_device_pack_scratch_bytes": scratch,

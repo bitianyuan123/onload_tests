@@ -19,6 +19,20 @@ from onload_tests.fixture import fixture_store
 
 
 class TestOperators(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA pinned H2D")
+    def test_cached_gather_from_pinned_subview_on_consumer_stream(self):
+        source = torch.arange(20, dtype=torch.uint8).pin_memory()[2:18]
+        target = torch.full((12,), 255, dtype=torch.uint8, device="cuda")
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        layout = RowLayout.linear(4, 2)
+        ticket = ops.gather_cached_rows(source, target[2:10], layout, layout, [(2, 0), (0, 3)], stream=stream)
+        ticket.wait()
+        self.assertEqual(ticket.copied_bytes, 4)
+        self.assertEqual(target.cpu().tolist(), [255, 255, 6, 7, 255, 255, 255, 255, 2, 3, 255, 255])
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            ops.gather_cached_rows(torch.arange(16, dtype=torch.uint8), target, layout, layout, [(0, 0)])
+
     def test_mapping_charges_both_partial_pages(self):
         size = ops.PAGESIZE
         backing = np.empty(size * 3, dtype=np.uint8)

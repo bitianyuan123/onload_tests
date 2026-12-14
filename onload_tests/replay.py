@@ -46,6 +46,12 @@ def parser(argv):
     p.add_argument("--deployment-manifest", type=Path, help="site artifact, configuration and topology manifest")
     p.add_argument("--evidence-key-file", type=Path, help="shared private HMAC key for comparing field runs")
     p.add_argument("--layer-trace", type=Path, help="create a new diagnostic JSONL file of layer timings")
+    p.add_argument("--host-cache-bytes", type=int, default=0, help="bounded client cache capacity (bytes)")
+    p.add_argument("--host-cache-admission-hits", type=int, default=2)
+    p.add_argument("--host-cache-group-lookahead", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--host-cache-hint", choices=("none", "next-layer"), default="none")
+    p.add_argument("--cache-warmup-steps", type=int, default=0, help="report per-request initial and later decode phases")
+    p.add_argument("--sample-worker-placement", action="store_true", help="diagnostic directory query before demand")
     p.add_argument("--owner-id")
     p.add_argument("--consumer-id")
     p.add_argument("--output", type=Path, help="write the same successful JSON as stdout")
@@ -111,6 +117,15 @@ def execute(a):
                   max_active_history_bytes=min(a.requests, a.max_active) * initial_bytes)
     if a.mode and a.backend != "datasystem":
         raise ValueError("--mode applies only to DataSystem")
+    if (a.host_cache_bytes < 0 or a.host_cache_admission_hits < 1 or not 0 <= a.cache_warmup_steps < a.steps
+            or (a.host_cache_bytes and a.backend == "local")
+            or (a.host_cache_hint != "none" and (not a.host_cache_bytes or a.layers < 2))
+            or (a.sample_worker_placement and a.backend != "datasystem")):
+        raise ValueError("invalid host cache capacity, hint, phase boundary or placement observer")
+    result["host_cache_policy"] = {"capacity_bytes": a.host_cache_bytes, "admission_hits": a.host_cache_admission_hits,
+                                   "hint": a.host_cache_hint, "group_lookahead": bool(a.host_cache_bytes and a.host_cache_group_lookahead),
+                                   "warmup_steps": a.cache_warmup_steps}
+    result["sample_worker_placement"] = a.sample_worker_placement
     if a.output and a.layer_trace and a.output.resolve() == a.layer_trace.resolve():
         raise ValueError("result JSON and layer trace require separate files")
     if a.describe:
@@ -130,6 +145,8 @@ def execute(a):
         if not a.config or not a.owner_id or not a.consumer_id or a.owner_id == a.consumer_id:
             raise ValueError("DataSystem capacity replay requires a config and distinct owner/consumer IDs")
         config = resolve_client_options(json.loads(a.config.read_text()))
+        if config.get("host_cache"):
+            raise ValueError("configure the replay cache via --host-cache-bytes using the same base SDK config for all arms")
         mode = a.mode or config.get("rh2d_mode", "staged")
         config = {**config, "profile": True, "rh2d_mode": mode}
         if mode not in ("staged", "required"):
@@ -162,7 +179,10 @@ def execute(a):
     before = rail_snapshot() if callable(rail_snapshot) else {}
     data = ReplayKV(shape, context_rows=a.context_rows, layers=a.layers, hot_rows=a.hot_rows,
                     device=a.device, store=store, owner_id=a.owner_id, consumer_id=a.consumer_id,
-                    verify=a.verify, local_pinned=pinned, local_copy=a.local_copy or "packed", io_workers=a.io_workers)
+                    verify=a.verify, local_pinned=pinned, local_copy=a.local_copy or "packed", io_workers=a.io_workers,
+                    cache_bytes=a.host_cache_bytes, admission_hits=a.host_cache_admission_hits, hint=a.host_cache_hint,
+                    group_lookahead=a.host_cache_group_lookahead,
+                    warmup_steps=a.cache_warmup_steps, sample_placement=a.sample_worker_placement)
     try:
         with a.layer_trace.open("x", encoding="utf-8") if a.layer_trace else nullcontext() as trace:
             def write_layer(event):

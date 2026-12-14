@@ -193,6 +193,8 @@ def capture(group, worker_pids, command, environment_id, arm, *, local_client_on
 
 
 def pool_read_gaps(run):
+    if (run.get("host_cache_policy") or {}).get("capacity_bytes"):
+        return ["host-cache reads need independent hybrid route accounting"]
     data = run["data"]
     reads, sdk = data.get("transfer", {}), data.get("sdk", {})
     shards, payload = data.get("issued_shards"), data.get("selected_onload_bytes")

@@ -91,7 +91,7 @@ def _runtime_identity(store):
     code["copy_library"] = _file_sha(native) if native else None
     # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
-    for name in ("multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner"):
+    for name in ("multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner", "host_cache"):
         source = base / (name + ".py")
         code[name] = _file_sha(source) if source.is_file() else None
     torch = sys.modules["torch"]

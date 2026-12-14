@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+持续 decode 的本地 pinned 缓存已接入两个读模式。缓存和 worker 的命中分别计量，现场可直接使用[三级读路径、对照矩阵和 agent prompt](docs/compat/hisparse-host-cache.md)。
+
 本分支可在同一发布物中选择 `staged` 或 `required`。现场从[RH2D 准入、六组容量实验和可复制的 agent prompt](docs/compat/rh2d-campaign.md)开始。[双模式接口与计量口径](docs/compat/hisparse-route-comparison.md)说明配对条件。使用 `python -S -m onload_tests.route_matrix plan` 可在无 GPU 的开发机上列出全部现场用例。
 
 这个仓库提供共享行搬运算子 `hisparse_onload`、阶段一 CPU mock、双机功能与性能测试，以及三个模块的设计文档。框架和存储适配分别在 vLLM、SGLang 和 Yuanrong DataSystem 的配套分支开发。[设计文档阅读指南](docs/README.md) · [本机回归与双机验收](docs/hisparse-阶段一开发与双机测试.md)

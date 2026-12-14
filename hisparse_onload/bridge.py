@@ -10,8 +10,9 @@ from pathlib import Path
 from threading import Lock
 from time import perf_counter_ns
 
+from .host_cache import HostPageCache
 from .layout import compile_spans, merge_adjacent_spans
-from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_rows, write_blocks
+from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_cached_rows, gather_rows, write_blocks
 from .providers import open_multirail_provider, resolve_device_read_provider
 from .routing import request_scope
 
@@ -153,20 +154,63 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     )
     if mode == "required" and getattr(store, "rh2d_mode", None) != mode:
         raise RuntimeError("DataSystem SDK did not enable required RH2D reads")
+    if not host_only and "host_cache" in config:
+        settings = dict(config["host_cache"])
+        admission = settings.pop("admission_hits", 2)
+        hybrid = settings.pop("allow_required_hits", False)
+        lookahead = settings.pop("group_lookahead", True)
+        _validate_cache(store, mode, admission, hybrid, lookahead)
+        if "pin_memory" in settings:
+            raise ValueError("field host_cache always uses CUDA-pinned storage")
+        store._hisparse_host_cache_profile = bool(profile)
+        store._hisparse_host_cache_settings = (HostPageCache(**settings), admission, hybrid, lookahead)
     return store
 
 
+def _validate_cache(store, mode, threshold, hybrid, lookahead):
+    if type(lookahead) is not bool:
+        raise ValueError("group_lookahead must be boolean")
+    if type(threshold) is not int or threshold < 1 or type(hybrid) is not bool:
+        raise ValueError("host cache requires positive admission_hits and boolean allow_required_hits")
+    if mode == "auto" or (mode == "required" and not hybrid):
+        raise ValueError("use staged or explicitly allow_required_hits with the required cold path")
+    if not all(callable(getattr(store, name, None)) for name in ("acquire_cached_read_guard", "cached_read_version")):
+        raise RuntimeError("host cache requires DataSystem scoped read guards and per-object versions")
+
+
+class _CachedRead:
+    def __init__(self, guard, lease):
+        self.guard = guard
+        self.lease = lease
+
+    def release(self):
+        self.lease.release()
+        self.guard.release()
+
+
 class PageTransfer:
-    def __init__(self, store, *, mapped=None, profile=None):
+    def __init__(self, store, *, mapped=None, profile=None, host_cache=None, admission_hits=2,
+                 allow_required_hits=False, group_lookahead=True):
         self.store = store
         self.rh2d_mode = _read_mode(getattr(store, "rh2d_mode", "staged"))
+        configured = getattr(store, "_hisparse_host_cache_settings", None)
+        if configured is not None:
+            if host_cache is not None:
+                raise ValueError("configure the host cache once per reader session")
+            host_cache, admission_hits, allow_required_hits, group_lookahead = configured
+        self.host_cache = host_cache
+        self.admission_hits = admission_hits
+        self.allow_required_hits = allow_required_hits
+        self.group_lookahead = host_cache is not None and group_lookahead
+        if host_cache is not None:
+            _validate_cache(store, self.rh2d_mode, admission_hits, allow_required_hits, group_lookahead)
         self.request_affinity = getattr(store, "supports_request_affinity", False) is True
         self.mapped = (
             os.getenv("HISPARSE_MAP_HOST") == "1" if mapped is None else mapped
         )
-        self.profile = (
-            os.getenv("HISPARSE_PROFILE") == "1" if profile is None else profile
-        )
+        if profile is None:
+            profile = store._hisparse_host_cache_profile if configured is not None else os.getenv("HISPARSE_PROFILE") == "1"
+        self.profile = profile
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
         self._counts = Counter()
         self._lock = Lock()
@@ -175,6 +219,8 @@ class PageTransfer:
         mode = _read_mode(getattr(store, "rh2d_mode", self.rh2d_mode))
         if self.rh2d_mode != "auto" and mode != self.rh2d_mode:
             raise ValueError(f"{self.rh2d_mode} transfer cannot bind a {mode} store")
+        if self.host_cache is not None:
+            _validate_cache(store, mode, self.admission_hits, self.allow_required_hits, self.group_lookahead)
         transfer = copy(self)
         transfer.store = store
         transfer.rh2d_mode = mode
@@ -194,6 +240,14 @@ class PageTransfer:
             self._counts[direction + "_ns"] += perf_counter_ns() - started
 
     def gather(self, ref, dst_tensor, src_layout, dst_layout, pairs, *, stream=None, request_id=None):
+        item = (ref, dst_tensor, src_layout, dst_layout, pairs)
+        if self.host_cache is not None:
+            self._cached_chunk([item], stream, request_id)
+        else:
+            self._gather_source(item, stream, request_id)
+
+    def _gather_source(self, item, stream, request_id, admit=False):
+        ref, dst_tensor, src_layout, dst_layout, pairs = item
         started = perf_counter_ns() if self.profile else 0
         if self.rh2d_mode != "staged":
             if len(pairs) == 0:
@@ -209,18 +263,33 @@ class PageTransfer:
                 if self.profile:
                     with self._lock:
                         self._counts["read_rh2d_fallback_pages"] += 1
-        lease = self.store.acquire_read(ref)
+        try:
+            lease = self.store.acquire_read(ref)
+        except BufferError as exc:
+            if not getattr(exc, "window_reservation_failed", False) or self.host_cache is None:
+                raise
+            self.host_cache.wait_prefetch()
+            lease = self.store.acquire_read(ref)
         acquired = perf_counter_ns() if self.profile else 0
-        self._copy_read(lease, (ref, dst_tensor, src_layout, dst_layout, pairs), stream, started, acquired)
+        self._copy_read(lease, item, stream, started, acquired, admit)
 
-    def _copy_read(self, lease, item, stream, started, acquired):
+    def _copy_read(self, lease, item, stream, started, acquired, admit=False):
         ref, dst, src_layout, dst_layout, pairs = item
+        admission_ns = 0
         try:
             done = gather_rows(
                 lease.view, dst, src_layout, dst_layout, pairs, stream=stream, mapped=self.mapped
             )
             submitted = perf_counter_ns() if self.profile else 0
-            done.wait()
+            if admit:
+                try:
+                    self.host_cache.admit(self.store, ref, lease.view)
+                    if self.profile:
+                        admission_ns = perf_counter_ns() - submitted
+                finally:
+                    done.wait()
+            else:
+                done.wait()
         except DrainError:
             _quarantined.append(lease)
             raise
@@ -229,11 +298,14 @@ class PageTransfer:
             raise
         self._release_read(lease)
         if self.profile:
-            self._record("read", started, ref.size, done.copied_bytes, done.path, {
+            times = {
                 "acquire_ns": acquired - started,
                 "gather_submit_ns": submitted - acquired,
-                "gather_drain_release_ns": perf_counter_ns() - submitted,
-            })
+                "gather_drain_release_ns": perf_counter_ns() - submitted - admission_ns,
+            }
+            if admit:
+                times["host_cache_admission_ns"] = admission_ns
+            self._record("read", started, ref.size, done.copied_bytes, done.path, times)
 
     @staticmethod
     def _release_read(lease):
@@ -243,8 +315,146 @@ class PageTransfer:
             _quarantined.append(lease)
             raise DrainError("source read lease release was not confirmed") from exc
 
+    def prefetch(self, refs):
+        """Offer causal future page hints. Demand does not depend on a hint succeeding."""
+        if self.host_cache is None:
+            return 0
+        submitted = 0
+        for ref in refs:
+            submitted += self.host_cache.prefetch(
+                self.store, ref, validate=lambda ref=ref: self.store.acquire_cached_read_guard(ref).release()
+            )
+        return submitted
+
+    def prefetch_next_group(self, ref):
+        if self.group_lookahead and (self.admission_hits == 1 or
+                                     self.host_cache.should_admit(self.store, ref, self.admission_hits - 1)):
+            submitted = self.prefetch((ref,))
+            if self.profile:
+                with self._lock:
+                    self._counts["known_group_hints"] += 1
+                    self._counts["known_group_submitted"] += submitted
+
+    def discard_ref(self, ref, discard):
+        """Retire one immutable version and drain its accepted fills before owner deletion."""
+        with self.host_cache.retire_ref(self.store, ref) if self.host_cache is not None else nullcontext():
+            discard(ref)
+
+    def discard_host_cache(self):
+        if self.host_cache is not None:
+            self.host_cache.discard_scope(self.store)
+
+    def _cached_read(self, ref, *, join=False):
+        guard = self.store.acquire_cached_read_guard(ref)
+        try:
+            lookup = self.host_cache.acquire_pending if join else self.host_cache.try_acquire
+            lease = lookup(self.store, ref)
+            if lease is not None:
+                return _CachedRead(guard, lease)
+        except BaseException:
+            guard.release()
+            raise
+        guard.release()
+        return None
+
+    def _copy_cached(self, loan, item, stream, joined):
+        ref, dst, src, target, pairs = item
+        started = perf_counter_ns() if self.profile else 0
+        try:
+            if loan.lease.tensor is not None:
+                done = gather_cached_rows(loan.lease.tensor, dst, src, target, pairs, stream=stream)
+            else:
+                if _tensor(dst) and dst.is_cuda:
+                    raise ValueError("CUDA host-cache hits require pinned cache storage")
+                done = gather_rows(loan.lease.view, dst, src, target, pairs)
+            submitted = perf_counter_ns() if self.profile else 0
+            done.wait()
+        except DrainError:
+            _quarantined.append(loan)
+            raise
+        except BaseException:
+            self._release_read(loan)
+            raise
+        self._release_read(loan)
+        if self.profile:
+            counters = dict(read_host_cache_selected_bytes=done.copied_bytes,
+                            host_cache_submit_ns=submitted - started,
+                            host_cache_drain_release_ns=perf_counter_ns() - submitted)
+            if joined:
+                counters.update(read_host_cache_join_pages=1, read_host_cache_join_bytes=done.copied_bytes)
+            self._record("read", started, ref.size, done.copied_bytes, "host_cache", counters)
+
+    def _cached_chunk(self, chunk, stream, request_id):
+        # Classify immutable source reads up front, but preserve the caller's destination write order.
+        held, admissions, cold = {}, {}, []
+        observations = Counter()
+        try:
+            for idx, (ref, _, src, target, pairs) in enumerate(chunk):
+                if not len(pairs):
+                    compile_spans(src, target, pairs, ref.size, 0)
+                    continue
+                lookup_start = perf_counter_ns() if self.profile else 0
+                loan = self._cached_read(ref)
+                if loan is not None:
+                    held[idx] = loan
+                elif self.host_cache.should_admit(self.store, ref, self.admission_hits):
+                    admissions[ref] = None
+                if self.profile:
+                    observations["host_cache_lookup_ns"] += perf_counter_ns() - lookup_start
+                    kind = "host_cache_hit" if loan is not None else "host_cache_miss"
+                    observations[kind + "_pages"] += 1
+                    observations[kind + "_selected_bytes"] += len(pairs) * sum(s.length for s in src.segments)
+
+            early_promotion = self.group_lookahead and bool(held)
+            if early_promotion:
+                submitted = self.prefetch(admissions)
+                if self.profile:
+                    observations.update(known_group_hints=len(admissions), known_group_submitted=submitted)
+
+            def flush():
+                if cold:
+                    if self.rh2d_mode == "staged" and self.batch_acquire and callable(getattr(self.store, "acquire_reads", None)):
+                        self._gather_chunk(cold, stream, request_id, admissions)
+                    else:
+                        for item in cold:
+                            self._gather_source(item, stream, request_id, item[0] in admissions)
+                    cold.clear()
+
+            for idx, item in enumerate(chunk):
+                ref, _, _, _, pairs = item
+                if not len(pairs):
+                    continue
+                joined = False
+                if idx not in held and self.rh2d_mode == "staged":
+                    join_start = perf_counter_ns() if self.profile else 0
+                    loan = self._cached_read(ref, join=True)
+                    if self.profile:
+                        observations["host_cache_pending_lookup_ns"] += perf_counter_ns() - join_start
+                    if loan is not None:
+                        held[idx] = loan
+                        joined = True
+                if idx in held:
+                    flush()
+                    self._copy_cached(held.pop(idx), item, stream, joined)
+                else:
+                    cold.append(item)
+            flush()
+            if self.rh2d_mode == "required" and not early_promotion:
+                self.prefetch(admissions)
+            if self.profile:
+                with self._lock:
+                    self._counts.update(observations)
+        finally:
+            with ExitStack() as cleanup:
+                for loan in held.values():
+                    cleanup.callback(self._release_read, loan)
+
     def gather_batch(self, items, *, stream=None, request_id=None):
         """Copy ordered (reference, destination, source layout, destination layout, pairs) entries."""
+        if self.host_cache is not None:
+            for chunk in self._window_chunks(items, self.store.window_bytes):
+                self._cached_chunk(chunk, stream, request_id)
+            return
         if (
             self.rh2d_mode != "staged"
             or not self.batch_acquire
@@ -257,9 +467,11 @@ class PageTransfer:
         for chunk in self._window_chunks(items, self.store.window_bytes):
             self._gather_chunk(chunk, stream, request_id)
 
-    def _gather_chunk(self, items, stream, request_id):
+    def _gather_chunk(self, items, stream, request_id, admissions=()):
         if len(items) == 1:
-            return self.gather(*items[0], stream=stream, request_id=request_id)
+            if self.host_cache is None:
+                return self.gather(*items[0], stream=stream, request_id=request_id)
+            return self._gather_source(items[0], stream, request_id, items[0][0] in admissions)
         started = perf_counter_ns() if self.profile else 0
         try:
             leases = self.store.acquire_reads([item[0] for item in items])
@@ -273,7 +485,7 @@ class PageTransfer:
                 if len(leases) != len(items):
                     raise RuntimeError("SDK returned an incomplete batch of read leases")
                 for item in items:
-                    self._copy_read(next(remaining), item, stream, started, acquired)
+                    self._copy_read(next(remaining), item, stream, started, acquired, item[0] in admissions)
                     if self.profile:
                         # Charge the shared acquire once, to the first copy.
                         started = acquired = perf_counter_ns()
@@ -288,8 +500,8 @@ class PageTransfer:
             with self._lock:
                 self._counts["read_window_splits"] += 1
         mid = len(items) // 2
-        self._gather_chunk(items[:mid], stream, request_id)
-        self._gather_chunk(items[mid:], stream, request_id)
+        self._gather_chunk(items[:mid], stream, request_id, admissions)
+        self._gather_chunk(items[mid:], stream, request_id, admissions)
 
     @staticmethod
     def _window_chunks(items, window):
@@ -368,6 +580,7 @@ class PageTransfer:
                 "rh2d",
                 {
                     "read_rh2d_spans": len(spans),
+                    "read_rh2d_selected_bytes": int(visible),
                     "acquire_ns": acquired - started,
                     "gather_submit_ns": submitted - acquired,
                     "gather_drain_release_ns": perf_counter_ns() - submitted,
