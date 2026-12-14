@@ -72,6 +72,15 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     options = {}
     mode = _read_mode(config.get("rh2d_mode", "staged"))
     provider = config.get("rh2d_provider")
+    cache_options = dict(config["host_cache"]) if "host_cache" in config and not host_only else None
+    fill_path = cache_options.pop("fill_path", "copy") if cache_options is not None else "copy"
+    if fill_path not in ("copy", "dualreg"):
+        raise ValueError("host_cache.fill_path must be copy or dualreg")
+    if fill_path == "dualreg":
+        if mode != "staged" or provider not in (None, "multirail"):
+            raise ValueError("dualreg requires staged with a native or registered multirail provider")
+        if not all(callable(getattr(HiSparseStore, k, None)) for k in ("register_host_cache", "read_into_host_cache")):
+            raise RuntimeError("upgrade DataSystem to use registered host-cache slots")
     if "rh2d_multirail" in config and provider != "multirail":
         raise ValueError("rh2d_multirail settings require rh2d_provider=multirail")
     if host_only:
@@ -135,8 +144,9 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
         raise RuntimeError("RH2D required: configure rh2d_provider or use a reader with verified device reads")
     writer = connect(writer_options)
     profile = config.get("profile", os.getenv("HISPARSE_PROFILE") == "1")
-    if mode != "staged" and provider == "multirail":
-        options["device_read_provider"] = open_multirail_provider(
+    if provider == "multirail" and (fill_path == "dualreg" or mode != "staged"):
+        key = "host_cache_provider" if fill_path == "dualreg" else "device_read_provider"
+        options[key] = open_multirail_provider(
             config.get("rh2d_multirail"), reader, writer, profile=profile
         )
     elif mode != "staged" and provider is not None:
@@ -154,16 +164,16 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     )
     if mode == "required" and getattr(store, "rh2d_mode", None) != mode:
         raise RuntimeError("DataSystem SDK did not enable required RH2D reads")
-    if not host_only and "host_cache" in config:
-        settings = dict(config["host_cache"])
-        admission = settings.pop("admission_hits", 2)
-        hybrid = settings.pop("allow_required_hits", False)
-        lookahead = settings.pop("group_lookahead", True)
+    if cache_options is not None:
+        admission = cache_options.pop("admission_hits", 2)
+        hybrid = cache_options.pop("allow_required_hits", False)
+        lookahead = cache_options.pop("group_lookahead", True)
         _validate_cache(store, mode, admission, hybrid, lookahead)
-        if "pin_memory" in settings:
+        if "pin_memory" in cache_options or "register_with" in cache_options:
             raise ValueError("field host_cache always uses CUDA-pinned storage")
+        cache = HostPageCache(**cache_options, register_with=store if fill_path == "dualreg" else None)
         store._hisparse_host_cache_profile = bool(profile)
-        store._hisparse_host_cache_settings = (HostPageCache(**settings), admission, hybrid, lookahead)
+        store._hisparse_host_cache_settings = (cache, admission, hybrid, lookahead)
     return store
 
 
@@ -204,6 +214,8 @@ class PageTransfer:
         self.group_lookahead = host_cache is not None and group_lookahead
         if host_cache is not None:
             _validate_cache(store, self.rh2d_mode, admission_hits, allow_required_hits, group_lookahead)
+            if host_cache.fill_path == "dualreg" and self.rh2d_mode != "staged":
+                raise ValueError("registered cache fills require staged reads")
         self.request_affinity = getattr(store, "supports_request_affinity", False) is True
         self.mapped = (
             os.getenv("HISPARSE_MAP_HOST") == "1" if mapped is None else mapped
@@ -344,11 +356,20 @@ class PageTransfer:
         if self.host_cache is not None:
             self.host_cache.discard_scope(self.store)
 
-    def _cached_read(self, ref, *, join=False):
+    def _cached_read(self, ref, *, join=False, fill=False):
         guard = self.store.acquire_cached_read_guard(ref)
         try:
             lookup = self.host_cache.acquire_pending if join else self.host_cache.try_acquire
-            lease = lookup(self.store, ref)
+            if fill:
+                try:
+                    lease = self.host_cache.fill_for_read(self.store, ref)
+                except BufferError as exc:
+                    if not getattr(exc, "window_reservation_failed", False):
+                        raise
+                    self.host_cache.wait_prefetch()
+                    lease = self.host_cache.fill_for_read(self.store, ref)
+            else:
+                lease = lookup(self.store, ref)
             if lease is not None:
                 return _CachedRead(guard, lease)
         except BaseException:
@@ -411,13 +432,15 @@ class PageTransfer:
                 if self.profile:
                     observations.update(known_group_hints=len(admissions), known_group_submitted=submitted)
 
+            copy_admissions = admissions if self.host_cache.fill_path == "copy" else ()
+
             def flush():
                 if cold:
                     if self.rh2d_mode == "staged" and self.batch_acquire and callable(getattr(self.store, "acquire_reads", None)):
-                        self._gather_chunk(cold, stream, request_id, admissions)
+                        self._gather_chunk(cold, stream, request_id, copy_admissions)
                     else:
                         for item in cold:
-                            self._gather_source(item, stream, request_id, item[0] in admissions)
+                            self._gather_source(item, stream, request_id, item[0] in copy_admissions)
                     cold.clear()
 
             for idx, item in enumerate(chunk):
@@ -433,6 +456,15 @@ class PageTransfer:
                     if loan is not None:
                         held[idx] = loan
                         joined = True
+                    elif self.host_cache.fill_path == "dualreg" and ref in admissions:
+                        started = perf_counter_ns() if self.profile else 0
+                        loan = self._cached_read(ref, fill=True)
+                        if self.profile:
+                            observations["host_cache_admission_ns"] += perf_counter_ns() - started
+                        if loan is not None:
+                            held[idx] = loan
+                        elif self.profile:
+                            observations["host_cache_demand_fill_bypasses"] += 1
                 if idx in held:
                     flush()
                     self._copy_cached(held.pop(idx), item, stream, joined)

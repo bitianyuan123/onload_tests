@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "test": "native CPU workers, same sparse requests, portable copy versus emulated registered fill",
+  "run_date": "2026-12-14",
+  "environment": "Linux x86_64, etcd and two native DataSystem workers on separate loopback addresses, one logical CPU, ordinary CPU memory",
+  "experiment": {
+    "requests": 3,
+    "decode_steps": 12,
+    "layers": 2,
+    "source_pages_per_layer": 8,
+    "rows_per_page": 8,
+    "row_bytes": 64,
+    "rows_selected": 4,
+    "source_bytes_per_request": 8192,
+    "host_cache_bytes": 8192,
+    "admission_hits": 2,
+    "sdk_window_bytes": 2097152,
+    "group_lookahead": false
+  },
+  "reproduce": "python -m onload_tests.staged_dualreg_cpu --config <isolated-staged-A-config> --owner-id <B-id> --consumer-id <A-id>",
+  "method": "B publishes immutable shards. The probe checks each initially resides on B alone. Only issued keys can acquire the authenticated B SDK read lease. A and B clients share the test process. The CPU emulator copies from the real owner lease to the specified slot, and the SDK validates its SHA-256 in place. Each arm starts with distinct published objects.",
+  "scope": "Application dataflow and byte accounting only. The CPU emulator uses memoryview assignment in lieu of a physical WRITE; there is no CUDA registration, URMA, PCIe, H2D, hardware CPU-cost or p99 measurement. B_verified_source_bytes counts explicit owner SDK leases taken by this emulator, not the total work or traffic of the B worker.",
+  "runs": {
+    "b089": {
+      "copy": {
+        "output_sha256": "36104050d3da035f800cc50433a4c8033ca7a09ab8fcbe41c8f7e9ea0c65a812",
+        "verified_outputs": 72,
+        "verified_selected_bytes": 18432,
+        "ready_hits": 48,
+        "A_sdk_buffer_calls": 24,
+        "A_sdk_materialized_bytes": 12288,
+        "B_verified_source_bytes": 0,
+        "cache_admission_copy_bytes": 6144,
+        "A_registered_fill_bytes": 0,
+        "mock_B_write_bytes": 0,
+        "mock_B_writes": 0,
+        "cache_and_windows_drained": true
+      },
+      "dualreg": {
+        "output_sha256": "36104050d3da035f800cc50433a4c8033ca7a09ab8fcbe41c8f7e9ea0c65a812",
+        "verified_outputs": 72,
+        "verified_selected_bytes": 18432,
+        "ready_hits": 48,
+        "A_sdk_buffer_calls": 12,
+        "A_sdk_materialized_bytes": 6144,
+        "B_verified_source_bytes": 6144,
+        "cache_admission_copy_bytes": 0,
+        "A_registered_fill_bytes": 6144,
+        "mock_B_write_bytes": 6144,
+        "mock_B_writes": 12,
+        "cache_and_windows_drained": true
+      },
+      "worker_sha256": "23842610ebef994147f2f9b4a12da0c91804c929dd5068e8b751d5d2a972b4d3"
+    },
+    "mainline": {
+      "copy": {
+        "output_sha256": "36104050d3da035f800cc50433a4c8033ca7a09ab8fcbe41c8f7e9ea0c65a812",
+        "verified_outputs": 72,
+        "verified_selected_bytes": 18432,
+        "ready_hits": 48,
+        "A_sdk_buffer_calls": 24,
+        "A_sdk_materialized_bytes": 12288,
+        "B_verified_source_bytes": 0,
+        "cache_admission_copy_bytes": 6144,
+        "A_registered_fill_bytes": 0,
+        "mock_B_write_bytes": 0,
+        "mock_B_writes": 0,
+        "cache_and_windows_drained": true
+      },
+      "dualreg": {
+        "output_sha256": "36104050d3da035f800cc50433a4c8033ca7a09ab8fcbe41c8f7e9ea0c65a812",
+        "verified_outputs": 72,
+        "verified_selected_bytes": 18432,
+        "ready_hits": 48,
+        "A_sdk_buffer_calls": 12,
+        "A_sdk_materialized_bytes": 6144,
+        "B_verified_source_bytes": 6144,
+        "cache_admission_copy_bytes": 0,
+        "A_registered_fill_bytes": 6144,
+        "mock_B_write_bytes": 6144,
+        "mock_B_writes": 12,
+        "cache_and_windows_drained": true
+      },
+      "worker_sha256": "ed1160af6fe9becacf0265dfeec3e83ecd1f1a3c4faf726a282ccd81fdc54834"
+    }
+  }
+}

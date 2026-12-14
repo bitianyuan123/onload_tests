@@ -86,6 +86,8 @@ def _host_copy(src, dst, spans):
 class DrainError(RuntimeError):
     """Device accesses may still own the buffers."""
 
+    host_cache_drain_unknown = True
+
 
 class DrainedWriteError(RuntimeError):
     """All submitted writes drained, but some requested bytes could not be delivered."""

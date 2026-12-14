@@ -118,3 +118,67 @@ python -m onload_tests.route_matrix summarize --out "$OUT/$TOPOLOGY" --cell "$CE
 ```
 
 保留原始 capture 用于现场复查。可共享脱敏 JSON、每轮表格、配套提交、已验证的具体设备组合和阻塞项；配置、授权描述符、密钥和原始端点映射留在现场。
+
+## CUDA-pinned 主存槽注册与现场接线
+
+为 staged 热页填充准备 A 上一块专用的、按系统页对齐的 CUDA-pinned 主存。该 tensor 的物理注册长度是页的整数倍；缓存分配器另行检查有效容量。共享库对同一 URMA context 只注册一次，同一连接组内相同 context 的多条 rail 共用 MR。A 同时保有原 tensor 和 MR，CPU 确认 B 的整页写可见后，SDK 在原址验证摘要，随后按行 H2D。先在同一轨迹比较 GET 后复制与直接填槽的 p99、进程 CPU 和选中数据量。[现场矩阵与 prompt](staged-dualreg-field.md)
+
+A、B 均使用本提交构建的 `libhisparse_urma_writes.so`，链接现场的 liburma。已有 GPU 导出工厂、B 对象认证及独占队列继续使用。现场需在现有 endpoint 的认证连接内提供 A 端 `claim_host_slot` 方法、同连接的 A context 和 B queue 租约。仓内已提供注册、import、范围校验、整页 WRITE 和资源回收的实现，可在站点工厂中如下组合。示例中的 `connected_session` 表示现场插件所持有的已认证连接。
+
+```python
+from hisparse_onload.urma_owner import load_write_library, open_registered_pool_endpoint
+from hisparse_onload.urma_host_cache import (
+    NativeHostCacheExporter, NativeHostSlotRegistrar, coherent_host_visibility,
+)
+
+# A 的 destination_exporter 工厂，和 owner_endpoint 工厂共享同一个已认证的会话。
+lib = load_write_library(native_library_path)
+exporter = NativeHostCacheExporter(
+    existing_gpu_export,
+    contexts=connected_session.consumer_urma_context_capsules,
+    write_library=lib,
+    sync_for_cpu=coherent_host_visibility(lib),
+)
+# 仅向本会话内可信 B 的反向 RPC 暴露此方法。grant 无法跨 exporter 或重复领取。
+connected_session.expose_to_owner("claim_host_slot", exporter.claim_host_slot)
+# destination_exporter 工厂返回 exporter。
+
+# B 的 owner_endpoint 服务。
+registrar = NativeHostSlotRegistrar(
+    existing_gpu_register_slices,
+    claim_host_slot=connected_session.consumer.claim_host_slot,
+    acquire_queues=connected_session.acquire_host_write_queues,
+    write_library=lib,
+)
+endpoint = open_registered_pool_endpoint(
+    negotiated_limits, resolve_object=connected_session.resolve_authorized_owner_ref,
+    register_slices=registrar, write_library=lib,
+)
+```
+
+| 接口 | 绑定条件与校验 |
+|---|---|
+| A 的 contexts | rail 名到有生命周期保障的 `PyCapsule("hisparse_onload.urma_context.v1")`，内容为本进程真的 `urma_context_t *`。本库在 tensor 的实际地址上调用 `urma_register_seg`。未对齐或不能注册时报告错误。 |
+| A 的 claim_host_slot | 接受本会话签发的一次性标识和选定 rails。返回 `offset, size, {rail: wire_bytes}`。通过具有保密性和完整性保护的认证连接，仅向可信 B 注册器传输，RPC 需支持 bytes。资源日志、trace、错误模板和 A/B 性能报告均只记录计数，不输出 grant、段描述或 token。B089 要求远端可写的段同时具备 READ，按段授权的可信 B 可读写这块注册区。对象/slot 子区由受信任的 owner 进程实施，跨租户时使用隔离的会话及物理 slab。 |
+| B 的 acquire_host_write_queues(view, *, rails) | 输入是已认证对象在 B 的不可变只读零拷贝视图；返回 `HostWriteQueues(lanes, wait_activity, confirm_drained, release, source_slices=None)`。lanes 按 rail 给 `PyCapsule("hisparse_onload.urma_lane.v1")`，指向现有 ABI `hso_urma_lane`。需要专用、独立的 JFC；相关 jetty/peer/context 在 release 前保持有效。该回调可复用既有连接池。 |
+| B 的源注册 | 默认在 view 的原 VA 和长度尝试 LOCAL_ONLY 注册。UDMA 交给 UMMU 的非整页/未对齐 view 可能会被现场内核拒绝。若 DataSystem 已注册源池，可为每路给 `source_slices[rail] = PyCapsule("hisparse_onload.urma_slice.v1")`，指向受信任的 `hso_urma_slice`。句柄/原对象必须由队列/读租约持有。只有 B 注册器与原 MR 位于同进程、同 context 且对应相同 VA 时才能借用。另一个进程即使 mmap 同一 SHM 文件，也须在本地注册其映射或在原 worker 进程内完成绑定。本库验证同一 context、实际 segment.va + offset 与 SDK view 的 data_ptr 相等、长度等于整页并在 MR 内，再借用。不得对 SHM view 外扩注册不相关内存。 |
+| 可见性与失败 | B import 同一 A 段，按授权的 offset/size 构造受限目标，原有原生 WRITE 路径再次检查 peer EID/uasid、每个 WR 的长度和范围。已提交写必须经历终态 CQ、B 的 transport fence 和 A 的 CPU 可见性确认。`coherent_host_visibility(lib)` 在已验证 I/O 一致的主存上提供消费侧 acquire 屏障，ARM64 用 DMB OSHLD；非一致平台需由站点提供正确的 cache maintenance。遇到完成、可见性或撤销不明时隔离源租约、目标槽和 MR。 |
+| 每页/每轮成本 | A slab 注册跨 token 复用。B 默认每个填充、每条用到的 rail 都 import 远端段并在组排空时 unimport。可选的借用只消除 B 源重注册。现场用 profile 比较 owner 源校验、bind/import、post/CQE、A 校验与 H2D；若 bind 占主导，再评估持久 B import，保持源授权、一次性子区和断线清退。 |
+
+现有公开 worker 服务未直接暴露这些 capsule 和反向方法。已有站点工厂若仅支持 GPU allocation，每次临时注册 DRAM 或只有独立双机 WRITE 程序，仍需上述薄适配。该模式可以在无 GPU peer-memory 导出的环境运行，只要 A 侧 CUDA 能分配 pinned 主存并做 H2D，且两端能验证这块主存的真实 URMA 读写权限与 CPU 可见性。[A/B 注册和原生 ABI](../../hisparse_onload/native/urma_host_cache.h) · [认证会话和槽回收](../../hisparse_onload/urma_host_cache.py)
+
+profiling 开启时，`registrations=1` 表示一个逻辑 slab，`registered_rails` 记录配置的逻辑连接数；本仓 native exporter 的 `registered_segments` 单独记录 A 实际注册的不同 context 个数。两条逻辑连接可以共享一个 MR。回放分别读取只属于主存填充的逐路 posted/completed WR 与字节。物理设备数和链路吞吐还需对照现场拓扑与硬件计数。
+
+在具备 Arm 交叉编译器、QEMU user-mode 和 B089 SDK 头文件的开发机，可在仓库根用以下命令复跑原生 ABI 检查。该测试替换 liburma，实际执行 Armv9 构建的范围验证、WR 提交、CQE 收割、DMB OSHLD、哨兵与回收检查。
+
+```bash
+set -euo pipefail
+: "${HISPARSE_URMA_INCLUDE_DIR:?B089 现场 SDK 头文件目录}"
+build_dir=$(mktemp -d)
+"${ARM_CC:-aarch64-linux-gnu-gcc}" -std=gnu11 -march=armv9-a -Wall -Wextra -Werror -static \
+  -DHISPARSE_URMA_OWNER_FIXTURE -DHISPARSE_URMA_HOST_CACHE_SELFTEST \
+  -I"$HISPARSE_URMA_INCLUDE_DIR" -Ihisparse_onload/native \
+  hisparse_onload/native/{urma_host_cache,urma_writes}.c \
+  onload_tests/{urma_host_cache_fixture,test_urma_writes}.c -o "$build_dir/slot-check"
+"${ARM_EMULATOR:-qemu-aarch64}" "$build_dir/slot-check"
+```

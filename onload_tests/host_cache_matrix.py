@@ -9,7 +9,7 @@ import subprocess
 from statistics import median
 import sys
 
-from . import capacity_campaign, field_campaign, replay_pressure, route_compare, worker_cache_rates
+from . import capacity_campaign, field_campaign, fill_cpu, replay_pressure, route_compare, staged_fill_probe, worker_cache_rates
 from .replay_workload import ReplaySpec, miss_batch_layer_latency, request_latency_samples, _quantiles
 
 
@@ -40,12 +40,16 @@ def plan(a):
         raise ValueError("cache cannot hold one source shard")
     routes = ["staged", "required"] if a.routes == "both" else ["staged"]
     variants = [r + "." + p for p in POLICIES for r in routes]
+    if a.compare_fill:
+        if a.routes != "staged":
+            raise ValueError("--compare-fill requires --routes staged")
+        variants = ["staged." + a.compare_fill, "dualreg." + a.compare_fill]
     jobs = [(phase, arm) for phase in (*PHASES, *(("placement",) if a.placement_diagnostic else ()))
             for arm in (list(reversed(variants)) if phase == "r2" else variants)]
     pages = (a.context_rows + a.page_rows - 1) // a.page_rows
     request_bytes = pages * a.layers * object_bytes * (2 if a.layout == "split-kv" else 1)
     active = min(a.max_active, a.requests)
-    return dict(status="PLAN", schema=1, replay=replay, cache_bytes=a.cache_bytes, admission_hits=a.admission_hits,
+    return dict(status="PLAN", schema=1, compare_fill=a.compare_fill, replay=replay, cache_bytes=a.cache_bytes, admission_hits=a.admission_hits,
                 request_kv_bytes=request_bytes, max_live_history_bytes=request_bytes * active,
                 hot_slot_bytes=active * a.layers * a.hot_rows * row_bytes, total_scopes=len(jobs),
                 shard_bytes=object_bytes, row_trace_sha256=digest(a.row_trace) if a.row_trace else None,
@@ -54,10 +58,13 @@ def plan(a):
 
 def replay_flags(spec, variant, phase):
     route, policy = variant.split(".")
-    params = {**spec["replay"], "mode": route, "host_cache_bytes": 0 if policy == "off" else spec["cache_bytes"],
+    params = {**spec["replay"], "mode": "staged" if route == "dualreg" else route, "host_cache_bytes": 0 if policy == "off" else spec["cache_bytes"],
               "host_cache_hint": "next-layer" if policy == "next-layer" else "none",
               "host_cache_admission_hits": spec["admission_hits"]}
-    return [flag for k, value in params.items() if value is not None
+    fill_flags = []
+    if spec.get("compare_fill"):
+        fill_flags = ["--host-cache-fill", "dualreg" if route == "dualreg" else "copy", "--measure-fill-cpu"]
+    return fill_flags + [flag for k, value in params.items() if value is not None
             for flag in ("--" + k.replace("_", "-"), str(value))] + [
                 "--verify" if phase == "check" else "--no-verify",
                 "--host-cache-group-lookahead" if policy in ("group", "next-layer") else "--no-host-cache-group-lookahead"] + (["--sample-worker-placement"] if phase == "placement" else [])
@@ -76,9 +83,23 @@ def capture(a):
     dest = a.out / f"{a.phase}-{a.variant}.json"
 
     def collect():
-        return replay_pressure.main(["capture", "--output", str(dest), "--arm", "pool-low", "--environment-id",
+        if spec.get("compare_fill"):
+            if a.site_counters:
+                site_before = fill_cpu.site_snapshot(a.site_counters)
+            before = fill_cpu.snapshot(a.cgroup, a.a_worker_pid)
+        rc = replay_pressure.main(["capture", "--output", str(dest), "--arm", "pool-low", "--environment-id",
                                      a.environment_id, "--cgroup", str(a.cgroup),
                                      *[v for pid in a.a_worker_pid for v in ("--a-worker-pid", str(pid))], "--", *cmd])
+        if spec.get("compare_fill") and rc == 0:
+            after = fill_cpu.snapshot(a.cgroup, a.a_worker_pid)
+            fill_cpu.delta(before, after)
+            observation = dict(capture_sha256=digest(dest), before=before, after=after)
+            if a.site_counters:
+                site_after = fill_cpu.site_snapshot(a.site_counters)
+                fill_cpu.site_delta(site_before, site_after)
+                observation.update(site_counter_sha256=digest(a.site_counters), site_before=site_before, site_after=site_after)
+            dest.with_suffix(".cpu.json").write_text(json.dumps(observation) + "\n")
+        return rc
 
     log = os.environ.get("HS_A_KV_RESOURCE_LOG")
     if a.phase != "placement" or not log:
@@ -175,23 +196,30 @@ def metrics(run):
 
 def paired_changes(rows, variants):
     rounds = {(r["variant"], r["phase"]): r for r in rows}
+    is_fill = any(v.startswith("dualreg.") for v in variants)
     pairs = []
-    for v in variants:
-        route, policy = v.split(".")
-        if policy != "off":
-            pairs.append((route + ".off", v))
-        if policy == "group":
-            pairs.append((route + ".demand", v))
-        elif policy == "next-layer":
-            pairs.append((route + ".group", v))
-        if route == "required":
-            pairs.append(("staged." + policy, v))
+    if is_fill:
+        pairs.append(tuple(variants))
+    else:
+        for v in variants:
+            route, policy = v.split(".")
+            if policy != "off":
+                pairs.append((route + ".off", v))
+            if policy == "group":
+                pairs.append((route + ".demand", v))
+            elif policy == "next-layer":
+                pairs.append((route + ".group", v))
+            if route == "required":
+                pairs.append(("staged." + policy, v))
     results = []
     for left, right in pairs:
         deltas = {}
         for key in ("miss_batch_p99_ms", "tpot_p99_ms", "tpot_p50_ms", "ttft_proxy_p50_ms", "ttft_proxy_p99_ms",
                     "itl_p99_ms", "request_latency_p99_ms", "tokens_per_s",
-                    "sdk_materialized_bytes", "prefetch_bytes", "host_hit_rate", "memory_peak_bytes"):
+                    "sdk_materialized_bytes", "prefetch_bytes", "host_hit_rate", "memory_peak_bytes",
+                    *(("steady_onload_p99_ms", "steady_itl_p99_ms", "steady_onload_cpu_us_per_layer", "cgroup_cpu_ms_per_token",
+                       "worker_cpu_ms_per_token", "replay_cpu_ms_per_token", "cpu_copy_bytes",
+                       "registered_fill_bytes", "verified_checksum_ms") if is_fill else ())):
             values = []
             for phase in PHASES[1:]:
                 before, after = rounds[left, phase][key], rounds[right, phase][key]
@@ -199,7 +227,13 @@ def paired_changes(rows, variants):
                     values.append(after - before)
             if len(values) == 3:
                 deltas[key] = dict(rounds=values, median=median(values), minimum=min(values), maximum=max(values))
-        results.append(dict(left=left, right=right, right_minus_left=deltas))
+        comparison = dict(left=left, right=right, right_minus_left=deltas)
+        if is_fill:
+            comparison["matched_fill_work_per_round"] = [
+                rounds[left, p]["cpu_copy_bytes"] == rounds[right, p]["registered_fill_bytes"]
+                and rounds[left, p]["host_ready_hits"] == rounds[right, p]["host_ready_hits"]
+                for p in PHASES[1:]]
+        results.append(comparison)
     return results
 
 
@@ -208,6 +242,17 @@ def compare(directory):
     campaign = json.loads((directory / "campaign.json").read_bytes())
     if digest(directory / "plan.json") != campaign["plan_sha256"]:
         raise ValueError("capture plan has changed")
+    if spec.get("compare_fill"):
+        probe = directory / "registered-slot-probe.json"
+        proof = json.loads(probe.read_bytes())
+        if (campaign.get("probe_sha256") != digest(probe) or proof.get("status") != "VERIFIED"
+                or proof.get("pinned_neighbors_verified") != 2 or proof.get("gpu_sentinels_verified") is not True):
+            raise ValueError("missing or changed registered-slot H2D hardware gate")
+        staged_fill_probe.validate_counters(proof["cache"], proof["sdk"], proof["system_page_bytes"])
+        if campaign.get("site_counter_sha256"):
+            ports = proof["site_counter_deltas"]["ports"]
+            if not ports or min(sum(r[k] for r in ports.values()) for k in ("a_rx_bytes", "b_tx_bytes")) < proof["full_page_bytes"]:
+                raise ValueError("registered-slot probe lacks matching physical endpoint byte counters")
     gaps, rows, profiles = [], [], {}
     ids, runs, scopes, common = set(), set(), set(), None
     for phase, variant in spec["jobs"]:
@@ -224,6 +269,11 @@ def compare(directory):
         if run["request_kv_bytes"] != spec["request_kv_bytes"]:
             raise ValueError("actual history size differs from plan")
         route, policy = variant.split(".")
+        fill_path = ("dualreg" if route == "dualreg" else "copy") if spec.get("compare_fill") else None
+        if fill_path:
+            route = "staged"
+        if fill_path != run.get("host_cache_fill"):
+            raise ValueError("cache fill variant differs from replay acknowledgement")
         settings = run["host_cache_policy"]
         if (run["mode"] != route or settings != {"capacity_bytes": 0 if policy == "off" else spec["cache_bytes"],
                 "hint": "next-layer" if policy == "next-layer" else "none", "warmup_steps": spec["replay"]["cache_warmup_steps"],
@@ -260,6 +310,21 @@ def compare(directory):
         if route == "required" and policy == "off" and cap["consumer_replica_pages_after_read"] != 0:
             raise ValueError("A has sampled replicas on the pure required route")
         m = metrics(run)
+        if fill_path:
+            cpu = json.loads(path.with_suffix(".cpu.json").read_bytes())
+            if cpu["capture_sha256"] != digest(path) or cpu["before"]["group_inode"] != rec["cgroup_inode"]:
+                raise ValueError("CPU counters belong to a different worker scope")
+            m.update(fill_metrics(run, cpu["before"], cpu["after"]))
+            if cpu.get("site_counter_sha256") != campaign.get("site_counter_sha256"):
+                raise ValueError("physical counter sampler differs from campaign")
+            if cpu.get("site_counter_sha256"):
+                m["site_counter_deltas"] = fill_cpu.site_delta(cpu["site_before"], cpu["site_after"])
+                m["b_owner_cpu_ms_per_token"] = m["site_counter_deltas"]["b_owner_cpu_ms"] / cap["generated_tokens"]
+                if profiles.setdefault("site_counter_set", cpu["site_before"]["counter_set_id"]) != cpu["site_before"]["counter_set_id"]:
+                    raise ValueError("B owner incarnation or physical counter set differs across arms")
+            cpu_limit = [cpu["before"][k] for k in ("cpus", "cpu_max", "worker_affinities")]
+            if profiles.setdefault("cpu_limit", cpu_limit) != cpu_limit:
+                raise ValueError("CPU quota or cpuset differs across fill paths")
         route_compare._check_rails({**data, "selected_onload_bytes": m["direct_cold_selected_bytes"]}, route, mint)
         gaps.extend(mint)
         if phase == "placement" and path.with_suffix(".worker.json").exists():
@@ -269,7 +334,41 @@ def compare(directory):
             m["worker_global_oc_hit_num"] = worker_cache_rates.delta(worker["before"], worker["after"])
         rows.append(dict(phase=phase, variant=variant, memory_peak_bytes=rec["after"]["lifetime_peak_bytes"], **m))
     return dict(status="MATCHED_CACHE_REPLAY" if not gaps else "FUNCTIONAL_ONLY", evidence_gaps=sorted(set(gaps)),
-                rounds=rows, comparisons=[] if gaps else paired_changes(rows, spec["variants"]))
+                site_cpu_and_port_counters=bool(campaign.get("site_counter_sha256")), rounds=rows, comparisons=[] if gaps else paired_changes(rows, spec["variants"]))
+
+
+def fill_metrics(run, before, after):
+    c = run["data"]["host_cache"]
+    sdk = run["data"]["sdk"]
+    if c["fill_path"] != run["host_cache_fill"] or c["quarantined_bytes"] or c["prefetch_failures"]:
+        raise ValueError("fill failure, quarantine or wrong path")
+    if c["fill_path"] == "dualreg":
+        staged_fill_probe.validate_counters(c, sdk, run["system_page_bytes"])
+    elif (c["cpu_copy_bytes"] <= 0 or c["registered_fill_bytes"] or c["slab_registrations"]
+          or sdk.get("host_cache_registered_bytes", 0)):
+        raise ValueError("copy arm did not exercise SDK-to-slab memcpy exclusively")
+    later = run["data"]["cache_phases"]["later"]
+    ticks = later["batch_layers"]
+    count = run["capacity"]["generated_tokens"]
+    cpu = fill_cpu.delta(before, after)
+    warmup = run["host_cache_policy"]["warmup_steps"]
+    steady_itl = [end - start for row in run["replay"]["per_request"]
+                  for start, end in zip(row["token_ms"][warmup:], row["token_ms"][warmup + 1:])]
+    return dict(scope_cpu=cpu, steady_itl_samples=len(steady_itl),
+                steady_itl_p99_ms=_quantiles(steady_itl)["p99"] if len(steady_itl) >= 256 else None,
+                cgroup_cpu_ms_per_token=cpu["cgroup_cpu_ms"] / count,
+                worker_cpu_ms_per_token=(cpu["worker_system_ms"] + cpu["worker_user_ms"]) / count,
+                replay_cpu_ms_per_token=run["replay_cpu"]["process_ns"] / count / 1e6,
+                main_thread_cpu_ms_per_token=run["replay_cpu"]["main_thread_ns"] / count / 1e6,
+                steady_onload_cpu_us_per_layer=later["process_onload_cpu_ns"] / ticks / 1000,
+                steady_main_onload_cpu_us_per_layer=later["main_thread_onload_cpu_ns"] / ticks / 1000,
+                steady_onload_p99_ms=(later["miss_batch_onload_ns"]["p99"] / 1e6 if later["miss_batch_samples"] >= 256 else None),
+                cpu_copy_bytes=c["cpu_copy_bytes"], registered_fill_bytes=c["registered_fill_bytes"],
+                registered_capacity_bytes=c["registered_capacity_bytes"], pinned_backing_bytes=c["backing_allocation_bytes"],
+                verified_checksum_ms=(sdk.get("read_checksum_ns", 0) + sdk.get("host_cache_registered_checksum_ns", 0)) / 1e6,
+                registered_checksum_ms=sdk.get("host_cache_registered_checksum_ns", 0) / 1e6,
+                registered_provider_elapsed_ms=sdk.get("host_cache_registered_fill_ns", 0) / 1e6,
+                registration=c.get("registration"))
 
 
 def site_args(a):
@@ -289,13 +388,29 @@ def run(a):
     (a.out / "plan.json").write_text(json.dumps(spec, indent=2) + "\n")
     a.ttft_slo_ms = a.tpot_slo_ms = None
     scope = field_campaign.scope_settings(a)
-    (a.out / "campaign.json").write_text(json.dumps({"gate_condition_id": identity, **scope,
-        "plan_sha256": digest(a.out / "plan.json")}, indent=2) + "\n")
+    metadata = {"gate_condition_id": identity, **scope, "plan_sha256": digest(a.out / "plan.json")}
+    if a.site_counters:
+        if not a.compare_fill:
+            raise ValueError("use the site counter sampler with --compare-fill")
+        metadata["site_counter_sha256"] = digest(a.site_counters)
+    if a.compare_fill:
+        probe = a.out / "registered-slot-probe.json"
+        rc = subprocess.run([str(a.scope_runner.resolve()), sys.executable, "-m", "onload_tests.staged_fill_probe",
+                             "--config", str(a.config.resolve()), "--owner-id", a.owner_id, "--consumer-id", a.consumer_id,
+                             "--output", str(probe.resolve()),
+                             *(["--site-counters", str(a.site_counters.resolve())] if a.site_counters else [])],
+                            stdout=sys.stderr).returncode
+        if rc:
+            return dict(status="BLOCKED" if rc == 77 else "FAILED", reason="registered-slot gate", report=str(probe))
+        metadata["probe_sha256"] = digest(probe)
+    (a.out / "campaign.json").write_text(json.dumps(metadata, indent=2) + "\n")
     for phase, variant in spec["jobs"]:
         cmd = [str(a.scope_runner.resolve()), sys.executable, "-m", "onload_tests.host_cache_matrix", "capture",
                "--out", str(a.out.resolve()), "--phase", phase, "--variant", variant, *site_args(a)]
         if a.row_trace:
             cmd.extend(["--row-trace", str(a.row_trace.resolve())])
+        if a.site_counters:
+            cmd.extend(["--site-counters", str(a.site_counters.resolve())])
         rc = subprocess.run(cmd, stdout=sys.stderr).returncode
         path = a.out / f"{phase}-{variant}.json"
         if rc:
@@ -307,6 +422,9 @@ def run(a):
         if gaps:
             return dict(status="FUNCTIONAL_ONLY", capture=str(path), evidence_gaps=gaps)
         metrics(record["run"])
+        if a.compare_fill:
+            cpu = json.loads(path.with_suffix(".cpu.json").read_bytes())
+            fill_metrics(record["run"], cpu["before"], cpu["after"])
         path.with_suffix(".scope-ok").write_text(digest(path))
     result = compare(a.out)
     (a.out / "comparison.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
@@ -323,6 +441,8 @@ def parser():
         sub.add_argument("--layout", choices=("linear", "split-kv", "plane-major", "head-major", "padded"), default="split-kv")
         sub.add_argument("--dtype", choices=("float16", "bfloat16", "float32"), default="float16")
         sub.add_argument("--routes", choices=("both", "staged"), default="both")
+        sub.add_argument("--compare-fill", choices=("demand", "group", "next-layer"),
+                         help="compare SDK-copy and dual-registered admission on staged using one fixed policy")
         sub.add_argument("--placement-diagnostic", action="store_true")
         sub.add_argument("--hotspot-fraction", type=float, default=.9)
         sub.add_argument("--locality-rows", type=int)
@@ -336,6 +456,7 @@ def parser():
     for sub in (collect, cap, diff):
         sub.add_argument("--out", type=Path, required=True)
     for sub in (collect, cap):
+        sub.add_argument("--site-counters", type=Path, help="optional executable emitting the physical A/B member counters and B CPU")
         for key in ("config", "deployment-manifest", "evidence-key-file"):
             sub.add_argument("--" + key, type=Path, required=True)
         for key in ("owner-id", "consumer-id", "environment-id"):

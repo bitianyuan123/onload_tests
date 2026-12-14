@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import islice
 from threading import local
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns, thread_time_ns
 
 import numpy as np
 import torch
@@ -138,7 +138,7 @@ class ReplayKV:
     def __init__(self, shape, *, context_rows, layers, hot_rows, device="cpu", store=None,
                  owner_id=None, consumer_id=None, verify=True, local_pinned=False, local_copy="packed", io_workers=1,
                  cache_bytes=0, admission_hits=2, hint="none", warmup_steps=0, sample_placement=False,
-                 group_lookahead=True):
+                 group_lookahead=True, configured_fill=None, measure_cpu=False):
         if min(context_rows, layers, hot_rows) <= 0:
             raise ValueError("context, layers and hot slots must be positive")
         if io_workers < 1:
@@ -167,7 +167,14 @@ class ReplayKV:
         self.hint, self.warmup_steps, self.sample_placement = hint, warmup_steps, sample_placement
         self.phase_counts = defaultdict(Counter)
         self.phase_latencies = defaultdict(lambda: array("Q"))
-        if cache_bytes:
+        self.measure_cpu = measure_cpu
+        if configured_fill is not None:
+            self.transfer = PageTransfer(store, profile=True)
+            self.cache = self.transfer.host_cache
+            if (self.cache is None or self.cache.stats().get("fill_path") != configured_fill
+                    or self.cache.capacity_bytes != cache_bytes or not self.cache.pin_memory):
+                raise ValueError("DataSystem session did not enable the requested pinned cache fill")
+        elif cache_bytes:
             from hisparse_onload.host_cache import HostPageCache
             if store is None:
                 raise ValueError("bounded host cache requires pool backing")
@@ -384,6 +391,8 @@ class ReplayKV:
             phase_before = self.transfer.stats() if self.transfer else {}
             if self.sample_placement:
                 self._sample_replicas(layer_id, selections, phase)
+        if self.measure_cpu:
+            cpu_start, main_start = process_time_ns(), thread_time_ns()
         start = perf_counter_ns()
         self._next_layer_hints(layer_id, selections)
         if self.pool is None:
@@ -406,6 +415,9 @@ class ReplayKV:
         onload_ns = perf_counter_ns() - start
         if phase:
             tally = self.phase_counts[phase]
+            if self.measure_cpu:
+                tally["process_onload_cpu_ns"] += process_time_ns() - cpu_start
+                tally["main_thread_onload_cpu_ns"] += thread_time_ns() - main_start
             tally["batch_layers"] += 1
             tally["request_layers"] += len(selections)
             tally["selected_rows"] += sum(len(set(s.rows)) for s in selections)

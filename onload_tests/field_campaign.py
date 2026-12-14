@@ -93,14 +93,16 @@ def gate(args):
     directory = args.out / "gates" / uuid4().hex
     directory.mkdir(mode=0o700, parents=True)
     arms = {}
-    for mode in route_matrix.MODES:
+    staged_only = getattr(args, "routes", "both") == "staged"
+    for mode in (("staged",) if staged_only else route_matrix.MODES):
         arms[mode] = gate_arm(directory, args, mode)
         if arms[mode]["status"] == "FAILED":
             break
     if identity != conditions(args):
         raise ValueError("deployment or configuration changed during live checks")
     statuses = [arm["status"] for arm in arms.values()]
-    status = "FAILED" if "FAILED" in statuses else "BLOCKED" if "BLOCKED" in statuses else "PAIRED_FUNCTIONAL_READY"
+    ready = "STAGED_FUNCTIONAL_READY" if staged_only else "PAIRED_FUNCTIONAL_READY"
+    status = "FAILED" if "FAILED" in statuses else "BLOCKED" if "BLOCKED" in statuses else ready
     result = dict(status=status, condition_id=identity, modes=arms, device_payload_overlap="UNASSESSED",
                   report=str(directory / "readiness.json"))
     Path(result["report"]).write_text(json.dumps(result, indent=2) + "\n")
@@ -121,7 +123,8 @@ def sweep(args):
     if observations["condition_id"] != identity:
         raise ValueError("gate conditions differ from the sweep; run a fresh gate")
     if observations["status"] != "PAIRED_FUNCTIONAL_READY":
-        return {"status": observations["status"], "reason": "live paired gate did not pass", "modes": observations["modes"]}
+        status = "BLOCKED" if observations["status"] == "STAGED_FUNCTIONAL_READY" else observations["status"]
+        return {"status": status, "reason": "live paired gate did not pass", "modes": observations["modes"]}
     arms = observations.get("modes", {})
     if (set(arms) != set(route_matrix.MODES)
             or any(a.get("status") != "VERIFIED" or not a.get("run_id") for a in arms.values())
@@ -209,6 +212,8 @@ def main(argv=None):
             sub.add_argument("--" + name, type=lambda s: Path(s).resolve(), required=True)
         for name in ("environment-id", "owner-id", "consumer-id"):
             sub.add_argument("--" + name, required=True)
+    live.add_argument("--routes", choices=("both", "staged"), default="both",
+                      help="stage-only workflows can gate host reads without invoking GPU direct write")
     collect.add_argument("--gate", type=Path, required=True, help="readiness.json from the live gate")
     collect.add_argument("--scope-runner", type=Path, required=True, help="launch command in a fresh A worker scope")
     cells = collect.add_mutually_exclusive_group()
@@ -224,7 +229,7 @@ def main(argv=None):
             raise ValueError("supply both SLO limits together")
         result = gate(args) if args.action == "gate" else sweep(args)
         print(json.dumps(result, allow_nan=False))
-        return {"PAIRED_FUNCTIONAL_READY": 0, "MATCHED_ROUTE_REPLAY": 0, "BLOCKED": 77,
+        return {"PAIRED_FUNCTIONAL_READY": 0, "STAGED_FUNCTIONAL_READY": 0, "MATCHED_ROUTE_REPLAY": 0, "BLOCKED": 77,
                 "FUNCTIONAL_ONLY": 77, "FAILED": 1}[result["status"]]
     except (OSError, ValueError, TypeError, KeyError) as exc:
         print(json.dumps(dict(status="INVALID", reason=str(exc))), file=sys.stderr)

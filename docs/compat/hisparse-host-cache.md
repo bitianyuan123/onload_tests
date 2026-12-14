@@ -69,7 +69,7 @@ flowchart LR
 | PageTransfer.prefetch / discard_ref / discard_host_cache | 已知或估计的合法 ref 集合；待退休页和 SDK 回收函数；结束的 scope | 返回已接收 hint 数；按页排空接收的投机填充，或退休整个作用域。拒绝无此权限的 hint |
 | HostPageCache.stats / PageTransfer.stats | 该会话及共享的 transfer | 缓存容量、实际占用、在途、命中/淘汰、预取有用/未用字节；可选 PROF 输出选中字节、lookup、admission、pending wait、提交和排空开销 |
 
-**双注册的边界。** B089 和较新标准 KVClient 均给出 SDK 管理的只读对象，已验证的可移植实现是 GET → 校验 → CPU copy 到 CUDA-pinned slab。命中后的 H2D 直接从 slab 发起。worker 的 URMA 注册由 worker 掌管。目前现场 GPU provider 的 export/bind 用于 GPU 目的地；已有 DRAM WRITE 探针也不能替代有授权的 DataSystem 按对象写入客户端 slot 的接口。若硬件验证同时注册同一 CUDA-pinned 范围可用，再给 transport 增加按设备/端口注册整个 slab、导出带代次和边界的子租约、等待远端写对 CPU 可见、校验整页并发布 READY，以及终态不明隔离/撤销的契约。以相同缓存矩阵比较省去的一次整页 CPU copy 和额外注册开销。[现场 provider 接口](rh2d-provider-field.md)
+**staged 填充方式。** 默认 copy 将 SDK 已校验整页复制到进程内缓存。两个 RH 版本现可显式选择 dualreg，用 B 端认证 WRITE 将完整页送入 A 的 CUDA-pinned 槽，A 原址校验，随后按需 H2D。上图及前文的 SDK→slab 复制描述默认 copy。下节 CPU 结果比较缓存策略；两种填充方式的配对实验证据单列。[双注册接口与版本差异](staged-dualreg-design.md) · [现场对照和优化任务](staged-dualreg-field.md)
 
 ## 已验证的行为与收益边界
 
@@ -89,7 +89,7 @@ flowchart LR
 
 ## 现场测试矩阵与命令
 
-依次做能力验收、小负载配对、退化反例，再放大到容量和真实请求。B089 SDK 707009658、较新 SDK 42f6b4629；vLLM 16449ff05d、SGLang 58525140f4；共享仓使用包含本指南的 codex/rh2d-multirail 提交。记录实际 SHA、A/B worker 二进制、provider 和 GPU 驱动。此次 SDK 改动在 Python 接口，无需为该功能单独重编 worker。先按主指南准备 SITE 数组、GATE、SCOPE_RUNNER、OUT；换制品、拓扑或限额后重新做对应准入。[拓扑探针、准入、变量与测试实例回收](rh2d-campaign.md)
+依次做能力验收、小负载配对、退化反例，再放大到容量和真实请求。B089 SDK 109b09233、较新 SDK 81bee2c2a；vLLM 16449ff05d、SGLang 58525140f4；共享仓使用包含本指南的 codex/rh2d-multirail 提交。记录实际 SHA、A/B worker 二进制、provider 和 GPU 驱动。此次 SDK 改动在 Python 接口，无需为该功能单独重编 worker。先按主指南准备 SITE 数组、GATE、SCOPE_RUNNER、OUT；换制品、拓扑或限额后重新做对应准入。[拓扑探针、准入、变量与测试实例回收](rh2d-campaign.md)
 
 | 维度 | 现场对照 | 需要保留的证据 |
 |---|---|---|

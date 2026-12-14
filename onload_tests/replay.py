@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import resource
 import sys
+from time import process_time_ns, thread_time_ns
 from uuid import uuid4
 
 from .replay_workload import ReplaySpec, run_replay
@@ -47,6 +48,9 @@ def parser(argv):
     p.add_argument("--evidence-key-file", type=Path, help="shared private HMAC key for comparing field runs")
     p.add_argument("--layer-trace", type=Path, help="create a new diagnostic JSONL file of layer timings")
     p.add_argument("--host-cache-bytes", type=int, default=0, help="bounded client cache capacity (bytes)")
+    p.add_argument("--host-cache-fill", choices=("copy", "dualreg"),
+                   help="use the configured staged fill path on real CUDA DataSystem runs")
+    p.add_argument("--measure-fill-cpu", action="store_true", help="enable per-phase replay and main-thread CPU clocks")
     p.add_argument("--host-cache-admission-hits", type=int, default=2)
     p.add_argument("--host-cache-group-lookahead", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--host-cache-hint", choices=("none", "next-layer"), default="none")
@@ -125,6 +129,13 @@ def execute(a):
     result["host_cache_policy"] = {"capacity_bytes": a.host_cache_bytes, "admission_hits": a.host_cache_admission_hits,
                                    "hint": a.host_cache_hint, "group_lookahead": bool(a.host_cache_bytes and a.host_cache_group_lookahead),
                                    "warmup_steps": a.cache_warmup_steps}
+    if a.host_cache_fill and (not a.host_cache_bytes or a.backend != "datasystem" or a.device != "cuda" or a.mode != "staged"):
+        raise ValueError("explicit host cache fill requires staged CUDA DataSystem and positive cache capacity")
+    if a.measure_fill_cpu and (not a.cache_warmup_steps or not a.host_cache_bytes):
+        raise ValueError("CPU measurements require a cache and warmup phase")
+    result["host_cache_fill"] = a.host_cache_fill
+    if a.host_cache_fill:
+        result["system_page_bytes"] = os.sysconf("SC_PAGESIZE")
     result["sample_worker_placement"] = a.sample_worker_placement
     if a.output and a.layer_trace and a.output.resolve() == a.layer_trace.resolve():
         raise ValueError("result JSON and layer trace require separate files")
@@ -153,7 +164,12 @@ def execute(a):
             raise ValueError("use an explicit staged or required route for performance comparisons")
         if a.layer_trace and mode == "required" and config.get("rh2d_provider") == "multirail":
             config["rh2d_multirail"] = {**config["rh2d_multirail"], "time_control_calls": True}
-        store = open_store(config)
+        effective = config
+        if a.host_cache_fill:
+            effective = {**config, "host_cache": dict(capacity_bytes=a.host_cache_bytes, fill_path=a.host_cache_fill,
+                                                       admission_hits=a.host_cache_admission_hits,
+                                                       group_lookahead=a.host_cache_group_lookahead)}
+        store = open_store(effective)
         if getattr(store, "rh2d_mode", "staged") != mode:
             raise ValueError("installed SDK or bridge does not support the requested route")
     elif a.config or a.owner_id or a.consumer_id:
@@ -182,7 +198,10 @@ def execute(a):
                     verify=a.verify, local_pinned=pinned, local_copy=a.local_copy or "packed", io_workers=a.io_workers,
                     cache_bytes=a.host_cache_bytes, admission_hits=a.host_cache_admission_hits, hint=a.host_cache_hint,
                     group_lookahead=a.host_cache_group_lookahead,
-                    warmup_steps=a.cache_warmup_steps, sample_placement=a.sample_worker_placement)
+                    warmup_steps=a.cache_warmup_steps, sample_placement=a.sample_worker_placement,
+                    configured_fill=a.host_cache_fill, measure_cpu=a.measure_fill_cpu)
+    if a.measure_fill_cpu:
+        cpu_start, main_start = process_time_ns(), thread_time_ns()
     try:
         with a.layer_trace.open("x", encoding="utf-8") if a.layer_trace else nullcontext() as trace:
             def write_layer(event):
@@ -193,6 +212,8 @@ def execute(a):
                                 row_trace=row_trace, layer_trace=write_layer if trace else None)
     finally:
         data.close()
+    if a.measure_fill_cpu:
+        result["replay_cpu"] = dict(process_ns=process_time_ns() - cpu_start, main_thread_ns=thread_time_ns() - main_start)
     if a.ttft_slo_ms is not None:
         passed = sum(r["ttft_proxy_ms"] <= a.ttft_slo_ms and r["tpot_ms"] <= a.tpot_slo_ms
                      for r in replay["per_request"])

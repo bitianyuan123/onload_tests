@@ -12,6 +12,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 from hisparse_onload.bridge import PageTransfer, _rh2d_destination, open_store
+from hisparse_onload.host_cache import HostPageCache
 from hisparse_onload.testing import NativeKVFixture, load_test_sdk
 from onload_tests import two_host
 from onload_tests.test_rh2d import OwnerProvider
@@ -101,6 +102,31 @@ class TestRH2DConfig(unittest.TestCase):
         self.entries.return_value = []
         with self.assertRaisesRegex(RuntimeError, "found 0"):
             open_store(dict(self.config, rh2d_mode="auto", rh2d_provider="missing"))
+
+    def test_staged_registered_cache_binds_only_data_plane_and_uses_owner(self):
+        from onload_tests.test_dualreg_cache import OwnerWrite
+        from hisparse_onload import RowLayout
+
+        cfg = dict(self.config, rh2d_provider="multirail", rh2d_multirail={"rails": ["one"]},
+                   host_cache=dict(capacity_bytes=16, admission_hits=1, fill_path="dualreg"))
+        def mock_provider(settings, reader, owner, *, profile):
+            self.assertIsNot(reader, owner)
+            return OwnerWrite(owner)
+        with (patch("hisparse_onload.bridge.open_multirail_provider", side_effect=mock_provider) as provider,
+              patch("hisparse_onload.bridge.HostPageCache", side_effect=lambda **kw: HostPageCache(pin_memory=False, **kw))):
+            open_store(cfg, host_only=True)
+            provider.assert_not_called()
+            transfer = PageTransfer(open_store(cfg))
+            ref = transfer.store.put("p", b"abcd")
+            layout = RowLayout.linear(2, 2)
+            dst = bytearray(4)
+            transfer.gather(ref, dst, layout, layout, [(1, 0)])
+            transfer.host_cache.close()
+            self.assertEqual(dst, b"cd\0\0")
+            self.assertEqual(transfer.host_cache.stats()["registered_fill_pages"], 1)
+            provider.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "requires staged"):
+            open_store(dict(cfg, rh2d_mode="required"))
 
     def test_metadata_session_shares_config_without_opening_device_backend(self):
         config = dict(self.config, rh2d_mode="required", rh2d_provider="missing-provider")

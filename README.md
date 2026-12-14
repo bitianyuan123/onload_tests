@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+staged 缓存填充可选择 SDK 整页复制或 B 直接写入 A 的双注册槽。[实现和配套版本](docs/compat/staged-dualreg-design.md) · [持续 decode 的 p99、CPU 对照及现场 agent prompt](docs/compat/staged-dualreg-field.md)
+
 持续 decode 的本地 pinned 缓存已接入两个读模式。缓存和 worker 的命中分别计量，现场可直接使用[三级读路径、对照矩阵和 agent prompt](docs/compat/hisparse-host-cache.md)。
 
 本分支可在同一发布物中选择 `staged` 或 `required`。现场从[RH2D 准入、六组容量实验和可复制的 agent prompt](docs/compat/rh2d-campaign.md)开始。[双模式接口与计量口径](docs/compat/hisparse-route-comparison.md)说明配对条件。使用 `python -S -m onload_tests.route_matrix plan` 可在无 GPU 的开发机上列出全部现场用例。

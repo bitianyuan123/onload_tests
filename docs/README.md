@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+staged 缓存填充可选择 SDK 整页复制或 B 直接写入 A 的双注册槽。[实现和配套版本](compat/staged-dualreg-design.md) · [持续 decode 的 p99、CPU 对照及现场 agent prompt](compat/staged-dualreg-field.md)
+
 针对连续 decode 的本地缓存，请读[冷热判定、三级读路径、实测和现场矩阵](compat/hisparse-host-cache.md)。
 
 [现场 agent 从这里开始：准入命令、参数矩阵、容量曲线与流式请求](compat/rh2d-campaign.md)。现场验收先完成 B089 主存池，再在同一 RH2D 发布物比较 staged 与 required。按[现场性能定位与改动验收](compat/hisparse-performance-optimization.md)选择负载、诊断慢 token、复验证据。跨版本迁移和测量命令见[两种读路径的配对验收](compat/hisparse-route-comparison.md)。

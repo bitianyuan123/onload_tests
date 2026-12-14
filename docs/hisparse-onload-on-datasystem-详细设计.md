@@ -1,5 +1,7 @@
 # HiSparse onload on DataSystem 跨模块详细设计
 
+staged 缓存填充可选择 SDK 整页复制或 B 直接写入 A 的双注册槽。[实现和配套版本](compat/staged-dualreg-design.md) · [持续 decode 的 p99、CPU 对照及现场 agent prompt](compat/staged-dualreg-field.md)
+
 持续 decode 时，框架先消化 HBM 热槽，余下需求可按不可变分片进入消费进程的有界 pinned 缓存。跨步命中的授权、尾页 COW、staged/RH2D 选路和预取时序见[本地缓存详细设计和 API](compat/hisparse-host-cache.md)。
 
 同一页 KV 在三个时刻分别可用：清单发布后别的请求能够发现它，读租约生效后本进程能够绑定它，搬运完成且对计算流可见后 attention 能够消费它。下面的接口与时序说明每一步由谁确认、失败时谁保留最后一份数据。接口为阶段一拟增的逻辑契约。[写回和复用](#publish-reuse) · [本层稀疏换入](#sparse-onload) · [decode 尾页和实例交接](#private-handoff)

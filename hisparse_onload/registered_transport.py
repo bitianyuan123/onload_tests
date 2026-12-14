@@ -3,6 +3,7 @@
 from threading import Lock
 from time import monotonic
 
+from .host_cache_transport import HostSlot
 from .multirail import PostRejected, _optional_method
 from .ops import DrainError, _quarantined
 
@@ -187,8 +188,21 @@ class RegisteredRailTransport:
     def limits(self, rail):
         return self._owner.limits(rail)
 
+    def register_host_slab(self, slab, *, rails):
+        register = _optional_method(self._export, "register_host_slab")
+        if register is None:
+            raise NotImplementedError("destination exporter lacks persistent URMA host registration")
+        return register(slab, rails=rails)
+
+    def _export_bound(self, dst, *, stream, rails):
+        if isinstance(dst, HostSlot):
+            if dst.registration.provider.transport is not self or stream is not None:
+                raise PermissionError("host slot outside this transport session")
+            return dst.export(rails)
+        return self._export(dst, stream=stream, rails=rails)
+
     def acquire_verified_source(self, key, size, digest):
-        return _SourceProxy(self._owner.acquire_verified_source(key, size, digest), self._export)
+        return _SourceProxy(self._owner.acquire_verified_source(key, size, digest), self._export_bound)
 
 
 class _SourceProxy:
@@ -234,7 +248,7 @@ class _SourceProxy:
                 _confirm_release(target.release)
             except BaseException:
                 _quarantined.append((target, destination, stream))
-                raise RuntimeError("destination export release was not confirmed")
+                raise DrainError("destination export release was not confirmed")
             raise
 
     def release(self):

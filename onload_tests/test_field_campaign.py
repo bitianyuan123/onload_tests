@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from onload_tests import field_campaign as campaign, replay_evidence, route_matrix
+from onload_tests import capacity_campaign, field_campaign as campaign, replay_evidence, route_matrix
 from onload_tests.test_route_matrix import observed
 
 
@@ -65,6 +65,24 @@ class TestFieldCampaign(unittest.TestCase):
             self.assertEqual(campaign.sweep(self.args)["status"], "BLOCKED")
             run.assert_not_called()
         self.assertNotIn("private-test", self.args.gate.read_text())
+
+    def test_staged_only_gate_never_probes_or_releases_paired_routes(self):
+        self.args.routes = "staged"
+        steps = []
+        def step(directory, label, module, flags):
+            steps.append(label)
+            return self.step(directory, label, module, flags)
+
+        record = self.gate(step)
+        self.assertEqual(steps, ["staged-preflight", "staged-view", "staged-smoke", "staged-purge"])
+        self.assertEqual(record["status"], "STAGED_FUNCTIONAL_READY")
+        identity = record["condition_id"]
+        self.assertIsNone(capacity_campaign.check_gate(record, "staged", identity))
+        self.assertEqual(capacity_campaign.check_gate(record, "both", identity), "BLOCKED")
+        self.assertEqual(campaign.sweep(self.args)["status"], "BLOCKED")
+        record["modes"]["staged"]["run_id"] = ""
+        with self.assertRaises(ValueError):
+            capacity_campaign.check_gate(record, "staged", identity)
 
     def test_bad_subview_receipt_stops_before_benchmark(self):
         def wrong(directory, label, module, flags):

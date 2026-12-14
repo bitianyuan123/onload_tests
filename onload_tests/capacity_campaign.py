@@ -30,6 +30,10 @@ def check_gate(gate, routes, identity):
         raise ValueError("live gate conditions differ from capacity campaign")
     needed = ("staged", "required") if routes == "both" else ("staged",)
     modes = gate.get("modes", {})
+    if gate["status"] == "STAGED_FUNCTIONAL_READY":
+        if set(modes) != {"staged"} or modes["staged"].get("status") != "VERIFIED" or not modes["staged"].get("run_id"):
+            raise ValueError("incomplete staged-only live gate evidence")
+        return None if routes == "staged" else "BLOCKED"
     if gate["status"] == "FAILED" or any(modes.get(m, {}).get("status") == "FAILED" for m in needed):
         return "FAILED"
     if any(modes.get(m, {}).get("status") != "VERIFIED" for m in needed):

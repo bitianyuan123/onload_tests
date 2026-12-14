@@ -99,10 +99,10 @@ cmake --build /tmp/hisparse-urma-build --target hisparse_urma_writes -j1
 | 仓库 | 本次分支 | 交付 |
 |---|---|---|
 | onload_tests | `codex/rh2d-multirail` | 分片、提交与完成、池与设备适配、C 数据面、双机测试与本设计 |
-| yuanrong-datasystem 现场版 | [`codex/rh2d-multirail-b089`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/9c214434f077b3e817774f74bfa3bc2821bda9c9) | B089 兼容 SDK、主存池批读与不确定写隔离；RH2D 保留私有源预检与每连接统计 |
-| yuanrong-datasystem 较新版 | [`codex/rh2d-multirail-mainline`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/e7f465d0b4dbda2bd9c0e2a40faaeaca4fdf5a48) | 同一 SDK 接口及事件重布修复。原生传输沿用该版本的多连接实现 |
-| vLLM | [`codex/rh2d-multirail`](https://github.com/bitianyuan123/vllm/commit/74e2d19dc018eba905b10513d0ed4861450a15ae) | 按请求身份对前缀与 decode 的连续读取批量提交 |
-| SGLang | [`codex/rh2d-multirail`](https://github.com/bitianyuan123/sglang/commit/3818e9feddfeae2d71dd6b58124c96fded96ef88) | 前缀恢复和精确换入按同一请求与 transfer 批量提交，保留 PD 交接隔离 |
+| yuanrong-datasystem 现场版 | [`codex/rh2d-multirail-b089`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/109b09233aadd4e96ece98233bae9e485c90aaf7) | B089 兼容 SDK、主存池批读、双注册主存槽与不确定写隔离。RH2D 保留私有源预检与每连接统计 |
+| yuanrong-datasystem 较新版 | [`codex/rh2d-multirail-mainline`](https://github.com/bitianyuan123/yuanrong-datasystem/commit/81bee2c2a1d433999a5ea138567b9c73e1248cc1) | 同一双注册 SDK 接口及事件重布修复。原生传输沿用该版本的多连接实现 |
+| vLLM | [`codex/rh2d-multirail`](https://github.com/bitianyuan123/vllm/commit/16449ff05de02b2452b85b2f4c56c811eaf18fff) | 按请求身份对前缀与 decode 的连续读取批量提交 |
+| SGLang | [`codex/rh2d-multirail`](https://github.com/bitianyuan123/sglang/commit/58525140f439207b0f75e56d235cb83dfd4e1596) | 前缀恢复和精确换入按同一请求与 transfer 批量提交，保留 PD 交接隔离 |
 
 在可导入对应版本 SDK、NumPy、CPU PyTorch 的 Python 环境，从共享仓库运行以下命令。原生 ABI 用例使用标准 URMA 头文件和普通 C 编译器，模拟设备 post/poll，实际经过 Python ctypes、C 的 SGE 构造和 CQE 解码。可分别指定 B089 和较新版头文件目录。没有可用头或编译器时该组会标记跳过。
 

@@ -105,12 +105,22 @@ class MultiRailProvider:
             self._next_wr_id += count
             return first
 
+    def register_host_cache(self, slab):
+        from .host_cache_transport import RegisteredHostCache
+
+        if not _optional_method(self.transport, "register_host_slab"):
+            raise NotImplementedError("transport cannot register a persistent host cache")
+        return RegisteredHostCache(self, slab)
+
     def acquire_verified_device_read(self, key, size, digest):
+        return self._acquire_verified(key, size, digest, self)
+
+    def _acquire_verified(self, key, size, digest, scheduler):
         size = _positive(size, "source size")
         affinity = current_request()
         start = perf_counter_ns() if self.time_control_calls else None
         source = self.transport.acquire_verified_source(key, size, digest)
-        return _Lease(self, source, size, affinity, perf_counter_ns() - start if start is not None else None)
+        return _Lease(scheduler, source, size, affinity, perf_counter_ns() - start if start is not None else None)
 
     def _routes(self, size, affinity):
         if len(self.rails) == 1:
