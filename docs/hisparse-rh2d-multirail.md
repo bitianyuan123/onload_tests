@@ -1,6 +1,22 @@
 # 多连接 RH2D 的调度、设备写入和交付条件
 
+**2026-12-15 双机复核与工程更新**　[工程设计与性能边界](hisparse-rh2d-design.html) · [16 幅页块与地址图](hisparse-rh2d-layout-atlas.html) · [现场数据复算与瓶颈](compat/rh2d-field-analysis-20261215.md) · [补采与复测任务](compat/rh2d-next-field-20261215.md)
+
+容量不足时先以 staged 批量读为对照。现场双注册写的是 A 端主存，required 的 GPU 直写仍需按集成路径验收。新版本加入分组写入与回收、有界并发填槽、可选池端合并调用和缓存准入对照。
+
 本分支把池节点 B 的同一份已验证 KV 分片，经一条或多条已注册的 URMA 连接写入计算节点 A 的同一目标视图。它针对两种负载。大页读需要让多个设备同时写不重叠的字节，小行读需要减少 WR 数，并在并发请求间分摊连接。CUDA 消费流只有在整次 gather 成功后才能使用目标槽。现场归档给出了单路径 GPU WRITE 和多连接主存实验，双物理设备向同一框架 GPU 分配并发 WRITE 仍需实测。[已有设备证据与 DataSystem 原生分块逻辑](hisparse-rh2d-multiport.md) · [现场测试任务](compat/rh2d-multirail-field.md)
+
+## 本轮配套版本
+
+| 仓库与分支 | 代码提交 | 此次作用 |
+|---|---|---|
+| `onload_tests · codex/rh2d-multirail` | `f3e6c2e` | 共享行布局、按需填槽并发、OwnerFillService、写入与回收对照、现场复算 |
+| `yuanrong-datasystem · codex/rh2d-multirail-b089` | `a3b8ce95c` | 在现场 SDK 上启用 put_batch、分组回收、注册统计与 owner 端清理核验 |
+| `yuanrong-datasystem · codex/rh2d-multirail-mainline` | `dfa6f3d62` | 在较新 SDK 上保持相同 API、回执与回收语义 |
+| `vllm · codex/rh2d-multirail` | `16449ff05d` | 沿用前缀导入、稀疏外部源和稳定请求路由 |
+| `sglang · codex/rh2d-multirail` | `58525140f4` | 沿用精确补齐、共享前缀与交接适配 |
+
+以下说明覆盖通用的多连接数据通路。双注册主存的合并控制调用需要现场认证入口，接口和开关见[写入与完成设计](hisparse-rh2d-design.html#wire)。
 
 ## 从一次换入看各组件
 

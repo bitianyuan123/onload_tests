@@ -1,5 +1,9 @@
 # HiSparse on DataSystem
 
+**2026-12-15 双机复核与工程更新**　[工程设计与性能边界](docs/hisparse-rh2d-design.html) · [16 幅页块与地址图](docs/hisparse-rh2d-layout-atlas.html) · [现场数据复算与瓶颈](docs/compat/rh2d-field-analysis-20261215.md) · [补采与复测任务](docs/compat/rh2d-next-field-20261215.md)
+
+容量不足时先以 staged 批量读为对照。现场双注册写的是 A 端主存，required 的 GPU 直写仍需按集成路径验收。新版本加入分组写入与回收、有界并发填槽、可选池端合并调用和缓存准入对照。
+
 staged 缓存填充可选择 SDK 整页复制或 B 直接写入 A 的双注册槽。[实现和配套版本](docs/compat/staged-dualreg-design.md) · [持续 decode 的 p99、CPU 对照及现场 agent prompt](docs/compat/staged-dualreg-field.md)
 
 持续 decode 的本地 pinned 缓存已接入两个读模式。缓存和 worker 的命中分别计量，现场可直接使用[三级读路径、对照矩阵和 agent prompt](docs/compat/hisparse-host-cache.md)。

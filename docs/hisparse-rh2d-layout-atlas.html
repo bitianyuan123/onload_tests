@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HiSparse 页块、地址与写回图册</title>
+<style>
+:root{--ink:#142d48;--muted:#466079;--teal:#006c64;--line:#ccdae1;--sea:#e8f7f3;--ice:#edf3fa;--sand:#fff5e3;--rust:#8d4715}
+*{box-sizing:border-box}
+html{scroll-padding-top:1rem}
+body{margin:0;background:#f1f5f7;color:var(--ink);font:16px/1.58 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+a{color:var(--teal);text-underline-offset:.22em}
+a:hover,a:focus{color:#014c84}
+header,main{width:min(1160px,96%);margin:auto}
+header{padding:2.6rem 1.2rem 1rem}
+h1,h2,h3,p,figure{margin:0}
+h1{font-size:clamp(1.65rem,4vw,2.65rem);line-height:1.32;letter-spacing:-.03em;margin:.6rem 0}
+header p,.intro{color:var(--muted)}
+nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.45rem 1rem;margin:1.4rem 0}
+nav a{font-size:.95rem;border-bottom:1px solid var(--line);text-decoration:none;padding:.35rem 0}
+section{background:white;border:1px solid var(--line);border-top:4px solid var(--teal);border-radius:8px;padding:clamp(1rem,3vw,2.2rem);margin:0 0 1.6rem;break-inside:avoid;overflow-wrap:anywhere}
+section:target{box-shadow:0 0 0 3px #8cc9c1}
+h2{font-size:clamp(1.3rem,2.7vw,1.75rem);line-height:1.35}
+.intro{padding-top:.5rem;margin-bottom:1.25rem}
+h3{color:var(--teal);font-size:1rem;margin:1rem 0 .5rem}
+code,.mono,.formula{font: .92em/1.55 ui-monospace,"Cascadia Mono","Noto Sans Mono CJK SC","DejaVu Sans Mono",monospace;overflow-wrap:anywhere}
+code{color:#133f62}
+strong{color:var(--teal)}
+.flow,.pair,.blocks,.triptych{display:grid;align-items:stretch;gap:1.7rem;grid-template-columns:repeat(4,minmax(0,1fr))}
+.flow.three,.triptych{grid-template-columns:repeat(3,minmax(0,1fr))}
+.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+.pair,.triptych,.blocks{gap:.8rem}
+.flow>div,.pair>div,.triptych>div,.blocks>div,.node{position:relative;border:1px solid var(--line);border-radius:6px;background:var(--ice);padding:.85rem .95rem}
+.flow>div:not(:last-child)::after{content:"→";position:absolute;left:calc(100% + .06rem);width:1.66rem;text-align:center;top:calc(50% - 1rem);color:var(--teal);font-size:1.3rem;line-height:2rem}
+.flow b,.pair b,.triptych b,.blocks b,.node b{display:block;margin-bottom:.25rem}
+.flow>div:last-child,.green.green,.pair>.green,.blocks>.green{background:var(--sea);border-color:#94c7bc}
+.warn.warn{background:var(--sand);border-color:#e7c891;color:#673718}
+.flow,.pair,.triptych,.blocks,.node{font-size:.94rem}
+.formula{padding:.65rem 1rem;background:#f4f8fa;border-left:3px solid var(--teal);margin:.8rem 0;color:#153b5f}
+figcaption,aside{font-size:.94rem;margin-top:1rem}
+aside{border-left:3px solid #cb874c;padding:.55rem .85rem;background:#fff9ef}
+table{border-collapse:collapse;width:100%;font-size:.94rem;table-layout:fixed;margin-top:.95rem}
+th,td{padding:.55rem .72rem;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+th{background:#edf4f6}
+th:first-child{width:23%}
+td:first-child{font-weight:600}
+footer{border-top:1px solid var(--line);display:flex;gap:.65rem 1.2rem;flex-wrap:wrap;align-items:center;margin-top:1.25rem;padding-top:.75rem;font-size:.83rem;color:var(--muted)}
+footer a:last-child{margin-left:auto}
+.bar{display:flex;align-items:stretch;gap:3px;margin-top:.5rem}
+.bar>div{flex:1;min-width:0;background:var(--ice);border:1px solid #bfd1e1;padding:.7rem .3rem;text-align:center;line-height:1.55}
+.bar>div.hot{background:var(--sea);border-color:#87cabc}
+.bar>div.pad{background:repeating-linear-gradient(130deg,#f7f9fa,#f7f9fa 6px,#e8edf1 6px,#e8edf1 10px)}
+.bar>div.grow{flex:2}
+.bar>div.wide{flex:3}
+.bar b{display:block}
+.label{color:var(--muted);font-size:.86rem;margin-top:.6rem}
+.steps{display:grid;grid-template-columns:8rem 1fr;gap:.5rem .8rem;margin-top:.85rem;align-items:stretch}
+.steps>.step{background:#183c5b;color:white;display:flex;align-items:center;justify-content:center;padding:.65rem;text-align:center;border-radius:5px;font-size:.95rem}
+.steps>.line{padding:.62rem .9rem;border-bottom:1px solid var(--line);font-size:.95rem}
+@media(max-width:760px){
+ nav,.blocks,.triptych{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .flow,.flow.three,.pair{grid-template-columns:1fr}
+ .flow>div:not(:last-child)::after{content:"↓";top:100%;left:calc(50% - .8rem);line-height:1.68rem}
+ .steps{grid-template-columns:5.5rem 1fr;gap:.4rem}
+ th,td{padding:.42rem;font-size:.84rem}
+ .bar{font-size:.82rem}
+ header{padding:1rem .4rem}
+}
+@media(max-width:450px){.triptych{grid-template-columns:1fr}.bar>div{padding:.45rem .15rem}.bar>div.wide{flex:2}.steps>.line{padding:.45rem}.flow,.pair,.triptych,.blocks,.node{font-size:.9rem}}
+@page{size:A4 landscape;margin:12mm 13mm}
+@media print{
+ body{background:white;font-size:10.5pt;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ header,main{width:100%}header{display:none}
+ section{break-before:page;border:0;border-top:2pt solid var(--teal);border-radius:0;margin:0;padding:5mm 0 0}
+ section:first-child{break-before:auto}section:target{box-shadow:none}
+ h2{font-size:17pt}.intro{margin-bottom:3mm}
+ h3{margin:3mm 0 1mm;font-size:11pt}
+ .flow,.pair,.triptych,.blocks,.node,table,.steps>.line,.steps>.step,aside,figcaption{font-size:10pt}
+ .flow>div,.pair>div,.triptych>div,.blocks>div,.node{padding:2.5mm}
+ .steps{gap:1.2mm 3mm}.steps>.line,.steps>.step{padding:1.7mm}
+ td,th{padding:1.7mm 2.6mm}.bar>div{padding:1.6mm}
+ .formula,aside,figcaption,table,footer{margin-top:3mm}
+ footer{font-size:9pt}footer a:last-child{display:none}
+}
+</style>
+</head>
+<body>
+<header id="top">
+<a href="hisparse-rh2d-design.html">返回架构与实现设计</a>
+<h1>HiSparse 页块、地址与写回图册</h1>
+<p>每幅图可单独打开、引用或打印。蓝色表示输入与处理，绿色表示本次需要的结果，橙色表示失败分支或使用约束。内存条按逻辑边界绘制，字节数以标注为准。实现链接指向并排检出的源码树。</p>
+<nav aria-label="按问题定位图例">
+<a href="#units">页、块和对象</a><a href="#vllm">vLLM 块池和释放</a><a href="#cow">写时复制与引用</a><a href="#sglang">SGLang 三张表</a>
+<a href="#crud">页块增删改查</a><a href="#source">源行与读租约</a><a href="#destination">热槽与注意力下标</a><a href="#stride">热区层间交错</a>
+<a href="#c4">C4 双段</a><a href="#linear">线性与 MHA 双平面</a><a href="#spans">行对编译与越界</a><a href="#tiers">三级缓存与读放大</a>
+<a href="#decode">多步 decode</a><a href="#mirror">框架写回触发</a><a href="#write">窗口、提交与换版</a><a href="#manifest">前缀发布与复用</a>
+</nav>
+</header>
+<main>
+<section id="units">
+<h2>页、块、对象分别管理什么</h2>
+<p class="intro">一个请求的连续 token 区间可以跨多个物理块。对象按层和角色保存可单独验证的字节，公共前缀按约定的完整角色集合对外可见。</p>
+<figure>
+<h3>vLLM 示例 · source 每块 64 行，index 每块 128 行</h3>
+<div class="bar"><div class="hot"><b>一个公共前缀页 · 128 个位置</b>行数 = lcm(64, 128) · 请求内区间 [0, 128)</div></div>
+<div class="bar"><div><b>source 层 L · 第 0 块</b>位置 [0, 64) → block 89</div><div><b>source 层 L · 第 1 块</b>位置 [64, 128) → block 26</div></div>
+<div class="bar"><div><b>index 层 I · 第 0 块</b>位置 [0, 128) → index block 13</div></div>
+<h3>存储视图 · 此例只展示一个 source 层和一个 index 层</h3>
+<div class="flow">
+<div><b>公共页键</b>前缀链、模型配置与页规格共同确定。</div>
+<div><b>manifest</b>保存各角色对应的不可变对象引用。</div>
+<div><b>三个角色</b><code>source/L/0<br>source/L/1<br>index/I/0</code></div>
+<div><b>三个 ObjectRef</b>分别携带 key、op_id、size、digest。</div>
+</div>
+<figcaption>块号只在当前框架的分配域内解释。导入到另一请求后块号可以不同，同一份已发布 KV 内容仍可沿 role 找到。</figcaption>
+</figure>
+<aside>逻辑页、分配块和对象的数量由布局决定。SGLang 与 vLLM 的角色命名和兼容条件不同，不能仅因 token 序列相同就交换 manifest。</aside>
+<footer>实现依据 <a href="../vllm/vllm/v1/hisparse/external_prefix.py">PrefixLayout 与 PrefixPage</a><a href="../yuanrong-datasystem/python/yr/datasystem/hisparse.py">ObjectRef 与 manifest</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="vllm">
+<h2>vLLM · 块池怎样通知 worker 回收旧页</h2>
+<p class="intro">调度器管理 KVCacheBlock 的分配。每个外部源层的 worker 另有一张 SourceLayer.pages 表，将源块号绑定到当前 Page。两个引用计数的作用域不同。</p>
+<figure>
+<div class="flow">
+<div><b>调度器块池</b><code>get_new_blocks(n)</code><br>取得可用块号。外部源启用时把新分配的 ID 加入释放集合。</div>
+<div><b>释放线索</b><code>free_blocks(...)</code><br>本池可回收、非空块、ref_cnt 为零且无 block_hash 才加入集合。</div>
+<div><b>跨步元数据</b><code>released_sources</code><br>同一 ID 去重。告诉 worker 在本次使用前解除旧映射。</div>
+<div><b>worker 层表</b><code>source.release(id)</code><br>从 pages 移除旧 Page，递减 users，按持有情况清理。</div>
+</div>
+<h3>同一步中对块号的处理顺序</h3>
+<div class="flow">
+<div><b>排空前序工作</b>完成上一轮 draft 镜像与页交接，重试待清理的旧页。</div>
+<div><b>解绑旧身份</b>逐层消费释放 ID，防止复用块号时看到历史版本。</div>
+<div><b>绑定新来源</b>按需执行 host CoW、前缀导入和 restore。</div>
+<div><b>执行本步</b>层级换入按当前页表取数，写回产生新版本。</div>
+</div>
+<figcaption><code>KVCacheBlock.ref_cnt</code> 统计框架对块的使用。<code>Page.users</code> 统计层表内对同一 Page 的绑定，clone 过程中还包含临时保护引用。不再被请求引用的有哈希块仍可能保有缓存价值。</figcaption>
+</figure>
+<aside>释放集合同时接收分配与释放两类事件。只监听 free 会遗漏旧缓存块被重新分配时的清理。</aside>
+<footer>实现依据 <a href="../vllm/vllm/v1/hisparse/block_pool.py">SharedEventQueueBlockPool</a><a href="../vllm/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py">worker 步首处理</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="cow">
+<h2>vLLM · 共享 Page 与写时复制</h2>
+<p class="intro">以单个 SourceLayer 为例。块 89 和块 91 都是层内索引。V0、V1 在图中代表两份内容不同的 ObjectRef。valid 是一行一位的有效掩码。</p>
+<figure>
+<table>
+<thead><tr><th>操作</th><th>pages[89]</th><th>pages[91]</th><th>引用与内容</th></tr></thead>
+<tbody>
+<tr><td>首次提交</td><td>Page A → V0</td><td>空</td><td>A.users = 1，行 0–34 有效</td></tr>
+<tr><td>clone([(89, 91)])</td><td>Page A → V0</td><td>Page A → V0</td><td>A.users = 2。复制映射，两个槽指向同一页</td></tr>
+<tr><td>91 追加行 35</td><td>Page A → V0</td><td>提交前仍指向 A</td><td>读取 V0，复制到独立窗口，在偏移 35 处写新行</td></tr>
+<tr><td>提交成功后 _replace</td><td>Page A → V0</td><td><strong>Page B → V1</strong></td><td>A.users = 1，B.users = 1，B.valid 增加第 35 位</td></tr>
+<tr><td>release(89)</td><td>空</td><td>Page B → V1</td><td>A.users = 0，A 进入 retired 清理队列</td></tr>
+</tbody>
+</table>
+<h3>最后一个绑定离开后</h3>
+<div class="pair">
+<div><b>私有 Page · owner 有值</b>先清退该作用域的缓存和在途填充，再调用 <code>owner.close()</code>。在途访问未排空时保留待清理记录。</div>
+<div class="green"><b>公共 Page · binding 有值</b><code>binding.drop()</code> 递减绑定持有量，最后一个持有者退出才归还 LogicalRef。公共对象的删除由独立策略决定。</div>
+</div>
+<figcaption>clone 先快照所有源并增加临时保护，再替换各目标，最后放回保护引用，允许来源与目标交叉。整页覆盖无需回读 V0。部分覆盖即使 users=1 也会创建不可变新版本。</figcaption>
+</figure>
+<footer>实现依据 <a href="../vllm/vllm/v1/hisparse/external_source.py">Page、clone、_write、_replace 与 _drop</a><a href="../vllm/vllm/v1/hisparse/external_prefix.py">PrefixBinding</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="sglang">
+<h2>SGLang · 请求位置与三张映射表</h2>
+<p class="intro">以下为 DataSystemCoordinator 已接管的单步 CUDA DSA 请求。r 是请求槽，p 是请求内位置，j 是请求热区内的槽序号。各张表的值属于不同编号空间。</p>
+<figure>
+<div class="triptych">
+<div><b>模型逻辑行</b><code>req_to_token[r,p]</code><br>由请求池给出。prefill 通过设备池 translate 接口查到分散的 GPU 源行。</div>
+<div><b>提交后的历史行</b><code>req_to_host_pool[r,p] = p</code><br>历史位置用于定位页表。PD 接收阶段该表可先存临时 ingress 下标，完成释放后转换。</div>
+<div class="green"><b>当前设备行</b><code>req_to_device_buffer[r,j]</code><br>给出 GPU 物理行。另由 <code>req_device_buffer_tokens[L,r,j]</code> 记录该槽中的历史身份。</div>
+</div>
+<h3>第 L 层一次真实缺失 · 例 p=100，每页 64 行</h3>
+<div class="flow">
+<div><b>驻留判定</b>内核生成 <code>(r, 100, target)</code>，target 已是设备目标行。</div>
+<div><b>检查与分组</b>要求 <code>100 &lt; state.length</code>。分解为页 1、页内行 36。</div>
+<div><b>查版本</b><code>state.pages[L,1]</code><br>取出归属 transfer 和 ref，组装 (36, target)。</div>
+<div><b>完成后消费</b><code>gather_scoped</code> 补齐本层及共享索引关联层，成功后返回可用设备位置。</div>
+</div>
+<figcaption>普通错误会把本次失败来源对应的热槽身份重置为 −1 并抛出异常。无法确认 DMA 已排空时隔离设备状态。共享索引跟随层还要检查锚点层已经就绪。</figcaption>
+</figure>
+<aside>当前适配要求连续 MLA 行、HiSparseDSATokenToKVPool、index_kpool=1、无草稿 token。公共前缀还要求 compatibility_id 和 TP=PP=1。</aside>
+<footer>实现依据 <a href="../sglang/python/sglang/srt/managers/hisparse_datasystem.py">_admit、_set_logical_rows、_apply_plan 与 swap_in_selected_pages</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="crud">
+<h2>页块增删改查 · 一个私有尾页的四次操作</h2>
+<p class="intro">以 vLLM 第 L 层块 89 为例，每页 64 行。绿色列给出操作成功后其他读取者可以观察到的页表，V0、V1 代表不同的不可变对象。</p>
+<figure>
+<div class="steps">
+<div class="step">创建<br>Create</div><div class="flow three"><div><b>页表没有 89</b>设备产生行 0–9。</div><div>预留整页写窗口，写入这 10 行并提交为 V0。</div><div><b>89 → V0</b>valid = (1 &lt;&lt; 10) − 1。</div></div>
+<div class="step">读取<br>Read</div><div class="flow three"><div><b>当前位置 7</b>HBM miss，valid 第 7 位为 1。</div><div>读取 V0 第 7 行，等待设备可见，归还租约。</div><div><b>89 → V0</b>内容与页表保持一致，目标热槽就绪。</div></div>
+<div class="step">更新<br>Update</div><div class="flow three"><div><b>追加行 10</b>旧页 V0 只有 10 行有效。</div><div>拷贝旧页、覆盖新行，确认提交后替换映射。</div><div><b>89 → V1</b>valid 增加位 10，V0 单独退役。</div></div>
+<div class="step">删除<br>Delete</div><div class="flow three"><div><b>块 89 释放</b>调度器传递 released_sources。</div><div>worker 解除绑定，最后一个用户离开后排空旧访问。</div><div><b>89 → 空</b>私有 owner 可关闭。失败可重试清理。</div></div>
+</div>
+<figcaption>每个块各自提交。多块镜像过程中发生失败时，已经成功更新的块可能仍已生效。上层须阻断该步消费，并按实际完成状态清理或恢复。</figcaption>
+</figure>
+<aside>私有尾页可以只有部分行有效。跨请求发布要求源页完整、角色齐备。解绑一个公共块只释放本地持有。</aside>
+<footer>实现依据 <a href="../vllm/vllm/v1/hisparse/external_source.py">SourceLayer</a><a href="../hisparse_onload/bridge.py">PageTransfer</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="source">
+<h2>源地址 · 从请求位置到只读视图</h2>
+<p class="intro">vLLM 外部页源，普通 staged 读分支。示例 p=100，页长 B=64，源块表第 1 项为 89，每行 1,152 B。所有行号和页号从 0 开始。</p>
+<figure>
+<div class="flow">
+<div><b>请求内位置 p</b><code>p = 100</code><br>按请求行选择 host_block_table。</div>
+<div><b>页号与页内偏移</b><code>page, off = divmod(p,B)<br>→ (1,36)</code></div>
+<div><b>查表得到块号</b><code>b = host_block_table[r,1]<br>→ 89</code></div>
+<div><b>外部源行号 g</b><code>g = b × B + off<br>→ 5,732</code></div>
+</div>
+<h3>仅在需要该源行时 · 每层独立取版本</h3>
+<div class="flow">
+<div><b>按块分组</b><code>divmod(g,64)</code> 得 (89,36)。检查该行有效，再组装行对。</div>
+<div><b>查层表</b><code>SourceLayer.pages[89].ref</code> 得到 ObjectRef。Page.transfer 给出会话。</div>
+<div><b>绑定本次访问</b><code>acquire_read(ref)</code> 核对权限、大小、摘要，持有 ReadLease.view。</div>
+<div><b>源字节地址</b><code>src_addr = base(view) + 41,472</code><br>只在租约有效时可用。</div>
+</div>
+<div class="formula">src_addr = base(ReadLease.view) + off × segment.stride + segment.offset<br>36 × 1,152 + 0 = 41,472 B。单个对象只包含这一页，无需再加 89 × page_bytes。</div>
+<figcaption>公共页在前缀匹配、导入或发布校验时解析 manifest。正常 decode 已持有页表，逐层按需绑定分片。已就绪 pinned 命中使用缓存租约，设备直写由 B 持有源视图。</figcaption>
+</figure>
+<footer>实现依据 <a href="../vllm/csrc/hisparse_kernels.cu">translate_topk_entry</a><a href="../vllm/vllm/v1/hisparse/external_source.py">SourceLayer.gather</a><a href="../yuanrong-datasystem/python/yr/datasystem/hisparse.py">ReadLease</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="destination">
+<h2>目的地址 · 热槽、物理行和 attention 下标</h2>
+<p class="intro">vLLM 示例。j=71 是当前请求的逻辑热槽，每热块 H=64 行，热块表第 1 项映射到物理块 41。当前层块步长为 294,912 B，一行 1,152 B。</p>
+<figure>
+<div class="flow">
+<div><b>选择逻辑热槽</b>驻留解析器在允许替换的槽中选 <code>j = 71</code>。</div>
+<div><b>块列与槽内行</b><code>col, slot = divmod(j, H)<br>→ (1,7)</code></div>
+<div><b>查热块表</b><code>blk = hot_block_table[state_row, col]<br>→ 41</code></div>
+<div><b>紧凑物理行号</b><code>d = blk × H + slot<br>→ 2,631</code></div>
+</div>
+<h3>同一个设备位置的两种表达</h3>
+<div class="pair">
+<div><b>供搬运算子使用 · 字节地址</b><code>dst_addr = layer_base + blk × block_stride_bytes + slot × row_bytes</code><br>层基址 + 41 × 294,912 + 7 × 1,152<br><strong>层基址 + 12,099,456 B</strong></div>
+<div class="green"><b>供 attention 使用 · 视图行号</b><code>attn_idx = blk × attention_block_stride + slot</code><br>步长 = 294,912 / 1,152 = 256<br><strong>41 × 256 + 7 = 10,503</strong></div>
+</div>
+<div class="formula">核验　10,503 × 1,152 = 12,099,456 B。d 将块看作紧凑排列，attn_idx 还包含层间空隙。</div>
+<figcaption>无效位置输出 −1，attention 必须屏蔽。一个有效的热槽下标只有在相应搬运已完成、消费流可见后才能交给计算。</figcaption>
+</figure>
+<footer>实现依据 <a href="../vllm/csrc/hisparse_kernels.cu">get_physical_hot_row、store_hot_index</a><a href="../vllm/vllm/v1/hisparse/runtime.py">attention_block_stride</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="stride">
+<h2>热区步长 · 同一缓冲区中交错存放四层</h2>
+<p class="intro">这是带层间间隔的算例。每个逻辑热块 64 行，每行 1,152 B，同一物理块里四层各占 73,728 B。图中绿色区域属于层 C。</p>
+<figure>
+<p class="label">物理块 b · 分配基址 + b × 294,912 B</p>
+<div class="bar"><div><b>层 A</b>+0</div><div><b>层 B</b>+73,728</div><div class="hot"><b>层 C</b>+147,456</div><div><b>层 D</b>+221,184</div></div>
+<p class="label">物理块 b+1 · 分配基址 + (b+1) × 294,912 B</p>
+<div class="bar"><div><b>层 A</b>+0</div><div><b>层 B</b>+73,728</div><div class="hot"><b>层 C</b>+147,456</div><div><b>层 D</b>+221,184</div></div>
+<div class="formula">layer_C_base = allocation_base + 147,456 B<br>layer_C_addr(b, row) = layer_C_base + b × 294,912 + row × 1,152</div>
+<div class="pair">
+<div><b>张量视图</b>块间距取 <code>tensor.stride(0) × element_size()</code>。每个块内的行连续，张量起始偏移已经包含本层位置。</div>
+<div class="green"><b>实际可访问范围</b>N 个块的当前层视图跨度为 <code>(N−1) × 294,912 + 73,728</code> B。最后一个有效行之后立即结束。</div>
+</div>
+<figcaption>块内本层载荷与块步长之间相差 221,184 B，其中存有其他层数据。将 view 直接按紧凑行展开会破坏邻层。只有单层连续分配时才可在此例使用 73,728 B 的块步长。</figcaption>
+</figure>
+<footer>实现依据 <a href="../vllm/vllm/v1/hisparse/external_source.py">_tensor_layout、_raw</a><a href="../hisparse_onload/layout.py">RowLayout.linear</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="c4">
+<h2>C4 · 一页中的 value、scale 与尾部保留区</h2>
+<p class="intro">共享算子的双段测试布局。页长 64 行，页步长 37,440 B。图中使用左闭右开字节区间，value 与 scale 分开存放。框架适配器的线性行约束需单独核对。</p>
+<figure>
+<div class="bar">
+<div class="wide"><b>value 平面 · 36,864 B</b>[0, 36,864) · 64 × 576</div>
+<div class="hot grow"><b>scale 平面 · 512 B</b>[36,864, 37,376) · 64 × 8</div>
+<div class="pad"><b>padding · 64 B</b>[37,376, 37,440)</div>
+</div>
+<div class="formula">RowLayout(64, 37440, (Segment(0,576,576), Segment(36864,8,8)))<br>value(i) = page_base + 576i　　scale(i) = page_base + 36,864 + 8i</div>
+<table><thead><tr><th>逻辑行</th><th>value 字节区间</th><th>scale 字节区间</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>[0, 576)</td><td>[36,864, 36,872)</td><td>同一逻辑行对应两次区间访问</td></tr>
+<tr><td>63</td><td>[36,288, 36,864)</td><td>[37,368, 37,376)</td><td>最后一段刚好结束在 padding 前</td></tr>
+<tr><td>64</td><td>[37,440, 38,016)</td><td>[74,304, 74,312)</td><td>下一页第 0 行，偏移已加一页</td></tr>
+</tbody></table>
+<figcaption>一行有效载荷 584 B。连续页寻址按 37,440 B 进位。反向 write_blocks 只修改选中的段，页尾 64 B 的哨兵字节必须保持原值。</figcaption>
+</figure>
+<footer>实现依据 <a href="../onload_tests/test_operators.py">跨页与反向写测试</a><a href="../onload_tests/test_cuda.py">CUDA 用例</a><a href="../hisparse_onload/layout.py">Segment(offset, stride, length)</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="linear">
+<h2>线性行与 MHA 双平面如何落到同一热槽</h2>
+<p class="intro">取现场回放形状，每页 16 行，2 个 KV 头、head_dim 32，fp16。一个平面的一行有 2 × 32 × 2 = 128 B，完整 K/V 行有 256 B。</p>
+<figure>
+<h3>存储侧 · 同样的逻辑内容，三种分片方式</h3>
+<p class="label">linear · 一个 4,096 B 对象。每行相邻存 K、V</p>
+<div class="bar"><div>K0 · 128 B</div><div class="hot">V0 · 128 B</div><div>K1</div><div class="hot">V1</div><div class="pad grow">… 其余 14 行 …</div></div>
+<p class="label">plane-major · 一个 4,096 B 对象。两个段的页内基址分别为 0 和 2,048</p>
+<div class="bar"><div>K0 … K15 · [0, 2048)</div><div class="hot">V0 … V15 · [2048, 4096)</div></div>
+<p class="label">split-kv · 两个独立的 2,048 B 对象。每个对象均从偏移 0 开始</p>
+<div class="pair"><div><b>K 对象</b>源行 i 的起点为 i × 128 B。</div><div class="green"><b>V 对象</b>源行 i 的起点也为 i × 128 B。</div></div>
+<h3>设备侧 · 示例把源行 5 写入目标槽 3</h3>
+<div class="bar"><div class="pad">槽 0 … 2</div><div><b>K5</b>[768, 896)</div><div class="hot"><b>V5</b>[896, 1024)</div><div class="pad">槽 4 … 15</div></div>
+<figcaption>两个对象各自读取 [640, 768)，目标段步长均为 256 B，偏移分别为 0、128 B。只有全部分片可见后才能消费该行。此为回放布局能力，实际模型还需匹配量化、旋转编码和头分片语义。</figcaption>
+</figure>
+<footer>实现依据 <a href="../onload_tests/replay_kv.py">KVShape.layouts 与 objects</a><a href="../hisparse_onload/layout.py">RowLayout 与 Segment</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="spans">
+<h2>跨页搬运 · 从行对编译到字节区间</h2>
+<p class="intro">算子测试用例。源页每页 64 行、37,440 B，value 和 scale 分平面。目标页每页 2 行、1,200 B，首行从偏移 3 开始，两段随行交错。下列偏移均以各自缓冲区开头为零点。</p>
+<figure>
+<div class="flow three">
+<div><b>输入行对</b><code>[(63,0), (64,1), (0,3), (63,0)]</code><br>末项完全重复，保留第一次。</div>
+<div><b>分别算两端的页内位置</b>源 64 在第 1 页行 0。目的 3 在第 1 页行 1。两端独立做 divmod。</div>
+<div><b>输出 int64 数组</b>每行两个段，生成 6 个 <code>[src, dst, bytes]</code>。共 1,752 B。</div>
+</div>
+<div class="formula">offset(row, seg) = (row // page_rows) × page_bytes + (row % page_rows) × seg.stride + seg.offset</div>
+<table>
+<thead><tr><th>源行 → 目的行</th><th>value · 576 B</th><th>scale · 8 B</th><th>目标写入范围</th></tr></thead>
+<tbody>
+<tr><td>63 → 0</td><td>[36,288 → 3] × 576</td><td>[37,368 → 579] × 8</td><td>[3, 587)</td></tr>
+<tr><td>64 → 1</td><td>[37,440 → 597] × 576</td><td>[74,304 → 1,173] × 8</td><td>[597, 1,181)</td></tr>
+<tr><td>0 → 3</td><td>[0 → 1,797] × 576</td><td>[36,864 → 2,373] × 8</td><td>[1,797, 2,381)</td></tr>
+</tbody>
+</table>
+<figcaption>目标 value、scale 的段偏移分别为 3 和 579，步长均为 594。只有按计划顺序相邻且两端地址都连续的区间才能合并。例中源端分平面，六段保持独立。区间数、WR 数、CQE 数属于不同计量单位。</figcaption>
+</figure>
+<aside>不同源写同一目标、索引为负、两端段长度序列不匹配、物理端点越界均在提交前拒绝。不会把行间空隙或整页 padding 当成有效负载。</aside>
+<footer>实现依据 <a href="../hisparse_onload/layout.py">row_pairs、compile_spans 与 merge_adjacent_spans</a><a href="../onload_tests/test_operators.py">C4 非对称跨页用例</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="tiers">
+<h2>三级缓存 · HBM 缺失后数据从哪里来</h2>
+<p class="intro">A 是消费端，B 持有对象。每个 top-k 位置先查本层 GPU 驻留状态。已有 HBM 行直接参加 attention。仅对真实缺失，按对象版本查询可选的 A 端热页池。</p>
+<figure>
+<div class="flow three">
+<div><b>GPU HBM · 行</b>框架按请求和层维护热槽。选中已驻留身份时无需传输。</div>
+<div><b>A 端 pinned DRAM · 分片</b>用作用域和不可变对象版本匹配。已就绪则持读保护和缓存槽，只向 HBM 搬所选行。</div>
+<div><b>B 端 DataSystem · 对象</b>未命中才启动冷读。依据模式与准入结果选择以下路径，GPU 可见后释放在途资源。</div>
+</div>
+<h3>冷读的数据方向 · 箭头从 B 指向 A</h3>
+<div class="steps">
+<div class="step">staged<br>普通读</div><div class="flow three"><div>从 B 取整个分片。</div><div>A 持有 ReadLease。达到准入条件时可复制整页进 pinned 池。</div><div>按行 gather 到 HBM。即使主存命中，仍需 H2D。</div></div>
+<div class="step">staged<br>dualreg</div><div class="flow three"><div>仅对准入且可分配的槽发起注册写。</div><div>B 直写 A 的 URMA 与 CUDA 双注册主存槽。等完成并验证摘要。</div><div>直接从同槽做 H2D，省去一次填池 CPU 整页复制。</div></div>
+<div class="step">required<br>设备直写</div><div class="flow three"><div>B 持源租约，A 备好目的视图。</div><div>按选中区间写 GPU。冷读不经 A 端 DRAM，能力缺失则报错。</div><div>等待 GPU 可见。此次写入不会同时产生主存副本。</div></div>
+</div>
+<figcaption>required 需显式允许 <code>allow_required_hits</code> 才可使用热池。命中走 H2D，晋升靠另一次主存取数。dualreg 只用于 staged。SDK 窗口、worker 共享内存、进程 pinned 池和 HBM 应分别核算。现场已验证双注册主存目标，尚缺集成态 GPU 直写性能对照。</figcaption>
+</figure>
+<aside>历史双机四页案例每页 64 行、每平面 144 个 fp32，两个平面共物化 294,912 B。选中 8 行只搬 9,216 B，有效比例 1/32。按页缓存能否回本取决于后续复用。</aside>
+<footer>实现依据 <a href="../hisparse_onload/host_cache.py">HostPageCache</a><a href="../hisparse_onload/bridge.py">冷读与热池分支</a><a href="compat/rh2d-field-analysis-20261215.md">现场复核与分母</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="decode">
+<h2>多步 decode · 准入一次，逐步逐层查驻留</h2>
+<p class="intro">请求先导入连续完整前缀，补算剩余 prefill。下例为两个生成步、每步两层的逻辑顺序。每次只补当前 attention 依赖的历史行，新生成行按框架触发时机写回。</p>
+<figure>
+<div class="flow three">
+<div><b>准入与前缀确认</b>前缀键 → resolve → 按角色检查连续完整页 → retain 并绑定页表。缺口之后重新计算。</div>
+<div><b>步 t</b>层 0 查驻留 → 补缺 → attention<br>层 1 查驻留 → 补缺 → attention<br>记录各层新增 KV，触发镜像。</div>
+<div><b>步 t + 1</b>使用更新后的历史与热槽身份。重新选择 top-k 并逐层执行，直至停止，随后排空和释放。</div>
+</div>
+<h3>放大其中一层 · 以 vLLM 外部页源为例</h3>
+<div class="flow">
+<div><b>驻留解析</b>top-k、有效长度、热槽身份和替换状态进入 <code>hisparse_resolve_residency</code>。命中直接得下标。</div>
+<div><b>压缩真实缺失</b>读取 <code>swap_counts</code> 个有效源行 g / 目的行 d。按块分组，查 Page.valid 与 ref。</div>
+<div><b>同一步补齐</b>常规 staged 走 <code>acquire_read(s)</code> 与 <code>gather_rows</code>。热池命中和 RH2D 各有独立读路径。</div>
+<div><b>可见后消费</b>所有依赖完成，当前层才能使用注意力下标。全命中时跳过读。共享索引组按组协调。</div>
+</div>
+<figcaption>“一次 resolve”描述请求准入阶段。retain、发布冲突校验或恢复可能再次查询。稳态 decode 直接查增量维护的页表。SDK <code>prefetch</code> 可返回 Future[ReadLease]，热池预取独立管理任务。两者都可关闭。</figcaption>
+</figure>
+<aside>设备行是按步按层产生的，<code>write_blocks</code> 的实际调用次数取决于镜像策略、分组、跨页与延后写回。读失败必须阻止当步 attention。普通错误使相关热槽身份失效，无法确认排空则隔离并阻断继续使用。</aside>
+<footer>实现依据 <a href="../vllm/vllm/v1/hisparse/runtime.py">vLLM 驻留与异常处理</a><a href="../sglang/python/sglang/srt/managers/hisparse_datasystem.py">SGLang 换入</a><a href="../yuanrong-datasystem/python/yr/datasystem/hisparse.py">SDK 读与预取</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="mirror">
+<h2>框架触发点 · 哪一行在何时写回</h2>
+<p class="intro">设备写成的新行需等生产流就绪。vLLM 传递设备到逻辑源的映射区间，SGLang 使用请求槽与追加位置。两个适配器均将单个对象的实际写入交给 PageTransfer.write。</p>
+<figure>
+<h3>vLLM · 行镜像与整块迁移</h3>
+<div class="flow">
+<div><b>记录就绪</b>启用主机镜像时，<code>_enqueue_layer_mirror</code> 记录层事件。<code>finish_forward</code> 记录 forward 事件。</div>
+<div><b>收集待写层</b><code>_finish_mirror_phase</code> 经 <code>_enqueue_host_mirror</code> 处理剩余工作。行路径进入 <code>_enqueue_row_dma</code>。</div>
+<div><b>外部源分支</b>流等待相应事件。按层传入设备张量和 <code>(src, dst, count)</code> 区间给 <code>SourceLayer.mirror</code>。</div>
+<div><b>按目的块落页</b>拆区间、核对同一目的行来源。按块调用 <code>_write</code>，提交后替换 Page。后续 flush 处理公共前缀。</div>
+</div>
+<p class="label">整块写回还可经 _submit_transfers → _transfer_external_pages(restore=False) → source.mirror。恢复方向走 gather。延期工作需要在 _finish_previous_step 收尾。</p>
+<h3>SGLang · 下一步备份前一 token，示例 length=102</h3>
+<div class="flow">
+<div><b>定位待写位置</b><code>_eager_backup_previous_token</code> 跳过首次或已备份项。state.length=100 时取 pos=102−2=100。</div>
+<div><b>等生产流</b>从 <code>req_to_device_buffer[r,min(pos,device_buffer_size)]</code> 取得 GPU 源行 src。</div>
+<div><b>只允许追加</b><code>_write_rows(state,100,[src],kv_layers)</code> 逐层封存新版本，更新 state.pages，再增加 length 至 101。</div>
+<div><b>更新逻辑映射</b>调用者在成功返回后设置 <code>req_to_host_pool[r,100] = 100</code>。准入时另由 <code>_set_logical_rows</code> 整批设置。</div>
+</div>
+<figcaption>写入失败不得推进尚未完成的映射。多层、多个块之间没有统一回滚事务，调用方应中止已失败的请求并清理部分完成状态。</figcaption>
+</figure>
+<footer>实现依据 <a href="../vllm/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py">HiSparse worker</a><a href="../vllm/vllm/v1/hisparse/external_source.py">SourceLayer.mirror</a><a href="../sglang/python/sglang/srt/managers/hisparse_datasystem.py">SGLang 写回</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="write">
+<h2>一次私有写回 · 窗口、对象和页表何时变化</h2>
+<p class="intro">以 vLLM 追加行 35 为例。原 Page A 的 0–34 位有效。源设备张量已产生新行。PageTransfer.write 用行对决定写入位置，成功返回 ObjectRef 后由 SourceLayer._write 更新页表。</p>
+<figure>
+<div class="flow">
+<div><b>准备旧页底本</b>部分覆盖时读取 base_ref，复制原字节并归还读租约。首次写或整页覆盖省去回读。</div>
+<div><b>begin_write → 窗口</b>按 op_id 和整页 size 同步预留本机写额度，得到 WriteLease.view。若有底本，先填回窗口。</div>
+<div><b>write_blocks → 字节</b>根据两端布局和行对提交 D2H。CUDA 可异步执行，调用方以 Completion.wait() 等待窗口写成。</div>
+<div><b>commit → ObjectRef</b>计算摘要，记录 intent，写入不可变对象并确认 receipt。随后由框架替换 Page。</div>
+</div>
+<table>
+<thead><tr><th>检查点</th><th>本机窗口</th><th>SourceLayer.pages[b]</th><th>共享 manifest</th></tr></thead>
+<tbody>
+<tr><td>begin_write 后</td><td>已预留。新行尚未写入</td><td>A，valid 仍为低 35 位</td><td>不变</td></tr>
+<tr><td>wait 返回后</td><td>整页中行 35 已更新</td><td>A，旧版仍可读</td><td>不变</td></tr>
+<tr><td>commit 确认后</td><td>正常提交已归还额度</td><td>调用者拿到新 ref，尚待换版</td><td>不变</td></tr>
+<tr><td>_replace 之后</td><td>不再依赖临时窗口</td><td><strong>B，valid = A.valid | (1 &lt;&lt; 35)</strong></td><td>私有追加无需发布</td></tr>
+</tbody>
+</table>
+<figcaption>begin_write 和 abort 是同步本机租约操作。commit 与 query_commit 同步访问存储。远端结果不明时按 op_id 查回执，核对 op_id、size、digest 后才能接受。abort 只释放仍打开的本机租约，不撤回已经封存的远端对象。</figcaption>
+</figure>
+<aside>已排空的错误走 abort，当前块保留原映射。DrainError 表示目标仍可能被写入，需隔离窗口和相关设备状态。此时禁止直接回收缓冲区。</aside>
+<footer>实现依据 <a href="../hisparse_onload/bridge.py">PageTransfer.write</a><a href="../yuanrong-datasystem/python/yr/datasystem/hisparse.py">WriteLease、commit 与 abort</a><a href="../vllm/vllm/v1/hisparse/external_source.py">SourceLayer._write</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+
+<section id="manifest">
+<h2>公共前缀 · 从分片提交到另一请求可见</h2>
+<p class="intro">共享单位是一段完整、可复现的 token 历史。页键需绑定模型与布局身份、历史及隔离条件。所有必需角色都有可核实的版本才能发布。decode 私有尾页保留在请求作用域内。</p>
+<figure>
+<h3>请求 A · prefill 产出</h3>
+<div class="flow">
+<div><b>设备行进入窗口</b><code>write_blocks</code> 只写本机字节。vLLM 私有源先完成镜像，公共化时要求 valid 等于 full_mask。</div>
+<div><b>逐对象封存</b>commit 或 put 封存对象并返回 ObjectRef。私有完整源由 share 读取后另存公共对象，已公共的源可直接复用。</div>
+<div><b>逐角色检查</b>汇总 <code>role → ObjectRef</code>。检查角色集合、来源、对应 receipt 和分片存在性。</div>
+<div><b>publish 发布整页</b>确认唯一 manifest。并发发布者核对胜出内容。验证通过后才能把页面绑定为公共来源。</div>
+</div>
+<div class="pair" style="margin-top:.8rem">
+<div><b>vLLM</b>一页含 <code>lcm(source_rows,index_rows)</code> 个 token。每层各块用 <code>source/{layer}/{i}</code> 与 <code>index/{layer}/{i}</code> 命名。</div>
+<div><b>SGLang</b>按页面汇集各层 <code>kv{layer}</code> 与索引分片。通过配置的 compatibility_id 约束兼容域。不同框架不能凭相同 token 直接互认布局。</div>
+</div>
+<h3>请求 B · 只导入连续可用前缀，示例每页 64 token</h3>
+<div class="bar"><div class="hot"><b>页 0 · 完整</b>retain → 绑定</div><div class="hot"><b>页 1 · 完整</b>retain → 绑定</div><div class="pad"><b>页 2 · 缺失</b>从 token 128 补算</div><div><b>页 3 · 完整</b>不能越过缺口复用</div></div>
+<figcaption>resolve 按输入键返回角色映射或空项。retain 再确认分片并建立 LogicalRef。导入时恢复索引并绑定源版本，随后按真实缺失申请短期 ReadLease。目录不完整、历史分歧或依赖失效时，禁止把有缺口的前缀作为连续命中。</figcaption>
+</figure>
+<footer>实现依据 <a href="../vllm/vllm/v1/hisparse/external_prefix.py">vLLM 匹配与发布</a><a href="../sglang/python/sglang/srt/managers/hisparse_datasystem.py">SGLang _publish_page</a><a href="../yuanrong-datasystem/python/yr/datasystem/hisparse.py">候选、resolve 与 retain</a><a href="#top">图册目录 ↑</a></footer>
+</section>
+</main>
+</body>
+</html>

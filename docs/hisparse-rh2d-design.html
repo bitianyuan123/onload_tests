@@ -1,0 +1,1064 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HiSparse on DataSystem · 稀疏换入的工程设计与性能边界</title>
+<style>
+:root{--ink:#142d48;--muted:#476077;--teal:#00685f;--line:#cfdee3;--sea:#e8f7f3;--ice:#f1f6f9;--rust:#884716}
+*{box-sizing:border-box}html{scroll-padding-top:1.25rem}body{margin:0;background:#eff4f6;font:16px/1.76 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;color:var(--ink);overflow-wrap:anywhere}
+header,main,footer{max-width:1460px;width:96%;margin:auto}header{padding:2rem 1.4rem 1.6rem}h1,h2,h3{line-height:1.38;letter-spacing:-.025em;text-wrap:pretty}h1{font-size:clamp(1.75rem,3.1vw,2.8rem);margin:.7rem 0}h2{font-size:1.75rem;margin:0 0 1rem}h3{margin:2rem 0 .4rem;font-size:1.24rem;color:#174564}
+a{color:var(--teal);text-underline-offset:.22em}a:hover,a:focus{color:#034b8e}header p{color:var(--muted);max-width:64em;margin:.55rem 0}
+main{display:grid;grid-template-columns:230px minmax(0,1fr);gap:1.35rem;align-items:start}nav{position:sticky;top:12px;max-height:95vh;overflow:auto;padding:.65rem .3rem;font-size:.92rem}nav a{display:block;text-decoration:none;padding:.48rem .75rem;line-height:1.56;border-left:3px solid #c6d5df}nav a:hover,nav a.active{background:#fff;border-color:var(--teal)}article{min-width:0}section{background:#fff;border-radius:6px;border:1px solid var(--line);padding:clamp(1rem,2.5vw,2.5rem);margin-bottom:1.5rem;border-top:4px solid var(--teal)}section:last-child{margin-bottom:0}
+code{font: .91em/1.6 "DejaVu Sans Mono",monospace;background:var(--ice);color:#103d56;padding:.08em .24em;border-radius:3px}pre{overflow:auto;white-space:pre-wrap;margin:.75rem 0}pre code{display:block;padding:1rem}blockquote{background:var(--sea);border-left:4px solid var(--teal);padding:.35rem 1.25rem;margin:1.25rem 0}blockquote p{margin:.55rem 0}strong{color:#123e54}p{margin:.7rem 0}li{margin:.45rem 0}ul,ol{padding-left:1.4rem}
+figure,.table{margin:1.25rem 0 1.55rem}figure{border:1px solid var(--line);border-radius:6px}figcaption{background:var(--ice);font-weight:600;padding:.65rem 1rem;line-height:1.55}figcaption b,.tag{color:var(--teal);font-size:.86rem;font-weight:700;letter-spacing:.06em}.canvas{overflow-x:auto;padding:1rem}.mermaid:has(svg){white-space:normal}.mermaid{margin:0 auto;text-align:center;background:white;overflow:visible}.mermaid svg{height:auto;vertical-align:middle}.table{overflow:auto}table{border-collapse:collapse;width:100%;font-size:.93rem;line-height:1.62}th,td{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.65rem .68rem}th{background:#163c56;color:white}th:first-child{width:19%}td:first-child{font-weight:600}tr:nth-child(even){background:#f6fafb}footer{padding:1.4rem 0 3rem;text-align:right}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:.9rem;margin:1.25rem 0}.stats div{padding:1rem;background:var(--ice);border-left:3px solid #7996ad;font-size:.9rem}.stats b{display:block;font-size:1.55rem;line-height:1.42}.stats div:last-child{background:#fff6e8;border-color:var(--rust)}
+@media(max-width:1020px){main{display:block}nav{display:grid;grid-template-columns:1fr 1fr;position:static;max-height:none;margin-bottom:1rem}nav a{padding:.35rem .6rem}header{padding:1.25rem .5rem .25rem}}
+@media(max-width:700px){body{font-size:15px}h2{font-size:1.45rem}.stats{grid-template-columns:1fr}.stats div{padding:.6rem .8rem}table{min-width:680px}nav{font-size:.84rem}.canvas{padding:.5rem}}
+@media print{@page{size:A4;margin:13mm}body{background:white;font-size:10pt}main{display:block;width:auto}nav,footer{display:none}section{padding:0;border:none}section:is(#strategy,#object,#decode,#evidence,#upstream){break-before:page}section:first-child{break-before:auto}h2,h3{break-after:avoid}figure{margin:.7rem 0}.canvas{padding:5px}body{line-height:1.52}table{font-size:9pt;line-height:1.43}th,td{padding:.42rem}h2,h3,figcaption{break-after:avoid}tr,figure,blockquote{break-inside:avoid}.table,.canvas{overflow:visible}pre.mermaid{min-width:0!important}.mermaid svg{max-height:169mm!important;max-width:100%!important}table{min-width:0}th{color:var(--ink);background:#e9f1f6}header{padding:0 0 1rem}}
+</style>
+</head>
+<body>
+<header id="top">
+<div class="tag">HISPARSE　/　DATASYSTEM　　 2026.12.15　　 工程设计与验收</div>
+<h1>长上下文稀疏换入的工程设计与性能边界</h1>
+<p>从一次请求的准入，跟踪一个 KV 行如何进入共享页、按层返回 GPU，直到最后一位读者释放它。文中的 A 是推理节点，B 是池端。计时数据全部注明工作量与证据范围。</p>
+<p><a href="hisparse-rh2d-layout-atlas.html">16 幅独立页块图</a>　·　<a href="compat/rh2d-field-analysis-20261215.md">双机性能复核</a>　·　<a href="compat/rh2d-next-field-20261215.md">现场执行与复测</a>　·　<a href="README.md">阅读指南</a></p>
+</header>
+<main><nav aria-label="章节"><a href="#needs">一　需求分析与决策</a>
+<a href="#strategy">二　实现思路与全景</a>
+<a href="#object">三　实现设计 · 页与引用</a>
+<a href="#meta">目录解析与传输契约</a>
+<a href="#decode">四　详细设计 · 多步 decode</a>
+<a href="#write">写回、发布与回收</a>
+<a href="#read">三级缓存与读取流水</a>
+<a href="#wire">URMA、GPU 写入与失败隔离</a>
+<a href="#evidence">功能状态与性能证据</a>
+<a href="#upstream">上游适配与扩展路线</a></nav><article>
+<section id="needs"><h2>一　需求分析与决策</h2>
+<p>当并发请求的历史 KV 超过本机可用 DRAM，调度器可以让新请求排队，也可以让远端池承担历史容量。比较两者时，固定相同的请求到达序列和主机预算，同时考察排队、首 token、后续间隔和按时完成的工作量。<strong>增加同时在池中的请求数只证明容量变大。</strong> 服务收益还取决于能否在一层 attention 开始前取齐本步真正缺少的行。</p>
+<div class="stats"><div><b>10 GiB / 请求</b>容量回放。A 回放进程限额 32 GiB，本机两路完成，四路触及限额。</div><div><b>61.21 → 85.81 ms</b>512 KiB / 请求的小页实验。热点 0.9，单口 copy 与现场流水双注册的换入 p99。</div><div><b>尚无上线依据</b>容量回放中，远端四路的 TPOT 中位数约为本地两路的 90.8 倍。真实模型仍待验证。</div></div>
+
+<blockquote>
+<p>当前建议。能驻留时先用本机 pinned。容量不足时，将 staged 批量读作为功能基线，优先测二次访问准入。双注册、合并控制调用和 required 分别放在实验开关后。不同负载的 p99 和 TPOT 不可相除。</p>
+</blockquote>
+<h3>场景视图</h3>
+<figure><figcaption><b>图 01</b>　同一批长请求的准入与交付选择</figcaption><div class="canvas"><pre class="mermaid">flowchart TD
+ R[&quot;请求到达 · 长历史与并发&quot;] --&gt; P{&quot;连续公共前缀可复用？&quot;}
+ P --&gt;|完整页| B[&quot;保留逻辑引用 · 恢复 index&quot;]
+ P --&gt;|存在缺口| C[&quot;在首个缺口截断 · 计算剩余前缀&quot;]
+ B --&gt; S{&quot;本地历史预算足够？&quot;}
+ C --&gt; S
+ S --&gt;|足够| L[&quot;本机 pinned · 对照组&quot;]
+ S --&gt;|不足| Q[&quot;限制 active · 其余排队&quot;]
+ S --&gt;|不足| D[&quot;分片留在 B · A 只留窗口和热集&quot;]
+ D --&gt; H[&quot;每层查 HBM · 只取缺失的历史行&quot;]
+ L --&gt; M[&quot;相同到达量 · 正确性与达标吞吐&quot;]
+ Q --&gt; M
+ H --&gt; M</pre></div></figure>
+
+<h3>用例图</h3>
+<figure><figcaption><b>图 02</b>　请求方、运维与存储角色的协作</figcaption><div class="canvas"><pre class="mermaid">flowchart LR
+ A[&quot;请求方&quot;] --&gt; P([&quot;复用最长连续完整前缀&quot;])
+ A --&gt; D([&quot;持续生成与取消&quot;])
+ S[&quot;推理调度器&quot;] --&gt; P
+ S --&gt; D
+ P --&gt; M([&quot;保留清单依赖并恢复索引&quot;])
+ D --&gt; G([&quot;按层取回缺失行&quot;])
+ D --&gt; W([&quot;追加私有尾页并释放&quot;])
+ B[&quot;池端服务&quot;] --- M
+ B --- G
+ B --- W
+ O[&quot;现场验证者&quot;] --&gt; X([&quot;校验传输、回收与性能&quot;])
+ X -.-&gt; G
+ X -.-&gt; W</pre></div></figure>
+
+<div class="table"><table>
+<thead>
+<tr>
+<th>使用条件</th>
+<th>成功交付</th>
+<th>失败边界</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>完整 prefill、分块 prefill 与跨请求命中</td>
+<td>当前请求能继续写，其他请求只看见首个缺口前的完整页，KV 与索引来自同一兼容版本</td>
+<td>半页、角色缺失、内容冲突不能越过缺口，保留当前生产者可用的私有版本</td>
+</tr>
+<tr>
+<td>连续 decode 与暂停恢复</td>
+<td>HBM 命中直接用，真 miss 同一步补齐，重复选择保留原次序，padding 被屏蔽</td>
+<td>有效 token 缺字节时停止该步，禁止通过删掉这个 token 继续计算</td>
+</tr>
+<tr>
+<td>小行随机访问与大页连续访问</td>
+<td>分开测量选中、物化、准入、H2D 和逐连接传输字节</td>
+<td>协议完成无法代替设备可见性；连接统计无法代替物理口归因</td>
+</tr>
+<tr>
+<td>请求取消、超时与复用块号</td>
+<td>所有在途租约和写目标有归属，确认排空后才复用</td>
+<td>完成不明时隔离相关范围和会话，资源未回收单列为异常</td>
+</tr>
+<tr>
+<td>受限主机加远端池</td>
+<td>固定到达率、总请求数和 A 端完整内存上限，比较达标 token/s 与排队</td>
+<td>不同 active 的比值只能体现部署选择，不能归因到某个搬运算子</td>
+</tr>
+</tbody>
+</table></div>
+</section>
+<section id="strategy"><h2>二　实现思路与全景</h2>
+<h3>全景视图</h3>
+<figure><figcaption><b>图 03</b>　从框架的选行决策到池端字节，实线表示依赖，虚线表示可选路径</figcaption><div class="canvas"><pre class="mermaid">flowchart TB
+ subgraph A[&quot;计算节点 A&quot;]
+  F[&quot;vLLM 调度器与 worker&quot;] --&gt; P[&quot;页表 · 行对 · 消费流&quot;]
+  S[&quot;SGLang 协调器&quot;] --&gt; P
+  P --&gt; T[&quot;PageTransfer · 取数与写回&quot;]
+  T --&gt; H[&quot;HBM 热槽与 attention&quot;]
+  T --&gt; C[&quot;有界 pinned 缓存&quot;]
+  T --&gt; W[&quot;SDK 读写窗口&quot;]
+  C --&gt;|按行 H2D| H
+  W --&gt;|按行 H2D| H
+  W --&gt;|可选整页复制| C
+ end
+ subgraph B[&quot;池节点 B&quot;]
+  M[&quot;manifest 与引用&quot;] --&gt; K[&quot;不可变分片和回执&quot;]
+  K --&gt; U[&quot;已授权的源租约与 WRITE&quot;]
+ end
+ P --&gt;|准入解析与发布| M
+ W &lt;--&gt;|提交和批量读取| K
+ U -.-&gt;|dualreg 整分片| C
+ U -.-&gt;|required 选中区间| H</pre></div></figure>
+
+<p><strong>三个独立决策</strong>　 框架决定哪些行参与 attention 以及谁可以被替换。缓存层决定有哪些可复用的版本。搬运层根据已选中的源和目标区间，决定走本机 H2D、主存填槽还是 GPU 直写。DataSystem 持有清单、对象和生命周期，任何一层都不能用裸地址作为长期键。</p>
+<h3>架构视图</h3>
+<figure><figcaption><b>图 04</b>　控制接口向下传递，完成信息向上返回</figcaption><div class="canvas"><pre class="mermaid">flowchart TD
+ X[&quot;L1 请求与调度 · 分配块、匹配连续前缀、结束请求&quot;] --&gt; Y[&quot;L2 驻留与算子 · top-k、热槽、mask、attention&quot;]
+ Y --&gt; Z[&quot;L3 缓存管理 · 逻辑页表、作用域、准入与淘汰&quot;]
+ Z --&gt; I[&quot;L4 传输抽象 · RowLayout、spans、Completion&quot;]
+ I --&gt; J[&quot;本地行搬运 · CPU 或 CUDA&quot;]
+ I --&gt; U[&quot;远端 provider · 绑定、WR、CQE、可见性&quot;]
+ Z --&gt; D[&quot;L5 数据服务 · manifest、ObjectRef、租约与可选持久化&quot;]
+ D --&gt; B[&quot;worker 管理副本与池端对象&quot;]
+ B --&gt; U
+ J -.-&gt;|完成或隔离| Y
+ U -.-&gt;|完成或隔离| Y</pre></div></figure>
+
+<p>层次表达职责。L3 可以向 L5 直接请求逻辑引用和分片租约。L4 无需理解 token、模型或请求调度。A 端 DataSystem worker 还可能缓存对象副本，须另记内存和命中，不能把它算作框架 HBM 或 pinned 命中。默认内存池不保证掉电恢复，只有后端配置、对象持久策略与恢复验证都成立时才承诺持久化。</p>
+<h3>模块协作矩阵</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>模块与负责人</th>
+<th>接收和装配</th>
+<th>下游契约</th>
+<th>可独立验收</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>vLLM 的 PrefixScheduler、worker 与 SourceLayer</td>
+<td>请求 token、salt、source/index 分组、已分配块表、层 tensor 与行段</td>
+<td>页键序列、层页绑定、行对和可用下标；申请和撤销源块</td>
+<td>重用前缀，缺中页截断，克隆后写不影响原页，块号回收</td>
+</tr>
+<tr>
+<td>SGLang 的 DataSystemCoordinator</td>
+<td>请求槽、逻辑长度、历史行标识、目标 buffer 和索引状态</td>
+<td>按请求与层组织的补齐计划，成功后返回设备位置</td>
+<td>只取 miss，短序列预装，跨层共享索引等待锚点，取消回收</td>
+</tr>
+<tr>
+<td>共享 PageTransfer 与 HostPageCache</td>
+<td>有作用域的 ref、源布局、目标布局、行对、stream</td>
+<td>读窗口、缓存槽或目标租约，按计划返回已完成字节</td>
+<td>同页并发、失效、满窗、缓存读者保护、失败隔离</td>
+</tr>
+<tr>
+<td>共享算子与多连接 provider</td>
+<td>合法视图、源目的字节区间、队列限额、流依赖</td>
+<td>Completion、每连接完成统计、可见或隔离</td>
+<td>CPU 逐字节、CUDA 哨兵、乱序 CQE 和单路故障</td>
+</tr>
+<tr>
+<td>DataSystem SDK、worker 与 owner</td>
+<td>页键、角色、操作 ID、对象大小和摘要</td>
+<td>有序解析结果、LogicalRef、ReadLease、ObjectRef、提交回执</td>
+<td>并发发布、恢复、批内失败、引用守恒和回收</td>
+</tr>
+</tbody>
+</table></div>
+<p>部署按能力组合。共享仓提供算子、传输编排、回放和探针。两个框架仓只存各自适配。DataSystem 的两个版本提供相同的 Python 页接口，原生查询细节分别维护。现场 provider 还负责认证、注册、目的授权和相应平台的可见性保证。</p>
+</section>
+<section id="object"><h2>三　实现设计 · 页与引用</h2>
+<h3>逻辑页、分配块与存储对象</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>单位</th>
+<th>归属与身份</th>
+<th>变化规则</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>page</td>
+<td>内容前缀中的逻辑区间，或某层源表中的一个 Page。前者用于共享，后者用于映射</td>
+<td>vLLM 公共页按源块和索引块行数的最小公倍数对齐。某层 Page 只映射一个源块，二者未必等长</td>
+</tr>
+<tr>
+<td>block</td>
+<td>框架分配器的编号。源块和设备热块属于不同表</td>
+<td>同一个块号可在不同时间绑定不同版本。空闲、带哈希可复用、已重新分配的语义不同</td>
+</tr>
+<tr>
+<td>object</td>
+<td>单个不可变字节分片，通常对应一个层、一个角色和一个块</td>
+<td>一个共享页可能需要多个层、多个块和多个平面。manifest 只在必需角色都可用时对其他请求可见</td>
+</tr>
+</tbody>
+</table></div>
+<p>例如每个源块 64 行、索引块 128 行、各有两层时，一个 128 行公共页要求 4 个 source 对象和 2 个 index 对象。对象按层取回，HBM 按热行替换，pinned 按完整分片淘汰。淘汰任意副本不改变已发布的共享范围。若某个依赖实际丢失，不能将该共享页当成一个更短的可复用片段。</p>
+<figure><figcaption><b>图 05</b>　UML 类图 · 映射、引用与物理读者</figcaption><div class="canvas"><pre class="mermaid">classDiagram
+ class SourceLayer {
+  pages
+  mirror(source,runs)
+  gather(destination,pairs)
+  clone(copies)
+  release(block)
+ }
+ class Page {
+  ref
+  valid
+  users
+  owner
+  binding
+ }
+ class ObjectRef {
+  key
+  size
+  digest
+  op_id
+  durable
+ }
+ class LogicalRef {
+  release()
+ }
+ class ReadLease {
+  view
+  release()
+ }
+ class HiSparseStore {
+  resolve(keys)
+  retain(key)
+  acquire_reads(refs)
+  begin_write(id,size)
+  commit(write)
+ }
+ class PageTransfer {
+  gather(ref,destination)
+  write(op_id,source)
+ }
+ class HostPageCache {
+  try_acquire(scope,ref)
+  start_fill(scope,ref)
+  discard_scope(scope)
+ }
+ SourceLayer &quot;1&quot; o-- &quot;*&quot; Page : source blocks
+ Page --&gt; ObjectRef
+ Page --&gt; PageTransfer
+ Page --&gt; PrefixBinding
+ PrefixBinding --&gt; LogicalRef
+ LogicalRef --&gt; ObjectRef : role
+ PageTransfer --&gt; HiSparseStore
+ PageTransfer --&gt; HostPageCache
+ HiSparseStore ..&gt; ReadLease : acquire
+ HiSparseStore ..&gt; LogicalRef : retain
+ DataSystemCoordinator --&gt; _RequestPages
+ _RequestPages --&gt; ObjectRef : layer and page
+ _RequestPages --&gt; LogicalRef : holds</pre></div></figure>
+
+<p><strong>四种计数不能替换。</strong> BlockPool 的 ref_cnt 表达调度器对块的使用。Page.users 计本进程多少源块表项共享同一 Page。LogicalRef 通过对象引用保留整组远端依赖，不能据此解引用主存地址。ReadLease 持有本次的只读 view，最后一个物理读者退出时才还窗口。pinned 槽另有 readers、作用域 guard 和版本检查，防止删除与 DMA 并发。公共 Page 的 binding 管理共享引用，私有 Page 由 owner 负责关停。</p>
+<h3>页块增删改查</h3>
+<figure><figcaption><b>图 06</b>　新版本提交是替换映射的前置条件</figcaption><div class="canvas"><pre class="mermaid">flowchart TD
+ C[&quot;Create · 分配逻辑块&quot;] --&gt; W[&quot;窗口写入与封存&quot;]
+ W --&gt; P[&quot;绑定 Page v1&quot;]
+ P --&gt; R[&quot;Read · 校验 valid 并获取租约&quot;]
+ P --&gt; U[&quot;Update · 克隆引用后局部写&quot;]
+ U --&gt; V[&quot;旧页只读 · 提交 v2&quot;]
+ V --&gt; N[&quot;仅替换写者映射&quot;]
+ R --&gt; L[&quot;等待读者完成&quot;]
+ N --&gt; D[&quot;Delete · 移除块映射&quot;]
+ L --&gt; D
+ D --&gt; Z{&quot;users 为零？&quot;}
+ Z --&gt;|是| E[&quot;撤销缓存 · 放开 binding 或关闭 owner&quot;]
+ Z --&gt;|否| P</pre></div></figure>
+
+<p>vLLM 的 SharedEventQueueBlockPool 在释放时仅记录所属池、非空、引用为零且无哈希的块，新分配的块号也记入 <code>released_sources</code>。worker 在应用元数据时清掉旧绑定。clone 先保护源引用，<code>_replace</code> 先增加新页 users，再减少旧页；旧页归零进 retired，释放失败留给 retry_releases。局部写以旧版本为底，整页写可跳过读底。公共 binding 与私有 owner 的清理动作不同。</p>
+<p>SGLang 的 <code>req_to_token[slot,p]</code> 是框架原有 token 映射，<code>req_to_host_pool[slot,p]</code> 在外部页路径保存逻辑行号，<code>req_to_device_buffer[slot,j]</code> 负责热槽到设备行的翻译。页表在 <code>state.pages[(layer,page)]</code>，值为 transfer 与 ref。按请求释放 holds、owner 和关联读者。普通 HiCache 的物理 host slot 解释不能套用到这个逻辑编号上。<a href="hisparse-rh2d-layout-atlas.html#vllm">独立页块与回收图</a></p>
+</section>
+<section id="meta"><h2>目录解析与传输契约</h2>
+<h3>连续前缀的字段级 IPO</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>输入字段与单位</th>
+<th>组件内处理</th>
+<th>输出字段 → 下一调用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>token_ids、cache_salt、不可变模型配置、源与 index 的块行数</td>
+<td>vLLM PrefixLayout 将布局、角色集合、模型与 salt 纳入滚动摘要，按完整逻辑页发出键。SGLang 用自己的 compatibility_id 与前缀规则</td>
+<td>有序 page_keys → resolve(page_keys)。不同适配器的键不可直接互通</td>
+</tr>
+<tr>
+<td>namespace、page_keys</td>
+<td>组装 manifest 键，去重、分批探测，仅取命中记录，反序列化并核对页名</td>
+<td>按输入顺序的 None 或 role → ObjectRef → matched_pages / _retain_prefix</td>
+</tr>
+<tr>
+<td>required_roles、首个缺失页位置、computed、已分配块</td>
+<td>截断连续命中长度，按块边界和框架允许命中上限分配。保留时重新验证依赖</td>
+<td>外部 token 数、源块与索引块列表、LogicalRef → worker 绑定和索引恢复</td>
+</tr>
+<tr>
+<td>role、layer、页内块序号、ref</td>
+<td>核对角色和分片长度。vLLM 角色形如 source/层名/序号、index/层名/序号；SGLang KV 角色形如 kv0</td>
+<td>SourceLayer.pages[block] 或 state.pages[layer,page] → 本层按需读取</td>
+</tr>
+<tr>
+<td>ref.key、size 字节、digest、op_id、durable</td>
+<td>当前会话检查作用域，窗口按大小计费，读端校验实际长度与 SHA-256</td>
+<td>ReadLease.view 或经验证的设备源租约 → 行搬运。地址不进入 manifest</td>
+</tr>
+</tbody>
+</table></div>
+<figure><figcaption><b>图 07</b>　从目录到按需数据的两条处理路径</figcaption><div class="canvas"><pre class="mermaid">flowchart TD
+ A[&quot;候选 page_keys&quot;] --&gt; B[&quot;每组最多 1000 个记录键 · 去重&quot;]
+ B --&gt; C{&quot;durable&quot;}
+ C --&gt;|否| E[&quot;exist&quot;]
+ C --&gt;|是| Q[&quot;query_object_sizes&quot;]
+ E --&gt; F[&quot;GET 命中记录并还原输入次序&quot;]
+ Q --&gt; F
+ F --&gt; T[&quot;核对连续性和 role 集合&quot;]
+ T --&gt; L[&quot;retain · 增引用与依赖检查&quot;]
+ L --&gt; P[&quot;增量装配本地页表&quot;]
+ P --&gt; V{&quot;该层有真实 miss？&quot;}
+ V --&gt;|否| H[&quot;复用设备行&quot;]
+ V --&gt;|是| R[&quot;按需取 ref · 检查当前作用域和版本&quot;]
+ R --&gt; G[&quot;取得读租约并校验内容&quot;]</pre></div></figure>
+
+<p><code>resolve</code> 属于准入、恢复和发布校验控制路径。通常把一次候选解析摊到多次 decode，但 retain、重试、接收交接或并发发布可能再次查询。不会为正常每层每步扫描整个前缀。新增、替换、绑定、释放只修改受影响的映射；已持有表项也要按访问检查 valid、版本、作用域和实际分片。没有全局热度目录或持久的跨进程地址表。</p>
+<p><strong>版本差异。</strong> <code>skip_add_location</code> 是 worker 向 master 查询元数据时的字段 7，允许查询时不增加请求方副本位置。B089 的 QuerySize 客户端向 worker 传 <code>require_complete</code> 字段 6，保证完整应答语义；主线在 ObjectClientImpl::QuerySize 的 requireComplete 参数与返回校验处理中实现，协议层没有同名字段。两者均不等于给每次 resolve 加两个标志，也不保证后续 payload GET 不落副本。locations 仅用于诊断，按 64 个引用分组。</p>
+<h3>布局协定与地址</h3>
+<p>共享层新增 <a href="../hisparse_onload/layout.py">ShardLayout</a>。版本 1 只描述字节，不含裸地址和注册凭据。回放将每个源对象的描述写入 source_layouts，配对检查把它纳入相等条件。以下是现场小页 split-kv 的 K 分片，V 只改 role。</p>
+<pre><code class="language-json">{&quot;version&quot;:1,&quot;role&quot;:&quot;K&quot;,&quot;encoding&quot;:&quot;float16-le&quot;,&quot;row_shape&quot;:[2,32],
+ &quot;page_rows&quot;:16,&quot;page_bytes&quot;:2048,&quot;segments&quot;:[[0,128,128]]}
+</code></pre>
+<p>segments 中每项是 [起点 B, 相邻行间距 B, 有效长度 B]。第 i 行从 offset + i × stride 开始。RowLayout 校验有限范围、步长、段重叠和页界；反序列化拒绝未知字段、非法数值和版本。<strong>结构检查只保证能寻址</strong>。量化参数含义、RoPE、分片顺序、TP rank 与权重一致性尚未协商。当前未改变已有前缀键或引擎二进制接口。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>坐标</th>
+<th>装配与输出</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>请求行 p=100，页长 B=64</td>
+<td>page,off=divmod(p,B)=(1,36)，源表第 1 项为 89，g=89×64+36=5,732</td>
+<td>g → 层源块 89 → ObjectRef → ReadLease.view。src_addr=base(view)+36×1,152=基址+41,472 B，不再重复加块号</td>
+</tr>
+<tr>
+<td>逻辑热槽 j=71，H=64</td>
+<td>列 1、slot=7，热块表给 blk=41，d=blk×H+slot=2,631</td>
+<td>dst_addr=layer_base+41×294,912+7×1,152=层基址+12,099,456 B。attn_idx=41×256+7=10,503</td>
+</tr>
+<tr>
+<td>连续行与跨层热块</td>
+<td>线性源 stride 为有效行宽，padded 会跳过行尾。四层交错示例每层有效 73,728 B，块步长 294,912 B</td>
+<td>使用真实 tensor.stride 和 element_size。d 是紧凑编号，不能当作有层间空隙的 attention 下标</td>
+</tr>
+<tr>
+<td>C4 的 64 行测试页</td>
+<td>value 在 [0,36864)，行宽 576；scale 在 [36864,37376)，行宽 8；padding 在 [37376,37440)</td>
+<td>每行取两段，保留尾部。支持算子测试，不代表两框架都接受这种模型</td>
+</tr>
+<tr>
+<td>MHA 双平面</td>
+<td>同一对象 K/V 起点分别为 0、行数×单平面行宽，或两个独立角色。目标行两个段的起点相差单平面行宽</td>
+<td>两段目标不重叠，两者完成才可消费。head-major 需按头展开。无隐式转置或精度转换</td>
+</tr>
+</tbody>
+</table></div>
+<p><a href="hisparse-rh2d-layout-atlas.html#source">源地址和目标地址算例</a> · <a href="hisparse-rh2d-layout-atlas.html#c4">C4 与线性、双平面</a></p>
+</section>
+<section id="decode"><h2>四　详细设计 · 多步 decode</h2>
+<h3>一次准入后的循环</h3>
+<figure><figcaption><b>图 08</b>　逻辑时序 · 新行镜像受生产流和覆盖时机约束</figcaption><div class="canvas"><pre class="mermaid">sequenceDiagram
+ participant F as 调度器与 worker
+ participant D as SDK 与目录
+ participant R as 驻留解析器
+ participant T as PageTransfer
+ participant G as GPU
+ F-&gt;&gt;D: resolve 候选页，retain 完整依赖
+ D--&gt;&gt;F: 逻辑引用与角色表
+ F-&gt;&gt;G: 恢复 index，补算 prefill 后缀
+ F-&gt;&gt;D: 提交分片，完整页可发布
+ loop 每个 decode step
+  loop 每个受管理层
+   F-&gt;&gt;R: 当前选择、有效长度与热槽身份
+   R--&gt;&gt;F: 命中下标、真实 miss 和待写槽
+   opt 缺失组非空
+    F-&gt;&gt;T: ref、布局、行对与消费流
+    T-&gt;&gt;D: 取读租约或设备源租约
+    T-&gt;&gt;G: 仅补缺失行并等可见
+    T--&gt;&gt;F: 全部就绪，失败则不返回可用计划
+   end
+   F-&gt;&gt;G: 用原选择顺序执行 attention
+   G--&gt;&gt;F: 新 KV 生产已完成的依赖
+   F-&gt;&gt;T: 镜像到期的新行，可按层或按批推迟
+   T-&gt;&gt;D: 本机预留、写入、确认提交
+   D--&gt;&gt;F: 新版本引用，由框架更新映射
+  end
+ end
+ F-&gt;&gt;D: 释放引用和私有对象</pre></div></figure>
+
+<p>这是逻辑依赖图。实际 GPU 可以在当前 attention 之前通过 KV update 产生新行，镜像可与其他工作交叠。vLLM 可以在批末合并待写层；SGLang 在下一轮备份上一 token，最后一行是否需要外存取决于交接与后续使用。不能据此推断每次 attention 返回后立即做一次同步提交。</p>
+<p>“准入一次 resolve，之后 N 步 prefetch / gather_rows / write_blocks”适合估算工作类型。实际热路径每步每层都解析驻留，命中全跳过读。staged 冷读用 acquire_read 或 acquire_reads，prefetch 可完全关闭。一次 gather 可拆成多个分片或多波提交。write_blocks 负责每层每步应保留的新 token 行，调用数量受块边界、合批和延后备份影响。当前标准回放预生成历史 KV，能检验选行与 attention，但不执行该引擎循环中的每步尾页写回。</p>
+<h3>两个框架的内部处理</h3>
+<figure><figcaption><b>图 09</b>　先判命中再定位可取源，完整提交前不得消费</figcaption><div class="canvas"><pre class="mermaid">flowchart TD
+ I[&quot;top-k · token 位置与真实长度&quot;] --&gt; V{&quot;合法且在范围内？&quot;}
+ V --&gt;|padding| X[&quot;保留无效标识&quot;]
+ V --&gt;|有效| H{&quot;常驻区或热槽命中？&quot;}
+ H --&gt;|是| Y[&quot;复用原位置&quot;]
+ H --&gt;|否| R[&quot;选择目标槽 · 导出真实缺行&quot;]
+ R --&gt; K[&quot;按作用域、层、对象分组 · 保存原序号&quot;]
+ K --&gt; P[&quot;查页表与有效位 · 编译行对&quot;]
+ P --&gt; T{&quot;所有传输成功且可见？&quot;}
+ T --&gt;|是| F[&quot;还原下标与重复项&quot;]
+ T --&gt;|否| U[&quot;撤销新身份或隔离 · 本步失败&quot;]
+ X --&gt; A[&quot;原选择顺序的 attention&quot;]
+ Y --&gt; A
+ F --&gt; A</pre></div></figure>
+
+<div class="table"><table>
+<thead>
+<tr>
+<th>入口与输入</th>
+<th>装配过程</th>
+<th>输出与边界</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>vLLM 原生 residency 与 runtime._swap_rows</td>
+<td>shared_topk 的 swap_host_physical_rows、swap_device_physical_rows 和 swap_counts 按有效计数压紧。复用 index_group.external_plans 中相同切片的坐标，仍按层读取各自的 ref</td>
+<td>SourceLayer.gather 拒绝不同源写同一热槽，检查 valid，传入 gather_scoped。普通异常清空该组 device_global_indices 为 −1 并上抛。guard 出错则阻断后续传输</td>
+</tr>
+<tr>
+<td>vLLM prefill staging</td>
+<td>以有效行和已有 resident 分组生成 mask，gather_mask 选中由 host 提供的位置</td>
+<td>只处理掩码为真的行，保留设备路径和 padding 的原有依赖。外部源不以完整主机 tensor 为前提</td>
+</tr>
+<tr>
+<td>SGLang swap_in_selected_pages</td>
+<td>父类 _run_swap_in_kernel(record_plan=True) 先解析命中和淘汰。用列号小于 _miss_count 的 mask，压紧 (请求槽, _miss_src, _miss_dst)</td>
+<td>_apply_plan 按 (slot,page) 取指定层的 ref 和目标层 tensor。锚点与共享索引跟随层均成功后才返回位置</td>
+</tr>
+<tr>
+<td>SGLang 的普通失败与未知完成</td>
+<td>普通失败将受影响的热身份置 −1；CUDA 计划不可确认或搬运未排空时抛出 DrainError</td>
+<td>锚点未就绪时跟随层不可复用。未知完成阻断协调器后续操作，不能把部分成功结果传给 attention</td>
+</tr>
+</tbody>
+</table></div>
+<h3>共享 API、算子与原设计名称</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>接口与意义</th>
+<th>I → P → O</th>
+<th>生效位置和限制</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GatherRows / gather_rows</td>
+<td>只读字节、src_layout、dst_layout、pairs[N,2]、stream → 校验并展开段，合并双边相邻区间，分波搬运 → Completion</td>
+<td>staged SDK 冷读；gather_cached_rows 读 pinned 子视图。空计划不读对象。单个有效位置缺失时整步失败</td>
+</tr>
+<tr>
+<td>WriteBlocks / write_blocks</td>
+<td>设备 tensor、写窗口、两侧布局、行对 → 按段 D2H 并保护未写范围 → Completion 与 copied_bytes</td>
+<td>只写窗口字节，不决定持久化或 valid。CPU 可同步完成，CUDA 提交后必须 wait</td>
+</tr>
+<tr>
+<td>compact_plan&lt;ByReach&gt; 的 CPU 对照 compact_by_reach</td>
+<td>整数行对与同长布尔 local → 以原序号稳定拆分 → 两组 (索引, 行对)</td>
+<td>仅对真 miss 分类。主路径在 PageTransfer 中按租约、可达性与版本分类；未要求框架增加这个同名 CUDA kernel</td>
+</tr>
+<tr>
+<td>compact_plan&lt;ByMask&gt; 的 CPU 对照 compact_by_mask</td>
+<td>同形 src、dst、布尔 mask → 选中并校验 → 紧凑行对</td>
+<td>适合已有复制掩码的 prefill。真实适配也使用原生张量操作，计数由有效行数得到</td>
+</tr>
+<tr>
+<td>rollback_remote_identity 的等价保护</td>
+<td>计划和故障类型 → 清除可能提前发布的身份、拒绝使用未排空目标 → 可重新解析或隔离</td>
+<td>两框架清除范围不同。尚无通用的带代际比较的原子回滚 kernel</td>
+</tr>
+<tr>
+<td>resolve + reach（V0）</td>
+<td>vLLM 热身份与候选源行 → 先算命中，再导出真实缺行 → 按块查源版本</td>
+<td>已有原生 resolver 和外部 gather。将实时 reach_table 融入 CUDA 属于可选优化，不能令远端页上的 HBM 命中退化为 miss</td>
+</tr>
+<tr>
+<td>resolve + reach（G2b）</td>
+<td>SGLang 临时选择表、device_buffer_tokens、LRU → 得到替换槽和真实计划 → 同步补齐</td>
+<td>已有 record_plan 和 Python 侧装配；GPU 内完成分组和可达判断未实现，tolist 仍有同步成本</td>
+</tr>
+</tbody>
+</table></div>
+<p><a href="hisparse-onload-on-datasystem-算子设计.md#op-catalog">算子与框架源码入口</a> · <a href="hisparse-rh2d-layout-atlas.html#decode">多步与镜像图</a></p>
+</section>
+<section id="write"><h2>写回、发布与回收</h2>
+<h3>三个可见时刻</h3>
+<figure><figcaption><b>图 10</b>　新行从设备到不可变对象，再到共享清单</figcaption><div class="canvas"><pre class="mermaid">sequenceDiagram
+ participant F as 框架镜像
+ participant P as PageTransfer
+ participant S as 本机 SDK
+ participant O as 行算子
+ participant B as B 端存储
+ F-&gt;&gt;P: write(op_id, tensor, layouts, pairs, size, base_ref)
+ opt 局部更新且有旧版本
+  P-&gt;&gt;S: acquire_read 取基页，复制旧字节并还租约
+ end
+ P-&gt;&gt;S: begin_write(op_id,size) 同步预留本机窗口
+ S--&gt;&gt;P: WriteLease.view
+ P-&gt;&gt;O: write_blocks 到 view，传入生产流依赖
+ O--&gt;&gt;P: Completion
+ P-&gt;&gt;O: wait 等字节完成
+ P-&gt;&gt;S: commit(write)
+ S-&gt;&gt;B: intent 校验、不可变数据、receipt 校验
+ alt 已确认
+  S--&gt;&gt;P: ObjectRef
+ else 应答不明
+  P-&gt;&gt;S: query_commit(op_id) 核对身份、大小和摘要
+  S--&gt;&gt;P: 确认回执或未确认
+ end
+ P--&gt;&gt;F: 仅成功返回 ref
+ F-&gt;&gt;F: 替换层页表并更新有效范围
+ opt 共享 prefill 已满足整页条件
+  F-&gt;&gt;S: publish 角色表和完整性条件
+  S-&gt;&gt;B: 竞争发布 manifest，确认胜者
+ end</pre></div></figure>
+
+<p><strong>本机可读、对象已封存、其他请求可发现</strong>是三个时刻。write_blocks 完成时窗口已有字节，其他请求还不能通过目录找到它。commit 成功才产生可引用的 ObjectRef。只有完整角色表发布并确认胜者后，公共前缀才可被其他请求匹配。私有 decode 默认不发布。图中展示先写私有再共享的常见顺序，完整的 SGLang prefill 也能先发布候选，再绑定获胜对象。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>调用者与触发点</th>
+<th>输入和处理</th>
+<th>输出及状态修改</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>vLLM worker.py 的 _enqueue_layer_mirror、_enqueue_row_dma</td>
+<td>worker 约 391 行注册回调。runtime.finish_kv_update 只在非 dummy、非 decode、非 FULL 图且已注册时触发。worker 在约 1018 行也处理 pending_layers</td>
+<td>_enqueue_row_dma 在约 721 行调用 external_sources[index].mirror。_transfer_external_pages 在约 907 行对非 restore 的块传输走 mirror；反方向走读路径</td>
+</tr>
+<tr>
+<td>SourceLayer.mirror → _write</td>
+<td>(设备行起点, 逻辑目标行起点, 行数) → 按块拆分，拒绝冲突源；局部写保留旧页，产生唯一 op_id</td>
+<td>PageTransfer.write 返回后，将旧 valid 与每个写入行的位相或，再 _replace。整块完成前外部表仍指向旧版</td>
+</tr>
+<tr>
+<td>SGLang 的 _admit 与 _write_rows</td>
+<td>start 必须等于 state.length。按页切分，完整页核验候选，私有页逐层 transfer.write 并保留未改行</td>
+<td>每页各层 ref 就绪后更新 state.pages，处理旧 ref，循环完成才推进 state.length。_set_logical_rows 在外层设置 req_to_host_pool</td>
+</tr>
+<tr>
+<td>_eager_backup_previous_token</td>
+<td>首次按标志跳过。等待 decode_producer_stream，待补位置为 length−2，从 req_to_device_buffer 取得上一行</td>
+<td>_write_rows 成功后写 req_to_host_pool[slot,pos]=pos。失败不得提前推进逻辑位置</td>
+</tr>
+<tr>
+<td>SDK begin_write、abort</td>
+<td>前者 reserve(size) 并返回 WriteLease。后者只结束仍 open 的租约，调用方先证实设备已排空</td>
+<td>当前两版均为同步本地操作，无独立 RPC；abort 无法撤回已发生的远端提交</td>
+</tr>
+<tr>
+<td>SDK commit、query_commit</td>
+<td>前者计算摘要并同步写读元数据和数据；后者同步查询回执，可能涉及多次 KV RPC</td>
+<td>只接纳同 op_id、size、SHA-256 的确认。None 代表尚未确认。超时后禁止另起身份盲写</td>
+</tr>
+<tr>
+<td>PrefixCandidate.publish、publish_manifest</td>
+<td>page_key、attempt、required_roles 与 refs → 依赖检查、发布与竞争结果确认</td>
+<td>保留胜者。未采用的候选在确认相应操作已排空后回收。崩溃恢复需对账，不能仅依据本地异常删除共享胜者</td>
+</tr>
+</tbody>
+</table></div>
+<h3>页表状态机</h3>
+<figure><figcaption><b>图 11</b>　一个写操作及其影响，实线有条件的转换只对本次版本生效</figcaption><div class="canvas"><pre class="mermaid">stateDiagram-v2
+ [*] --&gt; Old
+ state &quot;原页可读或尚无页&quot; as Old
+ state &quot;已预留窗口&quot; as Reserved
+ state &quot;设备写入中&quot; as Writing
+ state &quot;窗口已就绪&quot; as Ready
+ state &quot;提交待确认&quot; as Pending
+ state &quot;对象已封存&quot; as Sealed
+ state &quot;页表已绑定&quot; as Bound
+ state &quot;共享清单可见&quot; as Public
+ state &quot;隔离等待排空&quot; as Unknown
+ Old --&gt; Reserved : begin_write
+ Reserved --&gt; Writing : write_blocks
+ Writing --&gt; Ready : wait 成功
+ Writing --&gt; Unknown : 未知完成
+ Ready --&gt; Pending : commit
+ Ready --&gt; Old : 排空后 abort
+ Pending --&gt; Sealed : 返回或查到相符回执
+ Pending --&gt; Pending : 应答不明需对账
+ Sealed --&gt; Bound : 替换私有映射
+ Bound --&gt; Public : 满页且所有角色确认
+ Sealed --&gt; Public : 直接发布完整候选
+ Bound --&gt; Old : 下一次局部写
+ Public --&gt; [*] : 解绑并放开引用</pre></div></figure>
+
+<p>多页镜像按块独立提交，不能承诺整批自动回滚。已封存对象、已替换页、未完成页和已发布清单要分别对账。当前尾页常需整页读取、临时副本和整页提交，小行追加可能产生显著写放大。后续可在请求私有作用域保留一页可变尾部，满页、交接或抢占时冻结；在实现崩溃恢复、取消排空与写权转移前，保留逐版提交语义。</p>
+<h3>批量写入与回收的工程变更</h3>
+<figure><figcaption><b>图 12</b>　有界的分组校验与两阶段回收</figcaption><div class="canvas"><pre class="mermaid">flowchart TD
+ A[&quot;有序 op_id 与稳定字节视图&quot;] --&gt; B[&quot;按窗口、重复 ID、最多 256 项切组&quot;]
+ B --&gt; C[&quot;逐项 SET intent · 批量 GET 对比每一项&quot;]
+ C --&gt;|一致| D[&quot;逐项写不可变数据&quot;]
+ D --&gt; E[&quot;逐项 SET receipt · 批量 GET 对比每一项&quot;]
+ E --&gt;|确认| F[&quot;按输入顺序返回 refs&quot;]
+ C --&gt;|冲突| X[&quot;本组停止 · 按原 ID 和内容对账&quot;]
+ E --&gt;|部分失败| X
+ F --&gt; G[&quot;私有请求关闭 · 检查活动引用&quot;]
+ G --&gt; H[&quot;先删数据和回执 · 确认后再删 intent&quot;]</pre></div></figure>
+
+<p><code>HiSparseStore.put_batch(items, executor=...)</code> 共享原有 key、摘要和回执格式，分组间按序，组内各阶段可以并发。它减少回读次数，保留单对象写语义。临时可变输入先复制，失败时等待已发出的任务，释放窗口，恢复使用相同 ID 和字节。调用方提供独立执行池，不能在同一耗尽的池中同步等待子任务。<code>PrivateRequest.close(batch_size=1)</code> 默认保持逐项，最多 500 项，部分失败保留可重试依据。批量接口已在<strong>私有历史回放</strong>启用，框架的尾页写回仍走 PageTransfer.write。</p>
+</section>
+<section id="read"><h2>三级缓存与读取流水</h2>
+<h3>准入、热度和生命周期</h3>
+<figure><figcaption><b>图 13</b>　一个批次内的输入与装配</figcaption><div class="canvas"><pre class="mermaid">flowchart TD
+ S[&quot;已知真 miss · 按作用域和 ref 分组&quot;] --&gt; H{&quot;pinned 中版本相同且 ready？&quot;}
+ H --&gt;|是| L[&quot;guard 与槽租约 · 仅搬所选行&quot;]
+ H --&gt;|否| A{&quot;是否达到准入阈值？&quot;}
+ A --&gt;|否| U{&quot;冷路模式&quot;}
+ A --&gt;|是| Q{&quot;填充方式&quot;}
+ Q --&gt;|staged copy| C[&quot;读完整 SDK 租约 · 按需复制整分片入槽&quot;]
+ Q --&gt;|staged dualreg| D[&quot;预留槽 · B 直写 A 主存 · 校验&quot;]
+ Q --&gt;|required 混合| E[&quot;冷行写 GPU · 可另发主存晋升&quot;]
+ U --&gt;|staged| V[&quot;批量获取只读租约&quot;]
+ U --&gt;|required| G[&quot;设备目标租约&quot;]
+ C --&gt; R[&quot;H2D 所选行&quot;]
+ V --&gt; R
+ D --&gt; L
+ G --&gt; J[&quot;确认设备可见&quot;]
+ E --&gt; J
+ L --&gt; J
+ R --&gt; J
+ J --&gt; Z[&quot;确认整批成功 · 释放源与目标保留&quot;]</pre></div></figure>
+
+<div class="table"><table>
+<thead>
+<tr>
+<th>位置</th>
+<th>热度来源与粒度</th>
+<th>使用和淘汰</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GPU HBM</td>
+<td>框架按请求、层和行维护身份、常驻区和热槽。先判命中</td>
+<td>推理内核决定替换，覆盖前等待旧工作，真 miss 才产生下层访问</td>
+</tr>
+<tr>
+<td>A 端有界缓存</td>
+<td>每个有作用域、版本和摘要的分片记录真实 demand。就绪命中计数与 pending 合并、晋升、预取命中分开</td>
+<td>缓存容量按字节，只有无读者、未在填充中的槽可复用。作用域失效取消未开始的工作，活动读者排空后释放</td>
+</tr>
+<tr>
+<td>A worker 和 B 池端</td>
+<td>DataSystem 管理对象、副本和逻辑引用，默认没有框架完整 top-k 历史</td>
+<td>分片可逐层传输，公开时检查共享页所有角色。worker 副本可能改变冷读成本，要以 location 和进程内存另证</td>
+</tr>
+</tbody>
+</table></div>
+<p>当前反馈由本地 demand、已知分组、可选的下一层提示、命中和晋升统计组成。HBM 命中不会下传，所以这里观察到的是<strong>穿过 HBM 的残余访问</strong>。SDK 的 prefetch 不会把显式请求热度同步成 B 端的淘汰优先级。尚未实现跨实例全局热度。拟议接口只上报窗口内按分片聚合的需求次数、选中字节、层号和版本，带过期时间与限速。跨租户不混合，丢反馈只影响效率，不能切断 demand。</p>
+<p><code>admission_hits</code> 控制准入门槛。新增 <code>reuse_window_bytes</code> 按所有 demand 的分片字节累计，包括就绪命中。距离超过窗口时重新计数，缺少近期证据的推测提示跳过。0 表示关闭距离限制，历史表本身仍有上限。开启时门槛至少为 2。这个距离包含重复访问，不能用缓存容量直接代替。回放反例见性能章节。</p>
+<h3>读窗口与批量读</h3>
+<figure><figcaption><b>图 14</b>　同一个 ref 的多个订阅者共享物化，独立归还</figcaption><div class="canvas"><pre class="mermaid">sequenceDiagram
+ participant P as PageTransfer
+ participant R as SDK 读池
+ participant W as 有界窗口
+ participant K as DataSystem
+ opt 可选 SDK prefetch
+  P-&gt;&gt;R: prefetch(ref,executor)
+  R-&gt;&gt;W: reserve 新分片
+  R--&gt;&gt;P: Future，成功后交付 ReadLease
+ end
+ P-&gt;&gt;R: acquire_reads 有序 refs
+ R-&gt;&gt;R: 核对作用域，复用 pending，统计 users
+ R-&gt;&gt;W: 仅对新 ref 预留
+ R-&gt;&gt;K: get_read_only_buffers 分批提交唯一键
+ K--&gt;&gt;R: 有序只读 buffer
+ R-&gt;&gt;R: 校验个数、逐项长度和摘要
+ alt 全部成功
+  R--&gt;&gt;P: 每个输入一份独立 ReadLease
+  P-&gt;&gt;P: 搬运并等完成
+  P-&gt;&gt;R: release 各自的租约
+ else 任一失败
+  R-&gt;&gt;R: 退回本调用已创建和未交付的持有
+  R--&gt;&gt;P: 整批失败
+ end
+ R-&gt;&gt;W: 最后一位物理读者退出才归还</pre></div></figure>
+
+<p><code>acquire_read</code> 是同步单订阅。批读先按窗口预算切分，再在 SDK 内按 <code>_NATIVE_GET_LIMIT=10000</code> 对新键分批。分片超过可用窗口时桥接层可拆小批次，不能将数据损坏当成压力重试。预取 Future 是读者，取消或未消费时也必须完成清理。提示线程预填 pinned 槽与 SDK Future 是两条不同机制。required 冷读走 acquire_device_read，不经过 staged 的 payload GET。</p>
+<h3>合并控制调用与有界重叠</h3>
+<p>staged copy 在选择晋升时仍从 SDK 的已校验只读视图整页复制。dualreg 对同一块页对齐的 CUDA pinned 主存做长期 URMA 注册，按使用授权子区间，B 写入后 A 校验整个分片，再按行 H2D。监听已到达的有效字节不意味着可以跳过摘要或相邻槽验证。<strong>required 写 GPU 不会自动填充主存。</strong> 纯模式禁用 host 命中。仅显式 allow_required_hits 时读现成热副本，另行晋升会多走一次主存读取，有独立预算和流量。</p>
+<p><code>HostPageCache.start_fill</code> 先预留且返回首个读者的票据，take_fill 将读者交给当前 H2D。PageTransfer._cached_chunk 按已知准入组滚动提交，按原目标顺序消费，未消费票据在 finally 排空。需求流水总字节最多占 SDK 窗口一半，预取另有队列和窗口限额，最终受真实总预算约束。满额会退回同步处理或明确记为旁路。需求和提示共享并发门，需求优先。默认 fill_workers=1；并发仅开放给 dualreg，exclusive 要求共享 JFC 从 post 到 drain 互斥，per_group 只允许真正独立的 CQ。配置值本身无法证明硬件隔离。</p>
+</section>
+<section id="wire"><h2>URMA、GPU 写入与失败隔离</h2>
+<h3>旧填槽与新填槽的边界</h3>
+<p>旧的分步控制路径由 A 分别请求取源、绑定、提交、取完成和释放。现场串行原点一个 2 KiB 分片约需六次正向控制调用和一次反向授权。新增的 <a href="../hisparse_onload/owner_fill.py">OwnerFillService</a> 将正向调用收敛为一次。它复用已验证的源与原有反向授权，只用于已注册的主存填槽；GPU 直写仍用独立设备租约。开关默认为关，现场缺少该方法时启动应明确失败。</p>
+<figure><figcaption><b>图 15</b>　一次已授权的 owner_fill 与五段服务耗时</figcaption><div class="canvas"><pre class="mermaid">sequenceDiagram
+ participant A as A 缓存
+ participant E as A 注册服务
+ participant B as B 认证会话
+ participant D as B 对象与队列
+ A-&gt;&gt;E: 预留不重叠范围并导出单次 grant
+ A-&gt;&gt;B: fill_host_slot(request)
+ B-&gt;&gt;D: 按 key、size、digest 取得源租约
+ B-&gt;&gt;E: claim_host_slot(grant,rails)
+ E--&gt;&gt;B: 仅限本次范围的已授权绑定
+ B-&gt;&gt;B: 一次占有所选连接
+ B-&gt;&gt;D: 执行分片计划、收割 CQE、确认排空
+ D--&gt;&gt;B: 逐 WR 终态与实际完成字节
+ B-&gt;&gt;D: 释放绑定和源
+ B--&gt;&gt;A: call、size、逐路计数与分段时长
+ A-&gt;&gt;E: 等主存可见，撤销授权
+ A-&gt;&gt;A: 校验整槽摘要，再交给 H2D</pre></div></figure>
+
+<div class="table"><table>
+<thead>
+<tr>
+<th>字段或接口</th>
+<th>组装和检查</th>
+<th>所有者与有效期</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>version=1，call，key，size，digest</td>
+<td>A 生成 32 位十六进制随机调用标识，复用不可变分片身份。B 检查版本、长度和已授权源</td>
+<td>一次请求。call 只做关联，认证与租户授权由现场通道提供，禁止公开裸地址</td>
+</tr>
+<tr>
+<td>grant，rails，max_wr_bytes，queue_depth</td>
+<td>A 导出目标子区间的一次性描述。B 校验可用连接、独立写能力和两端限额，再反向领取</td>
+<td>绑定必须在同一认证会话内有效。授权不能重用，旧会话不得共享该 JFC</td>
+</tr>
+<tr>
+<td>result.version，call，size，rails[]，zeros</td>
+<td>每路检查 posted_wrs、completed_wrs、posted_bytes、completed_bytes、cq_errors；核对顺序、条带应有字节和总量</td>
+<td>错配、未知应答、部分完成不发布。零长 CQE 兼容仅限已实证的成功 WRITE，独立校验 A 端内容</td>
+</tr>
+<tr>
+<td>segments_ns[5]</td>
+<td>依次记录 B 端 acquire、bind、queue、transfer、release，映射到 owner_*_ns。A 另记 owner_fill_rpc_ns</td>
+<td>同一端用单调时钟计时，反向 claim 在 bind 内，五段在正向 RPC 内，不能重复相加</td>
+</tr>
+<tr>
+<td>现场接口</td>
+<td>A 的 owner_endpoint 明确实现 fill_host_slot；B 在独占队列的认证会话安装一个服务并接到既有 dispatch</td>
+<td>需双端有限 RPC 超时、独立反向服务能力、队列隔离。共享仓提供协议、执行器和模拟测试，缺实机服务接线与验收</td>
+</tr>
+</tbody>
+</table></div>
+<h3>大包分片、小包分流和多 CQE</h3>
+<p><a href="../hisparse_onload/rail_plan.py">plan_writes</a> 接收 N×3 整数区间 (src_offset, dst_offset, length)，检查字节边界，按目的排序并拒绝重叠。源和目的同时连续先合并。默认阈值 65,536 B，达到阈值时按有效总字节分摊，多出的字节从首路起分配；小请求有亲和键时稳定哈希，没有时轮转，单路维持原路。实际设置受每条连接能力约束。</p>
+<figure><figcaption><b>图 16</b>　一次写入如何变成可消费的字节</figcaption><div class="canvas"><pre class="mermaid">flowchart TD
+ A[&quot;有界 spans · 目的区间互斥&quot;] --&gt; B[&quot;按有效总字节选连接与分片&quot;]
+ B --&gt; C[&quot;同 WR 的多个源 SGE 对应一个连续目的段&quot;]
+ C --&gt; D[&quot;按 WR 字节、源 SGE 上限和队列额度切批&quot;]
+ D --&gt; E[&quot;逐连接交错 post · 登记已受理 WR ID&quot;]
+ E --&gt; Q[&quot;批量收 CQE · 可乱序&quot;]
+ Q --&gt; F{&quot;身份、连接、状态和字节都一致？&quot;}
+ F --&gt;|是| K{&quot;还有待提交或待收？&quot;}
+ K --&gt;|是| D
+ K --&gt;|否| V[&quot;排空与消费端可见性 · 释放范围&quot;]
+ F --&gt;|可确认失败| X[&quot;停止追加 · 收完已受理项 · 整组失败&quot;]
+ F --&gt;|无法确认| U[&quot;隔离绑定、源和目的区间&quot;]</pre></div></figure>
+
+<p>两个 128 B 源行相隔 4 KiB，目的恰好连续且上限允许时可组成 2 个 SGE、1 个 WR。目标相隔空洞时必须拆开。CQ 一次 poll 可返回多个 CQE，每个都独立核对并归还额度。post_batch 和最后一轮完成合并属于控制接口优化，原生入口仍可逐 WR 调用 <code>urma_post_jetty_send_wr</code>。<strong>不能把一次 RPC 或一次 poll 计为一次硬件 doorbell</strong>。需要硬件或驱动证据才能给出 doorbell 数量。</p>
+<h3>状态机与失败处置</h3>
+<figure><figcaption><b>图 17</b>　目的槽或设备区间在终态之前不能被其他请求复用</figcaption><div class="canvas"><pre class="mermaid">stateDiagram-v2
+ [*] --&gt; Free
+ Free --&gt; Held : 验范围并预留
+ Held --&gt; Bound : 导出与认证绑定
+ Held --&gt; Free : 未 post 且已撤销
+ Bound --&gt; Posted : 收到 WR 受理
+ Posted --&gt; Posted : 部分完成或补交
+ Posted --&gt; Drained : 所有受理项已终结
+ Drained --&gt; Visible : 栅栏与校验通过
+ Visible --&gt; Free : 最后一个读者退出
+ Drained --&gt; Free : 确认失败且完成清理
+ Bound --&gt; Quarantine : 受理未知
+ Posted --&gt; Quarantine : 超时或 CQE 归属不明
+ Drained --&gt; Quarantine : 可见或释放未知
+ Quarantine --&gt; [*] : 保留资源并停止会话</pre></div></figure>
+
+<p>A 保留主存槽区间，设备导出器应保留真实 GPU 分配的相应范围及消费流依赖。B 持有源和绑定直到确认排空。若 B 已排空并释放但应答丢失，A 仍隔离不明的目标，不重新投递。阻塞回调需自行设置有限超时；外层 deadline 可以拒绝迟到成功，不能抢占永不返回的外部调用。失败会话在获取新源之前拒绝新请求。等待阶段中断且确定未 post 时归还预留；未知完成保留隔离，不能靠定时器释放。</p>
+<h3>面向 Arm v9 的资源原则</h3>
+<ul>
+<li>先测 CPU ms/token、上下文切换和分段等待，再决定是否分配独立轮询核。按连接和 NUMA 布置队列，固定 A 与 B 线程组。将 GPU、UDMA、中断和内存实际亲和性列出，避免盲目绑到同一个核心。</li>
+<li>工作线程使用有界队列，空闲时条件等待。共享 CQ 必须由同一个接收者归属或严格互斥。并行试验须记录阻塞、唤醒、空 poll 比例和 CQ 批长。热路径避免逐行创建 Future、无界自旋和高频共享原子计数。</li>
+<li>当前 Python 侧以锁和条件变量管理资源。若迁至原生队列，先测目标 cache line，分隔生产与消费的高频写字段，按线程累计后汇总，使用合适的 acquire/release 发布状态。CPU 屏障不能替代设备可见性。上述原生队列仍是待验证设计。</li>
+<li><code>HISPARSE_PROFILE=1</code> 或会话 profile 启用分段统计，time_control_calls 和 layer-trace 用于独立诊断。回放 DataSystem 会开启统计，新 owner 回执固定携带五段时长。正式轮保持两臂开销一致，另测插桩扰动。</li>
+</ul>
+</section>
+<section id="evidence"><h2>功能状态与性能证据</h2>
+<h3>验收总表</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>状态</th>
+<th>可以确认</th>
+<th>仍不能宣称</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>已实现，有历史双机或本地验证</td>
+<td>512 token 连续前缀复用，16 个远端分片，四项选择含三个不同源行。SGLang 精确换入与 PD 分别有验证</td>
+<td>SGLang 同进程 CUDA 组合、真实多卡模型或所有原生 resolver 都已通过</td>
+</tr>
+<tr>
+<td>已实现，有分层读写验证</td>
+<td>3 个冷步，逐对象、逐平面、整步 GET 为 24/6/3 次，各物化 884,736 B、交付 27,648 B</td>
+<td>本机 loopback 的调用数下降不能直接转换为双机速度</td>
+</tr>
+<tr>
+<td>已实现，有历史双机小样本</td>
+<td>四页、八页单并发 p50 分别约 2.59×/3.95×。四页并发 2 每次选中 9,216 B，物化 294,912 B，有效比 1/32</td>
+<td>64 行/页的旧实验不能用于预测 16 行/页的持续 decode p99</td>
+</tr>
+<tr>
+<td>部分实现，现场需复验</td>
+<td>主存双注册和旧流水有现场记录；本次合并控制协议、新并发门、批写回收及可调复用距离已在开发机验证</td>
+<td>新组合在双机的 p99、CPU、吞吐或物理口带宽收益</td>
+</tr>
+<tr>
+<td>部分实现，依赖站点</td>
+<td>独立探针有写 GPU 记录，工程有设备租约、计划和多连接实现。UB 两连接均有 WR 计数</td>
+<td>物理口归因、同一 GPU 分配双路并发直写、required 集成对照。容量测试在加载现场工厂前止步</td>
+</tr>
+<tr>
+<td>未实现或未验收</td>
+<td>存在存储适配代码，HiCache 内置工厂未注册。跨后端交换协议、全局热度、真实模型服务计量未闭环</td>
+<td>即插即用的跨模型共享、真实模型 TTFT/TPOT 达标、设备路径已可默认开启</td>
+</tr>
+</tbody>
+</table></div>
+<p>数字分别来自<a href="https://github.com/bitianyuan123/onload_tests/blob/430e3408dd7da55d99b59bf58564baa9039899e4/docs/compat/field-results-20261213.md">历史双机与本机验证</a>、<a href="compat/rh2d-field-analysis-20261215.md">本次逐项复核</a>和<a href="compat/results/rh2d-field-20261215.json">可复算结果</a>。34 条汇总只有 17 条可解析原件，其中 4 条为校验轮。#39 第三轮双注册文件为 0 B，完整双臂可复算两轮，方向一致。缺失轮保留为汇总引用。时序没有完整的逐层数组和每轮签名，不能宣称独立复算了每一个 p99。</p>
+<h3>从工作量定位瓶颈</h3>
+<p>32 请求、每请求 80 步、4 层、前 8 步预热，active=batch=4，IO 线程 1，top-8、16 个热槽，K/V 分片各 2 KiB，缓存 256 KiB。换入分母为 2,304 个含 miss 的稳态 batch-layer，ITL 分母为 2,272 个请求内相邻间隔。下表取独立计时轮各自分位值的中位数，校验轮另算。CPU 合并回放、A worker、B owner，缺独立插件和 IRQ。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>现场对照，copy → dualreg</th>
+<th style="text-align: right;">换入 p99 ms</th>
+<th style="text-align: right;">ITL p99 ms</th>
+<th style="text-align: right;">token/s</th>
+<th style="text-align: right;">CPU ms/token</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>单口串行，热点 0.9</td>
+<td style="text-align: right;">60.67 → 172.24</td>
+<td style="text-align: right;">160.01 → 519.41</td>
+<td style="text-align: right;">7.99 → 5.33</td>
+<td style="text-align: right;">54.88 → 65.56</td>
+</tr>
+<tr>
+<td>双口串行，热点 0.9</td>
+<td style="text-align: right;">59.21 → 173.89</td>
+<td style="text-align: right;">160.44 → 529.35</td>
+<td style="text-align: right;">8.02 → 5.36</td>
+<td style="text-align: right;">54.01 → 64.11</td>
+</tr>
+<tr>
+<td>单口流水，热点 0.9</td>
+<td style="text-align: right;">61.21 → 85.81</td>
+<td style="text-align: right;">161.03 → 259.32</td>
+<td style="text-align: right;">7.98 → 6.67</td>
+<td style="text-align: right;">55.00 → 61.82</td>
+</tr>
+<tr>
+<td>单口流水，热点 0.5</td>
+<td style="text-align: right;">104.05 → 167.16</td>
+<td style="text-align: right;">202.49 → 631.55</td>
+<td style="text-align: right;">7.20 → 4.05</td>
+<td style="text-align: right;">67.57 → 111.68</td>
+</tr>
+</tbody>
+</table></div>
+<ol>
+<li><strong>整轮先看准入和退役。</strong> 热点 0.9 的流水原点 r1，copy 写入与释放占 279.53/325.34 s，dualreg 为 274.91/387.94 s。active-eight 报告中穿插准入或释放的 ITL 中位数是其余批次的 46.7 倍。优先批量校验和回收，后续以有界后台清理减少插队，同时把待回收字节计入准入预算。</li>
+<li><strong>稳态先减少控制工作。</strong> 串行每次 2 KiB 填槽 9.619 ms，A 侧绑定 2.764 ms、释放 2.544 ms，其中反向授权 1.273 ms 已在绑定内。B 端 group_post 约 19.8 µs，仅代表提交处理。流水降低等待重叠后的尾延迟，未降低每项累计工作。原点三轮 dualreg ITL p99 的 CV=5.31%，超过现场 5% 目标，仍需重测。</li>
+<li><strong>操作系统证据支持先减唤醒和小事务。</strong> wide-cold 的内核 CPU 占 68.53%，报告列出约 430.8 万次 futex 和 415.4 万次 clock_nanosleep。两组 perf 符号中 BLAS 线程约占 11.02%/13.17%。SPE 中 UrmaPollJfc 占 L1D miss 样本的 33.6%/63.6%，并非 CPU 时间占比。优先比较单线程 BLAS 和等待策略。缺原始 BPF、ftrace、SPE 流及相同构建反汇编，无法将慢 token 归到具体指令或锁。strace 可令 TPOT 放大 10.3 倍，单独采集。</li>
+<li><strong>容量与时延要分开。</strong> 10 GiB/请求，local-low 两路 TPOT p50 为 50.54 ms，staged-high 四路为 4,586.28 ms，批量写现场版约 4,606 ms。墙钟由 2,979.1 s 降到 2,418 s，改善主要在历史构建。旧限额只覆盖回放进程，三路未测。远端池实现了更大容量，现有时间数据支持优先降低并发。</li>
+</ol>
+<h3>开发机的可证伪预测</h3>
+<p>两版 SDK 在真实双 worker 的单核 CPU loopback 上，64 个分片的 intent 与 receipt 校验 GET 从 128 次降到 8 次，删除调用从 128 次降到 4 次。每组 192 次不可变 SET 不变。加上回收阶段的 GET，owner 端总 GET 为 192 → 10。单项与批量回收都在 owner 核对意图，避免读端目录不完整时遗留对象。每臂验证 16 次 attention、1,280 B 选择量、192 键回收。这里统计 owner 客户端调用，不能当成线上的物理 RPC 次数。<a href="compat/results/cpu-replay/batch-publication.json">版本与原始计数</a></p>
+<p>在 CPU fixture 逐组核对现场同一 trace_id 与 batch_schedule_id，每臂校验 10,240 个 attention 输出。下表每项为就绪命中次数 / 晋升次数 / SDK 物化字节。缓存容量始终为 262,144 B，关闭预测。<a href="compat/results/cpu-replay/cache-admission.json">完整参数与计数</a></p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>热点与查询数</th>
+<th style="text-align: right;">首次准入</th>
+<th style="text-align: right;">二次准入，不限复用距离</th>
+<th style="text-align: right;">二次准入，距离 256 KiB</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0.9 · 53,938</td>
+<td style="text-align: right;">37,656 / 16,282 / 33,345,536</td>
+<td style="text-align: right;">37,456 / 6,476 / 33,755,136</td>
+<td style="text-align: right;">36,988 / 864 / 34,713,600</td>
+</tr>
+<tr>
+<td>0.5 · 109,946</td>
+<td style="text-align: right;">4 / 109,942 / 225,161,216</td>
+<td style="text-align: right;">26,802 / 39,730 / 170,278,912</td>
+<td style="text-align: right;">0 / 0 / 225,169,408</td>
+</tr>
+</tbody>
+</table></div>
+<p>热点 0.5 的二次准入把一次性访问挡在池外，物化量减少约 24.4%。热点 0.9 则在少复制约六成晋升页的同时略微增加物化。过短的距离门槛会完全失去命中，零晋升只能验证策略，不能计为双注册被激活。还需现场按实际选中字节、A worker 副本和网络字节核验这组假设。</p>
+</section>
+<section id="upstream"><h2>上游适配与扩展路线</h2>
+<h3>可以合入的边界</h3>
+<p>将共享的布局校验、字节计划和完成语义作为稳定边界。框架保留选择、热区替换和模型特有的 index 恢复；存储实现对象一致性和租约；provider 负责注册与可见性。当前落地了地址无关的 ShardLayout、受能力开关约束的填槽协议和同轨迹证据。<strong>暂不适合整体设为框架默认路径</strong>。逐层 Python 同步、设备计划回读、尾页 CoW、引擎覆盖与多租户异常恢复仍有成本。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>集成面</th>
+<th>已有边界与阻碍</th>
+<th>建议按独立改动推进</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>vLLM</td>
+<td>当前仅 HiSparseConnector、单 rank、eager MLA、无推测解码，不能嵌套 MultiConnector。通用 connector 可编排块匹配与保存，本层真 miss 要等模型选行后才知道</td>
+<td>先拆前缀与生命周期测试，再提供可选的行计划回调。图模式需预分配设备计划和异步完成，保留原有无外部源路径。<a href="https://docs.vllm.ai/en/latest/api/vllm/distributed/kv_transfer/kv_connector/v1/base/">V1 接口</a></td>
+</tr>
+<tr>
+<td>SGLang</td>
+<td>现限单步 CUDA DSA、连续 MLA、index_kpool=1、无草稿。共享前缀需兼容标识且 TP=PP=1，PD 另有约束</td>
+<td>将计划导出、补齐和失败失效独立验收。先补同进程 CUDA，再验证 TP 协作。HiCache 工厂注册需要与其物理槽位所有权对齐</td>
+</tr>
+<tr>
+<td>DataSystem</td>
+<td>两版 Python API 可共用，原生元数据查询有版本差异；仍有每对象写入、角色完整性和恢复对账成本</td>
+<td>先提交无框架依赖的批量读写、完整性和引用测试；对原生 multi-set 或脚本化提交另测幂等与冲突。设备 provider 可选安装</td>
+</tr>
+<tr>
+<td>共享算子</td>
+<td>张量行布局与设备注册解耦，C4、MHA 可做字节级测试。模型的数值解释和真实融合内核各异</td>
+<td>引入能力协商、固定版本的布局摘要、设备侧计划和统一事件等待。布局不识别时拒绝跨模型复用</td>
+</tr>
+</tbody>
+</table></div>
+<h3>备选后端和最小契约</h3>
+<p>以下是后续适配判断，本次未交付这些后端。避免要求所有后端持久化同一张量排布。建议共享<strong>逻辑语义加显式布局</strong>，在发布或恢复边界按能力选择原样读取、受控转换或拒绝。</p>
+<ul>
+<li><a href="https://docs.lmcache.ai/legacy/kv_cache_optimizations/layerwise.html">LMCache 的逐层传输说明</a>体现了层间流水的切入点。适合先把完整页分片交给存储管理器；需另行核实稀疏子区间、版本固定和取消语义。该文档是旧版接口说明，不能当成已验证的对接版本。</li>
+<li><a href="https://kvcache-ai.github.io/Mooncake/design/transfer-engine/index.html">Mooncake Transfer Engine</a>可作为注册内存和批量传输的候选。传输操作完成之外，还需单独提供完整页目录、读者存活、持久策略和设备消费流栅栏。</li>
+<li>本地 <a href="../memcache/src/memcache/include/mmc_client.h">MemCache Hybrid 客户端</a> 提供 mmcc_register_buffer、mmcc_put/get 等能力。可映射对象与注册视图，仍需验证稀疏范围与完成保证。<a href="https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md">vLLM-Ascend 的 Ascend Store</a>也是整块池化的参考，不能假设两个后端接口或设备拓扑相同。</li>
+</ul>
+<div class="table"><table>
+<thead>
+<tr>
+<th>未来扩展契约</th>
+<th>必须一致的字段</th>
+<th>兼容降级</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>内容身份</td>
+<td>租户与模型修订、token 前缀和 salt、量化与旋转参数、TP/PP 分片、所需角色和格式版本</td>
+<td>缺少语义身份时重新计算，拒绝按相同字节大小复用</td>
+</tr>
+<tr>
+<td>分片布局</td>
+<td>role、encoding、row_shape、page_rows、page_bytes、segments；增加比例尺语义和 rank 切分信息</td>
+<td>只在已实现、逐行验证的转换器之间转换，成本计入比较</td>
+</tr>
+<tr>
+<td>读取与传输</td>
+<td>版本固定的逻辑引用、短期物理租约、源和目的区间、消费流、失败终态、截止时间</td>
+<td>后端仅支持整页时可选 staged；required 无直写能力必须报告不支持</td>
+</tr>
+<tr>
+<td>生命周期</td>
+<td>不可变写、幂等回执、依赖完整的条件发布、读者保护、释放和恢复</td>
+<td>缺公共发布能力时只做私有历史，不能虚构跨请求命中</td>
+</tr>
+</tbody>
+</table></div>
+<h3>性能门槛与互联演进</h3>
+<p>一层额外开销可按关键路径估算为 <code>Tplan + Tqueue + N串行往返 × RTT + 实际字节/B有效 + Tfence + T未被覆盖的校验</code>。重叠段按时间轴求并集。跨层可隐藏的部分只扣一次。若预算为每 token 20 ms、40 层、其中 20% 可用于取数，每层平均只有 100 µs。该数值是示例预算，不能用层 p99 相加得到请求 p99。2 KiB 在 10 GB/s 的纯序列化只约 0.20 µs，当前毫秒级控制路径下，提高线速很难独自改变结果。</p>
+<p>更快互联对大分片、多个并行请求或低开销设备直写有价值。若能在池端按选中区间聚合，实际传输接近有效字节，又能在下一层消费前重叠取数，才可能在内存受限场景超过排队的本机方案。应在 WR 长度、真实口流量、PCIe 上界、CPU 和设备等待共同证明带宽饱和后再扩大链路。当前没有证据给出总线代际的盈亏平衡点。</p>
+<h3>下一轮验收</h3>
+<p>先用相同模型或匿名真实 top-k 轨迹验证输出，再测持续服务。到达时间至首个可见 token 为 TTFT，须包含等待和真实 prefill。每请求 TPOT=(末 token 时刻−首 token 时刻)/(输出数−1)，单 token 请求排除。ITL 保留相邻时间差和长尾。分别报告纯 decode、穿插新请求准入、取消和资源回收的时序。没有真实模型时报告 TTFT 代理、TPOT 回放值及成分缺口。</p>
+<p><a href="compat/rh2d-next-field-20261215.md">现场补采与下一轮命令</a>按物理口、设备、适配器、缓存策略、持续 decode 和容量对照逐级验收。通过条件包括结果一致、无错误接纳、资源归还、重复轮稳定、总 CPU 和尾时延受控。在相同整机内存与到达率下，只有达标吞吐改善且无正确性回退的方案才建议进入默认配置。</p>
+<h3>本地验证边界</h3>
+<p>开发机没有 GPU 和 UB 运行栈。两版均使用单核 CPU 限制，顺序运行测试。共享套件每版 329 项中 325 项通过，4 项需要 CUDA。阶段一 mock 16 项、SGLang 29 项和 vLLM 15 项 CPU 测试全部通过。vLLM 使用本机另备的 Python 3.13 运行依赖完成了驻留计划路由测试。两套 SDK 分别通过 46 项和 45 项测试。传输采用两版 URMA 头文件与模拟库验证 ABI 和故障状态。真实双 worker 的 loopback 仅验证 SDK 对象与回收。六组缓存轨迹共核对 61,440 个 attention 输出，使用合成数据。</p>
+<h3>开发入口与版本</h3>
+<ul>
+<li><a href="../hisparse_onload/layout.py">共享布局</a>、<a href="../hisparse_onload/bridge.py">读写编排</a>、<a href="../hisparse_onload/host_cache.py">缓存生命周期</a>、<a href="../hisparse_onload/owner_fill.py">控制合并</a>、<a href="../hisparse_onload/multirail.py">多连接调度</a>、<a href="../onload_tests/host_cache_matrix.py">验收脚本</a>。</li>
+<li><a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/a3b8ce95ced59c95265551ef59ccc97a6305f0a4/python/yr/datasystem/hisparse.py">现场 SDK a3b8ce95c</a> 与 <a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/dfa6f3d622b20cc228b0954b52c1f6bed4a00734/python/yr/datasystem/hisparse.py">主线 SDK dfa6f3d62</a>。两版共用调用约定和同一套共享仓回归。共享代码基线为 <a href="https://github.com/bitianyuan123/onload_tests/commit/f3e6c2eb8dacdfb4b72af9164cf55ccd2812c12f">onload_tests f3e6c2e</a>。</li>
+<li>框架配套版本保持 <a href="https://github.com/bitianyuan123/vllm/tree/16449ff05de02b2452b85b2f4c56c811eaf18fff/vllm/v1/hisparse">vLLM 16449ff05d</a> 和 <a href="https://github.com/bitianyuan123/sglang/blob/58525140f439207b0f75e56d235cb83dfd4e1596/python/sglang/srt/managers/hisparse_datasystem.py">SGLang 58525140f4</a>。本次修改集中在 SDK、共享传输、回放与验证工具。</li>
+</ul>
+</section>
+</article></main><footer><a href="#top">返回目录 ↑</a></footer>
+<script src="_shared/js/mermaid.min.js"></script>
+<script>
+const figures=document.querySelectorAll('pre.mermaid');
+async function draw(){
+ if(!window.mermaid)return;
+ mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'base',fontFamily:'"Noto Sans CJK SC",system-ui,sans-serif',
+ themeVariables:{primaryColor:'#e7f6f2',primaryBorderColor:'#4e8881',primaryTextColor:'#132f47',lineColor:'#47667d',secondaryColor:'#eaf1fa',tertiaryColor:'#f8fafb',clusterBkg:'#f1f6f9',clusterBorder:'#b2c6d1',edgeLabelBackground:'#fff',actorBkg:'#e7f6f2',actorBorder:'#40807b',actorTextColor:'#17354d',signalColor:'#284459',signalTextColor:'#17354d',labelBoxBkgColor:'#fff3dc',noteBkgColor:'#fff3dc',noteBorderColor:'#d4aa65',fontSize:'15px'},
+ flowchart:{curve:'basis',htmlLabels:false,diagramPadding:12,nodeSpacing:24,rankSpacing:36},
+ sequence:{useMaxWidth:true,mirrorActors:false,actorMargin:26,messageMargin:24,width:128}});
+ for (const [i,pre] of [...figures].entries()){
+  const source=pre.textContent;
+  try{const {svg}=await mermaid.render('diagram'+i,source);pre.innerHTML=svg;
+  const g=pre.querySelector('svg'),w=g.viewBox.baseVal.width;
+  g.setAttribute('aria-label',pre.closest('figure').querySelector('figcaption').innerText);
+  pre.style.minWidth=Math.min(w,Math.max(440,w*.74))+'px';g.style.maxWidth=w+'px';g.style.width='100%'}
+  catch(e){pre.innerText=source;console.error('figure '+(i+1),e)}
+ }
+ document.body.dataset.ready='true';
+}
+draw();
+const spy=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting)for(const a of document.querySelectorAll('nav a'))a.classList.toggle('active',a.hash==='#'+e.target.id)},{rootMargin:'-6% 0px -80% 0px'});
+document.querySelectorAll('section').forEach(s=>spy.observe(s));
+</script>
+</body></html>
