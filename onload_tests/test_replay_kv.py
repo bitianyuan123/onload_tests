@@ -25,6 +25,21 @@ class PlacementKV(NativeKVFixture):
 
 
 class TestReplayKV(unittest.TestCase):
+    def test_layout_contract_round_trips_and_rejects_ambiguous_wire_fields(self):
+        from hisparse_onload import ShardLayout
+
+        for name in LAYOUTS:
+            shape = KVShape(16, 2, 32, "float16", name)
+            descriptors = shape.shard_layouts()
+            self.assertEqual([d["role"] for d in descriptors], ["K", "V"] if name == "split-kv" else ["KV"])
+            for (src, _), record in zip(shape.layouts(4), descriptors, strict=True):
+                self.assertEqual(ShardLayout.from_dict(record).layout, src)
+                self.assertEqual(ShardLayout.from_dict(record).to_dict(), record)
+                for change in (dict(version=True), dict(version=2), dict(address=0), dict(row_shape=[0]),
+                               dict(segments=[[0, 0, 1]]), dict(segments=[[0, 1, True]]), dict(page_bytes=1)):
+                    with self.assertRaises(ValueError):
+                        ShardLayout.from_dict({**record, **change})
+
     def test_layer_trace_times_each_batch_and_counts_real_shards(self):
         spec = ReplaySpec(requests=2, layers=1, steps=2, context_rows=8, topk=3, hot_rows=2,
                           pattern="controlled", miss_count=0, repeats=1)

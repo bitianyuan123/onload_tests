@@ -26,6 +26,24 @@ class TestCacheMatrix(unittest.TestCase):
         with patch.dict("os.environ", {"HISPARSE_PROFILE": "1"}):
             return replay.execute(replay.parser(flags).parse_args(flags))
 
+    def test_parallel_dualreg_requires_ownership_and_same_admission_policy(self):
+        args = self.settings()
+        args.compare_fill = "demand"
+        args.fill_workers = 4
+        with self.assertRaises(ValueError):
+            matrix.plan(args)
+        args.fill_cq_mode = "exclusive"
+        args.reuse_window_bytes = 512
+        with self.assertRaises(ValueError):
+            matrix.plan(args)
+        args.admission_hits = 2
+        spec = matrix.plan(args)
+        for variant in spec["variants"]:
+            flags = matrix.replay_flags(spec, variant, "check")
+            self.assertEqual(flags[flags.index("--reuse-window-bytes") + 1], "512")
+            self.assertEqual("--fill-workers" in flags, variant.startswith("dualreg."))
+            self.assertEqual("--fill-cq-mode" in flags, variant.startswith("dualreg."))
+
     def test_one_trace_cold_steady_and_local_hits_are_counted(self):
         spec = matrix.plan(self.settings())
         self.assertEqual(len(spec["jobs"]), 16)

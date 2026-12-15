@@ -4,7 +4,7 @@ from threading import Lock
 from time import monotonic
 
 from .host_cache_transport import HostSlot
-from .multirail import PostRejected, _optional_method
+from .multirail import Completion, PostRejected, _optional_method
 from .ops import DrainError, _quarantined
 
 
@@ -92,6 +92,8 @@ class _PoolGroup:
         self._source = source
         self._backend = backend
         self._pending = {}
+        self.posted_length_on_zero = False
+        self.zero_length_cqes = 0
         self._drained = True
         self._uncertain = False
 
@@ -111,6 +113,7 @@ class _PoolGroup:
     def _post(self, rail, wr_id, src_sges, dst_offset):
         if self._backend is None or self._uncertain or wr_id in self._pending:
             raise PostRejected("invalid pool write group or WR ID")
+        posted = sum(n for _, n in src_sges) if self.posted_length_on_zero else None
         try:
             if self._backend.post(rail, wr_id, src_sges, dst_offset) is not None:
                 raise DrainError("pool WR acceptance was not confirmed")
@@ -119,7 +122,7 @@ class _PoolGroup:
         except BaseException:
             self._uncertain = True
             raise
-        self._pending[wr_id] = rail
+        self._pending[wr_id] = rail, posted
         self._drained = False
 
     def wait_completions(self, *, timeout_s):
@@ -141,11 +144,17 @@ class _PoolGroup:
         if not self._pending or self._uncertain:
             raise DrainError("pool write group has no known completions to reap")
         try:
-            batch = tuple(self._backend.wait_completions(timeout_s=timeout_s))
-            for event in batch:
-                if self._pending.pop(event.wr_id) != event.rail:
+            batch = []
+            for event in self._backend.wait_completions(timeout_s=timeout_s):
+                rail, posted = self._pending.pop(event.wr_id)
+                if rail != event.rail:
                     raise ValueError("unexpected rail in pool completion")
-            return batch
+                if (self.posted_length_on_zero and type(event.status) is int and event.status == 0
+                        and type(event.completed_bytes) is int and event.completed_bytes == 0):
+                    event = Completion(event.wr_id, rail, posted)
+                    self.zero_length_cqes += 1
+                batch.append(event)
+            return tuple(batch)
         except BaseException:
             self._uncertain = True
             raise
@@ -183,6 +192,7 @@ class RegisteredRailTransport:
 
     def __init__(self, owner_endpoint, export_destination):
         self._owner = owner_endpoint
+        self.fill_host_slot = _optional_method(owner_endpoint, "fill_host_slot")
         self._export = export_destination
 
     def limits(self, rail):

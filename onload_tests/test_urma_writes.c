@@ -13,6 +13,7 @@ static urma_cr_t pending[8];
 static urma_jfc_t *pending_cqs[8];
 static int n_pending, n_posts, n_polls, poll_error;
 static bool lose_post_reply;
+static int zero_completion;
 
 urma_status_t urma_post_jetty_send_wr(urma_jetty_t *send, urma_jfs_wr_t *wr, urma_jfs_wr_t **bad)
 {
@@ -31,8 +32,9 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *send, urma_jfs_wr_t *wr, urm
     assert(size == dst.len && n_pending < 8);
     pending_cqs[n_pending] = send->jetty_cfg.jfs_cfg.jfc;
     pending[n_pending++] = (urma_cr_t){
-        .user_ctx = wr->user_ctx, .local_id = send->jetty_id.id, .status = URMA_CR_SUCCESS,
-        .completion_len = size, .flag.bs.jetty = 1,
+        .user_ctx = wr->user_ctx, .local_id = send->jetty_id.id,
+        .status = zero_completion < 0 ? URMA_CR_REM_ACCESS_ABORT_ERR : URMA_CR_SUCCESS,
+        .completion_len = zero_completion ? 0 : size, .flag.bs.jetty = 1,
     };
     ++n_posts;
     *bad = NULL;
@@ -103,10 +105,16 @@ void test_lost_reply(int value)
     lose_post_reply = value != 0;
 }
 
+void test_zero_completion(int value)
+{
+    zero_completion = value;
+}
+
 void test_reset(void)
 {
     n_pending = n_posts = n_polls = poll_error = 0;
     lose_post_reply = false;
+    zero_completion = 0;
 }
 
 #else

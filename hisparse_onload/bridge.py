@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-from collections import Counter
+from collections import Counter, deque
 from contextlib import ExitStack, nullcontext
 from copy import copy
 from importlib import import_module
@@ -168,7 +168,7 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
         admission = cache_options.pop("admission_hits", 2)
         hybrid = cache_options.pop("allow_required_hits", False)
         lookahead = cache_options.pop("group_lookahead", True)
-        _validate_cache(store, mode, admission, hybrid, lookahead)
+        _validate_cache(store, mode, admission, hybrid, lookahead, cache_options.get("reuse_window_bytes", 0))
         if "pin_memory" in cache_options or "register_with" in cache_options:
             raise ValueError("field host_cache always uses CUDA-pinned storage")
         cache = HostPageCache(**cache_options, register_with=store if fill_path == "dualreg" else None)
@@ -177,11 +177,13 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     return store
 
 
-def _validate_cache(store, mode, threshold, hybrid, lookahead):
+def _validate_cache(store, mode, threshold, hybrid, lookahead, reuse_window=0):
     if type(lookahead) is not bool:
         raise ValueError("group_lookahead must be boolean")
     if type(threshold) is not int or threshold < 1 or type(hybrid) is not bool:
         raise ValueError("host cache requires positive admission_hits and boolean allow_required_hits")
+    if reuse_window and threshold < 2:
+        raise ValueError("a reuse window requires at least two demand observations")
     if mode == "auto" or (mode == "required" and not hybrid):
         raise ValueError("use staged or explicitly allow_required_hits with the required cold path")
     if not all(callable(getattr(store, name, None)) for name in ("acquire_cached_read_guard", "cached_read_version")):
@@ -213,7 +215,8 @@ class PageTransfer:
         self.allow_required_hits = allow_required_hits
         self.group_lookahead = host_cache is not None and group_lookahead
         if host_cache is not None:
-            _validate_cache(store, self.rh2d_mode, admission_hits, allow_required_hits, group_lookahead)
+            _validate_cache(store, self.rh2d_mode, admission_hits, allow_required_hits, group_lookahead,
+                            getattr(host_cache, "reuse_window_bytes", 0))
             if host_cache.fill_path == "dualreg" and self.rh2d_mode != "staged":
                 raise ValueError("registered cache fills require staged reads")
         self.request_affinity = getattr(store, "supports_request_affinity", False) is True
@@ -356,13 +359,16 @@ class PageTransfer:
         if self.host_cache is not None:
             self.host_cache.discard_scope(self.store)
 
-    def _cached_read(self, ref, *, join=False, fill=False):
+    def _cached_read(self, ref, *, join=False, fill=False, ticket=None):
         guard = self.store.acquire_cached_read_guard(ref)
         try:
             lookup = self.host_cache.acquire_pending if join else self.host_cache.try_acquire
             if fill:
                 try:
-                    lease = self.host_cache.fill_for_read(self.store, ref)
+                    if ticket is not None:
+                        lease = self.host_cache.take_fill(ticket)
+                    else:
+                        lease = self.host_cache.fill_for_read(self.store, ref)
                 except BufferError as exc:
                     if not getattr(exc, "window_reservation_failed", False):
                         raise
@@ -377,6 +383,18 @@ class PageTransfer:
             raise
         guard.release()
         return None
+
+    @staticmethod
+    def _drain_unused_fill(ticket):
+        try:
+            lease = ticket.result()
+        except DrainError:
+            raise
+        except Exception:
+            # The chunk has already failed. Preserve its error unless DMA is still uncertain.
+            return
+        if lease is not None:
+            lease.release()
 
     def _copy_cached(self, loan, item, stream, joined):
         ref, dst, src, target, pairs = item
@@ -407,7 +425,7 @@ class PageTransfer:
 
     def _cached_chunk(self, chunk, stream, request_id):
         # Classify immutable source reads up front, but preserve the caller's destination write order.
-        held, admissions, cold = {}, {}, []
+        held, admissions, cold, tickets = {}, {}, [], {}
         observations = Counter()
         try:
             for idx, (ref, _, src, target, pairs) in enumerate(chunk):
@@ -426,7 +444,9 @@ class PageTransfer:
                     observations[kind + "_pages"] += 1
                     observations[kind + "_selected_bytes"] += len(pairs) * sum(s.length for s in src.segments)
 
-            early_promotion = self.group_lookahead and bool(held)
+            pipeline = self.host_cache.fill_workers > 1 and len(admissions) > 1
+            candidates = deque(admissions) if pipeline else None
+            early_promotion = self.group_lookahead and bool(held) and not pipeline
             if early_promotion:
                 submitted = self.prefetch(admissions)
                 if self.profile:
@@ -447,8 +467,26 @@ class PageTransfer:
                 ref, _, _, _, pairs = item
                 if not len(pairs):
                     continue
+                if candidates:
+                    while candidates and len(tickets) < self.host_cache.fill_workers:
+                        candidate = candidates[0]
+                        ticket = self.host_cache.start_fill(self.store, candidate)
+                        if ticket is None:
+                            if candidate == ref:
+                                candidates.popleft()
+                            break
+                        candidates.popleft()
+                        tickets[candidate] = ticket
                 joined = False
-                if idx not in held and self.rh2d_mode == "staged":
+                if idx not in held and ref in tickets:
+                    started = perf_counter_ns() if self.profile else 0
+                    loan = self._cached_read(ref, fill=True, ticket=tickets[ref])
+                    del tickets[ref]
+                    if loan is not None:
+                        held[idx] = loan
+                    if self.profile:
+                        observations["host_cache_pipeline_wait_ns"] += perf_counter_ns() - started
+                elif idx not in held and self.rh2d_mode == "staged":
                     join_start = perf_counter_ns() if self.profile else 0
                     loan = self._cached_read(ref, join=True)
                     if self.profile:
@@ -478,6 +516,8 @@ class PageTransfer:
                     self._counts.update(observations)
         finally:
             with ExitStack() as cleanup:
+                for ticket in tickets.values():
+                    cleanup.callback(self._drain_unused_fill, ticket)
                 for loan in held.values():
                     cleanup.callback(self._release_read, loan)
 

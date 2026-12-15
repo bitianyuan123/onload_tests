@@ -55,7 +55,7 @@ def _positive(value, name):
 class MultiRailProvider:
     def __init__(self, transport, rails, *, stripe_threshold_bytes, max_wr_bytes,
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
-                 require_queue_depth=False, batch_control=True, time_control_calls=False):
+                 require_queue_depth=False, batch_control=True, time_control_calls=False, owner_fill=False):
         if isinstance(rails, str):
             raise ValueError("rails must be a sequence of distinct connection names")
         self.rails = tuple(rails)
@@ -64,6 +64,9 @@ class MultiRailProvider:
             raise ValueError("rails must be distinct nonempty connection names")
         if type(batch_control) is not bool:
             raise ValueError("batch_control must be boolean")
+        if type(owner_fill) is not bool:
+            raise ValueError("owner_fill must be boolean")
+        self.owner_fill = owner_fill
         self.batch_control = batch_control
         if type(time_control_calls) is not bool or (time_control_calls and not profile):
             raise ValueError("time_control_calls requires boolean configuration and profiling")
@@ -82,6 +85,7 @@ class MultiRailProvider:
                 _positive(getattr(limit, field), field)
             if type(limit.independent_byte_writes) is not bool:
                 raise ValueError("transport must report independent_byte_writes")
+        self.queue_depth = depth
         self._credits = [min(depth, limit.queue_depth) for limit in self.limits]
         if type(require_queue_depth) is not bool:
             raise ValueError("require_queue_depth must be boolean")
@@ -254,7 +258,7 @@ class _Lease:
 
 
 class _Gather:
-    def __init__(self, lease, provider, group, requests):
+    def __init__(self, lease, provider, group, requests, *, deadline=None):
         self._lease = lease
         self._provider = provider
         self._group = group
@@ -264,7 +268,7 @@ class _Gather:
         for wr_id, request in enumerate(requests, start=provider._allocate_ids(len(requests))):
             self._queues.setdefault(request.rail, deque()).append((wr_id, request))
         self._pending = {}
-        self._deadline = monotonic() + provider.timeout
+        self._deadline = monotonic() + provider.timeout if deadline is None else deadline
         self._failure = None
         self._uncertain = None
         self._bytes = 0

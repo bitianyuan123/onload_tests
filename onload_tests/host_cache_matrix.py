@@ -38,6 +38,11 @@ def plan(a):
     object_bytes = a.page_rows * (row_bytes + 64 * (a.layout == "padded")) // (2 if a.layout == "split-kv" else 1)
     if a.cache_bytes < object_bytes:
         raise ValueError("cache cannot hold one source shard")
+    if a.reuse_window_bytes < 0 or (a.reuse_window_bytes and a.admission_hits < 2):
+        raise ValueError("reuse window requires at least two admission hits")
+    if (a.fill_workers < 1 or (a.fill_workers > 1 and a.fill_cq_mode == "serial")
+            or (not a.compare_fill and (a.fill_workers != 1 or a.fill_cq_mode != "serial"))):
+        raise ValueError("set --compare-fill and confirm CQ ownership for parallel dualreg")
     routes = ["staged", "required"] if a.routes == "both" else ["staged"]
     variants = [r + "." + p for p in POLICIES for r in routes]
     if a.compare_fill:
@@ -49,7 +54,8 @@ def plan(a):
     pages = (a.context_rows + a.page_rows - 1) // a.page_rows
     request_bytes = pages * a.layers * object_bytes * (2 if a.layout == "split-kv" else 1)
     active = min(a.max_active, a.requests)
-    return dict(status="PLAN", schema=1, compare_fill=a.compare_fill, replay=replay, cache_bytes=a.cache_bytes, admission_hits=a.admission_hits,
+    return dict(status="PLAN", schema=1, compare_fill=a.compare_fill, replay=replay, cache_bytes=a.cache_bytes,
+                reuse_window_bytes=a.reuse_window_bytes, fill_workers=a.fill_workers, fill_cq_mode=a.fill_cq_mode, admission_hits=a.admission_hits,
                 request_kv_bytes=request_bytes, max_live_history_bytes=request_bytes * active,
                 hot_slot_bytes=active * a.layers * a.hot_rows * row_bytes, total_scopes=len(jobs),
                 shard_bytes=object_bytes, row_trace_sha256=digest(a.row_trace) if a.row_trace else None,
@@ -61,9 +67,13 @@ def replay_flags(spec, variant, phase):
     params = {**spec["replay"], "mode": "staged" if route == "dualreg" else route, "host_cache_bytes": 0 if policy == "off" else spec["cache_bytes"],
               "host_cache_hint": "next-layer" if policy == "next-layer" else "none",
               "host_cache_admission_hits": spec["admission_hits"]}
+    if policy != "off" and spec.get("reuse_window_bytes"):
+        params["reuse_window_bytes"] = spec["reuse_window_bytes"]
     fill_flags = []
     if spec.get("compare_fill"):
         fill_flags = ["--host-cache-fill", "dualreg" if route == "dualreg" else "copy", "--measure-fill-cpu"]
+        if route == "dualreg" and spec.get("fill_cq_mode", "serial") != "serial":
+            fill_flags.extend(["--fill-workers", str(spec["fill_workers"]), "--fill-cq-mode", spec["fill_cq_mode"]])
     return fill_flags + [flag for k, value in params.items() if value is not None
             for flag in ("--" + k.replace("_", "-"), str(value))] + [
                 "--verify" if phase == "check" else "--no-verify",
@@ -181,13 +191,15 @@ def metrics(run):
                 host_joined_or_admitted_pages=local_pages - hits, sdk_materialized_bytes=sdk.get("materialized_bytes", 0),
                 sdk_host_bytes_per_demand_byte=ratio(sdk.get("materialized_bytes", 0), useful),
                 admissions=cache.get("admissions", 0), evictions=cache.get("evictions", 0),
+                stale_observations=cache.get("stale_observations", 0), cold_hint_bypasses=cache.get("cold_hint_bypasses", 0),
+                admitted_bytes_per_cold_byte=ratio(cache.get("admission_bytes", 0), useful - hit_bytes),
                 prefetch_fills=cache.get("prefetch_completed", 0), prefetch_bytes=cache.get("prefetch_fill_bytes", 0),
                 useful_prefetch_pages=cache.get("prefetch_useful_hits", 0), useful_prefetch_bytes=cache.get("prefetch_useful_bytes", 0),
                 wasted_prefetch_pages=cache.get("prefetch_wasted_pages", 0),
                 prefetch_failures=cache.get("prefetch_failures", 0), peak_cached_bytes=cache.get("peak_used_bytes", 0),
                 wasted_prefetch_bytes=cache.get("prefetch_wasted_bytes", 0),
                 thread_elapsed_ns={k: transfer.get(k, 0) for k in ("host_cache_lookup_ns", "host_cache_pending_lookup_ns", "host_cache_admission_ns",
-                                   "host_cache_submit_ns", "host_cache_drain_release_ns", "acquire_ns",
+                                   "host_cache_submit_ns", "host_cache_drain_release_ns", "host_cache_pipeline_wait_ns", "acquire_ns",
                                    "gather_submit_ns", "gather_drain_release_ns")},
                 miss_batch_samples=miss["samples"] if miss else 0, miss_batch_p99_ms=miss["p99_ms"] if miss and miss["samples"] >= 256 else None,
                 requests=len(requests["tpot_ms"]), inter_token_samples=len(requests["itl_ms"]), **request_times,
@@ -248,7 +260,8 @@ def compare(directory):
         if (campaign.get("probe_sha256") != digest(probe) or proof.get("status") != "VERIFIED"
                 or proof.get("pinned_neighbors_verified") != 2 or proof.get("gpu_sentinels_verified") is not True):
             raise ValueError("missing or changed registered-slot H2D hardware gate")
-        staged_fill_probe.validate_counters(proof["cache"], proof["sdk"], proof["system_page_bytes"])
+        staged_fill_probe.validate_counters(proof["cache"], proof["sdk"], proof["system_page_bytes"],
+                                            owner_fill=proof.get("owner_fill", False))
         if campaign.get("site_counter_sha256"):
             ports = proof["site_counter_deltas"]["ports"]
             if not ports or min(sum(r[k] for r in ports.values()) for k in ("a_rx_bytes", "b_tx_bytes")) < proof["full_page_bytes"]:
@@ -274,6 +287,15 @@ def compare(directory):
             route = "staged"
         if fill_path != run.get("host_cache_fill"):
             raise ValueError("cache fill variant differs from replay acknowledgement")
+        if fill_path == "dualreg":
+            if run.get("owner_fill", False) != proof.get("owner_fill", False):
+                raise ValueError("owner fill mode differs from the slot probe")
+            actual_cache = run["data"]["host_cache"]
+            for field, default in (("fill_workers", 1), ("fill_cq_mode", "serial")):
+                if actual_cache.get(field, default) != spec.get(field, default):
+                    raise ValueError("registered pipeline differs from the planned fill settings")
+        if policy != "off" and run["data"]["host_cache"].get("reuse_window_bytes", 0) != spec.get("reuse_window_bytes", 0):
+            raise ValueError("mismatched cache reuse window")
         settings = run["host_cache_policy"]
         if (run["mode"] != route or settings != {"capacity_bytes": 0 if policy == "off" else spec["cache_bytes"],
                 "hint": "next-layer" if policy == "next-layer" else "none", "warmup_steps": spec["replay"]["cache_warmup_steps"],
@@ -290,7 +312,7 @@ def compare(directory):
             if not value or value in seen:
                 raise ValueError("capture, run and cgroup must be independent")
             seen.add(value)
-        identity = [run["workload"], run["shape"], run["max_active"], run["batch_size"], run["io_workers"],
+        identity = [run["workload"], run["shape"], run.get("source_layouts"), run["max_active"], run["batch_size"], run["io_workers"],
                     run["gpu"], run["torch"], run["replay"]["trace_id"], run["replay"]["batch_schedule_id"], run["window_bytes"],
                     rec["environment_id"], rec["worker_count"], rec["before"]["limit_bytes"], rec["before"]["high_bytes"],
                     *[run["provenance"][k] for k in ("common_config_id", "placement_id", "software_id")],
@@ -315,6 +337,9 @@ def compare(directory):
             if cpu["capture_sha256"] != digest(path) or cpu["before"]["group_inode"] != rec["cgroup_inode"]:
                 raise ValueError("CPU counters belong to a different worker scope")
             m.update(fill_metrics(run, cpu["before"], cpu["after"]))
+            if fill_path == "dualreg" and m["fill_workers"] > 1 and (
+                    m["pipeline_submitted"] < 2 or m["pipeline_peak_active"] < 2):
+                mint.append("parallel demand fills were not observed")
             if cpu.get("site_counter_sha256") != campaign.get("site_counter_sha256"):
                 raise ValueError("physical counter sampler differs from campaign")
             if cpu.get("site_counter_sha256"):
@@ -343,7 +368,7 @@ def fill_metrics(run, before, after):
     if c["fill_path"] != run["host_cache_fill"] or c["quarantined_bytes"] or c["prefetch_failures"]:
         raise ValueError("fill failure, quarantine or wrong path")
     if c["fill_path"] == "dualreg":
-        staged_fill_probe.validate_counters(c, sdk, run["system_page_bytes"])
+        staged_fill_probe.validate_counters(c, sdk, run["system_page_bytes"], owner_fill=run.get("owner_fill", False))
     elif (c["cpu_copy_bytes"] <= 0 or c["registered_fill_bytes"] or c["slab_registrations"]
           or sdk.get("host_cache_registered_bytes", 0)):
         raise ValueError("copy arm did not exercise SDK-to-slab memcpy exclusively")
@@ -368,7 +393,9 @@ def fill_metrics(run, before, after):
                 verified_checksum_ms=(sdk.get("read_checksum_ns", 0) + sdk.get("host_cache_registered_checksum_ns", 0)) / 1e6,
                 registered_checksum_ms=sdk.get("host_cache_registered_checksum_ns", 0) / 1e6,
                 registered_provider_elapsed_ms=sdk.get("host_cache_registered_fill_ns", 0) / 1e6,
-                registration=c.get("registration"))
+                fill_workers=c.get("fill_workers", 1), pipeline_peak_active=c.get("pipeline_peak_active", 0),
+                pipeline_submitted=c.get("pipeline_submitted", 0), pipeline_failures=c.get("pipeline_failures", 0),
+                owner_fill=run.get("owner_fill", False), registration=c.get("registration"))
 
 
 def site_args(a):
@@ -443,6 +470,9 @@ def parser():
         sub.add_argument("--routes", choices=("both", "staged"), default="both")
         sub.add_argument("--compare-fill", choices=("demand", "group", "next-layer"),
                          help="compare SDK-copy and dual-registered admission on staged using one fixed policy")
+        sub.add_argument("--reuse-window-bytes", type=int, default=0)
+        sub.add_argument("--fill-workers", type=int, default=1)
+        sub.add_argument("--fill-cq-mode", choices=("serial", "exclusive", "per_group"), default="serial")
         sub.add_argument("--placement-diagnostic", action="store_true")
         sub.add_argument("--hotspot-fraction", type=float, default=.9)
         sub.add_argument("--locality-rows", type=int)

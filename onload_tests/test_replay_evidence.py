@@ -48,11 +48,14 @@ class TestReplayEvidence(unittest.TestCase):
         self.assertNotEqual(result["route_config_id"], self.evidence({**direct, "rh2d_multirail": {}})["route_config_id"])
         self.assertEqual(before, self.evidence({**self.config, "rh2d_mode": "staged"}))
         self.assertNotIn("private", json.dumps(result))
-        with patch.dict("os.environ", HISPARSE_BATCH_ACQUIRE="0"):
-            changed = self.evidence()
-        with patch.dict("os.environ", HISPARSE_BATCH_ACQUIRE="1"):
-            enabled = self.evidence()
-        self.assertNotEqual(changed["common_config_id"], enabled["common_config_id"])
+        for field, off, on in (("HISPARSE_BATCH_ACQUIRE", "0", "1"),
+                               ("HISPARSE_PUBLISH_WORKERS", "0", "2"),
+                               ("HISPARSE_CLOSE_BATCH_SIZE", "1", "256")):
+            with patch.dict("os.environ", {field: off}):
+                changed = self.evidence()
+            with patch.dict("os.environ", {field: on}):
+                enabled = self.evidence()
+            self.assertNotEqual(changed["common_config_id"], enabled["common_config_id"])
         self.assertNotEqual(before["common_config_id"], self.evidence({**self.config, "window_bytes": 8192})["common_config_id"])
         runtime.return_value = {"bridge": "content-B"}
         self.assertNotEqual(before["software_id"], self.evidence()["software_id"])

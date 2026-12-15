@@ -143,3 +143,42 @@ def compact_by_reach(pairs, local):
     if local.dtype.kind != "b" or local.shape != (len(arr),):
         raise ValueError("expected one reach decision per plan position")
     return (np.flatnonzero(local), arr[local]), (np.flatnonzero(~local), arr[~local])
+
+
+@dataclass(frozen=True)
+class ShardLayout:
+    """Address-free storage layout. The model and prefix identity are separate."""
+
+    role: str
+    encoding: str
+    row_shape: tuple[int, ...]
+    layout: RowLayout
+
+    def __post_init__(self):
+        if not all(isinstance(name, str) and name.strip() for name in (self.role, self.encoding)):
+            raise ValueError("expected a role and explicit storage encoding")
+        if not isinstance(self.layout, RowLayout):
+            raise TypeError("expected a RowLayout")
+        if not self.row_shape or any(type(n) is not int or not 0 < n <= _MAX_OFFSET for n in self.row_shape):
+            raise ValueError("invalid logical row shape")
+        object.__setattr__(self, "row_shape", tuple(self.row_shape))
+
+    def to_dict(self):
+        return dict(version=1, role=self.role, encoding=self.encoding, row_shape=list(self.row_shape),
+                    page_rows=self.layout.page_rows, page_bytes=self.layout.page_bytes,
+                    segments=[[s.offset, s.stride, s.length] for s in self.layout.segments])
+
+    @classmethod
+    def from_dict(cls, record):
+        fields = {"version", "role", "encoding", "row_shape", "page_rows", "page_bytes", "segments"}
+        if (not isinstance(record, dict) or record.keys() != fields
+                or type(record["version"]) is not int or record["version"] != 1
+                or not isinstance(record["row_shape"], list)
+                or any(type(record[k]) is not int for k in ("page_rows", "page_bytes"))):
+            raise ValueError("unsupported KV shard layout")
+        parts = record["segments"]
+        if (not isinstance(parts, list) or any(not isinstance(s, list) or len(s) != 3
+                                              or any(type(n) is not int for n in s) for s in parts)):
+            raise ValueError("expected ordered byte segments")
+        layout = RowLayout(record["page_rows"], record["page_bytes"], tuple(Segment(*s) for s in parts))
+        return cls(record["role"], record["encoding"], record["row_shape"], layout)

@@ -64,6 +64,15 @@ class RegisteredHostCache:
         self._uncertain = False
         self._closed = False
         self._fills = self._bytes = self._exports = 0
+        self._owner_call = None
+        if provider.owner_fill:
+            from .multirail import _optional_method
+            self._owner_call = _optional_method(provider.transport, "fill_host_slot")
+            if self._owner_call is None:
+                raise NotImplementedError("owner_fill requires the authenticated fill_host_slot RPC")
+        self._owner_calls = self._owner_elapsed = self._zero_cqes = 0
+        self._owner_times = dict.fromkeys(("owner_acquire_ns", "owner_bind_ns", "owner_queue_ns",
+                                          "owner_transfer_ns", "owner_release_ns"), 0)
         self._slab = slab
         self._registered = provider.transport.register_host_slab(slab, rails=provider.rails)
         self._segments = getattr(self._registered, "segment_count", None)
@@ -79,7 +88,9 @@ class RegisteredHostCache:
         with self._lock:
             return dict(registered_rails=len(self.provider.rails), rail_profile=self._writes.stats(), capacity_bytes=self._capacity,
                         registrations=1, registered_segments=self._segments, unregisters=int(self._closed), confirmed_fills=self._fills,
-                        confirmed_bytes=self._bytes, slot_exports=self._exports, quarantined=self._uncertain)
+                        confirmed_bytes=self._bytes, slot_exports=self._exports, quarantined=self._uncertain,
+                        owner_fill_calls=self._owner_calls, owner_fill_rpc_ns=self._owner_elapsed,
+                        owner_zero_length_cqes=self._zero_cqes, **self._owner_times)
 
     def fill(self, key, size, digest, offset):
         if (type(offset) is not int or type(size) is not int or offset < 0 or size < 1
@@ -99,6 +110,10 @@ class RegisteredHostCache:
         count = 0
         unknown = False
         try:
+            if self._owner_call is not None:
+                from .owner_fill import fill_from_owner
+                count = fill_from_owner(self._owner_call, slot, key, digest)
+                return count
             lease = self.provider._acquire_verified(key, size, digest, self._writes)
             plan = np.array([[0, 0, size]], dtype=np.int64)
             done = lease.submit_gather(slot, plan)

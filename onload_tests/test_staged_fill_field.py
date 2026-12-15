@@ -25,6 +25,23 @@ class StagedFillFieldTests(unittest.TestCase):
             with self.subTest(key), self.assertRaises(ValueError):
                 probe.validate_counters(cache, sdk, 4096)
 
+    def test_owner_fill_gate_requires_work_and_terminal_counters(self):
+        cache = counters()
+        sdk = dict(host_cache_registered_fills=2, host_cache_registered_bytes=128)
+        reg = cache["registration"]
+        with self.assertRaises(ValueError):
+            probe.validate_counters(cache, sdk, 4096, owner_fill=True)
+        reg.update(owner_fill_calls=2, owner_fill_rpc_ns=42, owner_zero_length_cqes=2,
+                   owner_acquire_ns=4, owner_bind_ns=3, owner_queue_ns=2, owner_transfer_ns=4, owner_release_ns=2)
+        probe.validate_counters(cache, sdk, 4096, owner_fill=True)
+        for field in ("pipeline_pending", "pipeline_failures", "active_leases", "pending_prefetch"):
+            with self.subTest(field), self.assertRaises(ValueError):
+                probe.validate_counters(dict(cache, **{field: 1}), sdk, 4096, owner_fill=True)
+        for field, value in (("owner_fill_calls", 1), ("owner_zero_length_cqes", 3), ("owner_transfer_ns", None)):
+            with self.subTest(field), self.assertRaises(ValueError):
+                probe.validate_counters(dict(cache, registration=dict(reg, **{field: value})), sdk, 4096,
+                                        owner_fill=True)
+
     def test_same_policy_and_route_both_arms(self):
         spec = matrix.plan(matrix.parser().parse_args(["plan", "--routes", "staged", "--compare-fill", "demand"]))
         self.assertEqual(spec["total_scopes"], 8)

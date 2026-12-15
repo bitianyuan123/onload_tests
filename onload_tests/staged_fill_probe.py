@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 
-def validate_counters(cache, sdk, page_size):
+def validate_counters(cache, sdk, page_size, *, owner_fill=False):
     if cache.get("fill_path") != "dualreg" or cache.get("quarantined_bytes") != 0 or cache.get("cpu_copy_bytes") != 0:
         raise ValueError("dual registration did not exclusively fill live slots")
     pages, nbytes = cache["registered_fill_pages"], cache["registered_fill_bytes"]
@@ -15,6 +15,17 @@ def validate_counters(cache, sdk, page_size):
             or sdk.get("host_cache_registered_bytes") != nbytes or sdk.get("host_cache_registered_uncertain", 0)):
         raise ValueError("SDK verified pages and registered cache deliveries disagree")
     reg = cache["registration"]
+    if reg.get("owner_fill_calls", 0) != (pages if owner_fill else 0):
+        raise ValueError("owner call count differs from the requested fill path")
+    if any(cache.get(k, 0) for k in ("pipeline_pending", "pipeline_failures", "active_leases", "pending_prefetch")):
+        raise ValueError("unfinished or failed host slot pipeline")
+    if owner_fill:
+        durations = [reg.get("owner_" + stage + "_ns") for stage in ("acquire", "bind", "queue", "transfer", "release")]
+        if (any(type(n) is not int or n < 0 for n in durations)
+                or type(reg.get("owner_fill_rpc_ns")) is not int or reg["owner_fill_rpc_ns"] <= 0
+                or type(reg.get("owner_zero_length_cqes")) is not int
+                or not 0 <= reg["owner_zero_length_cqes"] <= sum(r.get("completed_wrs", 0) for r in reg["rail_profile"].values())):
+            raise ValueError("missing or inconsistent owner fill evidence")
     physical = cache["registered_capacity_bytes"]
     if type(page_size) is not int or page_size < 1 or page_size & (page_size - 1):
         raise ValueError("invalid system page size for the registering process")
@@ -113,10 +124,11 @@ def probe(a):
             cache.close()
     counters, sdk = cache.stats(), store.profile_snapshot()
     page_size = os.sysconf("SC_PAGESIZE")
-    validate_counters(counters, sdk, page_size)
+    owner_fill = bool(base.get("rh2d_multirail", {}).get("owner_fill"))
+    validate_counters(counters, sdk, page_size, owner_fill=owner_fill)
     if counters["registered_fill_bytes"] != 4 * size or sdk.get("materializations", 0) or store.window_used:
         raise ValueError("probe used an SDK GET, transferred a wrong size or leaked a window lease")
-    return dict(status="VERIFIED", fill="dualreg", pages=4, system_page_bytes=page_size, full_page_bytes=4 * size, sparse_row_bytes=width,
+    return dict(status="VERIFIED", fill="dualreg", owner_fill=owner_fill, pages=4, system_page_bytes=page_size, full_page_bytes=4 * size, sparse_row_bytes=width,
                 pinned_neighbors_verified=2, gpu_sentinels_verified=True, site_counter_deltas=physical, cache=counters, sdk=sdk)
 
 

@@ -43,6 +43,24 @@ class TestHostPageCache(unittest.TestCase):
         self.addCleanup(cache.close)
         return cache
 
+    def test_reuse_window_counts_demand_bytes_including_hits(self):
+        cache = self.make(reuse_window_bytes=8)
+        scope, a, b = Scope(), Ref("a"), Ref("b")
+        self.assertFalse(cache.prefetch(scope, a))
+        self.assertTrue(cache.admit(scope, b, b"abcd"))
+        self.assertIsNone(cache.try_acquire(scope, a))
+        cache.try_acquire(scope, b).release()
+        self.assertIsNone(cache.try_acquire(scope, a))
+        self.assertTrue(cache.should_admit(scope, a, 2))
+        for _ in range(3):
+            cache.try_acquire(scope, b).release()
+        self.assertFalse(cache.should_admit(scope, a, 1))
+        self.assertIsNone(cache.try_acquire(scope, a))
+        self.assertFalse(cache.should_admit(scope, a, 2))
+        self.assertEqual(cache.stats()["stale_observations"], 1)
+        self.assertEqual(cache.stats()["cold_hint_bypasses"], 1)
+        self.assertEqual(scope.reads, 0)
+
     def test_immutable_page_identity_and_held_slots(self):
         cache = self.make()
         owner, other = Scope(), Scope()

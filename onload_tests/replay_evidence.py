@@ -17,6 +17,7 @@ DEPLOYMENT_FIELDS = ("worker_a_common_flags_sha256", "worker_b_common_flags_sha2
                      "topology_id", "placement_id", "observer_profile_id")
 _DIGEST = re.compile(r"[a-fA-F0-9]{64}\Z")
 _TUNING_VARIABLES = (
+    "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE",
     "HISPARSE_BATCH_ACQUIRE", "HISPARSE_BATCH_PLAN", "HISPARSE_MAP_HOST", "HISPARSE_PROFILE",
     "HISPARSE_STAGING_BYTES", "HISPARSE_MAX_PINNED_BYTES", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS", "CUDA_VISIBLE_DEVICES", "CUDA_LAUNCH_BLOCKING", "CUDA_MODULE_LOADING",
@@ -92,7 +93,7 @@ def _runtime_identity(store):
     # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
     for name in ("multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
-                 "host_cache", "host_cache_transport", "urma_host_cache"):
+                 "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill"):
         source = base / (name + ".py")
         code[name] = _file_sha(source) if source.is_file() else None
     torch = sys.modules["torch"]

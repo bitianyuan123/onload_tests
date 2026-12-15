@@ -51,6 +51,9 @@ def parser(argv):
     p.add_argument("--host-cache-fill", choices=("copy", "dualreg"),
                    help="use the configured staged fill path on real CUDA DataSystem runs")
     p.add_argument("--measure-fill-cpu", action="store_true", help="enable per-phase replay and main-thread CPU clocks")
+    p.add_argument("--reuse-window-bytes", type=int, default=0)
+    p.add_argument("--fill-workers", type=int, default=1)
+    p.add_argument("--fill-cq-mode", choices=("serial", "exclusive", "per_group"), default="serial")
     p.add_argument("--host-cache-admission-hits", type=int, default=2)
     p.add_argument("--host-cache-group-lookahead", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--host-cache-hint", choices=("none", "next-layer"), default="none")
@@ -117,6 +120,7 @@ def execute(a):
         raise ValueError("max-active, batch-size and io-workers must be positive")
     initial_bytes = shape.request_bytes(a.context_rows, a.layers)
     result = dict(case=a.case, workload=asdict(spec), shape=asdict(shape), backend=a.backend, device=a.device,
+                  source_layouts=shape.shard_layouts(),
                   max_active=a.max_active, batch_size=a.batch_size, io_workers=a.io_workers, verify=a.verify, request_kv_bytes=initial_bytes,
                   max_active_history_bytes=min(a.requests, a.max_active) * initial_bytes)
     if a.mode and a.backend != "datasystem":
@@ -131,6 +135,11 @@ def execute(a):
                                    "warmup_steps": a.cache_warmup_steps}
     if a.host_cache_fill and (not a.host_cache_bytes or a.backend != "datasystem" or a.device != "cuda" or a.mode != "staged"):
         raise ValueError("explicit host cache fill requires staged CUDA DataSystem and positive cache capacity")
+    if a.reuse_window_bytes < 0 or (a.reuse_window_bytes and (a.host_cache_admission_hits < 2 or not a.host_cache_bytes)):
+        raise ValueError("reuse window requires a bounded cache and at least two admission hits")
+    if (a.fill_workers < 1 or (a.fill_workers > 1 and a.fill_cq_mode == "serial")
+            or (a.host_cache_fill != "dualreg" and (a.fill_workers != 1 or a.fill_cq_mode != "serial"))):
+        raise ValueError("parallel fill requires dualreg and a confirmed CQ ownership mode")
     if a.measure_fill_cpu and (not a.cache_warmup_steps or not a.host_cache_bytes):
         raise ValueError("CPU measurements require a cache and warmup phase")
     result["host_cache_fill"] = a.host_cache_fill
@@ -168,7 +177,11 @@ def execute(a):
         if a.host_cache_fill:
             effective = {**config, "host_cache": dict(capacity_bytes=a.host_cache_bytes, fill_path=a.host_cache_fill,
                                                        admission_hits=a.host_cache_admission_hits,
-                                                       group_lookahead=a.host_cache_group_lookahead)}
+                                                       group_lookahead=a.host_cache_group_lookahead,
+                                                       fill_workers=a.fill_workers, fill_cq_mode=a.fill_cq_mode,
+                                                       reuse_window_bytes=a.reuse_window_bytes)}
+            result["owner_fill"] = bool(a.host_cache_fill == "dualreg" and
+                                        config.get("rh2d_multirail", {}).get("owner_fill"))
         store = open_store(effective)
         if getattr(store, "rh2d_mode", "staged") != mode:
             raise ValueError("installed SDK or bridge does not support the requested route")
@@ -199,7 +212,8 @@ def execute(a):
                     cache_bytes=a.host_cache_bytes, admission_hits=a.host_cache_admission_hits, hint=a.host_cache_hint,
                     group_lookahead=a.host_cache_group_lookahead,
                     warmup_steps=a.cache_warmup_steps, sample_placement=a.sample_worker_placement,
-                    configured_fill=a.host_cache_fill, measure_cpu=a.measure_fill_cpu)
+                    configured_fill=a.host_cache_fill, measure_cpu=a.measure_fill_cpu,
+                    reuse_window_bytes=a.reuse_window_bytes)
     if a.measure_fill_cpu:
         cpu_start, main_start = process_time_ns(), thread_time_ns()
     try:
