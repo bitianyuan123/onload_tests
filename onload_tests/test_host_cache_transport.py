@@ -24,7 +24,9 @@ from hisparse_onload.urma_host_cache import (
     CONTEXT, GRANT, LANE, SOURCE_SLICE, HostWriteQueues, NativeHostCacheExporter, NativeHostSlotRegistrar,
     coherent_host_visibility,
 )
-from hisparse_onload.urma_owner import _Binding, OwnerWriteGroup, load_write_library, open_registered_pool_endpoint
+from hisparse_onload.urma_owner import (
+    _Binding, OwnerQueueStats, OwnerWriteGroup, load_write_library, open_registered_pool_endpoint,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -111,6 +113,8 @@ class TestHostSlotTransport(unittest.TestCase):
         self.exporter = NativeHostCacheExporter(None, contexts=self.contexts,
                                                 write_library=self.lib, sync_for_cpu=coherent_host_visibility(self.lib))
         registrar = NativeHostSlotRegistrar(None, claim_host_slot=claim, acquire_queues=queues, write_library=self.lib)
+        self.registrar = registrar
+        self.resolve = resolve
         endpoint = open_registered_pool_endpoint(dict.fromkeys(self.rails, RailLimits(32, 4, 2, True)),
                                                 resolve_object=resolve, register_slices=registrar, write_library=self.lib)
         self.provider = MultiRailProvider(RegisteredRailTransport(endpoint, self.exporter), self.rails,
@@ -123,9 +127,9 @@ class TestHostSlotTransport(unittest.TestCase):
               patch("hisparse_onload.urma_host_cache.pinned_bytes", side_effect=lambda b: b.numel())):
             return self.provider.register_host_cache(self.slab)
 
-    def use_owner_fill(self, *, posted_length_on_zero=False, fault=None, threshold=8):
+    def use_owner_fill(self, *, posted_length_on_zero=False, fault=None, threshold=8, max_wr_bytes=16):
         endpoint = self.provider.transport._owner
-        self.service = OwnerFillService(endpoint, self.rails, max_wr_bytes=16, queue_depth=2,
+        self.service = OwnerFillService(endpoint, self.rails, max_wr_bytes=max_wr_bytes, queue_depth=2,
                                         timeout_s=3, posted_length_on_zero=posted_length_on_zero)
         self.calls = []
 
@@ -141,8 +145,27 @@ class TestHostSlotTransport(unittest.TestCase):
 
         proxy = SimpleNamespace(limits=endpoint.limits, fill_host_slot=rpc)
         self.provider = MultiRailProvider(RegisteredRailTransport(proxy, self.exporter), self.rails,
-                                          stripe_threshold_bytes=threshold, max_wr_bytes=16, max_src_sge=1,
+                                          stripe_threshold_bytes=threshold, max_wr_bytes=max_wr_bytes, max_src_sge=1,
                                           queue_depth=2, profile=True, owner_fill=True)
+
+    def test_owner_fill_groups_two_queues_without_extra_forward_calls(self):
+        stats = OwnerQueueStats()
+        self.provider.transport._owner = open_registered_pool_endpoint(
+            dict.fromkeys(self.rails, RailLimits(32, 4, 2, True)), resolve_object=self.resolve,
+            register_slices=self.registrar, write_library=self.lib, post_chain=2, spin_polls=2, stats=stats)
+        self.use_owner_fill(max_wr_bytes=8, posted_length_on_zero=True)
+        self.lib.test_zero_completion(1)
+        self.lib.test_skip_polls(2)
+        handle = self.register_mock_cpu()
+        self.assertEqual(handle.fill(self.ref.key, 32, self.ref.digest, 11), 32)
+        self.assertEqual(self.slab[10:44].tolist(), [0xee, *range(32), 0xee])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(handle.stats()["owner_zero_length_cqes"], 4)
+        self.assertEqual(stats.snapshot(), dict(
+            groups=1, post_calls=2, chain_calls=2, posted_wrs=4, posted_sges=4, poll_calls=4,
+            empty_polls=2, completion_batches=1, completion_events=4, activity_waits=0))
+        handle.close()
+        self.assertEqual(self.lib.fixture_active_segments(), 0)
 
     def test_owner_single_forward_and_reverse_calls_two_rail_receipt(self):
         self.use_owner_fill()

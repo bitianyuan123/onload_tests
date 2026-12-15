@@ -26,7 +26,8 @@ class OwnerFillService:
         self._posted_length = posted_length_on_zero
         self._scheduler = MultiRailProvider(
             endpoint, rails, stripe_threshold_bytes=1, max_wr_bytes=max_wr_bytes,
-            max_src_sge=1, queue_depth=queue_depth, completion_timeout_s=timeout_s, profile=True)
+            max_src_sge=1, queue_depth=queue_depth, completion_timeout_s=timeout_s, profile=True,
+            grouped_post=getattr(endpoint, "post_chain", 1) > 1)
         self._changed = Condition()
         self._busy = set()
         self._failed = False

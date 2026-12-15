@@ -34,7 +34,23 @@ typedef struct {
     uint32_t is_send_wr;
 } hso_urma_cqe;
 
-enum { HSO_URMA_POST_UNKNOWN = 1, HSO_URMA_POLL_BATCH = 16, HSO_URMA_MAX_SRC_SGE = UINT8_MAX };
+typedef struct {
+    uint64_t wr_id;
+    uint64_t dst_offset;
+    uint32_t count;
+} hso_urma_write;
+
+typedef struct {
+    const hso_urma_lane *lane;
+    hso_urma_cqe *events;
+    uint32_t count;
+} hso_urma_poll_queue;
+
+enum {
+    HSO_URMA_POST_UNKNOWN = 1, HSO_URMA_POST_PARTIAL = 2, HSO_URMA_POLL_BATCH = 16,
+    HSO_URMA_MAX_SRC_SGE = UINT8_MAX, HSO_URMA_CHAIN_MAX = 32, HSO_URMA_CHAIN_SGES = 256,
+    HSO_URMA_CQ_MAX = 64, HSO_URMA_SPIN_MAX = 64
+};
 
 /* 0: posted. Negative errno: rejected before post. Positive: acceptance unknown.
  * All handles and allocations must stay live until the endpoint confirms drain.
@@ -43,6 +59,16 @@ int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
                         const hso_urma_slice *destination, uint64_t dst_offset,
                         const hso_urma_range *src_sges, uint32_t count, uint64_t wr_id,
                         int *provider_status);
+
+/* Validate the full list before posting. Only an unambiguous bad_wr identifies a rejected suffix. */
+int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+                        const hso_urma_slice *destination, const hso_urma_write *writes, uint32_t count,
+                        const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
+                        int *provider_status);
+
+/* Each queue owns space for capacity events. Stop spinning after any non-empty sweep. */
+int hso_urma_poll_many(hso_urma_poll_queue *queues, uint32_t count, uint32_t capacity,
+                       uint32_t spin_polls, uint32_t *sweeps);
 
 /* Nonblocking. Returns up to min(capacity, HSO_URMA_POLL_BATCH) CQEs or a negative error.
  * A single dispatcher must own the JFC. Route send WRs by local_id and wr_id.

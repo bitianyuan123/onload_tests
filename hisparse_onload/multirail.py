@@ -55,7 +55,8 @@ def _positive(value, name):
 class MultiRailProvider:
     def __init__(self, transport, rails, *, stripe_threshold_bytes, max_wr_bytes,
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
-                 require_queue_depth=False, batch_control=True, time_control_calls=False, owner_fill=False):
+                 require_queue_depth=False, batch_control=True, time_control_calls=False, owner_fill=False,
+                 grouped_post=False):
         if isinstance(rails, str):
             raise ValueError("rails must be a sequence of distinct connection names")
         self.rails = tuple(rails)
@@ -64,6 +65,9 @@ class MultiRailProvider:
             raise ValueError("rails must be distinct nonempty connection names")
         if type(batch_control) is not bool:
             raise ValueError("batch_control must be boolean")
+        if type(grouped_post) is not bool or (grouped_post and not batch_control):
+            raise ValueError("grouped_post requires boolean configuration and batch_control")
+        self.grouped_post = grouped_post
         if type(owner_fill) is not bool:
             raise ValueError("owner_fill must be boolean")
         self.owner_fill = owner_fill
@@ -151,7 +155,8 @@ class MultiRailProvider:
                         count = min(self._credits[rail], len(queue))
                         self._credits[rail] -= count
                         batch.extend(queue.popleft() for _ in range(count))
-                    batch.sort(key=lambda item: item[0])
+                    if not self.grouped_post and len(queues) > 1:
+                        batch.sort(key=lambda item: item[0])
                     return batch
                 if not wait_for_credit:
                     return []

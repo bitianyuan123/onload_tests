@@ -258,6 +258,9 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
     residency_itls = {"unchanged": [], "admit_or_release": []}
     schedule = hashlib.sha256()
     start = clock_ns()
+    lifecycle = getattr(backend, "lifecycle", None)
+    if lifecycle is not None:
+        lifecycle.configure(spec, max_active, batch_size, backend, clock_ns)
 
     def elapsed():
         return clock_ns() - start
@@ -278,9 +281,11 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
             while (len(active) < max_active and next_rid < spec.requests
                    and arrivals[next_rid] <= elapsed()):
                 rid = next_rid
+                if lifecycle is not None:
+                    lifecycle.before_admission(len(active))
                 admitted = elapsed()
                 backend.admit(rid)
-                backing_ready = elapsed()
+                backing_ready = None if lifecycle and rid in lifecycle.pending else elapsed()
                 residency_epoch += 1
                 active[rid] = [_LayerCache(spec, rid, layer) for layer in range(spec.layers)]
                 records.append(dict(arrival=arrivals[rid], admit=admitted, backing_ready=backing_ready, tokens=[]))
@@ -295,6 +300,10 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
             schedule.update(struct.pack(f"<{1 + len(batch)}Q", len(batch), *batch))
             peak_batch = max(peak_batch, len(batch))
             batches[len(batch)] += 1
+            if lifecycle and lifecycle.pending:
+                for rid in batch:
+                    if rid in lifecycle.pending:
+                        records[rid]["backing_ready"] = lifecycle.history_ready(rid) - start
             sweep_start = elapsed()
             for layer in range(spec.layers):
                 if layer_trace is None:
@@ -303,6 +312,8 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
                     _traced_layer(layer_trace, clock_ns, start, layer, batch, records, plan, backend)
             issued = elapsed()
             decode_ns += issued - sweep_start
+            if lifecycle and (lifecycle.pending or lifecycle.retiring):
+                lifecycle.sweeps.append((start + sweep_start, start + issued))
             issued_epoch = residency_epoch
             for rid in batch:
                 record = records[rid]
@@ -319,6 +330,8 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
                     ready.append(rid)
     finally:
         with ExitStack() as cleanup:
+            if lifecycle is not None:
+                cleanup.callback(lifecycle.drain)
             for rid in active:
                 cleanup.callback(backend.release, rid)
     wall_s = elapsed() / 1e9

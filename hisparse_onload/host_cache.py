@@ -179,10 +179,16 @@ class HostPageCache:
         return lease
 
     def try_acquire(self, scope, ref):
+        return self.observe(scope, ref, 1)[0]
+
+    def observe(self, scope, ref, threshold):
+        """Return a read lease or the admission decision for this exact miss and version."""
+        if type(threshold) is not int or threshold < 1:
+            raise ValueError("admission threshold must be a positive number of observations")
         with self._changed:
             identity = self._identity(scope, ref)
             if self._unavailable(scope, identity):
-                return None
+                return None, False
             key = identity + (self._version(scope, ref),)
             self._counts["lookups"] += 1
             if self.reuse_window_bytes:
@@ -190,7 +196,7 @@ class HostPageCache:
             page = self._pages.get(key)
             if page is not None and not page.loading:
                 self._counts["hits"] += 1
-                return self._hold(page)
+                return self._hold(page), False
             self._counts["misses"] += 1
             _, count, last = self._history.pop(key, (None, 0, 0))
             if count and self.reuse_window_bytes and self._demand_bytes - last > self.reuse_window_bytes:
@@ -201,7 +207,7 @@ class HostPageCache:
             if len(self._history) > self._history_limit:
                 forgotten, _ = self._history.popitem(last=False)
                 self._untrack(forgotten)
-            return None
+            return None, count + 1 >= threshold
 
     def should_admit(self, scope, ref, threshold):
         if type(threshold) is not int or threshold < 1:

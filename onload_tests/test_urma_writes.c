@@ -9,15 +9,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-static urma_cr_t pending[8];
-static urma_jfc_t *pending_cqs[8];
+static urma_cr_t pending[128];
+static urma_jfc_t *pending_cqs[128];
 static int n_pending, n_posts, n_polls, poll_error;
+static int reject_at = -1, post_calls, skip_polls;
 static bool lose_post_reply;
 static int zero_completion;
 
-urma_status_t urma_post_jetty_send_wr(urma_jetty_t *send, urma_jfs_wr_t *wr, urma_jfs_wr_t **bad)
+static void execute_one(urma_jetty_t *send, urma_jfs_wr_t *wr)
 {
-    assert(wr->opcode == URMA_OPC_WRITE && wr->flag.bs.complete_enable && !wr->next);
+    assert(wr->opcode == URMA_OPC_WRITE && wr->flag.bs.complete_enable);
     assert(wr->rw.src.num_sge > 0 && wr->rw.dst.num_sge == 1);
     assert(wr->tjetty->urma_ctx == send->urma_ctx);
     urma_sge_t dst = wr->rw.dst.sge[0];
@@ -29,7 +30,7 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *send, urma_jfs_wr_t *wr, urm
         memcpy((void *)(uintptr_t)(dst.addr + size), (void *)(uintptr_t)src.addr, src.len);
         size += src.len;
     }
-    assert(size == dst.len && n_pending < 8);
+    assert(size == dst.len && n_pending < 128);
     pending_cqs[n_pending] = send->jetty_cfg.jfs_cfg.jfc;
     pending[n_pending++] = (urma_cr_t){
         .user_ctx = wr->user_ctx, .local_id = send->jetty_id.id,
@@ -37,14 +38,30 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *send, urma_jfs_wr_t *wr, urm
         .completion_len = zero_completion ? 0 : size, .flag.bs.jetty = 1,
     };
     ++n_posts;
+}
+
+urma_status_t urma_post_jetty_send_wr(urma_jetty_t *send, urma_jfs_wr_t *wr, urma_jfs_wr_t **bad)
+{
+    ++post_calls;
+    for (int i = 0; wr; wr = wr->next, ++i) {
+        if (i == reject_at) {
+            *bad = wr;
+            return URMA_FAIL;
+        }
+        execute_one(send, wr);
+    }
     *bad = NULL;
     return lose_post_reply ? URMA_FAIL : URMA_SUCCESS;
 }
 
 int urma_poll_jfc(urma_jfc_t *cq, int capacity, urma_cr_t *records)
 {
-    assert(cq && capacity > 0 && capacity <= HSO_URMA_POLL_BATCH);
+    assert(cq && capacity > 0 && capacity <= HSO_URMA_CQ_MAX);
     ++n_polls;
+    if (skip_polls > 0) {
+        --skip_polls;
+        return 0;
+    }
     if (poll_error)
         return poll_error;
     int count = 0;
@@ -110,9 +127,26 @@ void test_zero_completion(int value)
     zero_completion = value;
 }
 
+void test_reject_at(int index)
+{
+    reject_at = index;
+}
+
+void test_skip_polls(int count)
+{
+    skip_polls = count;
+}
+
+int test_post_calls(void)
+{
+    return post_calls;
+}
+
 void test_reset(void)
 {
     n_pending = n_posts = n_polls = poll_error = 0;
+    post_calls = skip_polls = 0;
+    reject_at = -1;
     lose_post_reply = false;
     zero_completion = 0;
 }
@@ -196,6 +230,19 @@ int main(void)
     assert(records[1].is_send_wr && records[1].wr_id == 83 && records[1].status == URMA_CR_REM_ACCESS_ABORT_ERR);
     poll_error = -EIO;
     assert(hso_urma_poll(&lane, records, 2) == -EIO);
+    const hso_urma_write chain[] = {{1, 0, 1}, {2, 16, 2}};
+    uint32_t accepted, sweeps;
+    assert(hso_urma_post_chain(&lane, &a, &b, chain, 2, gather, 3, &accepted, &raw_status) == -ERANGE);
+    assert(hso_urma_post_chain(&lane, &a, &b, chain, 2, gather, 2, &accepted, &raw_status) == -EINVAL);
+    assert(hso_urma_post_chain(&lane, &a, &b, chain, 33, gather, 3, &accepted, &raw_status) == -E2BIG);
+    assert(hso_urma_post_chain(&lane, &a, &b, chain, 2, gather, 257, &accepted, &raw_status) == -E2BIG);
+    assert(accepted == 0 && n_posts == 3 && post_calls == 3);
+    hso_urma_poll_queue q = {.lane = &lane, .events = records};
+    assert(hso_urma_poll_many(&q, 1, 65, 1, &sweeps) == -EINVAL);
+    assert(hso_urma_poll_many(&q, 1, 1, 65, &sweeps) == -EINVAL);
+    assert(hso_urma_poll_many(&q, 1, 1, 2, &sweeps) == -EIO && sweeps == 1);
+    poll_error = 0;
+    assert(hso_urma_poll_many(&q, 1, 32, 2, &sweeps) == 0 && sweeps == 3);
     puts("scoped URMA WRITE, SGE gather and batched CQE checks passed");
     return 0;
 }

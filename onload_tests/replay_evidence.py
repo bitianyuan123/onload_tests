@@ -17,8 +17,10 @@ DEPLOYMENT_FIELDS = ("worker_a_common_flags_sha256", "worker_b_common_flags_sha2
                      "topology_id", "placement_id", "observer_profile_id")
 _DIGEST = re.compile(r"[a-fA-F0-9]{64}\Z")
 _TUNING_VARIABLES = (
-    "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE",
-    "HISPARSE_BATCH_ACQUIRE", "HISPARSE_BATCH_PLAN", "HISPARSE_MAP_HOST", "HISPARSE_PROFILE",
+    "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
+    "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_WRITE_PIPELINE",
+    "HISPARSE_DIRECT_DEPTH", "HISPARSE_DIRECT_CONCURRENT",
+    "HISPARSE_CACHE_OBSERVE", "HISPARSE_PACK_READS", "HISPARSE_SMALL_PLAN", "HISPARSE_BATCH_ACQUIRE", "HISPARSE_BATCH_PLAN", "HISPARSE_MAP_HOST", "HISPARSE_PROFILE",
     "HISPARSE_STAGING_BYTES", "HISPARSE_MAX_PINNED_BYTES", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS", "CUDA_VISIBLE_DEVICES", "CUDA_LAUNCH_BLOCKING", "CUDA_MODULE_LOADING",
 )
@@ -85,15 +87,21 @@ def _runtime_identity(store):
     modules = ("onload_tests.replay", "onload_tests.replay_kv", "onload_tests.replay_workload",
                "onload_tests.replay_evidence", "hisparse_onload.bridge", "hisparse_onload.layout",
                "hisparse_onload.ops", "yr.datasystem.kv_client", "yr.datasystem.lib.libds_client_py")
-    code = {name: _module_sha(name) for name in modules}
-    code["active_sdk"] = _module_sha(type(store).__module__)
-    code["datasystem_dso"] = _datasystem_library_sha()
+    code = {name: _module_sha(name) for name in modules if store is not None or not name.startswith("yr.")}
+    for name in ("replay_lifecycle", "resident_kv", "residency_matrix"):
+        code[name] = _file_sha(Path(__file__).with_name(name + ".py"))
+    if store is not None:
+        code["active_sdk"] = _module_sha(type(store).__module__)
+        code["datasystem_dso"] = _datasystem_library_sha()
+    elif "vllm._C" in sys.modules:
+        code["vllm_kernel"] = _module_sha("vllm._C")
+        code["vllm_runtime"] = _module_sha("vllm.v1.hisparse.runtime")
     native = os.environ.get("HISPARSE_OPS_LIBRARY")
     code["copy_library"] = _file_sha(native) if native else None
     # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
     for name in ("multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
-                 "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill"):
+                 "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill", "packed_reads", "direct_pipeline", "write_pipeline"):
         source = base / (name + ".py")
         code[name] = _file_sha(source) if source.is_file() else None
     torch = sys.modules["torch"]
@@ -143,7 +151,15 @@ def collect_evidence(*, config, manifest_path=None, key_file=None, store=None):
         gaps.append("incomplete site worker, driver, transport or binding build evidence")
     else:
         try:
-            result["software_id"] = _sealed(key, "software", [software, _runtime_identity(store)])
+            runtime = _runtime_identity(store)
+            result["software_id"] = _sealed(key, "software", [software, runtime])
+            if "code" in runtime:
+                common = {k: v for k, v in runtime["code"].items() if k not in ("active_sdk", "datasystem_dso")
+                          and not k.startswith(("yr.", "vllm_"))}
+                env = {k: os.environ.get(k) for k in _TUNING_VARIABLES if not k.startswith("HISPARSE_")}
+                affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+                result["residency_environment_id"] = _sealed(key, "residency",
+                    [software, deployment, {**runtime, "code": common}, env, affinity])
         except (AttributeError, KeyError, OSError, TypeError, ValueError):
             gaps.append("actual replay, shared operator or DataSystem SDK files could not be identified")
 
@@ -162,6 +178,7 @@ def collect_evidence(*, config, manifest_path=None, key_file=None, store=None):
             flags = {k: v for k, v in deployment.items() if k not in ("topology_id", "placement_id")}
             environment = {k: os.environ.get(k) for k in _TUNING_VARIABLES}
             affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+            result["client_id"] = _sealed(key, "client", [config, flags, affinity])
             result["common_config_id"] = _sealed(key, "common", [config, flags, environment, affinity])
     except (OSError, TypeError, ValueError):
         gaps.append("effective DataSystem config could not be identified")

@@ -96,7 +96,7 @@ def multirail_settings(settings):
         transport_settings["transport_options"] = dict(per_transport)
     defaults = dict(stripe_threshold_bytes=65536, max_wr_bytes=262144, max_src_sge=8,
                     queue_depth=8, completion_timeout_s=30.0, require_queue_depth=False, batch_control=True,
-                    time_control_calls=False, owner_fill=False)
+                    time_control_calls=False, owner_fill=False, grouped_post=False)
     if options.keys() - defaults.keys():
         raise ValueError(f"unknown rh2d_multirail settings: {sorted(options.keys() - defaults.keys())}")
     return transport_name, tuple(rails), transport_settings, defaults | options

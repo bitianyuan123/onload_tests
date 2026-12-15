@@ -12,7 +12,7 @@ from time import perf_counter_ns
 
 from .host_cache import HostPageCache
 from .layout import compile_spans, merge_adjacent_spans
-from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_cached_rows, gather_rows, write_blocks
+from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_cached_batch, gather_cached_rows, gather_rows, write_blocks
 from .providers import open_multirail_provider, resolve_device_read_provider
 from .routing import request_scope
 
@@ -55,7 +55,7 @@ def _release_device_read(lease, destination, stream):
         lease.release()
     except BaseException as exc:
         _quarantined.append((lease, destination, stream))
-        raise RuntimeError("RH2D lease release was not confirmed") from exc
+        raise DrainError("RH2D lease release was not confirmed") from exc
 
 
 def open_store(config, *, require_prefix_candidate=False, host_only=False):
@@ -226,7 +226,15 @@ class PageTransfer:
         if profile is None:
             profile = store._hisparse_host_cache_profile if configured is not None else os.getenv("HISPARSE_PROFILE") == "1"
         self.profile = profile
+        self.observe_cache = os.getenv("HISPARSE_CACHE_OBSERVE", "1") != "0" and type(host_cache) is HostPageCache
+        self.batch_cache = os.getenv("HISPARSE_CACHE_BATCH") == "1"
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
+        self.pack_reads = os.getenv("HISPARSE_PACK_READS") == "1"
+        self.direct_pipeline = None
+        if self.rh2d_mode == "required" and host_cache is None:
+            from .direct_pipeline import configured_pipeline
+
+            self.direct_pipeline = configured_pipeline(store)
         self._counts = Counter()
         self._lock = Lock()
 
@@ -245,10 +253,10 @@ class PageTransfer:
         with self._lock:
             return dict(self._counts)
 
-    def _record(self, direction, started, bound, copied, path, times):
+    def _record(self, direction, started, bound, copied, path, times, pages=1):
         with self._lock:
-            self._counts[direction + "_pages"] += 1
-            self._counts[direction + "_" + path + "_pages"] += 1
+            self._counts[direction + "_pages"] += pages
+            self._counts[direction + "_" + path + "_pages"] += pages
             self._counts.update(times)
             self._counts[direction + "_object_bytes"] += bound
             self._counts[direction + "_selected_bytes"] += copied
@@ -359,6 +367,21 @@ class PageTransfer:
         if self.host_cache is not None:
             self.host_cache.discard_scope(self.store)
 
+    def _observe_cache(self, ref):
+        if not self.observe_cache:
+            loan = self._cached_read(ref)
+            return loan, loan is None and self.host_cache.should_admit(self.store, ref, self.admission_hits)
+        guard = self.store.acquire_cached_read_guard(ref)
+        try:
+            lease, admit = self.host_cache.observe(self.store, ref, self.admission_hits)
+            if lease is not None:
+                return _CachedRead(guard, lease), False
+        except BaseException:
+            guard.release()
+            raise
+        guard.release()
+        return None, admit
+
     def _cached_read(self, ref, *, join=False, fill=False, ticket=None):
         guard = self.store.acquire_cached_read_guard(ref)
         try:
@@ -423,6 +446,29 @@ class PageTransfer:
                 counters.update(read_host_cache_join_pages=1, read_host_cache_join_bytes=done.copied_bytes)
             self._record("read", started, ref.size, done.copied_bytes, "host_cache", counters)
 
+    def _copy_cached_batch(self, loans, items, stream):
+        started = perf_counter_ns() if self.profile else 0
+        try:
+            done = gather_cached_batch(((loan.lease.tensor, *item[1:]) for loan, item in zip(loans, items)),
+                                       stream=stream)
+            submitted = perf_counter_ns() if self.profile else 0
+            done.wait()
+        except DrainError:
+            _quarantined.append(loans)
+            loans = ()
+            raise
+        finally:
+            with ExitStack() as releases:
+                for loan in loans:
+                    releases.callback(self._release_read, loan)
+        if self.profile:
+            counters = dict(read_host_cache_selected_bytes=done.copied_bytes,
+                            host_cache_submit_ns=submitted - started,
+                            host_cache_drain_release_ns=perf_counter_ns() - submitted,
+                            host_cache_batch_fences=1, host_cache_batch_pages=len(items))
+            self._record("read", started, sum(item[0].size for item in items), done.copied_bytes,
+                         "host_cache", counters, pages=len(items))
+
     def _cached_chunk(self, chunk, stream, request_id):
         # Classify immutable source reads up front, but preserve the caller's destination write order.
         held, admissions, cold, tickets = {}, {}, [], {}
@@ -433,10 +479,10 @@ class PageTransfer:
                     compile_spans(src, target, pairs, ref.size, 0)
                     continue
                 lookup_start = perf_counter_ns() if self.profile else 0
-                loan = self._cached_read(ref)
+                loan, admit = self._observe_cache(ref)
                 if loan is not None:
                     held[idx] = loan
-                elif self.host_cache.should_admit(self.store, ref, self.admission_hits):
+                elif admit:
                     admissions[ref] = None
                 if self.profile:
                     observations["host_cache_lookup_ns"] += perf_counter_ns() - lookup_start
@@ -463,7 +509,10 @@ class PageTransfer:
                             self._gather_source(item, stream, request_id, item[0] in copy_admissions)
                     cold.clear()
 
+            consumed = 0
             for idx, item in enumerate(chunk):
+                if idx < consumed:
+                    continue
                 ref, _, _, _, pairs = item
                 if not len(pairs):
                     continue
@@ -505,7 +554,16 @@ class PageTransfer:
                             observations["host_cache_demand_fill_bypasses"] += 1
                 if idx in held:
                     flush()
-                    self._copy_cached(held.pop(idx), item, stream, joined)
+                    end = idx
+                    if self.batch_cache and not joined:
+                        while (end in held and held[end].lease.tensor is not None
+                               and _tensor(chunk[end][1]) and chunk[end][1].is_cuda):
+                            end += 1
+                    if end > idx + 1:
+                        self._copy_cached_batch([held.pop(i) for i in range(idx, end)], chunk[idx:end], stream)
+                        consumed = end
+                    else:
+                        self._copy_cached(held.pop(idx), item, stream, joined)
                 else:
                     cold.append(item)
             flush()
@@ -527,6 +585,8 @@ class PageTransfer:
             for chunk in self._window_chunks(items, self.store.window_bytes):
                 self._cached_chunk(chunk, stream, request_id)
             return
+        if self.rh2d_mode == "required" and self.direct_pipeline is not None:
+            return self.direct_pipeline.gather(self, items, stream, request_id)
         if (
             self.rh2d_mode != "staged"
             or not self.batch_acquire
@@ -556,6 +616,30 @@ class PageTransfer:
             try:
                 if len(leases) != len(items):
                     raise RuntimeError("SDK returned an incomplete batch of read leases")
+                if self.pack_reads and self.rh2d_mode == "staged" and not self.mapped:
+                    from .packed_reads import gather_packed
+
+                    try:
+                        packed = gather_packed(self, leases, items, stream, admissions)
+                    except DrainError:
+                        _quarantined.append(leases)
+                        remaining = ()
+                        raise
+                    if packed is not None:
+                        with ExitStack() as releases:
+                            for lease in remaining:
+                                releases.callback(self._release_read, lease)
+                        if self.profile:
+                            copied, submitted, times = packed
+                            times.update(acquire_ns=acquired - started, gather_submit_ns=submitted - acquired,
+                                         gather_drain_release_ns=perf_counter_ns() - submitted
+                                         - times.get("host_cache_admission_ns", 0))
+                            self._record("read", started, sum(item[0].size for item in items),
+                                         copied, "staging", times, pages=len(items))
+                        return
+                    if self.profile:
+                        with self._lock:
+                            self._counts["read_pack_fallback_batches"] += 1
                 for item in items:
                     self._copy_read(next(remaining), item, stream, started, acquired, item[0] in admissions)
                     if self.profile:
@@ -592,10 +676,22 @@ class PageTransfer:
             yield chunk
 
     def _gather_rh2d(self, ref, tensor, src_layout, dst_layout, pairs, stream, started):
+        if self.direct_pipeline is not None:
+            item = (ref, tensor, src_layout, dst_layout, pairs)
+            return self.direct_pipeline.gather(self, (item,), stream, None)
+        plan = self._plan_rh2d(ref, tensor, src_layout, dst_layout, pairs, stream)
+        self._finish_rh2d(self._submit_rh2d(plan, started))
+
+    @staticmethod
+    def _plan_rh2d(ref, tensor, src_layout, dst_layout, pairs, stream):
         destination, stream = _rh2d_destination(tensor, stream)
         spans = compile_spans(src_layout, dst_layout, pairs, ref.size, len(destination))
         spans = merge_adjacent_spans(spans)
         spans.setflags(write=False)
+        return ref, destination, spans, stream
+
+    def _submit_rh2d(self, plan, started):
+        ref, destination, spans, stream = plan
         expected = int(spans[:, 2].sum())
         acquire = getattr(self.store, "acquire_device_read", None)
         if not callable(acquire):
@@ -623,8 +719,13 @@ class PageTransfer:
         except BaseException as exc:
             _quarantined.append((lease, destination, spans, stream))
             raise DrainError("RH2D submission was not confirmed") from exc
+        submitted = perf_counter_ns() if self.profile else 0
+        return plan, lease, done, expected, started, acquired, submitted
+
+    def _finish_rh2d(self, ticket, *, deferred=False):
+        (ref, destination, spans, stream), lease, done, expected, started, acquired, submitted = ticket
+        draining = perf_counter_ns() if self.profile and deferred else submitted
         try:
-            submitted = perf_counter_ns() if self.profile else 0
             visible = done.wait_visible()
             if (
                 not isinstance(visible, Integral)
@@ -644,9 +745,10 @@ class PageTransfer:
                 f"short RH2D transfer: {visible} of {expected} bytes visible"
             )
         if self.profile:
+            queued = draining - submitted
             self._record(
                 "read",
-                started,
+                started + queued,
                 ref.size,
                 expected,
                 "rh2d",
@@ -655,7 +757,8 @@ class PageTransfer:
                     "read_rh2d_selected_bytes": int(visible),
                     "acquire_ns": acquired - started,
                     "gather_submit_ns": submitted - acquired,
-                    "gather_drain_release_ns": perf_counter_ns() - submitted,
+                    "gather_drain_release_ns": perf_counter_ns() - draining,
+                    **({"read_direct_queued_ns": queued} if deferred else {}),
                 },
             )
 
@@ -671,7 +774,9 @@ class PageTransfer:
         stream=None,
         base_ref=None,
         base_store=None,
+        executor=None,
     ):
+        """Submit on the caller's stream. An executor owns wait and commit until its future resolves."""
         started = perf_counter_ns() if self.profile else 0
         original = None
         base_read_ns = 0
@@ -701,6 +806,23 @@ class PageTransfer:
                 mapped=self.mapped,
             )
             submitted = perf_counter_ns() if self.profile else 0
+        except DrainError:
+            _quarantined.append(write)
+            raise
+        except BaseException:
+            self.store.abort(write)
+            raise
+        args = (op_id, write, done, size, base_ref, started, base_read_ns, bound, submitted)
+        if executor is None:
+            return self._finish_write(*args)
+        try:
+            return executor.submit(self._finish_write, *args)
+        except BaseException as exc:
+            _quarantined.append((write, done))
+            raise DrainError("write worker did not confirm ownership") from exc
+
+    def _finish_write(self, op_id, write, done, size, base_ref, started, base_read_ns, bound, submitted):
+        try:
             done.wait()
             drained = perf_counter_ns() if self.profile else 0
             try:

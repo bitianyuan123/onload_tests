@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import resource
 import sys
-from time import process_time_ns, thread_time_ns
+from time import perf_counter_ns, process_time_ns, thread_time_ns
 from uuid import uuid4
 
 from .replay_workload import ReplaySpec, run_replay
@@ -41,6 +41,8 @@ def parser(argv):
     p.add_argument("--describe", action="store_true", help="print dimensions without allocating KV or opening workers")
     p.add_argument("--backend", choices=("local", "fixture", "datasystem"), default="local")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cpu")
+    p.add_argument("--residency-arm", choices=("hbm", "pinned", "ds-local", "staged", "required"),
+                   help="collect steady batch-layer distributions with strict history placement")
     p.add_argument("--config", type=Path)
     p.add_argument("--mode", choices=("staged", "required"),
                    help="override only the DataSystem read route in this configuration")
@@ -64,7 +66,7 @@ def parser(argv):
     p.add_argument("--output", type=Path, help="write the same successful JSON as stdout")
     p.add_argument("--local-memory", choices=("auto", "pageable", "pinned"), default="auto",
                    help="auto uses pinned local history on CUDA and pageable on CPU")
-    p.add_argument("--local-copy", choices=("packed", "spans"),
+    p.add_argument("--local-copy", choices=("packed", "spans", "vllm"),
                    help="pinned local transfer strategy (default: packed)")
     p.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True,
                    help="validate selected data and attention against a reference")
@@ -123,6 +125,21 @@ def execute(a):
                   source_layouts=shape.shard_layouts(),
                   max_active=a.max_active, batch_size=a.batch_size, io_workers=a.io_workers, verify=a.verify, request_kv_bytes=initial_bytes,
                   max_active_history_bytes=min(a.requests, a.max_active) * initial_bytes)
+    arm = a.residency_arm
+    if arm:
+        result["residency_arm"] = arm
+        expected = ("local", None) if arm in ("hbm", "pinned") else (
+            "datasystem", "required" if arm == "required" else "staged")
+        if (a.backend, a.mode) != expected or a.device != "cuda":
+            raise ValueError("residency comparison needs CUDA and matching backing and route")
+        if arm == "hbm" and (a.local_memory != "auto" or a.local_copy):
+            raise ValueError("HBM history has no host copy path")
+        if arm == "pinned" and a.local_memory != "pinned":
+            raise ValueError("explicitly require pinned memory")
+        if arm == "ds-local" and a.host_cache_fill == "dualreg":
+            raise ValueError("local owner must not route host fills through the remote transport")
+    if a.local_copy == "vllm" and (arm != "pinned" or shape.layout != "linear" or shape.row_bytes % 16):
+        raise ValueError("native vLLM needs a pinned comparison with aligned linear rows")
     if a.mode and a.backend != "datasystem":
         raise ValueError("--mode applies only to DataSystem")
     if (a.host_cache_bytes < 0 or a.host_cache_admission_hits < 1 or not 0 <= a.cache_warmup_steps < a.steps
@@ -162,11 +179,14 @@ def execute(a):
     config = None
     mode = a.backend
     if a.backend == "datasystem":
-        if not a.config or not a.owner_id or not a.consumer_id or a.owner_id == a.consumer_id:
-            raise ValueError("DataSystem capacity replay requires a config and distinct owner/consumer IDs")
+        if (not a.config or not a.owner_id or not a.consumer_id
+                or (a.owner_id == a.consumer_id) != (arm == "ds-local")):
+            raise ValueError("DataSystem replay requires a config and topology-matched owner/consumer IDs")
         config = resolve_client_options(json.loads(a.config.read_text()))
         if config.get("host_cache"):
             raise ValueError("configure the replay cache via --host-cache-bytes using the same base SDK config for all arms")
+        if arm == "ds-local":
+            config = {**config, "owner": dict(config["local"])}
         mode = a.mode or config.get("rh2d_mode", "staged")
         config = {**config, "profile": True, "rh2d_mode": mode}
         if mode not in ("staged", "required"):
@@ -191,7 +211,7 @@ def execute(a):
         store = fixture_store(max(shape.page_bytes * 8, 1 << 16))
     if a.local_memory != "auto" and a.backend != "local":
         raise ValueError("--local-memory applies only to local history")
-    pinned = a.backend == "local" and (a.local_memory == "pinned" or
+    pinned = arm != "hbm" and a.backend == "local" and (a.local_memory == "pinned" or
                                        (a.local_memory == "auto" and a.device == "cuda"))
     if a.local_copy is not None and not pinned:
         raise ValueError("--local-copy requires pinned local CUDA history")
@@ -201,20 +221,28 @@ def execute(a):
         torch.cuda.reset_peak_memory_stats()
     row_trace = np.load(a.row_trace, mmap_mode="r", allow_pickle=False) if a.row_trace else None
     run_id = uuid4().hex
-    provenance = collect_evidence(config=config, manifest_path=a.deployment_manifest,
-                                  key_file=a.evidence_key_file, store=store)
     multirail = (config or {}).get("rh2d_provider") == "multirail"
     rail_snapshot = getattr(store, "device_read_stats", None) if mode == "required" else None
     before = rail_snapshot() if callable(rail_snapshot) else {}
-    data = ReplayKV(shape, context_rows=a.context_rows, layers=a.layers, hot_rows=a.hot_rows,
+    backend = ReplayKV
+    if arm:
+        from .resident_kv import DeviceHistory, LocalStoreHistory, NativePinnedHistory, TimedReplay
+        backend = {"hbm": DeviceHistory, "ds-local": LocalStoreHistory}.get(arm, TimedReplay)
+        if a.local_copy == "vllm":
+            backend = NativePinnedHistory
+    data = backend(shape, context_rows=a.context_rows, layers=a.layers, hot_rows=a.hot_rows,
                     device=a.device, store=store, owner_id=a.owner_id, consumer_id=a.consumer_id,
-                    verify=a.verify, local_pinned=pinned, local_copy=a.local_copy or "packed", io_workers=a.io_workers,
+                    verify=a.verify, local_pinned=pinned, local_copy=("spans" if a.local_copy == "vllm" else a.local_copy or "packed"), io_workers=a.io_workers,
                     cache_bytes=a.host_cache_bytes, admission_hits=a.host_cache_admission_hits, hint=a.host_cache_hint,
                     group_lookahead=a.host_cache_group_lookahead,
                     warmup_steps=a.cache_warmup_steps, sample_placement=a.sample_worker_placement,
-                    configured_fill=a.host_cache_fill, measure_cpu=a.measure_fill_cpu,
-                    reuse_window_bytes=a.reuse_window_bytes)
-    if a.measure_fill_cpu:
+                    configured_fill=a.host_cache_fill, measure_cpu=a.measure_fill_cpu or bool(arm),
+                    reuse_window_bytes=a.reuse_window_bytes,
+                    **({"max_active": min(a.max_active, a.requests)} if a.local_copy == "vllm" else {}))
+    provenance = collect_evidence(config={} if arm and store is None else config,
+                                  manifest_path=a.deployment_manifest, key_file=a.evidence_key_file, store=store)
+    if a.measure_fill_cpu or arm:
+        session_start = perf_counter_ns()
         cpu_start, main_start = process_time_ns(), thread_time_ns()
     try:
         with a.layer_trace.open("x", encoding="utf-8") if a.layer_trace else nullcontext() as trace:
@@ -226,7 +254,8 @@ def execute(a):
                                 row_trace=row_trace, layer_trace=write_layer if trace else None)
     finally:
         data.close()
-    if a.measure_fill_cpu:
+    if a.measure_fill_cpu or arm:
+        result["session_wall_ns"] = perf_counter_ns() - session_start
         result["replay_cpu"] = dict(process_ns=process_time_ns() - cpu_start, main_thread_ns=thread_time_ns() - main_start)
     if a.ttft_slo_ms is not None:
         passed = sum(r["ttft_proxy_ms"] <= a.ttft_slo_ms and r["tpot_ms"] <= a.tpot_slo_ms
@@ -255,7 +284,7 @@ def execute(a):
     return {**result, "status": "OK", "run_id": run_id, "capture_id": os.getenv("HISPARSE_CAPTURE_ID"),
             "mode": mode, "layer_trace_enabled": bool(a.layer_trace),
             "provenance": provenance, "torch": str(torch.__version__),
-            "local_memory": ("pinned" if pinned else "pageable") if a.backend == "local" else None,
+            "local_memory": "hbm" if arm == "hbm" else ("pinned" if pinned else "pageable") if a.backend == "local" else None,
             "local_copy": (a.local_copy or "packed") if pinned else None,
             "capacity": capacity, "replay": replay, "data": stats,
             "window_bytes": store.window_bytes if store is not None else None,

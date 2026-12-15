@@ -28,7 +28,13 @@ class BindUnsupported(NotImplementedError):
 class DataSystemPoolEndpoint:
     """Instantiate on B for one authenticated client session and its allowed rails."""
 
-    def __init__(self, limits, *, resolve_object, bind_registered_group):
+    def __init__(self, limits, *, resolve_object, bind_registered_group, post_chain=1, posted_length_on_zero=False):
+        if type(post_chain) is not int or not 1 <= post_chain <= 32:
+            raise ValueError("post_chain must be in [1, 32]")
+        if type(posted_length_on_zero) is not bool:
+            raise ValueError("posted_length_on_zero must be boolean")
+        self.post_chain = post_chain
+        self.posted_length_on_zero = posted_length_on_zero
         self._limits = dict(limits)
         self._resolve = resolve_object
         self._bind = bind_registered_group
@@ -92,7 +98,7 @@ class _PoolGroup:
         self._source = source
         self._backend = backend
         self._pending = {}
-        self.posted_length_on_zero = False
+        self.posted_length_on_zero = source._endpoint.posted_length_on_zero
         self.zero_length_cqes = 0
         self._drained = True
         self._uncertain = False
@@ -103,12 +109,62 @@ class _PoolGroup:
 
     def post_batch(self, writes):
         with self._source._lock:
+            if self._source._endpoint.post_chain > 1:
+                return self._post_chains(writes)
             for i, (rail, wr_id, src_sges, dst_offset) in enumerate(writes):
                 try:
                     self._post(rail, wr_id, src_sges, dst_offset)
                 except PostRejected as exc:
                     return i, str(exc)
             return len(writes), None
+
+    def _post_chains(self, writes):
+        start = 0
+        limit = self._source._endpoint.post_chain
+        while start < len(writes):
+            if self._backend is None or self._uncertain:
+                return start, "invalid pool write group"
+            end = start
+            ranges = 0
+            pending = {}
+            while end < min(start + limit, len(writes)):
+                rail, wr_id, sges, _ = writes[end]
+                if rail != writes[start][0] or ranges + len(sges) > 256:
+                    break
+                if not 0 < len(sges) <= 255 or wr_id in self._pending or wr_id in pending:
+                    return start, "invalid SGE count or duplicate WR ID"
+                posted = sum(n for _, n in sges) if self.posted_length_on_zero else None
+                pending[wr_id] = rail, posted
+                ranges += len(sges)
+                end += 1
+            if end == start:
+                return start, "too many source SGEs"
+            try:
+                if end == start + 1:
+                    self._post(*writes[start])
+                    start = end
+                    continue
+                accepted, rejection = self._backend.post_chain(writes[start:end])
+                if (type(accepted) is not int or not 0 <= accepted <= end - start
+                        or (accepted == end - start and rejection is not None)
+                        or (accepted < end - start and not isinstance(rejection, str))):
+                    raise DrainError("pool chain acceptance was not confirmed")
+            except PostRejected as exc:
+                return start, str(exc)
+            except BaseException:
+                self._uncertain = True
+                raise
+            if accepted:
+                self._drained = False
+                if rejection is None:
+                    self._pending.update(pending)
+                else:
+                    for _, wr_id, _, _ in writes[start:start + accepted]:
+                        self._pending[wr_id] = pending[wr_id]
+                start += accepted
+            if rejection is not None:
+                return start, rejection
+        return start, None
 
     def _post(self, rail, wr_id, src_sges, dst_offset):
         if self._backend is None or self._uncertain or wr_id in self._pending:

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import islice
-from threading import local
+from threading import Lock, local
 from time import perf_counter_ns, process_time_ns, thread_time_ns
 
 import numpy as np
@@ -17,6 +17,7 @@ import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, Segment, ShardLayout, gather_rows
 from hisparse_onload.layout import compile_spans, merge_adjacent_spans
 from hisparse_onload.ops import _quarantined
+from .replay_lifecycle import ReplayLifecycle
 from .replay_workload import _quantiles
 
 
@@ -156,8 +157,10 @@ class ReplayKV:
         self.device = torch.device(device)
         if local_pinned and (store is not None or self.device.type != "cuda"):
             raise ValueError("pinned local KV requires local backing and a CUDA destination")
-        if bool(owner_id) != bool(consumer_id) or (owner_id and (owner_id == consumer_id or store is None)):
-            raise ValueError("placement checks require a store and two distinct worker IDs")
+        local_owner = getattr(self, "local_owner", False)
+        if (bool(owner_id) != bool(consumer_id) or (local_owner and not owner_id)
+                or (owner_id and (store is None or (owner_id == consumer_id) != local_owner))):
+            raise ValueError("placement checks require worker IDs matching the declared topology")
         if store is not None and shape.max_object_bytes > store.window_bytes:
             raise ValueError("an individual KV object exceeds the SDK window")
         self.direct = getattr(store, "rh2d_mode", "staged") == "required"
@@ -177,6 +180,15 @@ class ReplayKV:
                 raise ValueError("publish_workers must be nonnegative and close_batch_size must be in [1, 500]")
             if self.publish_workers and not supports_batch:
                 raise RuntimeError("HISPARSE_PUBLISH_WORKERS requires an SDK with put_batch")
+        self.lifecycle = None
+        if store is not None:
+            write_bytes = int(os.getenv("HISPARSE_ASYNC_WRITE_BYTES", "0"))
+            close_depth = int(os.getenv("HISPARSE_ASYNC_CLOSE_DEPTH", "0"))
+            if write_bytes and not self.publish_workers:
+                raise ValueError("asynchronous publication requires put_batch")
+            if write_bytes or close_depth:
+                self.lifecycle = ReplayLifecycle(store, shape, context_rows, layers, write_bytes, close_depth)
+        self._placement_lock = Lock()
         self.requests = {}
         self.counts = Counter()
         self.onload_samples = {"with_misses": array("Q"), "all_hits": array("Q")}
@@ -223,6 +235,8 @@ class ReplayKV:
             if len(locations) != len(group):
                 raise AssertionError("incomplete worker placement response")
             for ref, (size, workers) in zip(group, locations):
+                if self.owner_id == self.consumer_id and set(workers) != {self.owner_id}:
+                    raise AssertionError("local DataSystem history must be held exclusively by A")
                 if ref.size != size or self.owner_id not in workers:
                     raise AssertionError("KV shard missing from intended owner")
                 if initial:
@@ -237,9 +251,9 @@ class ReplayKV:
                         raise AssertionError("required RH2D created a consumer-side object replica")
         self.counts["placement_ns"] += perf_counter_ns() - start
 
-    def _publish_layer(self, state, request_id, layer, page_count):
+    def _publish_layer(self, state, request_id, layer, page_count, first=0):
         def items():
-            for page in range(page_count):
+            for page in range(first, first + page_count):
                 start = perf_counter_ns()
                 objects = self.shape.objects(request_id, layer, page)
                 self.counts["build_payload_ns"] += perf_counter_ns() - start
@@ -259,6 +273,7 @@ class ReplayKV:
             raise RuntimeError("incomplete private KV batch")
         for index, ref in enumerate(refs):
             page, i = divmod(index, parts)
+            page += first
             if ref.op_id != f"{layer}/{page}/{i}":
                 raise RuntimeError("private KV batch returned an unexpected operation")
             state.pages[layer, page, i] = ref
@@ -280,33 +295,44 @@ class ReplayKV:
                 state.packed_device = torch.empty_like(state.packed, device=self.device)
                 state.indices = torch.empty(self.hot_rows, dtype=torch.int64, pin_memory=True)
                 state.indices_device = torch.empty_like(state.indices, device=self.device)
-            n = (self.context_rows + self.shape.page_rows - 1) // self.shape.page_rows
-            for layer in range(self.layers):
-                if self.publish_workers:
-                    self._publish_layer(state, request_id, layer, n)
-                    continue
-                for page in range(n):
-                    start = perf_counter_ns()
-                    objects = self.shape.objects(request_id, layer, page)
-                    self.counts["build_payload_ns"] += perf_counter_ns() - start
-                    start = perf_counter_ns()
-                    for i, raw in enumerate(objects):
-                        key = (layer, page, i)
-                        if scope is not None:
-                            state.pages[key] = scope.put(f"{layer}/{page}/{i}", raw.numpy())
-                        else:
-                            state.pages[key] = raw.pin_memory() if self.local_pinned else raw
-                        self.counts["created_object_bytes"] += raw.numel()
-                        self.counts["created_objects"] += 1
-                    self.counts["publish_ns"] += perf_counter_ns() - start
-                    del objects, raw
-            self._check_placement(state, state.pages.values(), True)
+            if self.lifecycle and self.lifecycle.writer is not None:
+                self.lifecycle.publish(request_id, self._write_history, state)
+            else:
+                self._write_history(state, request_id)
         except BaseException as admission_error:
             if scope is not None:
                 self._close_scope(request_id, state, admission_error)
             raise
         self.requests[request_id] = state
         self.peak_count = max(self.peak_count, len(self.requests))
+
+    def _write_history(self, state, request_id):
+        n = (self.context_rows + self.shape.page_rows - 1) // self.shape.page_rows
+        for layer in range(self.layers):
+            if self.publish_workers:
+                group = n
+                if self.lifecycle and self.lifecycle.writer is not None:
+                    group = self.lifecycle.write_bytes // self.shape.page_bytes
+                for first in range(0, n, group):
+                    self._publish_layer(state, request_id, layer, min(group, n - first), first)
+                continue
+            for page in range(n):
+                start = perf_counter_ns()
+                objects = self.shape.objects(request_id, layer, page)
+                self.counts["build_payload_ns"] += perf_counter_ns() - start
+                start = perf_counter_ns()
+                for i, raw in enumerate(objects):
+                    key = (layer, page, i)
+                    if state.scope is not None:
+                        state.pages[key] = state.scope.put(f"{layer}/{page}/{i}", raw.numpy())
+                    else:
+                        state.pages[key] = raw.pin_memory() if self.local_pinned else raw
+                    self.counts["created_object_bytes"] += raw.numel()
+                    self.counts["created_objects"] += 1
+                self.counts["publish_ns"] += perf_counter_ns() - start
+                del objects, raw
+        with self._placement_lock:
+            self._check_placement(state, state.pages.values(), True)
 
     def _pack_local(self, state, layer, pages):
         count = 0
@@ -395,6 +421,8 @@ class ReplayKV:
         self.layer_with_diagnostics(layer_id, selections, None)
 
     def _transfer_counters(self):
+        if self.transfer is None:
+            return Counter({k: v for k, v in self.counts.items() if k.startswith("native_pinned_")})
         counters = Counter(self.transfer.stats())
         stats = getattr(self.store, "device_read_stats", None)
         rails = stats() if self.direct and callable(stats) else None
@@ -404,6 +432,11 @@ class ReplayKV:
                     counters.update({key: value for key, value in rail.items() if key in (
                         "source_acquire_ns", "export_and_bind_ns", "post_ack_ns", "cq_wait_ns",
                         "visibility_ns", "release_ns", "posted_wrs", "posted_sges", "cq_batches")})
+        counters.update({"sdk_" + k: v for k, v in self.store.profile_snapshot().items()
+                         if k.endswith("_ns") and type(v) is int})
+        if self.cache is not None and self.cache.fill_path == "dualreg":
+            reg = self.cache.stats()["registration"]
+            counters.update({k: v for k, v in reg.items() if k.startswith("owner_") and type(v) is int})
         return counters
 
     def _next_layer_hints(self, layer, selections):
@@ -426,6 +459,8 @@ class ReplayKV:
             if len(locations) != len(refs):
                 raise ValueError("missing pre-demand placement information")
             for ref, (size, workers) in zip(refs, locations):
+                if self.owner_id == self.consumer_id and set(workers) != {self.owner_id}:
+                    raise AssertionError("local DataSystem history must be held exclusively by A")
                 if ref.size != size or self.owner_id not in workers:
                     raise ValueError("owner or size changed before demand")
                 self.phase_counts[phase]["sampled_demand_objects"] += 1
@@ -433,10 +468,13 @@ class ReplayKV:
 
     @torch.inference_mode()
     def layer_with_diagnostics(self, layer_id, selections, detail):
+        recorder = getattr(self, "record_layer", None)
+        device_history = getattr(self, "device_history", False)
+        layer_start = perf_counter_ns() if recorder else 0
         before = None
         if detail is not None:
             detail["phase"] = "onload"
-            if self.transfer is not None:
+            if self.transfer is not None or self.local_pinned:
                 before = self._transfer_counters()
         stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
         phase = None
@@ -450,7 +488,12 @@ class ReplayKV:
             cpu_start, main_start = process_time_ns(), thread_time_ns()
         start = perf_counter_ns()
         self._next_layer_hints(layer_id, selections)
-        if self.pool is None:
+        batch_fill = getattr(self, "_fill_batch", None)
+        if device_history:
+            pages = 0
+        elif batch_fill is not None:
+            pages = batch_fill(layer_id, selections, stream)
+        elif self.pool is None:
             try:
                 pages = sum(self._read_selection(layer_id, s, stream) for s in selections)
             finally:
@@ -466,8 +509,8 @@ class ReplayKV:
         for s in selections:
             self.counts["topk_rows"] += len(s.rows)
             self.counts["unique_selected_rows"] += len(set(s.rows))
-            self.counts["miss_rows"] += len(s.misses)
-        onload_ns = perf_counter_ns() - start
+            self.counts["miss_rows"] += 0 if device_history else len(s.misses)
+        onload_ns = 0 if device_history else perf_counter_ns() - start
         if phase:
             tally = self.phase_counts[phase]
             if self.measure_cpu:
@@ -476,7 +519,7 @@ class ReplayKV:
             tally["batch_layers"] += 1
             tally["request_layers"] += len(selections)
             tally["selected_rows"] += sum(len(set(s.rows)) for s in selections)
-            misses = sum(len(s.misses) for s in selections)
+            misses = 0 if device_history else sum(len(s.misses) for s in selections)
             tally["hbm_miss_rows"] += misses
             tally["selected_bytes"] += misses * self.shape.row_bytes
             tally["shard_demands"] += pages * len(self.layouts)
@@ -490,11 +533,12 @@ class ReplayKV:
         self.onload_samples["with_misses" if pages else "all_hits"].append(onload_ns)
         if detail is not None:
             detail.update(phase="attention", onload_ns=onload_ns, issued_shards=pages * len(self.layouts),
-                          selected_onload_bytes=sum(len(s.misses) for s in selections) * self.shape.row_bytes)
+                          selected_onload_bytes=0 if device_history else sum(len(s.misses) for s in selections) * self.shape.row_bytes)
             if before is not None:
                 detail["transfer_deltas"] = dict(self._transfer_counters() - before)
         start = perf_counter_ns()
         selected = torch.stack([
+            self.select_rows(layer_id, s) if device_history else
             self.requests[s.request_id].hot[layer_id].index_select(0, torch.tensor(s.slots, dtype=torch.long, device=self.device))
             for s in selections
         ])
@@ -502,6 +546,8 @@ class ReplayKV:
         if stream is not None:
             self._sync(stream, selections)
         attention_ns = perf_counter_ns() - start
+        if recorder:
+            recorder(selections, onload_ns, attention_ns, perf_counter_ns() - layer_start)
         self.counts["attention_ns"] += attention_ns
         self.counts["attention_batches"] += 1
         if detail is not None:
@@ -520,6 +566,16 @@ class ReplayKV:
 
     def release(self, request_id):
         state = self.requests[request_id]
+        if self.lifecycle and request_id in self.lifecycle.pending:
+            try:
+                self.lifecycle.history_ready(request_id, cleanup=True)
+            except BaseException as error:
+                if request_id in self.lifecycle.pending:
+                    _quarantined.append((self.lifecycle, state))
+                    del self.requests[request_id]
+                else:
+                    self._close_scope(request_id, state, error)
+                raise
         if state.quarantined:
             self.cache_quarantined = self.cache is not None
             _quarantined.append((state, self.cache) if self.cache is not None else state)
@@ -537,19 +593,34 @@ class ReplayKV:
                 del self.requests[request_id]
                 raise
         try:
-            self._check_placement(state, state.sampled.values(), False)
+            with self._placement_lock:
+                self._check_placement(state, state.sampled.values(), False)
         except BaseException as probe_error:
             self._close_scope(request_id, state, probe_error)
             raise
-        self._close_scope(request_id, state)
+        if self.lifecycle and self.lifecycle.reaper is not None:
+            state.hot = None
+            state.pages.clear()
+            state.sampled.clear()
+            try:
+                self.lifecycle.retire(state, self._dispose)
+            except BaseException as error:
+                self._close_scope(request_id, state, error)
+                raise
+            del self.requests[request_id]
+        else:
+            self._close_scope(request_id, state)
+
+    def _dispose(self, state):
+        if self.close_batch_size == 1:
+            state.scope.close()
+        else:
+            state.scope.close(batch_size=self.close_batch_size)
 
     def _close_scope(self, request_id, state, original_error=None):
         start = perf_counter_ns()
         try:
-            if self.close_batch_size == 1:
-                state.scope.close()
-            else:
-                state.scope.close(batch_size=self.close_batch_size)
+            self._dispose(state)
         except BaseException as cleanup_error:
             _quarantined.append(state)
             if original_error is not None:
@@ -563,8 +634,6 @@ class ReplayKV:
     def close(self):
         if self.pool is not None:
             self.pool.shutdown(wait=True)
-        if self.publish_pool is not None:
-            self.publish_pool.shutdown(wait=True)
         failed = None
         for rid in tuple(self.requests):
             try:
@@ -572,8 +641,14 @@ class ReplayKV:
             except BaseException as exc:
                 if failed is None:
                     failed = exc
-        if self.cache is not None and not self.cache_quarantined:
-            self.cache.close()
+        try:
+            if self.lifecycle is not None:
+                self.lifecycle.close()
+        finally:
+            if self.publish_pool is not None:
+                self.publish_pool.shutdown(wait=True)
+            if self.cache is not None and not self.cache_quarantined:
+                self.cache.close()
         if failed is not None:
             raise failed
 
@@ -582,6 +657,9 @@ class ReplayKV:
         per_request = self.shape.request_bytes(self.context_rows, self.layers)
         selected_bytes = c["miss_rows"] * self.shape.row_bytes
         stats = dict(c)
+        if self.lifecycle:
+            stats["lifecycle"] = self.lifecycle.stats()
+            stats["release_pool_ns"] = c["release_pool_ns"] + self.lifecycle.counts["retire_worker_ns"]
         for key in ("owner_checked_pages", "owner_only_pages_at_admission", "consumer_replica_pages_after_read",
                     "post_read_checked_pages"):
             stats[key] = c[key] if self.owner_id else None

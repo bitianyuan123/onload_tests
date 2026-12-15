@@ -1,9 +1,11 @@
+import os
 from dataclasses import dataclass
 from operator import index
 
 import numpy as np
 
 _MAX_OFFSET = (1 << 63) - 1
+_SMALL_PLAN = os.environ.get("HISPARSE_SMALL_PLAN", "1") != "0"
 
 
 @dataclass(frozen=True)
@@ -91,7 +93,50 @@ def row_pairs(pairs):
     return arr
 
 
+def _small_pairs(pairs):
+    if type(pairs) is np.ndarray:
+        if pairs.ndim == 2 and 0 < len(pairs) <= 4 and pairs.shape[1] == 2 and pairs.dtype.kind in "iu":
+            return pairs.tolist()
+    elif type(pairs) in (list, tuple) and 0 < len(pairs) <= 4:
+        for pair in pairs:
+            if (type(pair) not in (list, tuple) or len(pair) != 2
+                    or type(pair[0]) is not int or type(pair[1]) is not int):
+                return None
+        return pairs
+    return None
+
+
+def _compile_small_spans(src, dst, pairs, src_size, dst_size):
+    destinations = {}
+    for source, target in pairs:
+        if not (0 <= source <= _MAX_OFFSET and 0 <= target <= _MAX_OFFSET):
+            raise ValueError("row index out of range")
+        if destinations.setdefault(target, source) != source:
+            raise ValueError("distinct sources write the same destination")
+    if len(src.segments) != len(dst.segments):
+        raise ValueError("logical segment lengths do not match")
+    src_limit, dst_limit = min(src_size, _MAX_OFFSET), min(dst_size, _MAX_OFFSET)
+    spans = []
+    for target, source in destinations.items():
+        sp, si = divmod(source, src.page_rows)
+        dp, di = divmod(target, dst.page_rows)
+        src_base, dst_base = sp * src.page_bytes, dp * dst.page_bytes
+        for a, b in zip(src.segments, dst.segments):
+            if a.length != b.length:
+                raise ValueError("logical segment lengths do not match")
+            src_offset = src_base + si * a.stride + a.offset
+            dst_offset = dst_base + di * b.stride + b.offset
+            if src_offset + a.length > src_limit or dst_offset + b.length > dst_limit:
+                raise ValueError("row exceeds bound storage")
+            spans.append((src_offset, dst_offset, a.length))
+    return np.array(spans, dtype=np.int64)
+
+
 def compile_spans(src, dst, pairs, src_size, dst_size):
+    if _SMALL_PLAN:
+        small = _small_pairs(pairs)
+        if small is not None:
+            return _compile_small_spans(src, dst, small, src_size, dst_size)
     pairs = row_pairs(pairs)
     lengths = tuple(s.length for s in src.segments)
     if lengths != tuple(s.length for s in dst.segments):

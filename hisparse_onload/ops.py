@@ -407,36 +407,51 @@ def gather_cached_rows(source, destination, src_layout, dst_layout, pairs, *, st
     """Copy from an already pinned cache slot, keeping it live through the consumer stream event."""
     if not _tensor(destination) or not destination.is_cuda:
         return gather_rows(source, destination, src_layout, dst_layout, pairs, stream=stream)
+    return gather_cached_batch([(source, destination, src_layout, dst_layout, pairs)], stream=stream)
+
+
+def gather_cached_batch(items, *, stream=None):
+    """Validate all pinned sources before issuing one ordered group on a single stream."""
     import torch
 
-    if (not _tensor(source) or source.device.type != "cpu" or source.dtype != torch.uint8
-            or not source.is_contiguous() or not source.is_pinned()):
-        raise ValueError("CUDA cache hits require a contiguous pinned byte tensor")
-    src = source.view(-1)
-    dst = _bytes(destination, True)
-    spans = merge_adjacent_spans(compile_spans(src_layout, dst_layout, pairs, src.numel(), dst.numel()))
-    if not len(spans):
+    prepared = []
+    copied = 0
+    for source, destination, src_layout, dst_layout, pairs in items:
+        if (not _tensor(source) or source.device.type != "cpu" or source.dtype != torch.uint8
+                or not source.is_contiguous() or not source.is_pinned()):
+            raise ValueError("CUDA cache hits require a contiguous pinned byte tensor")
+        if not _tensor(destination) or not destination.is_cuda:
+            raise ValueError("a pinned batch requires CUDA destinations")
+        src, dst = source.view(-1), _bytes(destination, True)
+        if stream is None:
+            stream = torch.cuda.current_stream(dst.device)
+        if stream.device != dst.device:
+            raise ValueError("stream belongs to a different device")
+        spans = merge_adjacent_spans(compile_spans(src_layout, dst_layout, pairs, src.numel(), dst.numel()))
+        if len(spans):
+            rows = spans.tolist()
+            prepared.append((src, dst, rows))
+            copied += sum(size for _, _, size in rows)
+    if not prepared:
         return Completion()
-    stream = torch.cuda.current_stream(dst.device) if stream is None else stream
-    if stream.device != dst.device:
-        raise ValueError("stream belongs to a different device")
     with torch.cuda.stream(stream):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("host-cache copies require eager CUDA execution")
         event = torch.cuda.Event(blocking=True)
         try:
-            for start, target, size in spans.tolist():
-                dst.narrow(0, target, size).copy_(src.narrow(0, start, size), non_blocking=True)
+            for src, dst, rows in prepared:
+                for start, target, size in rows:
+                    dst.narrow(0, target, size).copy_(src.narrow(0, start, size), non_blocking=True)
             event.record(stream)
         except BaseException:
             try:
                 stream.synchronize()
             except BaseException as exc:
-                _quarantined.append((source, destination, stream))
+                _quarantined.append((prepared, stream))
                 raise DrainError("host-cache copy could not be drained") from exc
             raise
-    done = Completion(event, (source, destination, stream), path="host_cache")
-    done.copied_bytes = int(spans[:, 2].sum())
+    done = Completion(event, (prepared, stream), path="host_cache")
+    done.copied_bytes = copied
     return done
 
 

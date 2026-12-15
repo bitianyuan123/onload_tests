@@ -59,13 +59,11 @@ int hso_urma_validate_bindings(const hso_urma_binding *const *bindings, uint32_t
     return 0;
 }
 
-int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
-                        const hso_urma_slice *destination, uint64_t dst_offset,
-                        const hso_urma_range *src_sges, uint32_t count, uint64_t wr_id,
-                        int *provider_status)
+static int prepare_write(const hso_urma_lane *lane, const hso_urma_slice *source,
+                         const hso_urma_slice *destination, uint64_t dst_offset,
+                         const hso_urma_range *src_sges, uint32_t count, uint64_t wr_id,
+                         urma_jfs_wr_t *wr, urma_sge_t *sges, urma_sge_t *dst)
 {
-    if (provider_status)
-        *provider_status = 0;
     int ret = check_lane(lane);
     if (ret)
         return ret;
@@ -96,7 +94,6 @@ int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
     uint32_t access = destination->segment->seg.attr.bs.access;
     if (!(access & URMA_ACCESS_WRITE) || (access & URMA_ACCESS_LOCAL_ONLY))
         return -EACCES;
-    urma_sge_t sges[count];
     uint32_t bytes = 0;
     for (uint32_t i = 0; i < count; ++i) {
         uint64_t off = src_sges[i].offset, len = src_sges[i].length;
@@ -109,12 +106,29 @@ int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
     }
     if (dst_offset > destination->size || bytes > destination->size - dst_offset)
         return -ERANGE;
-    urma_sge_t dst = {.addr = dst_base + dst_offset, .len = bytes, .tseg = destination->segment};
-    urma_jfs_wr_t wr = {
+    *dst = (urma_sge_t){.addr = dst_base + dst_offset, .len = bytes, .tseg = destination->segment};
+    *wr = (urma_jfs_wr_t){
         .opcode = URMA_OPC_WRITE, .tjetty = lane->peer, .user_ctx = wr_id,
-        .rw = {.src = {.sge = sges, .num_sge = count}, .dst = {.sge = &dst, .num_sge = 1}},
+        .rw = {.src = {.sge = sges, .num_sge = count}, .dst = {.sge = dst, .num_sge = 1}},
     };
-    wr.flag.bs.complete_enable = URMA_COMPLETE_ENABLE;
+    wr->flag.bs.complete_enable = URMA_COMPLETE_ENABLE;
+    return 0;
+}
+
+int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
+                        const hso_urma_slice *destination, uint64_t dst_offset,
+                        const hso_urma_range *src_sges, uint32_t count, uint64_t wr_id,
+                        int *provider_status)
+{
+    if (provider_status)
+        *provider_status = 0;
+    if (!count || count > HSO_URMA_MAX_SRC_SGE)
+        return count ? -E2BIG : -EINVAL;
+    urma_sge_t sges[count], dst;
+    urma_jfs_wr_t wr;
+    int ret = prepare_write(lane, source, destination, dst_offset, src_sges, count, wr_id, &wr, sges, &dst);
+    if (ret)
+        return ret;
     urma_jfs_wr_t *bad_wr = NULL;
     ret = urma_post_jetty_send_wr(lane->send, &wr, &bad_wr);
     if (provider_status)
@@ -122,15 +136,63 @@ int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
     return ret == URMA_SUCCESS && !bad_wr ? 0 : HSO_URMA_POST_UNKNOWN;
 }
 
-int hso_urma_poll(const hso_urma_lane *lane, hso_urma_cqe *events, uint32_t capacity)
+int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+                        const hso_urma_slice *destination, const hso_urma_write *writes, uint32_t count,
+                        const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
+                        int *provider_status)
+{
+    if (!accepted || !provider_status)
+        return -EINVAL;
+    *accepted = 0;
+    *provider_status = 0;
+    if (!writes || !src_sges || !count || !range_count)
+        return -EINVAL;
+    if (count > HSO_URMA_CHAIN_MAX || range_count > HSO_URMA_CHAIN_SGES)
+        return -E2BIG;
+    urma_jfs_wr_t wrs[count];
+    urma_sge_t dst[count], src[range_count];
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const hso_urma_write *req = &writes[i];
+        if (req->count > range_count - at)
+            return -EINVAL;
+        int rc = prepare_write(lane, source, destination, req->dst_offset, src_sges + at,
+                               req->count, req->wr_id, &wrs[i], src + at, &dst[i]);
+        if (rc)
+            return rc;
+        if (i)
+            wrs[i - 1].next = &wrs[i];
+        at += req->count;
+    }
+    if (at != range_count)
+        return -EINVAL;
+    urma_jfs_wr_t *bad = NULL;
+    *provider_status = urma_post_jetty_send_wr(lane->send, wrs, &bad);
+    if (*provider_status == URMA_SUCCESS && !bad) {
+        *accepted = count;
+        return 0;
+    }
+    if (*provider_status != URMA_SUCCESS && bad) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (bad == &wrs[i]) {
+                *accepted = i;
+                return HSO_URMA_POST_PARTIAL;
+            }
+        }
+    }
+    return HSO_URMA_POST_UNKNOWN;
+}
+
+static int poll_bounded(const hso_urma_lane *lane, hso_urma_cqe *events, uint32_t capacity)
 {
     int ret = check_lane(lane);
     if (ret)
         return ret;
     if (!events || !capacity)
         return -EINVAL;
-    int limit = capacity < HSO_URMA_POLL_BATCH ? (int)capacity : HSO_URMA_POLL_BATCH;
-    urma_cr_t records[HSO_URMA_POLL_BATCH] = {0};
+    int limit = (int)capacity;
+    urma_cr_t records[capacity];
+    memset(records, 0, sizeof(records));
     int count = urma_poll_jfc(lane->cq, limit, records);
     if (count > limit)
         return -EPROTO;
@@ -144,4 +206,30 @@ int hso_urma_poll(const hso_urma_lane *lane, hso_urma_cqe *events, uint32_t capa
         };
     }
     return count;
+}
+
+int hso_urma_poll(const hso_urma_lane *lane, hso_urma_cqe *events, uint32_t capacity)
+{
+    return poll_bounded(lane, events, capacity < HSO_URMA_POLL_BATCH ? capacity : HSO_URMA_POLL_BATCH);
+}
+
+int hso_urma_poll_many(hso_urma_poll_queue *queues, uint32_t count, uint32_t capacity,
+                       uint32_t spin_polls, uint32_t *sweeps)
+{
+    if (!queues || !sweeps || !count || count > 256 || !capacity ||
+        capacity > HSO_URMA_CQ_MAX || spin_polls > HSO_URMA_SPIN_MAX)
+        return -EINVAL;
+    int total = 0;
+    *sweeps = 0;
+    do {
+        ++*sweeps;
+        for (uint32_t i = 0; i < count; ++i) {
+            int rc = poll_bounded(queues[i].lane, queues[i].events, capacity);
+            if (rc < 0)
+                return rc;
+            queues[i].count = (uint32_t)rc;
+            total += rc;
+        }
+    } while (!total && *sweeps <= spin_polls);
+    return total;
 }
