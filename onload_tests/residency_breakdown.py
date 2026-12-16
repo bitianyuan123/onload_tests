@@ -6,12 +6,18 @@ import json
 from pathlib import Path
 import sys
 
-from . import replay_diagnose, residency_matrix
+from . import replay_diagnose, residency_matrix, residency_counters as counters
 from .residency_matrix import require
+from .residency_tail import AttentionTails, scheduler_summary
 
 
 PHASES = ("planning_ns", "onload_ns", "attention_ns", "verification_ns")
 GROUPS = {
+    "layer_observation": counters.OBSERVE,
+    "write_stages": tuple("sdk_" + k for k in counters.WRITE if k.endswith("_ns")),
+    "pack": counters.PACK,
+    "overlap": counters.CACHE,
+    "seals": counters.SEAL,
     "wall": ("traced_layer_ns", *PHASES, "writeback_ns", "unattributed_layer_ns"),
     "attention": ("attention_index_ns", "attention_compute_submit_ns", "attention_wait_ns"),
     "incremental_write": ("write_base_read_ns", "write_bind_ns", "write_submit_ns", "write_drain_ns",
@@ -89,6 +95,7 @@ def _arm(run, trace, plan, arm):
     warm = plan["workload"]["cache_warmup_steps"]
     data = run["data"]
     steady, total = [], Counter()
+    tails = AttentionTails()
     digest = hashlib.sha256()
 
     def events():
@@ -98,6 +105,7 @@ def _arm(run, trace, plan, arm):
             yield event
             if event["event"] != "layer_end":
                 continue
+            tails.add(event)
             requests = event["requests"]
             planned = sum(_count(r["miss_rows"]) for r in requests)
             selected = _count(event["selected_onload_bytes"])
@@ -111,7 +119,7 @@ def _arm(run, trace, plan, arm):
             wall = _count(event["end_ns"] - event["start_ns"])
             if len(values) == len(stages):
                 values["unattributed_layer_ns"] = _count(wall - sum(values.values()))
-            values.update(_measured(event, GROUPS["attention"]))
+            values.update(_measured(event, GROUPS["attention"] + counters.OBSERVE))
             values.update(traced_layer_ns=wall, batch_size=len(requests), planned_miss_rows=planned,
                           issued_shards=shards, selected_onload_bytes=selected)
             for k, v in (event.get("transfer_deltas") or {}).items():
@@ -137,8 +145,9 @@ def _arm(run, trace, plan, arm):
         if "main_thread_onload_cpu_ns" in cpu:
             cpu["wall_minus_main_cpu_ns"] = cpu["onload_wall_ns"] - cpu["main_thread_onload_cpu_ns"]
     return dict(capture_id=run["capture_id"], trace_sha256=digest.hexdigest(),
-                steady=_groups(steady), steady_cpu=cpu,
-                run_totals=_measured(data, RUN_TIMES) | _measured(data.get("lifecycle", {}), LIFECYCLE),
+                steady=_groups(steady), steady_cpu=cpu, attention_tails=tails.summary(),
+                run_totals=_measured(data, RUN_TIMES + counters.RUN) | _measured(data.get("lifecycle", {}), LIFECYCLE)
+                           | _measured(data.get("sdk", {}), counters.WRITE),
                 longest_itls=[_tail(t, warm) for t in summary["tails"]])
 
 
@@ -155,6 +164,9 @@ def breakdown(directory):
         with (directory / (name + ".jsonl")).open("rb") as trace:
             arms[arm] = _arm(run, trace, p, arm)
             arms[arm]["report_sha256"] = hashlib.sha256(raw).hexdigest()
+        system = directory / (name + ".system.jsonl")
+        if system.exists():
+            arms[arm]["scheduler"] = scheduler_summary(system, run)
     return dict(schema=1, plan_id=audit["plan_id"], rounds_checked=p["rounds"], analyzed_round="r1",
                 diagnostic_only=True, groups=GROUPS, arms=arms,
                 paired_columns=["regular_mean_observed", "slow_mean_observed", "regular_missing", "slow_missing"],
@@ -164,6 +176,8 @@ def breakdown(directory):
                     "Inclusive and concurrent worker, rail, SDK and transfer measurements overlap. Never sum them or subtract them from wall time.",
                     "CPU gap only suggests waiting. It includes worker execution and timer skew. Residual layer time includes tracing and placement probes.",
                     "Longest ITLs include warmup and competing batches. Only steady_interval=true has both tokens after warmup. HBM misses are hypothetical.",
+                    "Attention tails use all batches, consecutive >10 ms layers form one cluster. Deferred timings include prior work.",
+                    "Scheduler cohorts use same-host windows containing layer ends. Correlation alone cannot identify causes.",
                     "No transport attribution or performance ranking. Resolve end lines against the matching r1 trace on site.",
                 ])
 

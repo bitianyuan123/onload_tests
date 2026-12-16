@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 from collections import Counter, deque
@@ -14,6 +13,7 @@ from .host_cache import HostPageCache
 from .layout import compile_spans, merge_adjacent_spans
 from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_cached_batch, gather_cached_rows, gather_rows, write_blocks
 from .providers import open_multirail_provider, resolve_device_read_provider
+from .async_seal import commit_confirmed
 from .private_tail import PrivateTail, TailPool, append_tail
 from .routing import request_scope
 
@@ -71,6 +71,8 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
             "HiSparseStore.prefix_candidate. Upgrade the SDK to use prefix sharing."
         )
     options = {}
+    if "expected_owner_id" in config:
+        options["expected_owner_id"] = config["expected_owner_id"]
     mode = _read_mode(config.get("rh2d_mode", "staged"))
     provider = config.get("rh2d_provider")
     cache_options = dict(config["host_cache"]) if "host_cache" in config and not host_only else None
@@ -231,7 +233,10 @@ class PageTransfer:
         self.batch_cache = os.getenv("HISPARSE_CACHE_BATCH") == "1"
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
         self.pack_reads = os.getenv("HISPARSE_PACK_READS") == "1"
-        self.scoped_reads = (self.batch_acquire and host_cache is None and self.rh2d_mode == "staged"
+        self.cache_overlap = (host_cache is not None and os.getenv("HISPARSE_CACHE_OVERLAP") == "1"
+                              and not self.group_lookahead)
+        eligible = host_cache is None or (self.cache_overlap and host_cache.fill_path == "copy")
+        self.scoped_reads = (self.batch_acquire and eligible and self.rh2d_mode == "staged"
                              and os.getenv("HISPARSE_SCOPED_READS") == "1"
                              and callable(getattr(store, "acquire_scoped_reads", None))
                              and callable(getattr(store, "shares_read_session", None))
@@ -483,12 +488,14 @@ class PageTransfer:
             self._record("read", started, sum(item[0].size for item in items), done.copied_bytes,
                          "host_cache", counters, pages=len(items))
 
-    def _cached_chunk(self, chunk, stream, request_id):
+    def _cached_chunk(self, chunk, stream, request_id, *, preclassified=None):
         # Classify immutable source reads up front, but preserve the caller's destination write order.
         held, admissions, cold, tickets = {}, {}, [], {}
         observations = Counter()
         try:
-            for idx, (ref, _, src, target, pairs) in enumerate(chunk):
+            if preclassified is not None:
+                admissions = preclassified
+            for idx, (ref, _, src, target, pairs) in enumerate(chunk if preclassified is None else ()):
                 if not len(pairs):
                     compile_spans(src, target, pairs, ref.size, 0)
                     continue
@@ -597,7 +604,11 @@ class PageTransfer:
         """Copy ordered (reference, destination, source layout, destination layout, pairs) entries."""
         if self.host_cache is not None:
             for chunk in self._window_chunks(items, self.store.window_bytes):
-                self._cached_chunk(chunk, stream, request_id)
+                if self.cache_overlap and len(chunk) > 1:
+                    from .cache_overlap import gather_mixed
+                    gather_mixed(self, [(self, request_id, item) for item in chunk], stream)
+                else:
+                    self._cached_chunk(chunk, stream, request_id)
             return
         if self.rh2d_mode == "required" and self.direct_pipeline is not None:
             return self.direct_pipeline.gather(self, items, stream, request_id)
@@ -613,11 +624,11 @@ class PageTransfer:
         for chunk in self._window_chunks(items, self.store.window_bytes):
             self._gather_chunk(chunk, stream, request_id)
 
-    def _gather_scoped_chunk(self, chunk, stream):
+    def _gather_scoped_chunk(self, chunk, stream, admissions=()):
         transfer, request_id, _ = chunk[0]
         items = [entry[2] for entry in chunk]
         if all(entry[0] is transfer and entry[1] == request_id for entry in chunk):
-            return transfer._gather_chunk(items, stream, request_id)
+            return transfer._gather_chunk(items, stream, request_id, admissions)
         started = perf_counter_ns() if self.profile else 0
         try:
             leases = self.store.acquire_scoped_reads((tx.store, item[0]) for tx, _, item in chunk)
@@ -628,26 +639,28 @@ class PageTransfer:
                 with self._lock:
                     self._counts["read_scoped_window_splits"] += 1
             mid = len(chunk) // 2
-            self._gather_scoped_chunk(chunk[:mid], stream)
-            self._gather_scoped_chunk(chunk[mid:], stream)
+            self._gather_scoped_chunk(chunk[:mid], stream, admissions)
+            self._gather_scoped_chunk(chunk[mid:], stream, admissions)
             return
         acquired = perf_counter_ns() if self.profile else 0
         if self.profile:
             with self._lock:
                 self._counts["read_scoped_batches"] += 1
                 self._counts["read_scoped_pages"] += len(items)
-        if not self.pack_reads or self.mapped or len(leases) != len(items):
+        if len(leases) != len(items) or (not admissions and (not self.pack_reads or self.mapped)):
             return self._copy_leases(leases, items, stream, started, acquired, ())
         # One native GET can span several destinations. Keep each contiguous tensor group packable.
         begin = 0
         try:
             while begin < len(items):
                 end = begin + 1
-                while end < len(items) and items[end][1] is items[begin][1]:
+                writer = chunk[begin][0]
+                while (end < len(items) and items[end][1] is items[begin][1]
+                       and (not admissions or chunk[end][0].store is writer.store)):
                     end += 1
                 group, targets = leases[begin:end], items[begin:end]
                 begin = end
-                self._copy_leases(group, targets, stream, started, acquired, ())
+                writer._copy_leases(group, targets, stream, started, acquired, admissions)
                 if self.profile:
                     started = acquired = perf_counter_ns()
         except BaseException:
@@ -835,6 +848,7 @@ class PageTransfer:
         executor=None,
         tail_valid=None,
         tail_exclusive=False,
+        defer_seal=False,
     ):
         """Submit on the caller's stream. An executor owns wait and commit until its future resolves."""
         started = perf_counter_ns() if self.profile else 0
@@ -845,7 +859,7 @@ class PageTransfer:
         reader = self.store if base_store is None else base_store
         if self.tail_pool and tail_valid is not None:
             tail = append_tail(self, src_tensor, src_layout, dst_layout, pairs, size, tail_valid, tail_exclusive,
-                               base_ref, reader, stream, executor, started)
+                               base_ref, reader, stream, executor, started, defer_seal)
             if tail is not None:
                 return tail
         if base_ref is not None:
@@ -900,21 +914,7 @@ class PageTransfer:
         try:
             done.wait()
             drained = perf_counter_ns() if self.profile else 0
-            try:
-                ref = self.store.commit(write)
-            except (RuntimeError, OSError) as commit_error:
-                try:
-                    receipt = self.store.query_commit(op_id)
-                except (RuntimeError, OSError):
-                    raise commit_error from None
-                if (
-                    getattr(receipt, "op_id", None) != op_id
-                    or receipt.size != size
-                    or receipt.digest != hashlib.sha256(write.view).hexdigest()
-                ):
-                    raise
-                self.store.abort(write)
-                ref = receipt
+            ref = commit_confirmed(self.store, write, op_id, size)
         except DrainError:
             _quarantined.append(write)
             raise

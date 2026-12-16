@@ -281,6 +281,7 @@ class NativePinnedHistory(TimedReplay):
         return 1
 
     def release(self, request_id):
+        self._flush_pending()
         state = self.requests[request_id]
         slot = self.slots.pop(request_id)
         if state.quarantined:

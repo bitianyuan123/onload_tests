@@ -136,7 +136,16 @@ class GrowingTests(TestCase):
             data = kv.stats()
             self.assertEqual(data["lifecycle"]["history_window_bypasses"], bypass)
             self.assertEqual(data["lifecycle"]["foreground_reserve_bytes"], 6 * shape.page_bytes)
-            self.assertEqual("decode_write_metadata_ns" in data, bool(bypass))
+            probe = kv.store.private_request()
+            scoped = hasattr(probe.store, "scope_write_snapshot")
+            probe.close()
+            if scoped or bypass:
+                self.assertGreater(data["decode_write_metadata_ns"], 0)
+                self.assertLess(data["decode_write_metadata_ns"], data["sdk"]["write_metadata_ns"])
+                if scoped:
+                    self.assertEqual(data["decode_write_data_set_keys"], 32)
+            else:
+                self.assertNotIn("decode_write_metadata_ns", data)
             self.assertEqual(data["verified_decode_rows"], 32)
 
     def test_trace_counts_incremental_writeback_separately(self):

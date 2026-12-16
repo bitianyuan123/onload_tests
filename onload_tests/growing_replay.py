@@ -10,6 +10,7 @@ from hisparse_onload import DrainError, write_blocks
 from hisparse_onload.private_tail import PrivateTail
 from hisparse_onload.write_pipeline import WritePipeline
 from .replay_workload import _quantiles
+from .residency_counters import WRITE
 from .resident_kv import DeviceHistory, LocalStoreHistory, NativePinnedHistory, TimedReplay
 
 
@@ -29,13 +30,15 @@ class Incremental:
             raise ValueError("required incremental replay needs a page-aligned prompt to avoid a staged CoW read")
 
     def _write_history(self, state, request_id):
-        separate = self.store is not None and not (self.lifecycle and self.lifecycle.writer is not None)
-        if separate:
-            before = self.store.profile_snapshot()
+        snapshot = getattr(getattr(state.scope, "store", None), "scope_write_snapshot", None)
+        if snapshot is None and self.store and not (self.lifecycle and self.lifecycle.writer or self.writes.seals.depth):
+            snapshot = self.store.profile_snapshot
+        if snapshot:
+            before = snapshot()
         super()._write_history(state, request_id)
-        if separate:
-            after = self.store.profile_snapshot()
-            for name in ("write_metadata_ns", "write_owner_ns", "write_checksum_ns"):
+        if snapshot:
+            after = snapshot()
+            for name in ("write_metadata_ns", "write_owner_ns", "write_checksum_ns", *WRITE):
                 if name in after:
                     self.history_sdk[name] += after[name] - before.get(name, 0)
 
@@ -111,17 +114,20 @@ class Incremental:
                         raise RuntimeError("required cannot read a committed base through staged CoW")
                     args = (f"d/{layer}/{step}/{i}", state.decode_values[layer, step], linear, layout,
                             [(0, row)], layout.page_bytes)
-                    changes.append((state, key, old, final))
+                    if final:
+                        options = (dict(tail_valid=(2 << row) - 1, tail_exclusive=True, defer_seal=True)
+                                   if self.writes.seals.accepts(old) else {})
+                    changes.append((state, key, old, final, args[0]))
                     yield len(changes) - 1, state.writer, args, dict(base_ref=old, **options)
 
         start = perf_counter_ns()
         refs = self.writes.write_entries(self.transfer, entries(), self.shape.max_object_bytes)
         end = perf_counter_ns()
         self.counts["decode_write_receipts_ns"] += end - start
-        for k, (state, key, old, final) in enumerate(changes):
+        for k, (state, key, old, final, op_id) in enumerate(changes):
             ref = refs[k]
             if isinstance(ref, PrivateTail):
-                self.counts["decode_tail_updates"] += 1
+                self.counts["decode_tail_updates"] += int(not final)
                 state.unsealed[key] += self.shape.row_bytes // len(self.layouts)
             else:
                 state.unsealed.pop(key, None)
@@ -130,6 +136,18 @@ class Incremental:
                 self.counts["decode_commits"] += 1
                 self.counts["decode_committed_bytes"] += ref.size
             state.pages[key] = ref
+            if final and isinstance(ref, PrivateTail):
+                def install(receipt, state=state, key=key, ref=ref):
+                    if state.pages[key] is not ref:
+                        raise RuntimeError("decode changed before seal")
+                    if self.verify and receipt.digest != hashlib.sha256(ref.data).hexdigest():
+                        raise AssertionError("asynchronous seal digest mismatch")
+                    state.pages[key] = receipt
+                    state.unsealed.pop(key, None)
+                    self.counts["decode_commits"] += 1
+                    self.counts["decode_committed_bytes"] += receipt.size
+
+                self.writes.seals.submit(ref, op_id, install)
             if old is not None and not isinstance(old, PrivateTail):
                 state.sampled.pop(old.key, None)
                 state.writer.discard_ref(old, state.scope.discard)
@@ -170,6 +188,19 @@ class Incremental:
 
     @torch.inference_mode()
     def layer_with_diagnostics(self, layer_id, selections, detail):
+        poll_ns = 0
+        if self.writes.seals.depth:
+            if detail is not None:
+                detail["phase"] = "writeback"
+                prior = self._transfer_counters() if self.store else Counter()
+            poll_start = perf_counter_ns()
+            self.writes.seals.poll()
+            poll_ns = perf_counter_ns() - poll_start
+            self.counts["seal_poll_ns"] += poll_ns
+            if detail is not None:
+                detail["seal_poll_ns"] = poll_ns
+                if self.store:
+                    polled = self._transfer_counters() - prior
         super().layer_with_diagnostics(layer_id, selections, detail)
         if detail is not None:
             detail["phase"] = "writeback"
@@ -184,7 +215,7 @@ class Incremental:
             for selection in selections:
                 self.requests[selection.request_id].quarantined = True
             raise
-        elapsed = perf_counter_ns() - start
+        elapsed = perf_counter_ns() - start + poll_ns
         self.counts.update(decode_writeback_ns=elapsed, decode_written_rows=len(selections),
                            decode_written_bytes=len(selections) * self.shape.row_bytes)
         if self.verify:
@@ -203,12 +234,20 @@ class Incremental:
             detail["writeback_ns"] = elapsed
             if self.store:
                 deltas = Counter(detail.get("transfer_deltas", {}))
+                if self.writes.seals.depth:
+                    deltas.update(polled)
                 deltas.update(self._transfer_counters() - before)
                 detail["transfer_deltas"] = dict(deltas)
 
     def release(self, request_id):
         state = self.requests[request_id]
-        super().release(request_id)
+        try:
+            if self.writes.seals.depth:
+                start = perf_counter_ns()
+                self.writes.seals.drain()
+                self.counts["seal_release_ns"] += perf_counter_ns() - start
+        finally:
+            super().release(request_id)
         self.counts["decode_unsealed_bytes"] += sum(state.unsealed.values())
         self.counts["decode_unsealed_shards"] += len(state.unsealed)
 
@@ -229,6 +268,8 @@ class Incremental:
         data["final_kv_bytes_per_request"] = self.final_bytes
         if self.store is not None:
             for key, history in self.history_sdk.items():
+                if history > data["sdk"][key]:
+                    raise RuntimeError("scope write measurements exceed total")
                 data["decode_" + key] = data["sdk"][key] - history
             if data["transfer"].get("tail_used_bytes"):
                 raise RuntimeError("private tails not retired")

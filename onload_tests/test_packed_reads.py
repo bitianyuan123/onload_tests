@@ -10,11 +10,31 @@ import torch
 
 from hisparse_onload import DrainError, PageTransfer, RowLayout, Segment, bridge, ops
 from hisparse_onload.host_cache import HostPageCache
-from hisparse_onload.packed_reads import _plan
+from hisparse_onload.packed_reads import _plan, _submit
 from hisparse_onload.testing import fixture_store
 
 
 class TestPacking(unittest.TestCase):
+    def test_probe_handles_a_host_only_module_without_claiming_cuda(self):
+        from onload_tests.pack_probe import cuda_probe
+
+        with (patch.object(ops, "_native", return_value=SimpleNamespace(hisparse_copy_host=Mock())),
+              patch.object(torch.cuda, "is_available", return_value=False)):
+            code, result = cuda_probe(2, True, 4096)
+        self.assertEqual((code, result["status"]), (77, "NO_CUDA"))
+        self.assertTrue(result["copy_library_loaded"])
+        self.assertFalse(result["scatter_exported"] or result["mapping_exported"])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA hardware required")
+    def test_probe_checks_segmented_and_native_copies_on_the_loaded_module(self):
+        from onload_tests.pack_probe import cuda_probe
+
+        code, result = cuda_probe(3, False, 4096)
+        self.assertEqual((code, result["status"]), (0, "OK"))
+        self.assertEqual(result["segmented"]["counters"]["read_pack_reuse_hits"], 2)
+        self.assertEqual(result["native"]["counters"].get("read_pack_scatter_batches", 0),
+                         3 * int(result["scatter_exported"]))
+
     def test_real_cpu_pack_matches_ordered_copy_with_holes_planes_and_duplicates(self):
         rng = np.random.default_rng(45)
         layouts = [
@@ -52,7 +72,8 @@ class TestPacking(unittest.TestCase):
         stream = torch.cuda.Stream()
         for last in (2, 5):
             with (patch.dict(os.environ, HISPARSE_PACK_READS="1", HISPARSE_BATCH_ACQUIRE="1",
-                             HISPARSE_STAGING_BYTES="4096"), torch.cuda.stream(stream)):
+                             HISPARSE_STAGING_BYTES="4096", HISPARSE_PACK_MAX_COPIES="0",
+                             HISPARSE_PACK_REUSE_BYTES="0"), torch.cuda.stream(stream)):
                 dst = torch.full((10,), 201, dtype=torch.uint8, device="cuda")
                 view = dst[1:9]
                 transfer = PageTransfer(store, mapped=False, profile=True)
@@ -76,6 +97,9 @@ class _Buffer:
     def __len__(self):
         return len(self.data)
 
+    def numel(self):
+        return len(self.data)
+
     def data_ptr(self):
         return self.data.ctypes.data
 
@@ -89,6 +113,18 @@ class _Buffer:
         assert non_blocking
         self.trace.append("h2d")
         self.data[:] = source.data
+
+
+class _HostBuffer(_Buffer):
+    device = torch.device("cpu")
+    dtype = torch.uint8
+    ndim = 1
+
+    def is_contiguous(self):
+        return True
+
+    def is_pinned(self):
+        return True
 
 
 class TestStagedPack(unittest.TestCase):
@@ -109,7 +145,8 @@ class TestStagedPack(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.dict(os.environ, HISPARSE_PACK_READS="1", HISPARSE_BATCH_ACQUIRE="1",
-                                       HISPARSE_STAGING_BYTES="4096"))
+                                       HISPARSE_STAGING_BYTES="4096", HISPARSE_PACK_MAX_COPIES="0",
+                                       HISPARSE_PACK_REUSE_BYTES="0"))
         original = ops._bytes
         stack.enter_context(patch.object(ops, "_tensor", lambda x: isinstance(x, _Buffer)))
         stack.enter_context(patch.object(ops, "_bytes", lambda x, writable:
@@ -210,7 +247,13 @@ class TestStagedPack(unittest.TestCase):
                 self.assertEqual([call.args[4] for call in self.scalar.call_args_list], [item[4] for item in items])
                 expected = {"overlap": b"..k.......", "missing_scatter": b".F..k.a..."}.get(case, b".Fka......")
                 self.assertEqual(bytes(self.buffer.data), expected)
-                self.assertNotIn("read_pack_batches", t.stats())
+                stats = t.stats()
+                self.assertNotIn("read_pack_batches", stats)
+                reason = {"limit": "payload", "different": "destinations", "missing_scatter": "no_scatter"}.get(case, case)
+                if case not in ("mapped", "disabled"):
+                    self.assertEqual(stats["read_pack_fallback_" + reason], 1)
+                    self.assertEqual(stats["read_pack_fallback_batches"], 1)
+                    self.assertGreater(stats["read_pack_reject_ns"], 0)
 
     def test_cache_admission_in_request_order_drains_after_failure(self):
         def admit(store, ref, source):
@@ -257,6 +300,7 @@ class TestStagedPack(unittest.TestCase):
         self.assertFalse(self.trace)
         self.assertEqual(self.scalar.call_count, 3)
         self.assertEqual(self.transfer.stats()["read_pack_fallback_batches"], 1)
+        self.assertEqual(self.transfer.stats()["read_pack_fallback_oom"], 1)
         self.assertEqual((self.store.window_used, self.quota.used), (0, 0))
 
     def test_bad_plan_or_local_pack_failure_releases_before_dma(self):
@@ -308,3 +352,192 @@ class TestStagedPack(unittest.TestCase):
         self.assertEqual(self.quota.used, 0)
         self.assertEqual(self.holds, [leases[1]])
         self.scalar.assert_not_called()
+
+    def test_empty_unsupported_and_descriptor_limit_rejections_are_separate(self):
+        items = self.items()
+        items[1] = (*items[1][:4], [])
+        self.transfer.gather_batch(items, stream=self.stream)
+        with patch.dict(os.environ, HISPARSE_STAGING_BYTES="3"):
+            self.transfer.gather_batch(self.items((6, 1, 4)), stream=self.stream)
+        dst = self.buffer.data
+        self.transfer.gather_batch([(r, dst, *t) for r, _, *t in self.items()], stream=self.stream)
+        stats = self.transfer.stats()
+        self.assertEqual(stats["read_pack_fallback_batches"], 3)
+        self.assertEqual(stats["read_pack_fallback_non_cuda"], 1)
+        self.assertEqual(stats["read_pack_fallback_empty"], 1)
+        self.assertEqual(stats["read_pack_fallback_descriptors"], 1)
+        self.assertEqual((self.store.window_used, self.quota.used), (0, 0))
+
+    @patch.dict(os.environ, HISPARSE_PACK_MAX_COPIES="3", HISPARSE_STAGING_BYTES="3")
+    def test_bounded_segmentation_requires_only_the_payload_and_one_fence(self):
+        self.native = None
+        self.transfer.gather_batch(self.items((6, 1, 4)), stream=self.stream)
+        self.assertEqual(bytes(self.buffer.data), b".F..k.a...")
+        self.assertEqual(self.trace, ["h2d", "h2d", "h2d", "record", "wait"])
+        stats = self.transfer.stats()
+        self.assertEqual(stats["read_pack_scatter_missing_batches"], 1)
+        self.assertEqual(stats["read_pack_segmented_batches"], 1)
+        self.assertEqual(stats["read_pack_fences"], 1)
+        self.assertEqual(stats["read_pack_runs"], 3)
+        self.assertEqual(stats["read_pack_runs_3_4_batches"], 1)
+        self.assertEqual(stats["read_pack_h2d_calls"], 3)
+        self.assertEqual(stats["read_pack_h2d_bytes"], 3)
+        self.assertEqual(stats["read_pack_planned_bytes"], 3)
+        self.assertGreater(stats["read_pack_wait_ns"], 0)
+        self.assertEqual((self.quota.peak, self.quota.used, self.store.window_used), (3, 0, 0))
+        self.scalar.assert_not_called()
+        with patch.dict(os.environ, HISPARSE_PACK_MAX_COPIES="2", HISPARSE_STAGING_BYTES="256"):
+            self.transfer.gather_batch(self.items((6, 1, 4)), stream=self.stream)
+        self.assertEqual(self.scalar.call_count, 3)
+        self.assertEqual(self.transfer.stats()["read_pack_fallback_no_scatter"], 1)
+
+    @patch.dict(os.environ, HISPARSE_PACK_MAX_COPIES="3", HISPARSE_PACK_REUSE_BYTES="64")
+    def test_segment_failure_after_first_copy_never_reissues_or_recycles(self):
+        original = _Buffer.copy_
+
+        def fail_second(dst, src, non_blocking):
+            if self.trace:
+                raise RuntimeError("second copy rejected")
+            original(dst, src, non_blocking=non_blocking)
+
+        with patch.object(_Buffer, "copy_", fail_second), self.assertRaisesRegex(RuntimeError, "second copy"):
+            self.transfer.gather_batch(self.items((6, 1, 4)), stream=self.stream)
+        self.assertEqual(self.trace, ["h2d"])
+        self.stream.synchronize.assert_called_once()
+        self.assertEqual((self.quota.used, self.quota.idle_bytes, self.store.window_used), (0, 0, 0))
+        self.scalar.assert_not_called()
+
+    @patch.dict(os.environ, HISPARSE_PACK_REUSE_BYTES="128")
+    def test_scratch_reuses_only_after_fence_and_for_matching_stream_and_target(self):
+        for i in range(2):
+            self.buffer.data.fill(ord("."))
+            self.transfer.gather_batch(self.items((6, 1, 4)), stream=self.stream)
+            self.assertEqual(bytes(self.buffer.data), b".F..k.a...")
+        other = SimpleNamespace(device=self.buffer.device, cuda_stream=22)
+        self.transfer.gather_batch(self.items(), stream=other)
+        self.transfer.gather_batch(self.items(), stream=self.stream)
+        self.buffer.data.fill(ord("."))
+        self.transfer.gather_batch(self.items((1, 2)), stream=self.stream)
+        self.assertEqual(bytes(self.buffer.data), b".aF.......")
+        self.assertEqual(self.transfer.stats()["read_pack_reuse_hits"], 2)
+        self.assertEqual(self.transfer.stats()["read_pack_reuse_misses"], 3)
+        self.assertEqual(torch.cuda.Event.call_count, 3)
+        self.assertEqual(ops.pinned_budget_stats()["idle_pack_bytes"], 86)
+        self.assertEqual(ops.pinned_budget_stats()["reserved_bytes"], 0)
+        self.assertEqual(ops.clear_pack_cache(), 3)
+        self.assertEqual(ops.pinned_budget_stats()["idle_pack_bytes"], 0)
+
+    @patch.dict(os.environ, HISPARSE_PACK_REUSE_BYTES="128")
+    def test_old_path_can_reclaim_every_idle_byte_under_pressure(self):
+        self.transfer.gather_batch(self.items((6, 1, 4)), stream=self.stream)
+        self.assertEqual(self.quota.idle_bytes, 80)
+        charge, mapped = self.quota.reserve(240, 256)
+        self.assertTrue(mapped)
+        self.assertEqual((charge, self.quota.used, self.quota.idle_bytes), (256, 256, 0))
+        self.quota.release(charge)
+        self.transfer.gather_batch(self.items((6, 1, 4)), stream=self.stream)
+        self.assertEqual(self.transfer.stats()["read_pack_reuse_misses"], 2)
+        self.assertEqual(self.quota.peak, 256)
+
+    @patch.dict(os.environ, HISPARSE_PACK_REUSE_BYTES="128")
+    def test_failed_event_keeps_reused_slot_quarantined(self):
+        self.transfer.gather_batch(self.items(), stream=self.stream)
+        self.event.synchronize.side_effect = RuntimeError("lost completion")
+        with self.assertRaises(DrainError):
+            self.transfer.gather_batch(self.items(), stream=self.stream)
+        self.assertEqual((self.quota.used, self.quota.idle_bytes, self.store.window_used), (3, 0, 12))
+        self.assertEqual(ops.clear_pack_cache(), 0)
+        self.assertEqual(self.quota.used, 3)
+        self.assertEqual(len(self.holds), 2)
+        for lease in self.holds.pop():
+            lease.release()
+
+    def test_outstanding_stream_slots_cannot_alias_and_close_barrier_retires_them(self):
+        items = self.items()
+        leases = self.store.acquire_reads(self.refs)
+        self.addCleanup(lambda: [lease.release() for lease in leases])
+        plan = _plan(leases, items, len(self.buffer), 64)
+        counters = {}
+        first = _submit(plan, self.buffer, self.stream, None, counters, 32)
+        second = _submit(plan, self.buffer, self.stream, None, counters, 32)
+        self.assertIsNot(first._buffers[-1], second._buffers[-1])
+        self.assertEqual((self.quota.used, self.quota.idle_bytes), (6, 0))
+        first.wait()
+        self.assertEqual((self.quota.used, self.quota.idle_bytes), (3, 3))
+        self.assertEqual(ops.clear_pack_cache(), 1)
+        second.wait()
+        second.wait()
+        self.assertEqual((self.quota.used, self.quota.idle_bytes), (0, 0))
+
+    def test_bad_options_fail_before_submission(self):
+        for name, value in (("HISPARSE_PACK_REUSE_BYTES", "-1"), ("HISPARSE_PACK_MAX_COPIES", "65")):
+            with patch.dict(os.environ, {name: value}), self.assertRaisesRegex(ValueError, "invalid packed"):
+                self.transfer.gather_batch(self.items(), stream=self.stream)
+        self.assertEqual((self.quota.used, self.quota.idle_bytes, self.store.window_used), (0, 0, 0))
+        self.assertFalse(self.trace)
+
+    @patch.dict(os.environ, HISPARSE_REUSE_EVENTS="1")
+    def test_cache_hit_batch_prepares_one_view_and_retires_only_confirmed_events(self):
+        a = _HostBuffer(np.array([12, 13, 14, 15], np.uint8), self.trace)
+        b = _HostBuffer(np.array([62, 63, 64, 65], np.uint8), self.trace)
+        items = [(src, self.buffer, self.layout, self.layout, [(i, i + 3)]) for i, src in enumerate((a, b))]
+        with patch.object(ops, "_bytes", wraps=ops._bytes) as view:
+            first = ops.gather_cached_batch(items, stream=self.stream)
+            view.assert_called_once_with(self.buffer, True)
+        self.assertEqual(self.buffer.data[3:5].tolist(), [12, 63])
+        self.assertEqual(self.trace, ["h2d", "h2d", "record"])
+        self.assertEqual(ops.pinned_budget_stats()["idle_event_slots"], 0)
+        first.wait()
+        self.assertEqual(ops.pinned_budget_stats()["idle_event_slots"], 1)
+        second = ops.gather_cached_batch(items, stream=self.stream)
+        self.assertIs(first._event, None)
+        self.assertIs(second._event, self.event)
+        self.assertEqual(ops.pinned_budget_stats()["event_reuse_hits"], 1)
+        self.event.synchronize.side_effect = RuntimeError("event lost")
+        with self.assertRaises(DrainError):
+            second.wait()
+        self.assertEqual(ops.pinned_budget_stats()["idle_event_slots"], 0)
+        self.assertEqual(len(self.holds), 1)
+
+    @patch.dict(os.environ, HISPARSE_REUSE_EVENTS="1")
+    def test_single_span_device_write_publishes_only_after_wait_then_reuses_event_for_read(self):
+        dst = np.full(8, 127, np.uint8)
+        self.buffer.data[4:6] = (42, 43)
+        spans = np.array([[4, 1, 2]], np.int64)
+        ticket = ops._cuda_chunk(self.buffer, dst, spans, self.stream, mapped=False, device_src=True)
+        self.assertEqual(dst[1:3].tolist(), [127, 127])
+        ticket.wait()
+        self.assertEqual(dst.tolist(), [127, 42, 43, 127, 127, 127, 127, 127])
+        spans[:] = (1, 7, 2)
+        ops._cuda_chunk(dst, self.buffer, spans, self.stream, mapped=False, device_src=False).wait()
+        self.assertEqual(self.buffer.data[7:9].tolist(), [42, 43])
+        self.assertEqual(torch.cuda.Event.call_count, 1)
+        self.assertEqual(ops.pinned_budget_stats()["event_reuse_misses"], 1)
+        self.assertEqual(ops.pinned_budget_stats()["event_reuse_hits"], 1)
+
+    @patch.dict(os.environ, HISPARSE_REUSE_EVENTS="1")
+    def test_event_pool_isolated_by_device_stream_and_inflight_ownership(self):
+        def checkout(device="cuda:0", stream=1, cleanup=None):
+            event, release = ops._completion_event(SimpleNamespace(device=device, cuda_stream=stream), cleanup)
+            return ops.Completion(event, release=release)
+
+        with patch.object(torch.cuda, "Event", side_effect=lambda **kw: Mock()) as factory:
+            a, b = checkout(), checkout()
+            self.assertIsNot(a._event, b._event)
+            first = a._event
+            a.wait()
+            checkout(device="cuda:1").wait()
+            checkout(stream=2).wait()
+            c = checkout()
+            self.assertIs(c._event, first)
+            self.assertEqual(factory.call_count, 4)
+            ops.clear_pack_cache()
+            b.wait()
+            c.wait()
+            self.assertEqual(ops.pinned_budget_stats()["idle_event_slots"], 0)
+            with self.assertRaisesRegex(DrainError, "unmap failed"):
+                checkout(cleanup=Mock(side_effect=DrainError("unmap failed"))).wait()
+            self.assertEqual(ops.pinned_budget_stats()["idle_event_slots"], 0)
+            for i in range(96):
+                checkout(stream=i).wait()
+            self.assertEqual(ops.pinned_budget_stats()["idle_event_slots"], 64)

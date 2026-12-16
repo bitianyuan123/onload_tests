@@ -62,6 +62,8 @@ class ReplayLifecycle:
             reserved = per_reader * readers
             if hasattr(data, "writes"):
                 reserved = max(reserved, 2 * max(data.writes.depth, 1) * self.shape.max_object_bytes)
+                depth = data.writes.seals.depth
+                reserved += min(depth * self.shape.max_object_bytes, self.store.window_bytes // 4)
             reserved += hint
             self.counts["foreground_reserve_bytes"] = reserved
             if self.write_bytes + reserved <= self.store.window_bytes:

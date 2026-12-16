@@ -12,6 +12,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
+from . import residency_counters as counters
 from .replay_workload import ReplaySpec, _quantiles, request_latency_samples
 
 ARMS = ("hbm", "pinned", "ds-local", "staged", "required")
@@ -23,7 +24,7 @@ CASES = dict(origin={}, split=dict(layout="split-kv"),
                         cache_warmup_steps=1),
              capacity=dict(requests=8, steps=12, layers=40, context_rows=65536, page_rows=256, heads=8,
                            head_dim=128, hot_rows=64, topk=16, cache_warmup_steps=2))
-TUNABLE = ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
+TUNABLE = counters.TUNING + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
            "HISPARSE_SCOPED_READS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
            "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_BATCH_ACQUIRE",
            "HISPARSE_DIRECT_DEPTH", "HISPARSE_DIRECT_CONCURRENT",
@@ -47,8 +48,12 @@ def spec(args):
     return ReplaySpec(**{k: v for k, v in args.items() if k in ReplaySpec.__dataclass_fields__})
 
 
-def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vllm", diagnostic=False, rounds=3):
+def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vllm", diagnostic=False,
+         rounds=3, system_interval_ms=0):
     arms = list(arms)
+    require(type(system_interval_ms) is int and
+            (system_interval_ms == 0 or (diagnostic and 20 <= system_interval_ms <= 5000)),
+            "system observation requires --diagnostic and 20..5000 ms")
     require(arms and len(arms) == len(set(arms)) and set(arms) <= set(ARMS), "invalid residency arms")
     require(rounds in (1, 3, 5) and pinned_copy in ("vllm", "packed", "spans"), "invalid protocol")
     policies, workload = policies or {}, workload or {}
@@ -84,10 +89,25 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                 all(type(v) is int and v >= 0 for v in env.values()), "invalid tuning environment")
         require(env.get("HISPARSE_DIRECT_DEPTH", 1) in (1, 2, 4, 8), "unsupported direct depth")
         require(env.get("HISPARSE_WRITE_PIPELINE", 0) in (0, 1, 2, 4), "unsupported write depth")
+        overlap = env.get("HISPARSE_CACHE_OVERLAP")
+        if env.get("HISPARSE_REPLAY_COMPLETED_READS"):
+            require(arm != "required" and opts["io_workers"] > 1, "worker drain elision requires parallel staged reads")
+        if overlap:
+            require(opts["host_cache_bytes"] and not opts["host_cache_group_lookahead"],
+                    "overlap requires cache capacity and disabled group lookahead")
         if env.get("HISPARSE_SCOPED_READS"):
-            require(arm != "required" and not opts["host_cache_bytes"] and opts["io_workers"] == 1
-                    and env.get("HISPARSE_BATCH_ACQUIRE", 1), "scoped reads need one staged reader without a cache")
+            require(arm != "required" and env.get("HISPARSE_BATCH_ACQUIRE", 1)
+                    and (not opts["host_cache_bytes"] or (overlap and opts["host_cache_fill"] != "dualreg")),
+                    "scoped reads need staged batch acquire and compatible cache")
+        require(env.get("HISPARSE_PACK_MAX_COPIES", 0) <= 64, "too many packed copy segments")
+        if env.get("HISPARSE_PACK_MAX_COPIES") or env.get("HISPARSE_PACK_REUSE_BYTES"):
+            require(arm != "required" and env.get("HISPARSE_PACK_READS") and not env.get("HISPARSE_MAP_HOST")
+                    and env.get("HISPARSE_BATCH_ACQUIRE", 1), "packed staging is disabled")
         tail = env.get("HISPARSE_PRIVATE_TAIL_BYTES", 0)
+        depth = env.get("HISPARSE_ASYNC_SEAL_DEPTH", 0)
+        require(depth in (0, 1, 2, 4, 8, 16, 32, 64) and env.get("HISPARSE_ASYNC_SEAL_WORKERS", 1) in (1, 2, 4)
+                and (not depth or (arm != "required" and rows > 1 and tail))
+                and (depth or ("HISPARSE_ASYNC_SEAL_WORKERS" not in env and not env.get("HISPARSE_SEAL_BORROW"))), "async seal requires staged private tails")
         require(growing or not (tail or env.get("HISPARSE_WRITE_PIPELINE")), "write optimizations need decode_writeback")
         if growing and arm == "required":
             require(work.context_rows % rows == 0 and (rows == 1 or tail >= page * work.layers * active),
@@ -97,6 +117,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                     "concurrent RH2D requires confirmed CQ isolation and no host cache")
         require(all(env.get(k, 0) in (0, 1) for k in TUNABLE if k not in (
             "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
+            "HISPARSE_ASYNC_SEAL_WORKERS", "HISPARSE_ASYNC_SEAL_DEPTH", "HISPARSE_PACK_MAX_COPIES", "HISPARSE_PACK_REUSE_BYTES",
             "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
             "HISPARSE_ASYNC_CLOSE_DEPTH", "HISPARSE_ASYNC_WRITE_BYTES")), "expected boolean switches")
         for k, v in DEFAULTS.items():
@@ -121,6 +142,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
     return dict(schema=1, case=case, arms=arms, workload=args, policies=tuning, pinned_copy=pinned_copy,
                 diagnostic=diagnostic, rounds=rounds, jobs=jobs, row_bytes=width, request_kv_bytes=size,
                 history_bytes=active * maximum, hot_bytes=active * work.layers * work.hot_rows * width,
+                **(dict(system_interval_ms=system_interval_ms) if system_interval_ms else {}),
                 **(dict(final_kv_bytes_per_request=maximum,
                         decode_source_bytes=active * work.steps * work.layers * width) if growing else {}))
 
@@ -315,6 +337,9 @@ def validate(run, p, phase, arm):
                   peak_device_bytes=run["cuda_peak_allocated_bytes"], peak_rss_bytes=run["process_maxrss_bytes"],
                   selected_bytes=data["selected_onload_bytes"])
     result.update(_decode_metrics(replay, warm, work["layers"], timings["samples"]))
+    result.update({k: data.get(k, 0) for k in counters.RUN})
+    if arm in ARMS[2:]:
+        result.update(counters.metrics(data, opts["env"]))
     if growing:
         result["decode_writeback_ms_per_token"] = data["decode_writeback_ns"] / count / 1e6
         require(timings["writeback_boundary_samples"] + timings["writeback_partial_samples"] == timings["samples"],
@@ -355,7 +380,8 @@ def validate(run, p, phase, arm):
 
 def compare(directory):
     p = json.loads((directory / "plan.json").read_bytes())
-    expected = plan(**{k: p[k] for k in ("case", "arms", "workload", "policies", "pinned_copy", "diagnostic", "rounds")})
+    expected = plan(system_interval_ms=p.get("system_interval_ms", 0),
+                    **{k: p[k] for k in ("case", "arms", "workload", "policies", "pinned_copy", "diagnostic", "rounds")})
     expected["trial_id"] = p["trial_id"]
     require(re.fullmatch("[0-9a-f]{32}", p["trial_id"]), "invalid trial id")
     require(p == expected, "unexpected plan or job order")
@@ -382,6 +408,11 @@ def compare(directory):
             from .replay_diagnose import diagnose
             with (directory / (name + ".jsonl")).open() as trace:
                 diagnose(run, map(json.loads, trace))
+            if p.get("system_interval_ms"):
+                from .field_archive import system_rows
+                job = dict(layers=sum(r["batches_by_size"].values()) * run["workload"]["layers"],
+                           expected_interval_ms=p["system_interval_ms"])
+                system_rows(directory / (name + ".system.jsonl"), job, run, lambda *_: None)
         if phase != "check":
             rows[arm].append(metrics)
     medians = {arm: {k: median(r[k] for r in trials) for k in trials[0]} for arm, trials in rows.items()}
@@ -406,6 +437,8 @@ def compare(directory):
         notes.append("Growing history with synthetic new KV. Direct mode reads unpublished private tails locally.")
     if "required" in p["arms"] and not next(iter(shared))[-1]:
         notes.append("No steady misses. Only the warmup can demonstrate the direct path.")
+    if any(r.get("attention_deferred_layers") for group in rows.values() for r in group):
+        notes.append("Deferred attention completion. Compare complete batches and ITLs only. Layer samples include enqueue and shared drains.")
     if p["diagnostic"]:
         notes.append("Diagnostic capture only. Exclude from performance ranking.")
     if p["rounds"] < 3 or min(m["samples"] for m in medians.values()) < 1000:
@@ -439,7 +472,12 @@ def run(a, p):
         env.update({k: str(v) for k, v in p["policies"].get(arm, {}).get("env", {}).items()})
         env["HISPARSE_CAPTURE_ID"] = _hash([p, name])
         print("Executing", name, file=sys.stderr, flush=True)
-        status = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL).returncode
+        if p.get("system_interval_ms"):
+            from .system_observe import run_with_observer
+            status = run_with_observer(cmd, env, a.out / (name + ".jsonl"), a.out / (name + ".system.jsonl"),
+                                       p["system_interval_ms"])
+        else:
+            status = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL).returncode
         require(status == 0, f"{name} failed on site, excluded from comparison")
         validate(json.loads(output.read_bytes()), p, phase, arm)
     return compare(a.out)
@@ -457,14 +495,17 @@ def main(argv=None):
         parser.add_argument("--" + k, type=Path)
     parser.add_argument("--consumer-id")
     parser.add_argument("--owner-id")
+    parser.add_argument("--system-interval-ms", type=int, default=0)
     a = parser.parse_args(argv)
     try:
+        require(a.command != "compare" or not a.system_interval_ms, "compare uses the recorded sampling interval")
         require(a.command == "plan" or a.out, "specify --out")
         if a.command == "compare":
             result = compare(a.out)
         else:
             p = plan(a.case, a.arms.split(","), json.loads(a.workload.read_bytes()) if a.workload else {},
-                     json.loads(a.policies.read_bytes()) if a.policies else {}, a.pinned_copy, a.diagnostic, a.rounds)
+                     json.loads(a.policies.read_bytes()) if a.policies else {}, a.pinned_copy, a.diagnostic, a.rounds,
+                     a.system_interval_ms)
             if a.command == "run":
                 p["trial_id"] = uuid4().hex
                 result = run(a, p)

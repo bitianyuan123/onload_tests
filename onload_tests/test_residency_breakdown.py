@@ -107,6 +107,39 @@ class TestBreakdown(unittest.TestCase):
         self.assertFalse(out.getvalue())
         self.assertNotIn(str(self.dir), err.getvalue())
 
+    def test_planned_scheduler_series_must_match_in_compare_and_archive(self):
+        folder = self.dir / "observed"
+        folder.mkdir()
+        p = dict(m.plan("smoke", arms=["hbm"], diagnostic=True, rounds=1, system_interval_ms=20,
+                        workload=dict(requests=1, layers=1, steps=4, max_active=1, batch_size=1,
+                                      topk=1, pattern="controlled", miss_count=1)), trial_id="b"*32)
+        (folder / "plan.json").write_text(json.dumps(p))
+        for phase, arm in p["jobs"]:
+            run, events = _capture(p, phase, arm)
+            root = folder / f"{phase}-{arm}"
+            root.with_suffix(".json").write_text(json.dumps(run))
+            root.with_suffix(".jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+            rows = [dict(event="system_interval", start_ns=0, end_ns=20_000_000, layers_ended=4),
+                    dict(event="system_summary", status="DIAGNOSTIC", clock="monotonic_ns", samples=1,
+                         interval_ms=20, start_ns=0, end_ns=20_000_000, replay_returncode=0,
+                         trace=dict(run_id=run["run_id"], run_start_ns=50, layers_seen=4,
+                                    layers_overlapping=4, partial_tail=False))]
+            sidecar = root.with_suffix(".system.jsonl")
+            sidecar.write_text("".join(json.dumps(e) + "\n" for e in rows))
+        self.assertEqual(m.compare(folder)["status"], "LOGICAL_CHECKS_PASSED")
+        for fault in ("wrong", "missing"):
+            if fault == "wrong":
+                rows[-1]["interval_ms"] = 50
+                sidecar.write_text("".join(json.dumps(e) + "\n" for e in rows))
+            else:
+                sidecar.unlink()
+            with self.assertRaises(ValueError if fault == "wrong" else FileNotFoundError):
+                m.compare(folder)
+            control = self.dir / f"{fault}.json"
+            field_archive.make_plan(control, ["observed"])
+            with self.assertRaisesRegex(ValueError, "system"):
+                field_archive.build(control, self.dir / fault)
+
     def test_private_archive_rebuilds_all_five_diagnostic_arms(self):
         matrix = self.dir / "matrix"
         matrix.mkdir(mode=0o700)

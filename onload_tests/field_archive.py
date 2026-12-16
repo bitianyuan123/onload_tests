@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unicodedata
 
+from . import residency_counters as counters
 from .replay_diagnose import diagnose
 from .replay_workload import _quantiles, request_latency_samples
 
@@ -57,6 +58,8 @@ read_scoped_batches read_scoped_pages read_scoped_window_splits write_base_read_
 write_tail_fork_bytes write_tail_budget_bypasses write_tail_flush_bytes write_tail_pages read_tail_pages
 tail_capacity_bytes tail_used_bytes tail_peak_bytes write_selected_bytes write_object_bytes write_ns
 """
+TRANSFER += " ".join((*counters.CACHE, *counters.PACK, *counters.SEAL,
+                      *("sdk_" + k for k in counters.WRITE if k.endswith("_ns"))))
 PROFILE_NUMBERS = set("""
 line cpu thread request_id step layer time_ns end_ns duration_ns count period weight value pct samples
 lost offset cycles instructions bytes wr sge cqe doorbell errors running_pct latency_ns runqueue_ns
@@ -263,13 +266,14 @@ def run_summary(run):
                                  "native_pinned_allocate_ns native_pinned_pool_bytes native_pinned_registered_bytes "
                                  "native_pinned_kernel_calls native_pinned_plan_bytes native_pinned_plan_ns "
                                  "native_pinned_submit_ns native_pinned_drain_ns native_pinned_unregisters native_pinned_unpin_ns "
-                                 "peak_device_history_bytes peak_local_source_bytes peak_pool_source_bytes peak_hot_slot_bytes"),
+                                 "peak_device_history_bytes peak_local_source_bytes peak_pool_source_bytes peak_hot_slot_bytes " + " ".join(counters.RUN)
+                                 + " " + " ".join("decode_" + k for k in counters.WRITE)),
                 transfer=numbers(data.get("transfer"), TRANSFER),
                 sdk=numbers(data.get("sdk"), "commits committed_bytes write_checksum_ns write_owner_ns write_metadata_ns "
                             "write_batch_groups write_batch_verify_calls close_batch_groups close_batch_ops "
                             "read_native_calls read_native_keys read_native_ns materializations materialized_bytes "
                             "read_checksum_ns read_batches read_batch_reads host_cache_registered_fills "
-                            "host_cache_registered_bytes host_cache_registered_fill_ns host_cache_registered_checksum_ns"),
+                            "host_cache_registered_bytes host_cache_registered_fill_ns host_cache_registered_checksum_ns " + " ".join(counters.WRITE)),
                 cache=numbers(cache, "lookups hits misses admissions admission_bytes evictions prefetch_submitted "
                               "prefetch_useful_hits prefetch_failures registered_fill_pages registered_fill_bytes "
                               "cpu_copy_bytes quarantined_bytes pipeline_peak_active pipeline_submitted pipeline_pending "
@@ -310,6 +314,48 @@ def stream(path, state):
     state["sha256"] = sha.hexdigest()
 
 
+SYSTEM_FIELDS = """
+sample_count threads threads_sampled workers_compared group_changed read_ns late_ns main_runtime_ns
+main_runqueue_ns main_slices worker_runtime_ns worker_runqueue_ns worker_max_runqueue_ns worker_slices
+group_usage_usec group_system_usec group_user_usec group_nr_periods group_nr_throttled group_throttled_usec
+layer_overlap_ns peak_attention_ns peak_layer peak_ordinal layers_ended slow_attention_ends
+""" + " ".join(f"{scope}_{name}_{mode}_usec" for scope in ("group", "host")
+               for name in ("cpu", "memory", "io") for mode in ("some", "full"))
+
+
+def system_rows(path, job, run, keep):
+    summary = None
+    last = None
+    seen = 0
+    for _, row in stream(path, job):
+        require(summary is None, "system data after summary")
+        if row["event"] == "system_summary":
+            summary = row
+            continue
+        start, end = row["start_ns"], row["end_ns"]
+        require(row["event"] == "system_interval" and type(start) is int and type(end) is int
+                and end > start and last in (None, start), "invalid system interval")
+        if last is None:
+            origin = start
+        last = end
+        seen += 1
+        clean = numbers(row, SYSTEM_FIELDS)
+        clean.update(event="system_interval", time_ns=start - origin, end_ns=end - origin)
+        keep(clean.get("peak_attention_ns", 0), clean)
+    require(summary and seen == summary["samples"] > 0 and summary["status"] == "DIAGNOSTIC"
+            and summary["clock"] == "monotonic_ns" and summary.get("replay_returncode") == 0
+            and summary["trace"]["run_id"] == run["run_id"] and not summary["trace"]["partial_tail"]
+            and summary["trace"]["run_start_ns"] == run["replay"]["run_start_ns"]
+            and summary["trace"]["layers_seen"] == job["layers"] and summary["trace"]["layers_overlapping"] > 0
+            and summary["start_ns"] == origin and summary["end_ns"] == last, "unmatched system observation")
+    require(not job.get("expected_interval_ms") or summary.get("interval_ms") == job["expected_interval_ms"],
+            "system interval differs from plan")
+    job.update(numbers(summary, "interval_ms raw_samples max_merged_samples sampler_cpu_ns max_read_ns "
+                       "schedstat_samples cpu_stat_samples group_psi_samples host_psi_samples"))
+    job.update(numbers(summary["trace"], "layers_overlapping layers_ended"))
+    job["replay_start_offset_ns"] = summary["trace"]["run_start_ns"] - origin
+
+
 def layer_rows(path, info, run, keep):
     def events():
         for line, row in stream(path, info):
@@ -319,7 +365,7 @@ def layer_rows(path, info, run, keep):
                 require(all(type(n) is int and n >= 0 for r in requests for n in r), "invalid layer request")
                 sample = numbers(row, "layer planning_ns onload_ns attention_ns verification_ns issued_shards "
                                  "selected_onload_bytes writeback_ns attention_index_ns "
-                                 "attention_compute_submit_ns attention_wait_ns")
+                                 "attention_compute_submit_ns attention_wait_ns " + " ".join(counters.OBSERVE))
                 sample.update(line=line, start_ns=row["start_ns"] - origin, end_ns=row["end_ns"] - origin,
                               requests=requests, transfer=numbers(row.get("transfer_deltas"), TRANSFER))
                 keep(sample["onload_ns"], sample)
@@ -348,6 +394,11 @@ class Sampler:
         self.population = info["population"]
         self.uniform = limit if limit == self.population else limit - max(1, limit // 4)
         self.next_slot = 0
+        self.axes = {}
+        if info.get("kind") == "layers" and self.uniform < limit:
+            self.axes = {key: [] for key in ("layer_ns", "attention_ns", "onload_ns", "writeback_ns",
+                         "attention_wait_ns", "observe_cuda_attention_ns", "observe_read_queue_ns", "observe_gc_ns")}
+            self.axes["layer_ns"] = self.tail
 
     def pick(self, score, sample):
         idx = self.seen
@@ -358,14 +409,36 @@ class Sampler:
             how = "all" if self.limit == self.population else "systematic"
             self.emit(self.info["source"], idx + 1, how, sample)
         else:
-            item = (score, -idx, sample)
-            if len(self.tail) < self.limit - self.uniform:
-                heapq.heappush(self.tail, item)
-            elif self.tail and item > self.tail[0]:
-                heapq.heapreplace(self.tail, item)
+            if self.axes:
+                for name, heap in self.axes.items():
+                    cost = sample["end_ns"] - sample["start_ns"] if name == "layer_ns" else sample.get(name, 0)
+                    if cost or name == "layer_ns":
+                        self._add(heap, (cost, -idx, sample))
+            else:
+                self._add(self.tail, (score, -idx, sample))
+
+    def _add(self, heap, item):
+        if len(heap) < self.limit - self.uniform:
+            heapq.heappush(heap, item)
+        elif heap and item > heap[0]:
+            heapq.heapreplace(heap, item)
 
     def finish(self):
         require(self.seen == self.population, "sample population differs from declaration")
+        if self.axes:
+            chosen = {}
+            groups = {name: sorted(heap) for name, heap in self.axes.items() if heap}
+            while len(chosen) < self.limit - self.uniform:
+                for name, rows in groups.items():
+                    while rows and rows[-1][1] in chosen:
+                        rows.pop()
+                    if rows:
+                        item = rows.pop()
+                        chosen[item[1]] = item
+                    if len(chosen) == self.limit - self.uniform:
+                        break
+            self.info["tail_axes"] = list(groups)
+            self.tail = list(chosen.values())
         for _, neg_idx, row in sorted(self.tail, reverse=True):
             self.emit(self.info["source"], 1 - neg_idx, "tail", row)
         self.info.update(kept=self.limit, systematic=self.uniform, tail=len(self.tail))
@@ -383,7 +456,7 @@ def matrix_plan(path):
 
     p = strict_json(regular(path).read_bytes())
     expected = plan(p["case"], p["arms"], p["workload"], p["policies"], p["pinned_copy"],
-                    p["diagnostic"], p["rounds"])
+                    p["diagnostic"], p["rounds"], p.get("system_interval_ms", 0))
     require(type(p["diagnostic"]) is bool and re.fullmatch(r"[0-9a-f]{32}", p["trial_id"])
             and p == dict(expected, trial_id=p["trial_id"]), "matrix control differs from supported schema")
     return p
@@ -426,6 +499,7 @@ def build_records(plan, base, dest, budget):
                 require(run["residency_arm"] == arm and run["capture_id"] == digest(encode([p, name]).encode())
                         and run["layer_trace_enabled"] is p["diagnostic"] and ("layers" in entry) is p["diagnostic"],
                         "foreign capture or missing diagnostic trace")
+                require(not p.get("system_interval_ms") or "system" in entry, "missing planned system observation")
             if "residency_arm" in run:
                 host = arm in ("hbm", "pinned")
                 expected = ("local", "local", arm) if host else (
@@ -449,6 +523,15 @@ def build_records(plan, base, dest, budget):
             if "layers" in entry:
                 n = sum(run["replay"]["batches_by_size"].values()) * run["workload"]["layers"]
                 jobs.append(dict(run=idx, kind="layers", population=n, score="onload_ns", replay_sha256=sha))
+                if "system" in entry:
+                    path = regular(source(base, entry["system"]))
+                    with path.open("rb") as f:
+                        count = sum(1 for _ in f) - 1
+                    require(1 <= count <= 4096, "invalid system sample count")
+                    jobs.append(dict(run=idx, kind="profile", tool="sched", role="a-client", layers=n,
+                                     population=count, score="peak_attention_ns", clock="relative_ns",
+                                     lost=None, replay_sha256=sha, system=True,
+                                     expected_interval_ms=p.get("system_interval_ms") if control else None))
 
     for profile_idx, profile in enumerate(plan.get("profiles", [])):
         require(profile["tool"] in TOOLS and profile["role"] in ROLES and profile["score"] in PROFILE_NUMBERS
@@ -482,7 +565,11 @@ def build_records(plan, base, dest, budget):
             job["source"] = sources
             sampler = Sampler(job, limit, emit)
             entry = plan["runs"][job["run"] - 1]
-            if job["kind"] == "profile":
+            if job.get("system"):
+                run, sha = _read_run(base, entry)
+                require(sha == job["replay_sha256"], "system replay changed during review")
+                system_rows(source(base, entry["system"]), job, run, sampler.pick)
+            elif job["kind"] == "profile":
                 profile = plan["profiles"][job.pop("profile")]
                 for _, row in stream(source(base, profile["path"]), job):
                     sampler.pick(*profile_row(row, job["score"]))
@@ -595,6 +682,9 @@ def make_plan(plan, matrices, max_files=None):
                 record["replay"] = str(replay.relative_to(plan.parent))
                 if trace.exists():
                     record["layers"] = str(trace.relative_to(plan.parent))
+                    observer = stem.with_suffix(".system.jsonl")
+                    if observer.exists():
+                        record["system"] = str(observer.relative_to(plan.parent))
             else:
                 record["status"] = "MISSING"
             runs.append(record)

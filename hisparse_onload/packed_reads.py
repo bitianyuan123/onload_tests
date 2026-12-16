@@ -1,4 +1,4 @@
-"""One pinned payload and CUDA fence per eligible batch of verified staged reads."""
+"""Pack verified staged reads under one bounded host reservation and one stream fence."""
 
 import os
 from dataclasses import dataclass
@@ -15,6 +15,7 @@ class _PackPlan:
     pages: list
     runs: np.ndarray
     payload: int
+    segmented: bool = False
 
     @property
     def plan_offset(self):
@@ -22,38 +23,44 @@ class _PackPlan:
 
     @property
     def wire_bytes(self):
-        return self.payload if len(self.runs) == 1 else self.plan_offset + self.runs.nbytes
+        return self.payload if len(self.runs) == 1 or self.segmented else self.plan_offset + self.runs.nbytes
 
     def pack(self, buffer):
         for source, spans in self.pages:
             ops._host_copy(source, buffer[:self.payload], spans)
-        if len(self.runs) > 1:
+        if len(self.runs) > 1 and not self.segmented:
             buffer[self.payload:self.plan_offset] = 0
             buffer[self.plan_offset:] = self.runs.view(np.uint8).reshape(-1)
 
 
-def _plan(leases, items, destination_bytes, limit):
+def _decline(counters, reason):
+    if counters is not None:
+        counters["read_pack_fallback_" + reason] = 1
+    return None
+
+
+def _plan(leases, items, destination_bytes, limit, max_copies=0, counters=None):
     pages, ordered = [], []
     payload = 0
-    for page, (lease, item) in enumerate(zip(leases, items)):
+    for page, (lease, item) in enumerate(zip(leases, items, strict=True)):
         _, _, src_layout, dst_layout, pairs = item
         source = ops._bytes(lease.view, False)
         if ops._tensor(source):
             raise ValueError("expected a host buffer on the store side")
         spans = compile_spans(src_layout, dst_layout, pairs, len(source), destination_bytes)
         if not len(spans):
-            return None
+            return _decline(counters, "empty")
         pages.append((source, spans))
         for row, (_, dst, size) in enumerate(spans.tolist()):
             payload += size
             if payload > limit:
-                return None
+                return _decline(counters, "payload")
             ordered.append((dst, size, page, row))
     dense, end = 0, -1
     runs = []
     for dst, size, page, row in sorted(ordered):
         if dst < end:
-            return None
+            return _decline(counters, "overlap")
         if dst == end:
             runs[-1][2] += size
         else:
@@ -61,48 +68,93 @@ def _plan(leases, items, destination_bytes, limit):
         pages[page][1][row, 1] = dense
         dense += size
         end = dst + size
-    plan = _PackPlan(pages, np.asarray(runs, dtype=np.int64), payload)
-    return plan if plan.wire_bytes <= limit else None
+    count = len(runs)
+    if counters is not None:
+        bucket = str(count) if count <= 2 else "3_4" if count <= 4 else "5p"
+        counters.update(read_pack_runs=count, read_pack_planned_batches=1,
+                        read_pack_planned_pages=len(items), read_pack_planned_bytes=payload)
+        counters[f"read_pack_runs_{bucket}_batches"] = 1
+    plan = _PackPlan(pages, np.asarray(runs, dtype=np.int64), payload, 1 < count <= max_copies)
+    return plan if plan.wire_bytes <= limit else _decline(counters, "descriptors")
 
 
-def _submit(plan, dst, stream, scatter, counters):
+@dataclass
+class _Scratch:
+    capacity: int
+    host: object
+    device: object
+    event: object
+
+
+def _allocate(torch, size, device, scatter):
+    with torch.inference_mode(False):
+        host = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+        target = torch.empty_like(host, device=device) if scatter else None
+        return _Scratch(size, host, target, torch.cuda.Event(blocking=True))
+
+
+def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0):
     import torch
 
     quota = ops._pinned_quota
+    size = plan.wire_bytes
+    reuse = size <= reuse_bytes
+    slot = None
     try:
-        charge, _ = quota.reserve(plan.wire_bytes, 0)
+        if reuse:
+            key = (dst.device, stream.cuda_stream, scatter is not None)
+            slot, epoch, evicted = quota.acquire_pack(key, size, reuse_bytes)
+            if counters is not None:
+                counters.update(read_pack_reuse_hits=int(slot is not None), read_pack_reuse_misses=int(slot is None),
+                                read_pack_reuse_evictions=evicted)
+        else:
+            quota.reserve(size, 0)
     except BufferError:
-        return None
+        return _decline(counters, "quota")
     keep = [dst, stream]
     started = False
     try:
         with torch.cuda.device(dst.device), torch.cuda.stream(stream):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("packed reads require eager CUDA execution")
-            pinned = torch.empty(charge, dtype=torch.uint8, pin_memory=True)
-            keep.append(pinned)
-            if scatter is None:
-                target = dst.narrow(0, int(plan.runs[0, 1]), plan.payload)
-            else:
-                target = torch.empty_like(pinned, device=dst.device)
-            keep.append(target)
+            if slot is None:
+                slot = _allocate(torch, size, dst.device, scatter is not None)
+            keep.append(slot)
+            pinned = slot.host if size == slot.capacity else slot.host.narrow(0, 0, size)
             begin = perf_counter_ns() if counters is not None else 0
             plan.pack(pinned.numpy())
             if counters is not None:
                 counters["read_pack_cpu_ns"] = perf_counter_ns() - begin
-            event = torch.cuda.Event(blocking=True)
-            started = True
-            target.copy_(pinned, non_blocking=True)
-            if scatter is not None:
-                # The aligned ByteSpan array travels with the payload, avoiding a second H2D.
-                status = scatter(target.data_ptr(), dst.data_ptr(), target.data_ptr() + plan.plan_offset,
-                                 len(plan.runs), stream.cuda_stream)
-                if status:
-                    raise RuntimeError(f"CUDA packed scatter launch failed ({status})")
-            event.record(stream)
-        ticket = ops.Completion(event, keep, path="staging")
+            if plan.segmented:
+                for src, target, length in plan.runs.tolist():
+                    piece = pinned.narrow(0, src, length)
+                    output = dst.narrow(0, target, length)
+                    started = True
+                    output.copy_(piece, non_blocking=True)
+            else:
+                if scatter is None:
+                    output = dst.narrow(0, int(plan.runs[0, 1]), plan.payload)
+                else:
+                    output = slot.device if size == slot.capacity else slot.device.narrow(0, 0, size)
+                started = True
+                output.copy_(pinned, non_blocking=True)
+                if scatter is not None:
+                    # The aligned ByteSpan array travels with the payload, avoiding a second H2D.
+                    status = scatter(output.data_ptr(), dst.data_ptr(), output.data_ptr() + plan.plan_offset,
+                                     len(plan.runs), stream.cuda_stream)
+                    if status:
+                        raise RuntimeError(f"CUDA packed scatter launch failed ({status})")
+            slot.event.record(stream)
+        release = None
+        if reuse:
+            def release():
+                count = quota.retire_pack(key, slot, reuse_bytes, epoch)
+                if counters is not None:
+                    counters["read_pack_reuse_evictions"] += count
+        ticket = ops.Completion(slot.event, keep, release=release, path="staging")
         ticket.copied_bytes = plan.payload
-        ticket._reservation = quota, charge
+        if not reuse:
+            ticket._reservation = quota, size
         return ticket
     except BaseException as error:
         if started:
@@ -111,41 +163,60 @@ def _submit(plan, dst, stream, scatter, counters):
             except BaseException as exc:
                 ops._quarantined.append(keep)
                 raise ops.DrainError("packed read submission could not be drained") from exc
-        quota.release(charge)
+        quota.release(slot.capacity if slot is not None else size)
         if not started and isinstance(error, getattr(torch, "OutOfMemoryError", ())):
-            return None
+            return _decline(counters, "oom")
         raise
+
+
+def _reject(transfer, counters, started):
+    if counters is not None:
+        counters["read_pack_reject_ns"] = perf_counter_ns() - started
+        with transfer._lock:
+            transfer._counts.update(counters)
+    return None
 
 
 def gather_packed(transfer, leases, items, stream, admissions):
     """None permits ordered scalar submission. Every error after submission is terminal."""
+    started = perf_counter_ns() if transfer.profile else 0
+    counters = {} if transfer.profile else None
     dst = items[0][1]
-    if (not ops._tensor(dst) or not dst.is_cuda or any(item[1] is not dst for item in items)):
-        return None
+    if not ops._tensor(dst) or not dst.is_cuda:
+        _decline(counters, "non_cuda")
+        return _reject(transfer, counters, started)
+    if any(item[1] is not dst for item in items):
+        _decline(counters, "destinations")
+        return _reject(transfer, counters, started)
     import torch
 
-    started = perf_counter_ns() if transfer.profile else 0
     dst = ops._bytes(dst, True)
     stream = stream if stream is not None else torch.cuda.current_stream(dst.device)
     if stream.device != dst.device:
         raise ValueError("stream belongs to a different device")
     limit = min(int(os.environ.get("HISPARSE_STAGING_BYTES", "4194304")), ops._pinned_quota.limit)
-    plan = _plan(leases, items, len(dst), limit)
+    max_copies = int(os.environ.get("HISPARSE_PACK_MAX_COPIES", "0"))
+    reuse_bytes = int(os.environ.get("HISPARSE_PACK_REUSE_BYTES", "0"))
+    if not 0 <= max_copies <= 64 or reuse_bytes < 0:
+        raise ValueError("invalid packed copy count or scratch budget")
+    plan = _plan(leases, items, len(dst), limit, max_copies, counters)
     if plan is None:
-        return None
+        return _reject(transfer, counters, started)
     scatter = None
     if len(plan.runs) > 1:
-        scatter = getattr(ops._native(), "hisparse_copy_device", None)
-        if scatter is None:
-            return None
-    counters = None
-    if transfer.profile:
-        counters = dict(read_pack_prepare_ns=perf_counter_ns() - started, read_pack_batches=1,
-                        read_pack_pages=len(items), read_pack_fences=1, read_pack_h2d_bytes=plan.wire_bytes,
-                        read_pack_selected_bytes=plan.payload, read_pack_scatter_batches=int(scatter is not None))
-    ticket = _submit(plan, dst, stream, scatter, counters)
+        native = getattr(ops._native(), "hisparse_copy_device", None)
+        if counters is not None:
+            counters["read_pack_scatter_missing_batches" if native is None else "read_pack_scatter_available_batches"] = 1
+        if not plan.segmented:
+            if native is None:
+                _decline(counters, "no_scatter")
+                return _reject(transfer, counters, started)
+            scatter = native
+    if counters is not None:
+        counters["read_pack_prepare_ns"] = perf_counter_ns() - started
+    ticket = _submit(plan, dst, stream, scatter, counters, reuse_bytes)
     if ticket is None:
-        return None
+        return _reject(transfer, counters, started)
     try:
         submitted = perf_counter_ns() if transfer.profile else 0
         if admissions:
@@ -155,5 +226,12 @@ def gather_packed(transfer, leases, items, stream, admissions):
             if transfer.profile:
                 counters["host_cache_admission_ns"] = perf_counter_ns() - submitted
     finally:
+        begin_wait = perf_counter_ns() if transfer.profile else 0
         ticket.wait()
+    if counters is not None:
+        counters.update(read_pack_wait_ns=perf_counter_ns() - begin_wait,
+                        read_pack_batches=1, read_pack_pages=len(items), read_pack_fences=1,
+                        read_pack_h2d_bytes=plan.wire_bytes, read_pack_h2d_calls=len(plan.runs) if plan.segmented else 1,
+                        read_pack_selected_bytes=plan.payload, read_pack_scatter_batches=int(scatter is not None),
+                        read_pack_segmented_batches=int(plan.segmented))
     return ticket.copied_bytes, submitted, counters

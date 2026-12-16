@@ -9,6 +9,8 @@ import platform
 import re
 import sys
 
+from .residency_counters import TUNING
+
 
 ROUTE_FIELDS = ("rh2d_mode", "rh2d_provider", "rh2d_multirail")
 SOFTWARE_FIELDS = ("worker_a_sha256", "worker_b_sha256", "driver_version", "cuda_runtime_version",
@@ -17,9 +19,10 @@ DEPLOYMENT_FIELDS = ("worker_a_common_flags_sha256", "worker_b_common_flags_sha2
                      "topology_id", "placement_id", "observer_profile_id")
 _DIGEST = re.compile(r"[a-fA-F0-9]{64}\Z")
 _SHARED_REPLAY_VARIABLES = ("HISPARSE_REPLAY_BATCH_INDEX", "HISPARSE_REPLAY_HBM_UPLOAD_BYTES",
+                            "HISPARSE_REPLAY_OBSERVE_EVERY", "HISPARSE_REPLAY_FENCE_LAYERS",
                             "DATASYSTEM_CLIENT_URMA_EVENT_MODE")
 _TUNING_VARIABLES = (
-    *_SHARED_REPLAY_VARIABLES,
+    *_SHARED_REPLAY_VARIABLES, *TUNING,
     "HISPARSE_SCOPED_READS", "HISPARSE_PRIVATE_TAIL_BYTES",
     "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
     "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_WRITE_PIPELINE",
@@ -92,7 +95,8 @@ def _runtime_identity(store):
                "onload_tests.replay_evidence", "hisparse_onload.bridge", "hisparse_onload.layout",
                "hisparse_onload.ops", "yr.datasystem.kv_client", "yr.datasystem.lib.libds_client_py")
     code = {name: _module_sha(name) for name in modules if store is not None or not name.startswith("yr.")}
-    for name in ("replay_lifecycle", "resident_kv", "residency_matrix", "growing_replay"):
+    for name in ("replay_lifecycle", "resident_kv", "residency_matrix", "growing_replay",
+                 "residency_counters", "replay_observe", "system_observe"):
         code[name] = _file_sha(Path(__file__).with_name(name + ".py"))
     if store is not None:
         code["active_sdk"] = _module_sha(type(store).__module__)
@@ -107,7 +111,7 @@ def _runtime_identity(store):
     code["copy_library"] = _file_sha(native) if native else None
     # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
-    for name in ("private_tail", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
+    for name in ("private_tail", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
                  "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill", "packed_reads", "direct_pipeline", "write_pipeline"):
         source = base / (name + ".py")
         code[name] = _file_sha(source) if source.is_file() else None

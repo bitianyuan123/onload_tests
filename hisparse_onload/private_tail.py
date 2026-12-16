@@ -49,6 +49,7 @@ class PrivateTail:
         self.data = data
         self.size = len(data)
         self.mask = mask
+        self.complete = False
 
     def gather_batch(self, items, *, stream=None, request_id=None):
         self.transfer.store.check_local_access()
@@ -80,7 +81,7 @@ def _finish(tail, done, start, base_bytes, base_ns, fork_bytes):
     return tail
 
 
-def append_tail(tx, src, source, target, pairs, size, mask, exclusive, base, reader, stream, executor, start):
+def append_tail(tx, src, source, target, pairs, size, mask, exclusive, base, reader, stream, executor, start, defer_seal=False):
     if (tx.rh2d_mode == "auto" or getattr(tx.store, "durable", True)
             or not callable(getattr(tx.store, "check_local_access", None))):
         return None
@@ -88,7 +89,11 @@ def append_tail(tx, src, source, target, pairs, size, mask, exclusive, base, rea
         return None
     tx.store.check_local_access()
     mask = index(mask)
-    if size != target.page_bytes or not 0 < mask < (1 << target.page_rows) - 1:
+    full = (1 << target.page_rows) - 1
+    if defer_seal and (mask != full or not isinstance(base, PrivateTail) or base.complete
+                       or tx.rh2d_mode != "staged" or not exclusive):
+        raise ValueError("deferred seal requires an exclusive incomplete private base")
+    if size != target.page_bytes or not 0 < mask <= full - int(not defer_seal):
         raise ValueError("expected one incomplete private page")
     written = 0
     for _, row in pairs:
@@ -106,6 +111,8 @@ def append_tail(tx, src, source, target, pairs, size, mask, exclusive, base, rea
     if not written or written & ~mask or (base is None and written != mask):
         raise ValueError("unwritten private tail rows")
     reuse = local and exclusive and not base.mask & written
+    if defer_seal and not reuse:
+        raise ValueError("cannot defer an overwrite")
     data = base.data if reuse else tx.tail_pool.reserve(size)
     if data is None:
         if tx.profile:
@@ -123,6 +130,7 @@ def append_tail(tx, src, source, target, pairs, size, mask, exclusive, base, rea
         if tx.profile:
             base_ns = perf_counter_ns() - start
     tail = PrivateTail(tx, data, mask)
+    tail.complete = defer_seal
     try:
         done = write_blocks(src, data, source, target, pairs, stream=stream)
     except DrainError:

@@ -7,6 +7,7 @@ from threading import Lock
 from time import perf_counter_ns
 
 from .ops import DrainError
+from .async_seal import DeferredSeals
 
 
 class WritePipeline:
@@ -19,6 +20,7 @@ class WritePipeline:
         if type(depth) is not int or depth not in (0, 1, 2, 4):
             raise ValueError("write pipeline depth must be 0, 1, 2 or 4")
         self.depth = depth
+        self.seals = DeferredSeals()
         self._group = Lock()
         self._pool = None
 
@@ -28,12 +30,20 @@ class WritePipeline:
                 self._pool.shutdown(wait=True)
                 self._pool = None
 
-    def write_layers(self, transfer, op_id, layers, layout, pairs, size, *, tail_valid=None):
+        self.seals.close()
+
+    def write_layers(self, transfer, op_id, layers, layout, pairs, size, *, tail_valid=None, complete=False):
         """Write independent (role, source, base_ref) entries for one private page."""
-        options = {} if tail_valid is None else dict(tail_valid=tail_valid, tail_exclusive=True)
-        entries = ((role, transfer, (op_id + role, source, layout, layout, pairs, size), dict(base_ref=base, **options))
-                   for role, source, base in layers)
-        return self.write_entries(transfer, entries, size)
+        def entries():
+            for role, source, base in layers:
+                options = dict(base_ref=base)
+                if complete and self.seals.accepts(base):
+                    options.update(tail_valid=(1 << layout.page_rows) - 1, tail_exclusive=True, defer_seal=True)
+                elif tail_valid is not None:
+                    options.update(tail_valid=tail_valid, tail_exclusive=True)
+                yield role, transfer, (op_id + role, source, layout, layout, pairs, size), options
+
+        return self.write_entries(transfer, entries(), size)
 
     def write_entries(self, transfer, entries, size):
         """Each entry has a unique key, a writer sharing the window, positional arguments and options."""

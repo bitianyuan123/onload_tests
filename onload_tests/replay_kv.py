@@ -4,7 +4,7 @@ import os
 import sys
 from array import array
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import islice
@@ -226,8 +226,23 @@ class ReplayKV:
             raise ValueError("HISPARSE_REPLAY_BATCH_INDEX must be 0 or 1")
         self.batch_index = mode == "1"
         self._index_buffers = None
+        self.fence_layers = int(os.getenv("HISPARSE_REPLAY_FENCE_LAYERS", "1"))
+        if self.fence_layers not in (1, 2, 4, 8):
+            raise ValueError("HISPARSE_REPLAY_FENCE_LAYERS must be 1, 2, 4 or 8")
+        self.counts["attention_fence_layers"] = self.fence_layers
+        self._inflight_attention = None
+        self._index_slots = [None] * min(layers, self.fence_layers)
+        self.observer = None
+        stride = int(os.getenv("HISPARSE_REPLAY_OBSERVE_EVERY", "0"))
+        if stride:
+            from .replay_observe import LayerObserver
+            self.observer = LayerObserver(stride, self.layers)
         self.peak_count = 0
         self.io_workers = io_workers
+        self._reuse_ready = os.getenv("HISPARSE_REUSE_EVENTS") == "1"
+        self._worker_ready = None
+        self._completed_reads = (os.getenv("HISPARSE_REPLAY_COMPLETED_READS") == "1"
+                                 and type(self.transfer) is PageTransfer and self.transfer.rh2d_mode == "staged")
         self.pool = ThreadPoolExecutor(io_workers) if io_workers > 1 else None
         self.publish_pool = (ThreadPoolExecutor(self.publish_workers, thread_name_prefix="kv-publish")
                              if self.publish_workers > 1 else None)
@@ -441,17 +456,79 @@ class ReplayKV:
                 self.requests[s.request_id].quarantined = True
             raise DrainError("replay stream completion is unknown") from exc
 
-    def _fill_on_worker(self, layer, selection, ready):
+    def _fill_on_worker(self, layer, selections, ready, queued):
+        if queued is not None:
+            entered, cpu = perf_counter_ns(), thread_time_ns()
         if not hasattr(self.threads, "stream"):
             self.threads.stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
         stream = self.threads.stream
         with torch.inference_mode(), torch.cuda.stream(stream) if stream is not None else nullcontext():
             if ready is not None:
                 stream.wait_event(ready)
-            count = self._read_selection(layer, selection, stream)
-            if stream is not None:
-                self._sync(stream, (selection,))
-        return count
+            if self.transfer is not None and self.transfer.scoped_reads:
+                count = self._fill_scoped(layer, selections, stream)
+            else:
+                count = self._read_selection(layer, selections[0], stream)
+            if stream is not None and not (count and self._completed_reads):
+                self._sync(stream, selections)
+        if queued is None:
+            return count, None
+        return count, (entered - queued, perf_counter_ns() - entered, thread_time_ns() - cpu)
+
+    def _fill_parallel(self, layer, selections, stream, observation):
+        width = 1
+        if self.transfer is not None and self.transfer.scoped_reads:
+            width = max(2, (len(selections) + self.io_workers - 1) // self.io_workers)
+        ready = None
+        jobs, pages, failure = [], 0, None
+        try:
+            for i in range(0, len(selections), width):
+                group = selections[i:i + width]
+                if not any(s.misses for s in group):
+                    self.counts["read_worker_avoided_jobs"] += 1
+                    continue
+                if stream is not None and ready is None:
+                    if self._reuse_ready and self._worker_ready is not None:
+                        ready = self._worker_ready
+                        ready.record(stream)
+                        self.counts["read_worker_reused_events"] += 1
+                    else:
+                        ready = stream.record_event()
+                        if self._reuse_ready:
+                            self._worker_ready = ready
+                queued = perf_counter_ns() if observation else None
+                jobs.append(self.pool.submit(self._fill_on_worker, layer, group, ready, queued))
+        except BaseException as error:
+            failure = error
+        if observation:
+            wait_start = perf_counter_ns()
+            queue = wall = cpu = 0
+        for job in jobs:
+            while True:
+                try:
+                    count, elapsed = job.result()
+                except BaseException as error:
+                    if failure is None or isinstance(error, DrainError):
+                        failure = error
+                    if job.done():
+                        break
+                    continue
+                pages += count
+                if stream is not None:
+                    key = "read_worker_saved_drains" if count and self._completed_reads else "read_worker_drains"
+                    self.counts[key] += 1
+                if observation:
+                    queue += elapsed[0]
+                    wall += elapsed[1]
+                    cpu += elapsed[2]
+                break
+        if failure is not None:
+            self._worker_ready = None
+            raise failure
+        if observation:
+            observation.detail.update(observe_read_queue_ns=queue, observe_read_wall_ns=wall, observe_read_cpu_ns=cpu,
+                                      observe_read_wait_ns=perf_counter_ns() - wait_start, observe_read_workers=len(jobs))
+        return pages
 
     def layer(self, layer_id, selections):
         self.layer_with_diagnostics(layer_id, selections, None)
@@ -501,13 +578,17 @@ class ReplayKV:
         shape = self.shape
         planes = getattr(self, "_index_planes", 1)
         count = batch * width
+        slot = layer % len(self._index_slots) if self.device.type == "cuda" and not self.verify else 0
+        self._index_buffers = self._index_slots[slot]
         if self._index_buffers is None or count > self._index_buffers[-1].size(0):
             host = torch.empty(count * planes, dtype=torch.long, device="cpu", pin_memory=self.device.type == "cuda")
             device = torch.empty_like(host, device=self.device) if self.device.type == "cuda" else host
             out = torch.empty((count, 2, shape.heads, shape.head_dim), dtype=DTYPES[shape.dtype], device=self.device)
             self._index_buffers = host, host.numpy(), device, out
-            self.counts["batch_index_scratch_bytes"] = host.nbytes
-            self.counts["batch_index_device_scratch_bytes"] = (device.nbytes + out.nbytes if self.device.type == "cuda" else 0)
+            self._index_slots[slot] = self._index_buffers
+            self.counts["batch_index_scratch_bytes"] = sum(s[0].nbytes for s in self._index_slots if s is not None)
+            self.counts["batch_index_device_scratch_bytes"] = sum(
+                s[2].nbytes + s[3].nbytes for s in self._index_slots if s is not None and self.device.type == "cuda")
         host, plan, device, out = self._index_buffers
         size = count * planes
         self._pack_indices(plan[:size].reshape(planes, batch, width), selections)
@@ -544,8 +625,47 @@ class ReplayKV:
                 self.phase_counts[phase]["sampled_demand_objects"] += 1
                 self.phase_counts[phase]["already_on_a_objects"] += int(self.consumer_id in workers)
 
+    def _drain_attention(self, stream, selections):
+        self._inflight_attention = None
+        try:
+            self._sync(stream, selections)
+        except DrainError:
+            for index, buffers in enumerate(self._index_slots):
+                if buffers is not None:
+                    _quarantined.append(buffers)
+                    self._index_slots[index] = None
+            self._index_buffers = None
+            raise
+        self.counts["attention_fences"] += 1
+
+    def _flush_pending(self):
+        if self._inflight_attention is not None:
+            stream, selections, _ = self._inflight_attention
+            self._drain_attention(stream, selections)
+
     @torch.inference_mode()
     def layer_with_diagnostics(self, layer_id, selections, detail):
+        stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+        if self._inflight_attention is not None:
+            prev_stream, previous, layer = self._inflight_attention
+            if (stream != prev_stream or layer + 1 != layer_id or len(selections) != len(previous)
+                    or any(p.request_id != s.request_id or p.step != s.step for p, s in zip(previous, selections))):
+                self._flush_pending()
+        defer = (stream is not None and not self.verify and layer_id + 1 < self.layers
+                 and (layer_id + 1) % self.fence_layers != 0)
+        observer = self.observer
+        if observer is None or detail is None or not observer.selected(self.counts["attention_batches"]):
+            return self._run_layer(layer_id, selections, detail, stream, defer, None)
+        observer.begin(detail, self.counts["attention_batches"], stream, defer)
+        complete = False
+        try:
+            self._run_layer(layer_id, selections, detail, stream, defer, observer)
+            complete = True
+            self.counts["observe_samples"] += 1
+        finally:
+            observer.finish(complete)
+
+    def _run_layer(self, layer_id, selections, detail, stream, defer, observation):
         recorder = getattr(self, "record_layer", None)
         device_history = getattr(self, "device_history", False)
         layer_start = perf_counter_ns() if recorder else 0
@@ -554,7 +674,6 @@ class ReplayKV:
             detail["phase"] = "onload"
             if self.transfer is not None or self.local_pinned:
                 before = self._transfer_counters()
-        stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
         phase = None
         if self.warmup_steps or self.sample_placement:
             early = [s.step < self.warmup_steps for s in selections]
@@ -567,7 +686,7 @@ class ReplayKV:
         start = perf_counter_ns()
         self._next_layer_hints(layer_id, selections)
         batch_fill = getattr(self, "_fill_batch", None)
-        if device_history:
+        if device_history or (self.pool is None and not any(s.misses for s in selections)):
             pages = 0
         elif batch_fill is not None:
             pages = batch_fill(layer_id, selections, stream)
@@ -580,10 +699,7 @@ class ReplayKV:
                 if stream is not None and self.local_pinned:
                     self._sync(stream, selections)
         else:
-            ready = stream.record_event() if stream is not None else None
-            jobs = [self.pool.submit(self._fill_on_worker, layer_id, s, ready) for s in selections]
-            wait(jobs)
-            pages = sum(job.result() for job in jobs)
+            pages = self._fill_parallel(layer_id, selections, stream, observation)
         self.counts["issued_shards"] += pages * len(self.layouts)
         self.counts["referenced_shard_bytes"] += pages * self.shape.page_bytes
         for s in selections:
@@ -618,7 +734,10 @@ class ReplayKV:
                 detail["transfer_deltas"] = dict(self._transfer_counters() - before)
         start = perf_counter_ns()
         measure = self.measure_cpu or detail is not None
+        completed = False
         try:
+            if observation:
+                observation.mark(0, stream)
             if self.batch_index:
                 selected = self._select_batch(layer_id, selections)
             else:
@@ -627,18 +746,20 @@ class ReplayKV:
                     self.requests[s.request_id].hot[layer_id].index_select(0, torch.tensor(s.slots, dtype=torch.long, device=self.device))
                     for s in selections
                 ])
+            if observation:
+                observation.mark(1, stream)
             indexed = perf_counter_ns() if measure else 0
             result = _attention(selected, self.query)
+            if observation:
+                observation.mark(2, stream)
             submitted = perf_counter_ns() if measure else 0
+            completed = True
         finally:
-            if stream is not None:
-                try:
-                    self._sync(stream, selections)
-                except DrainError:
-                    if self._index_buffers is not None:
-                        _quarantined.append(self._index_buffers)
-                        self._index_buffers = None
-                    raise
+            if defer and completed:
+                self._inflight_attention = stream, selections, layer_id
+                self.counts["attention_deferred_layers"] += 1
+            elif stream is not None:
+                self._drain_attention(stream, selections)
         finished = perf_counter_ns()
         attention_ns = finished - start
         if recorder:
@@ -647,10 +768,10 @@ class ReplayKV:
         self.counts["attention_batches"] += 1
         if measure:
             times = dict(attention_index_ns=indexed - start, attention_compute_submit_ns=submitted - indexed,
-                         attention_wait_ns=finished - submitted if stream is not None else 0)
+                         attention_wait_ns=finished - submitted if stream is not None and not defer else 0)
             self.counts.update(times)
             if detail is not None:
-                detail.update(times)
+                detail.update(times, attention_deferred=int(defer))
         if detail is not None:
             detail.update(phase="verification", attention_ns=attention_ns, verification_ns=None if self.verify else 0)
         if self.verify:
@@ -666,6 +787,7 @@ class ReplayKV:
                 detail["verification_ns"] = verification_ns
 
     def release(self, request_id):
+        self._flush_pending()
         state = self.requests[request_id]
         if self.lifecycle and request_id in self.lifecycle.pending:
             try:
@@ -733,10 +855,15 @@ class ReplayKV:
                 del self.requests[request_id]
 
     def close(self):
-        self._index_buffers = None
         if self.pool is not None:
             self.pool.shutdown(wait=True)
         failed = None
+        try:
+            self._flush_pending()
+        except DrainError as error:
+            failed = error
+        self._index_buffers = None
+        self._index_slots[:] = [None] * len(self._index_slots)
         for rid in tuple(self.requests):
             try:
                 self.release(rid)
@@ -751,6 +878,11 @@ class ReplayKV:
                 self.publish_pool.shutdown(wait=True)
             if self.cache is not None and not self.cache_quarantined:
                 self.cache.close()
+            if int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0")) or os.getenv("HISPARSE_REUSE_EVENTS") == "1":
+                from hisparse_onload import ops
+                clear = getattr(ops, "clear_pack_cache", None)
+                if clear is not None:
+                    clear()
         if failed is not None:
             raise failed
 

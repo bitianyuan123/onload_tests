@@ -43,7 +43,11 @@ def gather_scoped(reads, *, stream=None):
             continue
         transfer = first[0]
         for chunk in transfer._window_chunks(chain((first,), group), transfer.store.window_bytes, scoped=True):
-            transfer._gather_scoped_chunk(chunk, stream)
+            if transfer.cache_overlap:
+                from .cache_overlap import gather_mixed
+                gather_mixed(transfer, chunk, stream)
+            else:
+                transfer._gather_scoped_chunk(chunk, stream)
 
 
 def _gather_separate(first, reads, stream):

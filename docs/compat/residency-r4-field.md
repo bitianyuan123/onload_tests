@@ -1,0 +1,236 @@
+# R4 现场 agent 执行任务
+
+建议新开现场会话并直接交给它分隔线后的全文。若已有会话持有现场临时部署状态，可以沿用，但新建工作目录和实验编号，不复用旧试验的运行结果。
+
+---
+
+请在授权的双机隔离测试环境独立完成 HiSparse R4 的功能验收、性能对比、系统归因、现场代码优化和独立复测。可读本仓的 [R4 设计、接口和 CPU 证据](residency-r4-design.md)、[R2 原始结果复核](residency-r2-evidence.md)、[增量 KV 语义](residency-r3-incremental.md)、[部署与物理路径验收](rh2d-residency-field.md)、[provider](rh2d-provider-field.md) 和 [现场留档](field-archive.md)。早期文档的旧版本号和实验目录只作历史参照。
+
+目标是在长上下文导致本机 DRAM 容量不足时，让更多请求继续 decode，同时控制 ITL、CPU 与排队。分别评价生命周期和按步消费。R2 的 47.71 s 历史发布含写元数据 32.58 s，每请求发生一次。当时无新增 KV，活跃 decode 的 73.08% 用于 onload。四条已测路径每隔约 270 ms 出现一簇慢层，单层约 11 ms。请排查原因，不预设硬件故障。R4 的 CPU 测试只能证明机制与操作次数变化。任何开关都可能退化。
+
+**所有采集和改动只留现场。** 仅按授权 clone、pull。禁止外发文件、日志、代码、原始文本和补丁，禁止 push、建 PR、上传、借助外部会话搬运。只操作隔离实例和批准的进程，不改全局内核、驱动、安全策略或生产服务。最终 A+B 合计最多 50 个 UTF-8 文本文件，建议 A 38、B 12，每文件不超过 5,000 行，每行最多 16 KiB。清单、校验回执、方法、结果、失败和补丁均计入。禁止二进制、图片、压缩、perf.data、原始跟踪文件、base64 或拼接规避限制。所有敏感身份、网络地址、绝对路径、密钥、配置、真实请求和载荷必须脱敏。临时原始采集遵守现场更严格的规则。
+
+## 1　核实版本、拓扑和失败边界
+
+A 挂 GPU，B 提供远端主存。保持现场配套 openEuler、GPU 驱动及 UB B089。更新隔离 checkout，记录真实 HEAD、分支、构建摘要和加载的 Python、客户端 DSO、算子、worker、插件。onload_tests、vLLM、SGLang 均用 bty 的 `codex/rh2d-multirail`，包含本文件、`onload_tests/residency_experiments.py`、`hisparse_onload/async_seal.py`，框架至少分别包含 `81ac44df38`、`f561e12059`。DataSystem 选 `codex/rh2d-multirail-b089` 的 `1ce04e7cf` 或后继，主线 `codex/rh2d-multirail-mainline` 的 `81013ec73` 单开复验。保留旧可用环境以便回滚。不要把历史补丁重复覆盖到新分支。
+
+在两端按[部署步骤](rh2d-residency-field.md)的“目标、版本和准备”及“首先证明数据路径”准备全新 PRIVATE、A_CONFIG、A_ID、B_ID、ENV_ID、DEPLOYMENT_MANIFEST、EVIDENCE_KEY_FILE、CLIENT、PROOF、MATRIX 和 ROUTES。使用独立测试命名空间、非持久化私有回放配置，owner ID 取目录实测值。重建与当前 SDK 匹配的 pybind 和本仓 CUDA 拷贝库，验证 `SetImmutableBatch` 与 `hisparse_copy_device`。只有 Python 覆盖时明确关闭受阻的原生候选。若已有持久化部署，另开实例验证原协议，禁止在真实请求上切换私有格式。
+
+先依次验证单口/双口写主存，再验证单口/双口写 GPU，最后验证稀疏行直写。总深度固定后才增加总深度。检查真实设备导出、注册、授权、B 端写入、哨兵、CQ、消费流可见性、每路完成 WR 与字节、回退为零和 A 的副本变化。确认单路异常、乱序完成、CQ 超时与关停排空。未证明 GPU 直写时将 required 标为 BLOCKED，继续其余四路。物理端口无法区分时注明，不能把两个逻辑连接写成两倍物理带宽。数据错、未知完成、内存泄漏、静默回退应停相关路径，保留未确认资源，查明并修复后重新从 check 开始。
+
+以下 Bash 在 A 端仓库根、已激活的现场环境、同一会话执行。先做独立 CPU 与 CUDA 预检。遇到硬件或构建缺口先排查，不能用 mock 代替现场结果。
+
+~~~bash
+set -euo pipefail
+umask 077
+: "${PRIVATE:?}" "${A_CONFIG:?}" "${A_ID:?}" "${B_ID:?}" "${DEPLOYMENT_MANIFEST:?}" "${EVIDENCE_KEY_FILE:?}"
+CLIENT=(--config "$A_CONFIG" --owner-id "$B_ID" --consumer-id "$A_ID")
+PROOF=(--deployment-manifest "$DEPLOYMENT_MANIFEST" --evidence-key-file "$EVIDENCE_KEY_FILE")
+MATRIX=(python -m onload_tests.residency_matrix)
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export HISPARSE_REPLAY_FENCE_LAYERS=1 HISPARSE_REPLAY_OBSERVE_EVERY=0
+export HISPARSE_REPLAY_BATCH_INDEX=0 HISPARSE_REPLAY_HBM_UPLOAD_BYTES=0
+unset DATASYSTEM_CLIENT_URMA_EVENT_MODE
+python -m unittest -v onload_tests.test_async_seal onload_tests.test_cache_overlap \
+  onload_tests.test_growing_replay onload_tests.test_packed_reads onload_tests.test_replay_observe \
+  onload_tests.test_system_observe onload_tests.test_residency_extensions
+python -m onload_tests.residency_smoke "${CLIENT[@]}" >"$PRIVATE/cpu-workers.json"
+for workers in 1 2; do
+    python -m onload_tests.pack_probe --layout-only --io-workers "$workers" >"$PRIVATE/layout-$workers.json"
+done
+for bytes in 0 1048576; do
+    rc=0
+    python -m onload_tests.pack_probe --require-scatter --iterations 256 --reuse-bytes "$bytes" \
+        >"$PRIVATE/pack-$bytes.json" || rc=$?
+    if ((rc == 77)); then
+        printf '%s\n' '检查 CUDA 和实际 scatter 导出，单列受阻项'
+        cat "$PRIVATE/pack-$bytes.json"
+    elif ((rc != 0)); then
+        exit "$rc"
+    fi
+done
+~~~
+
+`residency_smoke` 会新建私有命名空间。预期两种 owner、优化开关前后各验证 64 个输出和新增行，32 次 decode 提交，窗口归零。优化组应有 32 次封页、借用 2,048 B，SET 键 192 → 128。检查 GET 次数和打包实走路径。若没有新原生绑定，先修复该项，或记录受阻并跳过 native、both、retire、history、combo、combo-borrow，继续独立候选。缺 scatter 时单独测分段 H2D，不能声称使用了 scatter。运行[框架验收](rh2d-residency-field.md)中的 vLLM、SGLang 适配测试，含单进程 CUDA、共享前缀、克隆、尾页、最后引用释放、PD 排除、取消和回执丢失。单列因依赖跳过的测试。
+
+## 2　先做小规模验证，再按成本分组
+
+每个目录独立、每个运行新进程，固定客户配置、窗口、亲和性、配额和拓扑。开启开关后对照真实计数。每轮先 check，失败不得混入主测。以下脚本生成策略、跑通小闭环并分别测历史固定与持续追加。把日志保留在现场临时目录。
+
+~~~bash
+ARMS=hbm,pinned,ds-local,staged
+DS=ds-local,staged
+mkdir -m 700 "$PRIVATE/r4pol"
+for name in $(python -S -m onload_tests.residency_experiments list); do
+    python -S -m onload_tests.residency_experiments "$name" >"$PRIVATE/r4pol/$name.json"
+done
+function run_residency_trial() {
+    local label=$1
+    shift
+    "${MATRIX[@]}" plan "$@" >"$PRIVATE/$label.preview" || return 1
+    "${MATRIX[@]}" run "$@" "${CLIENT[@]}" "${PROOF[@]}" --out "$PRIVATE/$label" >"$PRIVATE/$label.summary" || return 1
+    "${MATRIX[@]}" compare --out "$PRIVATE/$label" >"$PRIVATE/$label.recheck" || return 1
+    cmp "$PRIVATE/$label.summary" "$PRIVATE/$label.recheck"
+}
+printf '%s\n' '{"requests":4,"max_active":4,"batch_size":4,"steps":8,"layers":2,"page_rows":4,"context_rows":16,"topk":4,"hot_rows":4,"pattern":"window","locality_rows":4,"cache_warmup_steps":1,"decode_writeback":true}' >"$PRIVATE/r4small.json"
+printf '%s\n' '{"requests":8,"steps":48,"seed":14731,"decode_writeback":true}' >"$PRIVATE/r4screen.json"
+printf '%s\n' '{"requests":64,"seed":42601,"decode_writeback":true}' >"$PRIVATE/r4train.json"
+printf '%s\n' '{"requests":64,"seed":93143,"decode_writeback":true}' >"$PRIVATE/r4hold.json"
+printf '%s\n' '{"seed":86243}' >"$PRIVATE/r4fixed.json"
+run_residency_trial r4static --case origin --arms "$ARMS" --workload "$PRIVATE/r4fixed.json" --rounds 1
+for name in base tail seal8w2 borrow combo-borrow; do
+    run_residency_trial "r4small-$name" --case smoke --arms "$ARMS" --rounds 1 \
+       --workload "$PRIVATE/r4small.json" --policies "$PRIVATE/r4pol/$name.json"
+done
+if [[ ${ROUTES:-staged} == both ]]; then
+    printf '%s\n' '{"required":{"env":{"HISPARSE_PRIVATE_TAIL_BYTES":8388608}}}' >"$PRIVATE/r4direct.json"
+    run_residency_trial r4direct-static --case smoke --arms "$ARMS,required" --rounds 1
+    run_residency_trial r4direct-growth --case smoke --arms "$ARMS,required" --rounds 1 \
+        --workload "$PRIVATE/r4small.json" --policies "$PRIVATE/r4direct.json"
+fi
+~~~
+
+检查轮 `verified_attention_outputs`、`verified_decode_rows` 等于请求数 × 层数 × 步数。检查末行、孔洞、非对齐 prompt、无效行、私有页替换、结束时未封存字节、owner 初始独占、实际副本和关闭。另测 prompt=17、steps=10、小窗口和尾页预算不足。required 增量要求页对齐和足量尾页，并区分私有尾页本地读取、纯直写及带本机缓存的混合路径。
+
+按下表从左到右快筛。初次先对每条可用路线重复基线 A/A，再各跑一轮。用测量决定进入训练的候选，保留退化记录。先保持不同机制独立，再测组合。
+
+| 目的 | 策略名与对照 | 决策证据 |
+|---|---|---|
+| 历史与元数据 | base、publish2、publish4。固定 publish2 分别对 native、receipt、both。再从 both 对 retire、history | 单列 intent/receipt SET、读回核验、数据写、队列、任务时间和回收。native 只聚合跨语言调用。history 的 128 KiB 需在实际窗口内，检查前台预算、绕过和实际重叠 |
+| 增量写 | base、tail、pipeline。以 tail 对 seal1、seal4、seal8、seal16，seal8 对 seal8w2，seal8w2 对 borrow | 普通层与满页层分别看 p50/p95/p99/max，队列峰值、等待、回执数、借用与复制、退出等待、基页回读、未封存字节。后台拥塞时量化最慢批次 |
+| 热缓存 | cache 对 events、completed、cold。pack4 对 overlap，overlap 对 mixed2。scoped 对 scoped2 | 分析 HBM 真实 miss、进程热槽命中、A worker 副本和 B 端物理字节。看冷热同批数、区间校验、延期等待、saved_drains 与工作线程开销。没有触发机制的样本标为未覆盖 |
+| 冷读与打包 | cache、pack、pack2、pack4、pack8，pack4 对 reuse。mixed1、mixed2、mixed4 分别测 batch=4 和 8 | 分离 GET 与复制。核对 runs 分桶、回退原因总数、scatter、分段 H2D、fence、选择字节和传输字节。每个并行跨请求任务尽量至少两请求，检查实际 read_workers |
+| 组合与容量 | combo、combo-borrow，以及根据实测选出的精简组合 | 逐项去掉开关复验贡献。不要把所有开关同时打开当成最优。保持同一内存预算，计入 DS 副本、注册缓冲、缓存槽、尾页、打包池和后台积压 |
+
+~~~bash
+SCREEN=(--case origin --arms "$DS" --rounds 1 --workload "$PRIVATE/r4screen.json")
+run_residency_trial r4aa "${SCREEN[@]}" --policies "$PRIVATE/r4pol/base.json"
+for name in $(python -S -m onload_tests.residency_experiments list); do
+    run_residency_trial "r4s-$name" "${SCREEN[@]}" --policies "$PRIVATE/r4pol/$name.json"
+done
+~~~
+
+另用固定历史的 86243 组，对 cache、pack、pack2、pack4、reuse 和 overlap 做同轨迹对照，避免新增写影响 R2 归因。滚动准入再设 max_active=8、batch=4，独立比较同步和后台提交。按[双注册任务](staged-dualreg-field.md)对比 staged copy 与 dualreg，Dualreg 单独用 staged 策略、相同缓存容量，禁用 scoped。按[多口任务](rh2d-multirail-field.md)调总深度 2/8/16/32/64、每 WR 的 SGE 和分片阈值，检查 CQ 批取、通知与轮询、空轮询、错误、超时、信用、每口流量。只有确认 CQ 隔离或完成分发后才开多组并发。B089 客户端事件模式确认加载对应原生库和 JFCE，另测空闲后突发与关停。一次只改一个变量。
+
+## 3　解释共同慢层，再做受控优化
+
+先看无外部采样的四臂回放，再依次打开逐层跟踪、事件和系统采样。本节所有结果只作诊断。每次统一四臂的索引策略、采样率和等待边界。若现场有多余 CPU，将监控线程放到相同 NUMA 域的独立核，记录实际 CPU 集和亲和设置对照，避免改动全局 IRQ 和调度策略。
+
+~~~bash
+for layout in hot hbm; do
+    for op in gather full; do
+        for gap in 0 8000; do
+            probe=(--source all --operation "$op" --layout "$layout" --gap-us "$gap" --seconds 12)
+            python -m onload_tests.attention_probe "${probe[@]}"
+            python -m onload_tests.attention_probe "${probe[@]}" --events
+        done
+    done
+    for fence in 1 2 4; do
+        python -m onload_tests.attention_probe --source device --layout "$layout" --seconds 12 --fence-layers "$fence"
+        python -m onload_tests.attention_probe --source device --layout "$layout" --seconds 12 --fence-layers "$fence" --graph
+    done
+done >"$PRIVATE/r4attention.jsonl"
+DIAG=(--case origin --arms "$ARMS" --workload "$PRIVATE/r4screen.json" --rounds 1 --diagnostic --policies "$PRIVATE/r4pol/tail.json")
+run_residency_trial r4trace "${DIAG[@]}"
+export HISPARSE_REPLAY_OBSERVE_EVERY=1
+run_residency_trial r4events "${DIAG[@]}"
+run_residency_trial r4system "${DIAG[@]}" --system-interval-ms 20
+export HISPARSE_REPLAY_OBSERVE_EVERY=0
+for label in r4trace r4events r4system; do
+    python -S -m onload_tests.residency_breakdown --out "$PRIVATE/$label" >"$PRIVATE/$label.breakdown"
+done
+for arm in ${ARMS//,/ }; do
+    python -S -m onload_tests.replay_diagnose --result "$PRIVATE/r4system/r1-$arm.json" \
+        --trace "$PRIVATE/r4system/r1-$arm.jsonl" --metric itl --limit 10 >"$PRIVATE/r4tails-$arm.txt"
+done
+~~~
+
+- 所有路径先按严格大于 10 ms、相邻慢层一簇、簇首结束时间差复算。看 `attention_tails` 的计数、间隔和 270±15 ms 覆盖。再按最慢 1% 与其余批层对照。覆盖不够时增加 steps、重复轮与 probe 时间。每个源单独跑，核对同进程轮换是否引入周期。区分慢层持续时间、周期、慢批和跨批排队。
+- `scheduler` 比较存在慢层结束的窗口和其余活跃窗口。检查 trace 匹配、覆盖、合并因子、采样器 CPU 和缺测列。系统采样周期随计划归档，任何成功轮次缺少采样或周期不符时，保留失败记录，在新目录重跑整组。进程 CPU 高且主线程低时检查 GET/封页线程。主线程 runqueue、抢占和限流同时上升时在批准范围做核隔离对照。GC 相关时用提前分配和减少临时对象证伪。CUDA 索引或计算事件、主机 index、compute submit、wait 分开看。事件包含投递间隙，需用 GPU 时间线交叉核对。对齐不证明因果。
+- 按[系统剖析步骤](rh2d-residency-field.md)对相同配置另起独立轮。perf stat 分小组看 cycles、instructions、IPC、fault、migration、分支、L1D/L2/LLC/TLB 和 running%。perf record/report/annotate 只留函数及符号内偏移。SPE 确认设备支持和丢样，区分加载、延迟、refill、访问层级、远端内存和 TLB。BPF 或隔离 ftrace 过滤测试线程，分解 futex、poll、ioctl、网络、调度、唤醒到运行和 off-CPU，区分主动睡眠、待调度和实际执行。分别采客户端、worker、插件、CQ 与 GPU 时钟、功率、频率、温度。禁止跨主机直接相减单调时间戳，无法获取的指标如实列缺失。
+- 逐项试 `HISPARSE_REPLAY_BATCH_INDEX=0/1`、`HISPARSE_REPLAY_HBM_UPLOAD_BYTES=0/8388608` 和 `HISPARSE_REPLAY_FENCE_LAYERS=1/2/4`。静态与增量分开。每组四臂一起替换配置，检查逐层与逐批两套计时边界，合并等待时只比较完整批和 ITL。D2H 可能提前完成前一层。图捕获仅用于固定探针输入。每项试验后恢复变量。定位性能问题后，在现场专用工作树改代码，补正确性或故障测试，保留可回滚差异摘要。不得关闭摘要、租约、位置、可见性或失败屏蔽验证来提速。
+
+## 4　训练、独立复测和容量结论
+
+先把下列 TRAIN_NAMES 按快筛结果改成有实际触发证据的候选。缺失能力单列 BLOCKED，基线始终放在第一位。先过功能与采样开销关，至少三轮，对有争议的点五轮。不同进程避免缓存污染。每个策略目录内按正序、逆序和轮换顺序执行。跨策略也反转先后独立复测以排查温度漂移。
+
+~~~bash
+export HISPARSE_REPLAY_BATCH_INDEX=0 HISPARSE_REPLAY_HBM_UPLOAD_BYTES=0
+export HISPARSE_REPLAY_FENCE_LAYERS=1 HISPARSE_REPLAY_OBSERVE_EVERY=0
+TRAIN_NAMES=(tail seal8w2 borrow mixed2 combo-borrow)
+TRAIN_ARGS=()
+for name in "${TRAIN_NAMES[@]}"; do
+    policy="$PRIVATE/r4pol/$name.json"
+    if [[ $name == mixed2 ]]; then
+        policy="$PRIVATE/r4pol/mixed2-tail.json"
+        python - "$PRIVATE/r4pol/mixed2.json" "$policy" <<'PY'
+import json,sys
+from pathlib import Path
+p=json.loads(Path(sys.argv[1]).read_bytes())
+for value in p.values():
+    value["env"]["HISPARSE_PRIVATE_TAIL_BYTES"]=8388608
+Path(sys.argv[2]).write_text(json.dumps(p))
+PY
+    fi
+    run_residency_trial "r4train-$name" --arms "$DS" --case origin --rounds 3 \
+        --workload "$PRIVATE/r4train.json" --policies "$policy"
+    TRAIN_ARGS+=(--matrix "$PRIVATE/r4train-$name")
+done
+HOLD=(--arms "$ARMS" --case origin --rounds 3 --workload "$PRIVATE/r4hold.json")
+run_residency_trial r4hold-base "${HOLD[@]}" --policies "$PRIVATE/r4pol/tail.json"
+for goal in onload decode lifecycle; do
+    if python -S -m onload_tests.residency_tune --goal "$goal" --arms "$DS" "${TRAIN_ARGS[@]}" \
+        --save "$PRIVATE/r4-$goal.json" >"$PRIVATE/r4-$goal.selection"; then
+        run_residency_trial "r4hold-$goal" "${HOLD[@]}" --policies "$PRIVATE/r4-$goal.json"
+    else
+        printf '选优未通过，检查稳定性、样本量和运行证据 %s\n' "$goal"
+    fi
+done
+~~~
+
+训练策略在保留集之前冻结。若 required 准入成功，用相同训练负载再跑独立的 required 策略组。纯直写无进程缓存，增量组保留足够私有尾页。带热缓存、单口、双口各独立成组。优选后合并对应 DS 策略，再以相同种子、相同已验证拓扑重跑五路径。下例先用已验收的基础直写，已有 required 选优时用其结果替换 r4direct.json。若训练不稳定，保留基准并披露未决项。
+
+~~~bash
+if [[ ${ROUTES:-staged} == both ]]; then
+    winner="$PRIVATE/r4-decode.json"
+    if [[ ! -s $winner ]]; then winner="$PRIVATE/r4pol/tail.json"; fi
+    python - "$winner" "$PRIVATE/r4direct.json" >"$PRIVATE/r4five.json" <<'PY'
+import json,sys
+from pathlib import Path
+print(json.dumps({k:v for p in sys.argv[1:] for k,v in json.loads(Path(p).read_bytes()).items()}))
+PY
+    run_residency_trial r4five --arms "$ARMS,required" --rounds 3 --case origin \
+        --workload "$PRIVATE/r4hold.json" --policies "$PRIVATE/r4five.json"
+    run_residency_trial r4five-diag --arms "$ARMS,required" --rounds 1 --case origin --diagnostic \
+        --workload "$PRIVATE/r4hold.json" --policies "$PRIVATE/r4five.json"
+    python -S -m onload_tests.residency_breakdown --out "$PRIVATE/r4five-diag" >"$PRIVATE/r4five.breakdown"
+fi
+~~~
+
+1. 最终列出全量 HBM、本机 vLLM 原生 pinned、A 本地 DataSystem、B 远端 staged、B 远端 required。优选组合要再做独立诊断并与最慢候选对照。每个路径给出从准入到退出的流程、时间线和各项增量。报告全程吞吐、含关闭吞吐、active decode、稳态有效批吞吐、逐请求 ITL、TTFT 代理、TPOT、A+B CPU、峰值内存、换入与封页 p50/p95/p99/max、误差和退化案例。HBM 的 onload 为零，只给绝对差。不要用同批多个请求冒充独立样本。
+2. 守住默认 CPU +5%、吞吐 −3%、ITL p99 +5% 和指定指标跨轮 CV 5% 的界线，检查 A/A 噪声。每轮至少 1,000 个稳态批层，decode 选优另需 1,000 个不同稳态批间隔。首选策略未通过就排查、重测和保留基准，不事后改线。每次工程变更要用同版对照重跑，不在保留集调参。
+3. 依[工作负载和容量步骤](rh2d-residency-field.md)及[容量实验](hisparse-capacity-field.md)覆盖 linear、padded、split-kv、plane-major、head-major，头数、头维、dtype、块行数、上下文、单请求规模、payload、miss_count=0/1/半数/全冷、热点、重复、窗口、均匀、batch=1/4/8 和 active 为 batch 的一倍、两倍。原生 pinned 仅在支持的对齐线性布局报告，其余标代理。先估足热槽、整页、尾页、缓冲和余量，按批准的内存预算做 10 GiB 级单请求和容量临界点对照。相同到达过程比较小批本地排队和池化高并发。按 KV 总量、单请求字节、miss、payload、并发分别输出文本曲线表，报告容量失败点。模型时延只在真实模型运行后使用对应称谓。
+
+## 5　复核与现场留存
+
+每个结论附实验编号、条件、重复次数、分母、损失、证据行号或摘要、反例和复测结果。列明已通过、退化、无显著变化、受阻和下一次可证伪实验。给出操作步骤、覆盖表、关键原始样本、性能拆解、现场补丁及回滚方案。按[本机留档规则](field-archive.md)先选代表性完整轮次，系统文件随同名诊断自动关联。其他试验补入聚合、筛除原因和失败行。每个实验组保留完整汇总及其源摘要。按实际文件预算调整 KEEP，B 端单独登记本机留存份额。
+
+~~~bash
+KEEP=()
+for path in "$PRIVATE"/r4*/plan.json; do
+    if [[ -f $path ]]; then
+        dir=${path%/plan.json}
+        KEEP+=(--matrix "${dir##*/}")
+    fi
+done
+python -S -m onload_tests.field_archive plan --plan "$PRIVATE/r4retain.json" --max-files 38 "${KEEP[@]}"
+~~~
+
+在现场复核 r4retain.json，补入 revisions、脱敏后的性能探针、审阅文本和补丁。对失败或缺失项如实标记。按源保留 sha256、行号、符号内偏移、采样总数与丢样。临时原始素材只按现场规定处理。然后执行以下两步。
+
+~~~bash
+python -S -m onload_tests.field_archive build --plan "$PRIVATE/r4retain.json" --out "$PRIVATE/review"
+python -S -m onload_tests.field_archive verify --plan "$PRIVATE/r4retain.json" --out "$PRIVATE/review"
+~~~
+
+仅全取的请求和逐层样本可用 `python -S -m onload_tests.residency_audit "$PRIVATE" --detail` 精确复算。抽样时保留全量源统计、覆盖率与极值，不能从混合样本重算总体 p99。最终只向现场操作者给出结论、留存入口和 A+B 文件数核对结果，严禁传出。

@@ -209,6 +209,8 @@ def execute(a):
                                                        reuse_window_bytes=a.reuse_window_bytes)}
             result["owner_fill"] = bool(a.host_cache_fill == "dualreg" and
                                         config.get("rh2d_multirail", {}).get("owner_fill"))
+        if os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1" or "expected_owner_id" in effective:
+            effective = dict(effective, expected_owner_id=a.owner_id)
         store = open_store(effective)
         if getattr(store, "rh2d_mode", "staged") != mode:
             raise ValueError("installed SDK or bridge does not support the requested route")
@@ -250,6 +252,8 @@ def execute(a):
                     reuse_window_bytes=a.reuse_window_bytes,
                     **({"decode_steps": a.steps} if a.decode_writeback else {}),
                     **({"max_active": min(a.max_active, a.requests)} if a.local_copy == "vllm" else {}))
+    from hisparse_onload import pinned_budget_stats
+    initial_budget = pinned_budget_stats()
     provenance = collect_evidence(config={} if arm and store is None else config,
                                   manifest_path=a.deployment_manifest, key_file=a.evidence_key_file, store=store)
     if a.measure_fill_cpu or arm or a.decode_writeback:
@@ -275,6 +279,11 @@ def execute(a):
                          "met_requests": passed, "total_requests": a.requests,
                          "good_requests_per_s": replay["requests_per_s"] * passed / a.requests}
     stats = data.stats()
+    budget = pinned_budget_stats()
+    for key in ("event_reuse_hits", "event_reuse_misses"):
+        stats[key] = budget.get(key, 0) - initial_budget.get(key, 0)
+    for key in ("idle_event_slots", "idle_pack_bytes"):
+        stats[key] = budget.get(key, 0)
     after = rail_snapshot() if callable(rail_snapshot) else {}
     settings = (config or {}).get("rh2d_multirail")
     names = settings.get("rails", ()) if multirail and isinstance(settings, dict) else ()

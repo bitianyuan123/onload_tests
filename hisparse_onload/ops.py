@@ -1,6 +1,7 @@
 import ctypes
 import os
 import sys
+from collections import OrderedDict
 from functools import lru_cache
 from mmap import PAGESIZE
 from threading import Lock
@@ -51,6 +52,7 @@ def _native():
     lib.hisparse_copy_host.argtypes = [ptr, size, ptr, size, ptr, size]
     if hasattr(lib, "hisparse_copy_device"):
         lib.hisparse_copy_device.argtypes = [ptr, ptr, ptr, size, ptr]
+    if hasattr(lib, "hisparse_map_host") and hasattr(lib, "hisparse_unmap_host"):
         lib.hisparse_map_host.argtypes = [ptr, size, ctypes.c_int, ctypes.POINTER(ptr)]
         lib.hisparse_unmap_host.argtypes = [ptr]
     return lib
@@ -106,6 +108,19 @@ class _PinnedBudget:
         self.used = 0
         self.peak = 0
         self.lock = Lock()
+        self.idle = OrderedDict()
+        self.idle_bytes = 0
+        self.events = OrderedDict()
+        self.event_hits = self.event_misses = 0
+        self.epoch = 0
+
+    def _trim(self, maximum):
+        evicted = []
+        while self.idle_bytes > maximum or len(self.idle) > 64:
+            _, slot = self.idle.popitem(last=False)
+            self.idle_bytes -= slot.capacity
+            evicted.append(slot)
+        return evicted
 
     def reserve(self, staging, mapping):
         with self.lock:
@@ -114,9 +129,66 @@ class _PinnedBudget:
             charge = max(staging, mapping) if mapped else staging
             if charge > free:
                 raise BufferError("HiSparse process pinned budget exhausted")
+            if self.idle_bytes > free - charge:
+                # Keep evicted allocations alive until outside the lock.
+                _evicted = self._trim(free - charge)
             self.used += charge
-            self.peak = max(self.peak, self.used)
+            self.peak = max(self.peak, self.used + self.idle_bytes)
         return charge, mapped
+
+    def acquire_pack(self, key, size, maximum):
+        with self.lock:
+            if self.used + size > self.limit:
+                raise BufferError("HiSparse process pinned budget exhausted")
+            slot = self.idle.pop(key, None)
+            if slot is not None:
+                self.idle_bytes -= slot.capacity
+            reuse = slot is not None and size <= slot.capacity <= maximum
+            self.used += slot.capacity if reuse else size
+            evicted = self._trim(min(maximum, self.limit - self.used))
+            self.peak = max(self.peak, self.used + self.idle_bytes)
+            count = len(evicted) + int(slot is not None and not reuse)
+            return slot if reuse else None, self.epoch, count
+
+    def retire_pack(self, key, slot, maximum, epoch):
+        with self.lock:
+            self.used -= slot.capacity
+            if self.epoch != epoch:
+                return 0
+            old = self.idle.get(key)
+            if old is not None:
+                if old.capacity >= slot.capacity:
+                    return 0
+                self.idle_bytes -= old.capacity
+            self.idle[key] = slot
+            self.idle.move_to_end(key)
+            self.idle_bytes += slot.capacity
+            evicted = self._trim(maximum)
+            return len(evicted) + int(old is not None)
+
+    def clear_packs(self):
+        with self.lock:
+            self.epoch += 1
+            ready, self.idle = self.idle, OrderedDict()
+            _events, self.events = self.events, OrderedDict()
+            self.idle_bytes = 0
+        return len(ready)
+
+    def acquire_event(self, key):
+        with self.lock:
+            event = self.events.pop(key, None)
+            if event is None:
+                self.event_misses += 1
+            else:
+                self.event_hits += 1
+            return event, self.epoch
+
+    def retire_event(self, key, event, epoch):
+        with self.lock:
+            if self.epoch == epoch and key not in self.events:
+                self.events[key] = event
+                if len(self.events) > 64:
+                    _evicted = self.events.popitem(last=False)
 
     def release(self, charge):
         with self.lock:
@@ -124,6 +196,11 @@ class _PinnedBudget:
 
 
 _pinned_quota = _PinnedBudget(int(os.getenv("HISPARSE_MAX_PINNED_BYTES", "67108864")))
+
+
+def clear_pack_cache():
+    """Drop idle scratch and events. Outstanding transfers retain their charges."""
+    return _pinned_quota.clear_packs()
 
 
 def _registration_bytes(host):
@@ -137,7 +214,31 @@ def pinned_budget_stats():
             "limit_bytes": _pinned_quota.limit,
             "reserved_bytes": _pinned_quota.used,
             "peak_reserved_bytes": _pinned_quota.peak,
+            "idle_pack_bytes": _pinned_quota.idle_bytes,
+            "idle_pack_slots": len(_pinned_quota.idle),
+            "idle_event_slots": len(_pinned_quota.events),
+            "event_reuse_hits": _pinned_quota.event_hits,
+            "event_reuse_misses": _pinned_quota.event_misses,
         }
+
+
+def _completion_event(stream, cleanup=None):
+    import torch
+
+    if os.getenv("HISPARSE_REUSE_EVENTS") != "1":
+        return torch.cuda.Event(blocking=True), cleanup
+    quota = _pinned_quota
+    key = stream.device, stream.cuda_stream
+    event, epoch = quota.acquire_event(key)
+    if event is None:
+        event = torch.cuda.Event(blocking=True)
+
+    def release():
+        if cleanup is not None:
+            cleanup()
+        quota.retire_event(key, event, epoch)
+
+    return event, release
 
 
 class Completion:
@@ -311,7 +412,8 @@ def _cuda_chunk(src, dst, spans, stream, mapped, device_src):
             alias = ctypes.c_void_p()
             lib = _native() if mapped else None
             status = -1
-            if lib and hasattr(lib, "hisparse_map_host"):
+            if (lib and hasattr(lib, "hisparse_copy_device") and hasattr(lib, "hisparse_map_host")
+                    and hasattr(lib, "hisparse_unmap_host")):
                 status = lib.hisparse_map_host(
                     host.ctypes.data,
                     len(host),
@@ -346,6 +448,19 @@ def _cuda_chunk(src, dst, spans, stream, mapped, device_src):
                     stream,
                     keep,
                 )
+            elif len(spans) == 1:
+                start, target, size = spans[0].tolist()
+                pinned = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+                keep.append(pinned)
+                local = pinned.numpy()
+                if device_src:
+                    pinned.copy_(src.narrow(0, start, size), non_blocking=True)
+
+                    def finalize():
+                        dst[target:target + size] = local
+                else:
+                    local[:] = src[start:start + size]
+                    dst.narrow(0, target, size).copy_(pinned, non_blocking=True)
             else:
                 sizes = spans[:, 2]
                 dense = np.cumsum(sizes) - sizes
@@ -379,7 +494,7 @@ def _cuda_chunk(src, dst, spans, stream, mapped, device_src):
                         packed.copy_(pinned, non_blocking=True)
                         target_plan = np.column_stack((dense, spans[:, 1], sizes))
                         _device_copy(packed, dst, target_plan, stream, keep)
-            event = torch.cuda.Event(blocking=True)
+            event, on_complete = _completion_event(stream, release)
             event.record(stream)
         except BaseException:
             try:
@@ -391,7 +506,7 @@ def _cuda_chunk(src, dst, spans, stream, mapped, device_src):
                 release()
             raise
     return Completion(
-        event, keep, finalize, release, path="mapped" if direct else "staging"
+        event, keep, finalize, on_complete, path="mapped" if direct else "staging"
     )
 
 
@@ -416,17 +531,21 @@ def gather_cached_batch(items, *, stream=None):
 
     prepared = []
     copied = 0
+    previous = object()
     for source, destination, src_layout, dst_layout, pairs in items:
         if (not _tensor(source) or source.device.type != "cpu" or source.dtype != torch.uint8
                 or not source.is_contiguous() or not source.is_pinned()):
             raise ValueError("CUDA cache hits require a contiguous pinned byte tensor")
-        if not _tensor(destination) or not destination.is_cuda:
-            raise ValueError("a pinned batch requires CUDA destinations")
-        src, dst = source.view(-1), _bytes(destination, True)
-        if stream is None:
-            stream = torch.cuda.current_stream(dst.device)
-        if stream.device != dst.device:
-            raise ValueError("stream belongs to a different device")
+        if destination is not previous:
+            if not _tensor(destination) or not destination.is_cuda:
+                raise ValueError("a pinned batch requires CUDA destinations")
+            dst = _bytes(destination, True)
+            if stream is None:
+                stream = torch.cuda.current_stream(dst.device)
+            if stream.device != dst.device:
+                raise ValueError("stream belongs to a different device")
+            previous = destination
+        src = source if source.ndim == 1 else source.view(-1)
         spans = merge_adjacent_spans(compile_spans(src_layout, dst_layout, pairs, src.numel(), dst.numel()))
         if len(spans):
             rows = spans.tolist()
@@ -437,7 +556,7 @@ def gather_cached_batch(items, *, stream=None):
     with torch.cuda.stream(stream):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("host-cache copies require eager CUDA execution")
-        event = torch.cuda.Event(blocking=True)
+        event, release = _completion_event(stream)
         try:
             for src, dst, rows in prepared:
                 for start, target, size in rows:
@@ -450,7 +569,7 @@ def gather_cached_batch(items, *, stream=None):
                 _quarantined.append((prepared, stream))
                 raise DrainError("host-cache copy could not be drained") from exc
             raise
-    done = Completion(event, (prepared, stream), path="host_cache")
+    done = Completion(event, (prepared, stream), release=release, path="host_cache")
     done.copied_bytes = copied
     return done
 
