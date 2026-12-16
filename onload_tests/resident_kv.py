@@ -1,11 +1,13 @@
 """Full-device history and vLLM's pinned-source kernel under the common replay schedule."""
 from array import array
 from collections import defaultdict
+import os
 from time import perf_counter_ns
 
+import numpy as np
 import torch
 
-from hisparse_onload.ops import _quarantined
+from hisparse_onload.ops import DrainError, _quarantined
 
 from .replay_kv import DTYPES, ReplayKV, _Request
 from .replay_workload import _quantiles
@@ -36,40 +38,107 @@ class DeviceHistory(TimedReplay):
     """Retain the actual source layout on-device. There is no hot-slot copy."""
     device_history = True
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._index_planes = 1 if self.shape.layout in ("linear", "padded") else 2
+        self._upload_budget = int(os.getenv("HISPARSE_REPLAY_HBM_UPLOAD_BYTES", "0"))
+        if self._upload_budget and self._upload_budget < self.shape.page_bytes:
+            raise ValueError("HISPARSE_REPLAY_HBM_UPLOAD_BYTES must be zero or fit one complete page")
+        self._upload = None
+
+    def _upload_chunk(self, target, source):
+        if self.device.type == "cuda":
+            stream = torch.cuda.current_stream(self.device)
+            try:
+                target.copy_(source, non_blocking=True)
+            finally:
+                try:
+                    stream.synchronize()
+                except BaseException as error:
+                    _quarantined.append((target, source))
+                    self._upload = None
+                    raise DrainError("HBM upload completion is unknown") from error
+        else:
+            target.copy_(source)
+        self.counts["hbm_upload_calls"] += 1
+        self.counts["hbm_upload_bytes"] += source.nbytes
+
     @torch.inference_mode()
     def admit(self, request_id):
         if self.store is not None or request_id in self.requests:
             raise ValueError("full-device history needs one independent allocation per request")
         shape = self.shape
-        pages = (self.context_rows + shape.page_rows - 1) // shape.page_rows
+        pages = (self.max_rows + shape.page_rows - 1) // shape.page_rows
         history = torch.empty((self.layers, pages, len(self.layouts), shape.max_object_bytes),
                               dtype=torch.uint8, device=self.device)
+        if self._upload_budget and self._upload is None:
+            count = min(self.layers * pages, self._upload_budget // shape.page_bytes)
+            self._upload = torch.empty((count, *history.shape[2:]), dtype=torch.uint8, device="cpu",
+                                       pin_memory=self.device.type == "cuda")
+            self.counts["hbm_upload_scratch_bytes"] = self._upload.nbytes
+        flat = history.flatten(0, 1)
+        first = 0
         for layer in range(self.layers):
-            for page in range(pages):
+            for page in range(self.initial_pages):
                 start = perf_counter_ns()
-                raw = shape.objects(request_id, layer, page)
+                raw = self._history_objects(request_id, layer, page)
                 self.counts["build_payload_ns"] += perf_counter_ns() - start
                 start = perf_counter_ns()
-                for i, data in enumerate(raw):
-                    history[layer, page, i].copy_(data)
+                pos = layer * pages + page
+                if pages > self.initial_pages and page == 0:
+                    first = pos
+                if self._upload is None:
+                    for i, data in enumerate(raw):
+                        flat[pos, i].copy_(data)
+                    self.counts["hbm_upload_calls"] += len(raw)
+                    self.counts["hbm_upload_bytes"] += shape.page_bytes
+                else:
+                    for i, data in enumerate(raw):
+                        self._upload[pos - first, i].copy_(data)
+                    if (pos + 1 == len(flat) or pos + 1 - first == len(self._upload)
+                            or (pages > self.initial_pages and page + 1 == self.initial_pages)):
+                        self._upload_chunk(flat[first:pos + 1], self._upload[:pos + 1 - first])
+                        first = pos + 1
                 self.counts["publish_ns"] += perf_counter_ns() - start
-        if self.device.type == "cuda":
+        if self.device.type == "cuda" and self._upload is None:
             torch.cuda.current_stream(self.device).synchronize()
         self.requests[request_id] = _Request(None, history)
         self.peak_count = max(self.peak_count, len(self.requests))
 
-    def select_rows(self, layer, selection):
+    def close(self):
+        self._upload = None
+        super().close()
+
+    def _history_view(self, layer, selection):
         s = self.shape
         buf = self.requests[selection.request_id].hot[layer].view(DTYPES[s.dtype])
         n, h, d = s.page_rows, s.heads, s.head_dim
-        rows = torch.tensor(selection.rows, dtype=torch.long, device=self.device)
         if s.layout == "head-major":
-            view = buf.view(-1, 2, h, n, d).permute(0, 3, 1, 2, 4)
-        elif s.layout in ("plane-major", "split-kv"):
-            view = buf.view(-1, 2, n, h, d).transpose(1, 2)
-        else:
-            view = buf.view(buf.size(0), n, -1)[:, :, :2*h*d].view(-1, n, 2, h, d)
+            return buf.view(-1, 2, h, n, d).permute(0, 3, 1, 2, 4)
+        if s.layout in ("plane-major", "split-kv"):
+            return buf.view(-1, 2, n, h, d).transpose(1, 2)
+        return buf.view(buf.size(0), n, -1)[:, :, :2*h*d].view(-1, n, 2, h, d)
+
+    def select_rows(self, layer, selection):
+        view = self._history_view(layer, selection)
+        n = self.shape.page_rows
+        rows = torch.tensor(selection.rows, dtype=torch.long, device=self.device)
         return view[rows // n, rows % n]
+
+    def _pack_indices(self, plan, selections):
+        for i, selection in enumerate(selections):
+            plan[0, i] = selection.rows
+        if self._index_planes == 2:
+            np.divmod(plan[0], self.shape.page_rows, out=(plan[0], plan[1]))
+
+    def _select_indexed(self, layer, selections, indices, out):
+        for i, selection in enumerate(selections):
+            view = self._history_view(layer, selection)
+            if self._index_planes == 1:
+                torch.index_select(view.view(-1, *view.shape[2:]), 0, indices[0, i], out=out[i])
+            else:
+                torch.ops.aten.index.Tensor_out(view, [indices[0, i], indices[1, i]], out=out[i])
+        return len(selections)
 
     def stats(self):
         result = super().stats()
@@ -85,7 +154,7 @@ class NativePinnedHistory(TimedReplay):
     def __init__(self, *args, max_active, **kwargs):
         super().__init__(*args, **kwargs)
         shape = self.shape
-        self.pages = (self.context_rows + shape.page_rows - 1) // shape.page_rows
+        self.pages = (self.max_rows + shape.page_rows - 1) // shape.page_rows
         self.padded_rows = self.pages * shape.page_rows
         if (self.store is not None or shape.layout != "linear" or shape.row_bytes % 16
                 or max_active < 1 or max_active * self.padded_rows >= 2**31 or self.hot_rows > self.context_rows):
@@ -102,7 +171,12 @@ class NativePinnedHistory(TimedReplay):
         if not self.local_pinned or self.device.type != "cuda":
             raise ValueError("vLLM native pinned gather requires CUDA and pinned host memory")
         try:
-            import vllm._C  # noqa: F401
+            try:
+                import vllm._C  # noqa: F401
+            except ModuleNotFoundError as error:
+                if error.name != "vllm._C":
+                    raise
+                import vllm._C_stable_libtorch  # noqa: F401
             from vllm.v1.hisparse import runtime
 
             backend = runtime.get_hisparse_backend()
@@ -142,9 +216,9 @@ class NativePinnedHistory(TimedReplay):
         slot = self.free_slots[-1]
         source = self.host.view(self.layers, self.capacity, self.pages, -1)[:, slot]
         for layer in range(self.layers):
-            for page in range(self.pages):
+            for page in range(self.initial_pages):
                 start = perf_counter_ns()
-                raw, = self.shape.objects(request_id, layer, page)
+                raw, = self._history_objects(request_id, layer, page)
                 self.counts["build_payload_ns"] += perf_counter_ns() - start
                 start = perf_counter_ns()
                 source[layer, page].copy_(raw)
@@ -169,6 +243,9 @@ class NativePinnedHistory(TimedReplay):
             if count:
                 slot = self.slots[s.request_id]
                 src, dst = zip(*s.misses)
+                available = min(self.context_rows + s.step, self.max_rows)
+                if min(src) < 0 or max(src) >= available or min(dst) < 0 or max(dst) >= self.hot_rows:
+                    raise IndexError("native gather indices exceed the request slot")
                 rows[i, :count] = src
                 slots[i, :count] = dst
                 if slot:
@@ -191,6 +268,17 @@ class NativePinnedHistory(TimedReplay):
             self.counts.update(native_pinned_plan_ns=planned - start, native_pinned_submit_ns=issued - planned,
                                native_pinned_drain_ns=perf_counter_ns() - issued)
         return pages
+
+    def _pack_indices(self, plan, selections):
+        for i, selection in enumerate(selections):
+            if min(selection.slots) < 0 or max(selection.slots) >= self.hot_rows:
+                raise IndexError("attention indices exceed the request slot")
+            plan[0, i] = selection.slots
+            plan[0, i] += self.slots[selection.request_id] * self.hot_rows
+
+    def _select_indexed(self, layer, selections, indices, out):
+        torch.index_select(self.hot[layer].flatten(0, 1), 0, indices.reshape(-1), out=out.flatten(0, 1))
+        return 1
 
     def release(self, request_id):
         state = self.requests[request_id]

@@ -1,8 +1,10 @@
 from itertools import product
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import torch
@@ -94,8 +96,15 @@ class TestMatrix(unittest.TestCase):
         row = replay.execute(replay.parser(args).parse_args(args))
         measured = m.spec(p["workload"])
         cls = DeviceHistory if arm == "hbm" else TimedReplay
+        options = {}
+        if p["workload"].get("decode_writeback"):
+            from .growing_replay import growing_backend
+            cls = growing_backend(cls)
+            options["decode_steps"] = measured.steps
+            if arm in m.ARMS[2:]:
+                options["store"] = fixture_store(1 << 16)
         d = cls(KVShape(**row["shape"]), layers=measured.layers, hot_rows=measured.hot_rows,
-                context_rows=measured.context_rows, warmup_steps=1, verify=row["verify"])
+                context_rows=measured.context_rows, warmup_steps=1, verify=row["verify"], **options)
         try:
             r = run_replay(measured, d, max_active=2, batch_size=2)
         finally:
@@ -123,6 +132,30 @@ class TestMatrix(unittest.TestCase):
             info["transfer"].update(read_pages=info["issued_shards"], read_selected_bytes=info["selected_onload_bytes"],
                                     read_rh2d_pages=info["issued_shards"] if arm == "required" else 0)
         return row
+
+    @patch.dict(os.environ, HISPARSE_PROFILE="1", HISPARSE_PRIVATE_TAIL_BYTES="65536")
+    def test_incremental_comparison_requires_all_check_rows_and_distinct_seal_timings(self):
+        policies = {k: dict(env=dict(HISPARSE_PRIVATE_TAIL_BYTES=65536)) for k in ("ds-local", "staged")}
+        p = dict(m.plan("smoke", arms=list(m.ARMS[:4]), rounds=1, workload=dict(
+            decode_writeback=True, page_rows=4, pattern="window", locality_rows=8), policies=policies),
+                 trial_id=uuid4().hex)
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / "plan.json").write_text(json.dumps(p))
+            for phase, arm in p["jobs"]:
+                row = self.mock_capture(p, phase, arm)
+                (out / f"{phase}-{arm}.json").write_text(json.dumps(row))
+            metrics = m.compare(out)["medians"]["staged"]
+            self.assertEqual(metrics["writeback_boundary_samples"], 4)
+            self.assertEqual(metrics["writeback_partial_samples"], 16)
+            self.assertNotIn("writeback_boundary_p99_ms", metrics)
+            self.assertGreater(metrics["decode_unsealed_bytes"], 0)
+            check = out / "check-staged.json"
+            row = json.loads(check.read_bytes())
+            row["data"]["verified_decode_rows"] -= 1
+            check.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "append verification"):
+                m.compare(out)
 
     def test_comparison_rejects_mixed_captures(self):
         p = dict(m.plan("smoke", rounds=1), trial_id=uuid4().hex)

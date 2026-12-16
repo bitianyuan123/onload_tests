@@ -23,12 +23,30 @@ def _hinted_groups(first, rest):
             pass
 
 
+def _domain(entry):
+    transfer = entry[0]
+    return transfer._lock if getattr(transfer, "scoped_reads", False) is True else None
+
+
 def gather_scoped(reads, *, stream=None):
-    """Coalesce consecutive reads sharing one transfer, request identity and stream."""
+    """Keep submission order and only merge staged scopes belonging to the same transfer."""
     reads = iter(reads)
     first = next(reads, None)
     if first is None:
         return
+    if _domain(first) is None and getattr(getattr(first[0], "transfer", None), "scoped_reads", False) is not True:
+        return _gather_separate(first, reads, stream)
+    for domain, group in groupby(chain((first,), reads), key=_domain):
+        first = next(group)
+        if domain is None:
+            _gather_separate(first, group, stream)
+            continue
+        transfer = first[0]
+        for chunk in transfer._window_chunks(chain((first,), group), transfer.store.window_bytes, scoped=True):
+            transfer._gather_scoped_chunk(chunk, stream)
+
+
+def _gather_separate(first, reads, stream):
     if getattr(first[0], "group_lookahead", False) is True:
         groups = _hinted_groups(first, reads)
     else:

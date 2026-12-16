@@ -54,6 +54,8 @@ def diagnose(report, events, metric="itl", limit=5):
         if end < start:
             raise ValueError("invalid layer interval")
         phases = {k: record.get(k) for k in ("planning_ns", "onload_ns", "attention_ns", "verification_ns")}
+        if report.get("decode_writeback"):
+            phases["writeback_ns"] = record["writeback_ns"]
         timed = [n for n in phases.values() if n is not None]
         if any(type(n) is not int or n < 0 for n in timed) or sum(timed) > end - start:
             raise ValueError("invalid layer phase durations for wall interval")

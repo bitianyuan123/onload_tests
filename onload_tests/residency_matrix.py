@@ -24,6 +24,7 @@ CASES = dict(origin={}, split=dict(layout="split-kv"),
              capacity=dict(requests=8, steps=12, layers=40, context_rows=65536, page_rows=256, heads=8,
                            head_dim=128, hot_rows=64, topk=16, cache_warmup_steps=2))
 TUNABLE = ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
+           "HISPARSE_SCOPED_READS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
            "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_BATCH_ACQUIRE",
            "HISPARSE_DIRECT_DEPTH", "HISPARSE_DIRECT_CONCURRENT",
            "HISPARSE_CACHE_OBSERVE", "HISPARSE_PACK_READS", "HISPARSE_SMALL_PLAN", "HISPARSE_MAP_HOST", "HISPARSE_BATCH_PLAN")
@@ -51,7 +52,10 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
     require(arms and len(arms) == len(set(arms)) and set(arms) <= set(ARMS), "invalid residency arms")
     require(rounds in (1, 3, 5) and pinned_copy in ("vllm", "packed", "spans"), "invalid protocol")
     policies, workload = policies or {}, workload or {}
-    require(set(workload) <= set(COMMON) | {"miss_count", "locality_rows", "repeats"}, "invalid workload fields")
+    require(set(workload) <= set(COMMON) | {"miss_count", "locality_rows", "repeats", "decode_writeback"},
+            "invalid workload fields")
+    growing = workload.get("decode_writeback", False)
+    require(type(growing) is bool, "expected boolean decode_writeback")
     require(set(policies) <= set(ARMS[2:]), "tune only DataSystem arms")
     args = {**COMMON, **CASES[case], **workload}
     work = spec(args)
@@ -67,6 +71,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
     rows = args["page_rows"]
     page = (width + (64 if args["layout"] == "padded" else 0)) * rows
     size = ((work.context_rows + rows - 1) // rows) * page * work.layers
+    maximum = ((work.context_rows + (work.steps if growing else 0) + rows - 1) // rows) * page * work.layers
     active = min(work.requests, args["max_active"])
     tuning = {}
     for arm in arms:
@@ -78,11 +83,21 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(isinstance(env, dict) and env.keys() <= set(TUNABLE) and
                 all(type(v) is int and v >= 0 for v in env.values()), "invalid tuning environment")
         require(env.get("HISPARSE_DIRECT_DEPTH", 1) in (1, 2, 4, 8), "unsupported direct depth")
+        require(env.get("HISPARSE_WRITE_PIPELINE", 0) in (0, 1, 2, 4), "unsupported write depth")
+        if env.get("HISPARSE_SCOPED_READS"):
+            require(arm != "required" and not opts["host_cache_bytes"] and opts["io_workers"] == 1
+                    and env.get("HISPARSE_BATCH_ACQUIRE", 1), "scoped reads need one staged reader without a cache")
+        tail = env.get("HISPARSE_PRIVATE_TAIL_BYTES", 0)
+        require(growing or not (tail or env.get("HISPARSE_WRITE_PIPELINE")), "write optimizations need decode_writeback")
+        if growing and arm == "required":
+            require(work.context_rows % rows == 0 and (rows == 1 or tail >= page * work.layers * active),
+                    "direct replay needs page-aligned history and room for all private tails")
         if env.get("HISPARSE_DIRECT_DEPTH", 1) > 1:
             require(arm == "required" and not opts["host_cache_bytes"] and env.get("HISPARSE_DIRECT_CONCURRENT") == 1,
                     "concurrent RH2D requires confirmed CQ isolation and no host cache")
         require(all(env.get(k, 0) in (0, 1) for k in TUNABLE if k not in (
             "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
+            "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
             "HISPARSE_ASYNC_CLOSE_DEPTH", "HISPARSE_ASYNC_WRITE_BYTES")), "expected boolean switches")
         for k, v in DEFAULTS.items():
             if type(v) is int:
@@ -105,7 +120,9 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         jobs.extend([[f"r{i+1}", a] for a in order])
     return dict(schema=1, case=case, arms=arms, workload=args, policies=tuning, pinned_copy=pinned_copy,
                 diagnostic=diagnostic, rounds=rounds, jobs=jobs, row_bytes=width, request_kv_bytes=size,
-                history_bytes=active * size, hot_bytes=active * work.layers * work.hot_rows * width)
+                history_bytes=active * maximum, hot_bytes=active * work.layers * work.hot_rows * width,
+                **(dict(final_kv_bytes_per_request=maximum,
+                        decode_source_bytes=active * work.steps * work.layers * width) if growing else {}))
 
 
 def flags(p, phase, arm):
@@ -129,6 +146,61 @@ def flags(p, phase, arm):
     return args
 
 
+def _decode_metrics(replay, warm, layers, layer_samples):
+    result = {}
+    generated = replay["generated_tokens"]
+    active = replay.get("decode_active_s")
+    if active is not None:
+        require(0 < active <= replay["wall_s"] and
+                math.isclose(replay["decode_active_tokens_per_s"], generated / active),
+                "active decode denominator mismatch")
+        result.update(decode_active_s=active, decode_active_tokens_per_s=generated / active)
+    window = replay.get("steady_decode")
+    if window is None:
+        return result
+    n, tokens, ns = window["batches"], window["tokens"], window["active_ns"]
+    require(window["schema"] == 1 and window["warmup_steps"] == warm and active is not None
+            and n * layers == layer_samples == window["batch_layers"] and 0 < n <= tokens <= generated
+            and 0 < ns <= round(active * 1e9)
+            and math.isclose(window["active_tokens_per_s"], tokens * 1e9 / ns),
+            "steady decode denominator mismatch")
+    result.update(steady_active_batches=n, steady_active_tokens=tokens, steady_active_s=ns / 1e9,
+                  steady_active_tokens_per_s=tokens * 1e9 / ns)
+    for label in ("p50", "p95", "p99"):
+        if label != "p99" or n >= 256:
+            result[f"steady_active_batch_{label}_ms"] = window["active_batch_ms"][label]
+    if "process_cpu_ns" in window:
+        total_cpu = replay["decode_active_process_cpu_ns"]
+        require(0 <= window["process_cpu_ns"] <= total_cpu, "steady CPU exceeds active CPU")
+        result.update(decode_active_cpu_ms_per_token=total_cpu / generated / 1e6,
+                      steady_active_cpu_ms_per_token=window["process_cpu_ns"] / tokens / 1e6)
+    groups = window["intervals"]
+    for key in ("samples", "tokens", "elapsed_ns"):
+        require(groups["stable"][key] == groups["same_batch"][key] + groups["rotated"][key],
+                "incorrect steady interval grouping")
+    require(groups["stable"]["samples"] + groups["admit_or_release"]["samples"] < n
+            and groups["stable"]["tokens"] + groups["admit_or_release"]["tokens"] < tokens,
+            "too many adjacent steady intervals")
+    for group in ("stable", "same_batch", "rotated", "admit_or_release"):
+        span = groups[group]
+        prefix = "steady_batch" if group == "stable" else "steady_" + group
+        result[prefix + "_samples"] = span["samples"]
+        result[prefix + "_tokens"] = span["tokens"]
+        result[prefix + "_s"] = span["elapsed_ns"] / 1e9
+        require(0 <= span["samples"] <= span["tokens"], "invalid interval count")
+        if not span["samples"]:
+            require(not span["tokens"] and not span["elapsed_ns"], "nonempty interval cost")
+            continue
+        require(0 < span["elapsed_ns"] <= round(replay["wall_s"] * 1e9)
+                and math.isclose(span["tokens_per_s"], span["tokens"] * 1e9 / span["elapsed_ns"]),
+                "interval denominator mismatch")
+        result[prefix + "_tokens_per_s"] = span["tokens_per_s"]
+        for q in ("p50_ms", "p95_ms", "p99_ms"):
+            if q != "p99_ms" or span["samples"] >= 256:
+                result[prefix + "_" + q] = span[q]
+    return result
+
+
 def validate(run, p, phase, arm):
     check = phase == "check"
     args = p["workload"]
@@ -146,6 +218,19 @@ def validate(run, p, phase, arm):
             ("residency_environment_id", "software_id", "common_config_id", "route_config_id", "placement_id")),
             "missing runtime evidence")
     count = work["requests"] * work["steps"]
+    growing = args.get("decode_writeback", False)
+    require(run.get("decode_writeback", False) is growing, "writeback mode differs from plan")
+    if growing:
+        written = count * work["layers"]
+        require(data.get("verified_decode_rows", 0) == (written if check else 0), "incomplete append verification")
+        require(data["decode_written_rows"] == written and data["decode_written_bytes"] == written * p["row_bytes"]
+                and data["final_kv_bytes_per_request"] == p["final_kv_bytes_per_request"]
+                and data["decode_source_peak_bytes"] == p["decode_source_bytes"], "missing incremental writeback")
+        if arm in ARMS[2:]:
+            require(data.get("decode_commits", 0) + data.get("decode_tail_updates", 0)
+                    == written * (2 if args["layout"] == "split-kv" else 1)
+                    and data["transfer"]["write_selected_bytes"] == data["decode_written_bytes"]
+                    and not data["transfer"].get("tail_used_bytes"), "decode receipt or tail accounting mismatch")
     require(replay["completed_requests"] == work["requests"] and replay["generated_tokens"] == count
             and data.get("verified_attention_outputs", 0) == (count * work["layers"] if check else 0),
             "mismatched completions or output verification")
@@ -204,7 +289,8 @@ def validate(run, p, phase, arm):
                     "missing sampled local placement")
         if arm == "required":
             direct = transfer.get("read_rh2d_pages", 0)
-            require(direct > 0 and direct + transfer.get("read_host_cache_pages", 0) == data["issued_shards"],
+            require(direct > 0 and direct + transfer.get("read_host_cache_pages", 0)
+                    + (transfer.get("read_tail_pages", 0) if growing else 0) == data["issued_shards"],
                     "no confirmed direct read")
             rails = data.get("rail_profile", {})
             if data.get("configured_rail_count"):
@@ -228,9 +314,32 @@ def validate(run, p, phase, arm):
                   cpu_ms_per_token=run["replay_cpu"]["process_ns"] / count / 1e6,
                   peak_device_bytes=run["cuda_peak_allocated_bytes"], peak_rss_bytes=run["process_maxrss_bytes"],
                   selected_bytes=data["selected_onload_bytes"])
+    result.update(_decode_metrics(replay, warm, work["layers"], timings["samples"]))
+    if growing:
+        result["decode_writeback_ms_per_token"] = data["decode_writeback_ns"] / count / 1e6
+        require(timings["writeback_boundary_samples"] + timings["writeback_partial_samples"] == timings["samples"],
+                "missing writeback phase observations")
+        for group in ("writeback_partial", "writeback_boundary"):
+            n = result[group + "_samples"] = timings[group + "_samples"]
+            if n:
+                q = timings[group + "_ns"]
+                require(0 <= q["p50"] <= q["p95"] <= q["p99"], "invalid writeback distribution")
+                for name in ("p50", "p95", "p99"):
+                    if name != "p99" or n >= 256:
+                        result[f"{group}_{name}_ms"] = q[name] / 1e6
+        if arm in ARMS[2:]:
+            for key in ("decode_commits", "decode_tail_updates", "decode_committed_bytes",
+                        "decode_unsealed_bytes", "decode_unsealed_shards"):
+                result[key] = data.get(key, 0)
+            result["decode_object_bytes_per_input_byte"] = result["decode_committed_bytes"] / data["decode_written_bytes"]
+            result["decode_base_read_bytes"] = data["transfer"].get("write_base_read_bytes", 0)
+            for key in ("write_metadata_ns", "write_owner_ns", "write_checksum_ns"):
+                if "decode_" + key in data:
+                    result["decode_" + key[:-2] + "ms"] = data["decode_" + key] / 1e6
+                    result["history_" + key[:-2] + "ms"] = (data["sdk"][key] - data["decode_" + key]) / 1e6
     if run.get("session_wall_ns"):
         result["tokens_per_s_with_teardown"] = count * 1e9 / run["session_wall_ns"]
-    for key in ("onload", "attention", "layer"):
+    for key in (("onload", "attention", "layer", "writeback") if growing else ("onload", "attention", "layer")):
         q = timings[key + "_ns"]
         require(0 <= q["p50"] <= q["p95"] <= q["p99"], "invalid stage distribution")
         for name in ("p50", "p95", "p99"):
@@ -260,6 +369,8 @@ def compare(directory):
         metrics = validate(run, p, phase, arm)
         proof, r, d = run["provenance"], run["replay"], run["data"]
         shared.add((r["trace_id"], r["batch_schedule_id"], proof["residency_environment_id"],
+                    tuple(sorted(k for k in metrics if k.startswith(("steady_", "decode_active_")))),
+                    metrics.get("steady_active_tokens"), metrics.get("steady_batch_samples"), metrics.get("steady_batch_tokens"),
                     run["gpu"], run["torch"], _hash(run["source_layouts"]), metrics["samples"], d["residency_timings"]["shadow_miss_rows"]))
         if arm != "hbm":
             payload.add((d["miss_rows"], d["selected_onload_bytes"]))
@@ -280,7 +391,9 @@ def compare(directory):
             if a not in rows or b not in rows:
                 continue
             pair = {}
-            for metric in ("onload_p99_ms", "layer_p99_ms", "steady_itl_p99_ms", "cpu_ms_per_token", "tokens_per_s"):
+            for metric in ("onload_p99_ms", "layer_p99_ms", "writeback_p99_ms", "steady_itl_p99_ms", "cpu_ms_per_token", "tokens_per_s",
+                           "decode_active_tokens_per_s", "decode_active_cpu_ms_per_token", "steady_active_tokens_per_s",
+                           "steady_active_cpu_ms_per_token", "steady_batch_tokens_per_s", "steady_batch_p99_ms"):
                 if metric not in medians[a]:
                     continue
                 changes = [y[metric] - x[metric] for x, y in zip(rows[a], rows[b])]
@@ -289,6 +402,8 @@ def compare(directory):
                                     relative_pct=100 * median(changes) / base if base else None)
             deltas[f"{a}->{b}"] = pair
     notes = ["Physical transport and per-port attribution require independent site counters."]
+    if p["workload"].get("decode_writeback"):
+        notes.append("Growing history with synthetic new KV. Direct mode reads unpublished private tails locally.")
     if "required" in p["arms"] and not next(iter(shared))[-1]:
         notes.append("No steady misses. Only the warmup can demonstrate the direct path.")
     if p["diagnostic"]:

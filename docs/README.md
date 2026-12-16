@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+**2026-12-16 持续 decode 与增量写回**　[R2 现场复核](compat/residency-r2-evidence.md) · [R3 设计与 CPU 验证](compat/residency-r3-incremental.md) · [R3 现场 agent 任务](compat/residency-r3-field.md)
+
 **四种驻留场景的复测入口**　[五条路径的流程、时延与优化](hisparse-rh2d-residency.html) · [现场 agent 完整任务](compat/rh2d-residency-field.md) · [本机文本留档](compat/field-archive.md)
 
 同一负载覆盖全量 HBM、vLLM pinned、本机 DataSystem、远端 staged 和纯 required。混合缓存另测。现场只在本机留存脱敏文本，两端合计最多 50 个文件、每个最多 5000 行，不允许传出文件、日志或补丁。以下旧任务只作技术参考。

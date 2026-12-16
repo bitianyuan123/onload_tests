@@ -43,6 +43,29 @@ class TestSelection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unstable"):
             select(self.dirs, ["staged"])
 
+    def test_distinct_batch_support_and_lifecycle_ranking(self):
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            select(self.dirs, ["staged"], goal="decode")
+        for i, trial in enumerate(self.reports.values()):
+            for record in [trial["medians"]["staged"], *trial["trials"]["staged"]]:
+                record.update(steady_batch_samples=1100, steady_batch_tokens_per_s=100 + i,
+                              steady_active_cpu_ms_per_token=4, steady_itl_p99_ms=20-i, tokens_per_s=10-i/10)
+        self.assertEqual(select(self.dirs, ["staged"], goal="decode")["policies"]["staged"]["io_workers"], 2)
+        self.assertEqual(select(self.dirs, ["staged"], goal="lifecycle")["policies"]["staged"]["io_workers"], 1)
+        self.reports[self.dirs[1]]["medians"]["staged"]["steady_active_cpu_ms_per_token"] = 8
+        self.assertEqual(select(self.dirs, ["staged"], goal="decode")["policies"]["staged"]["io_workers"], 1)
+
+    def test_different_unsealed_bytes_rejected(self):
+        for i, directory in enumerate(self.dirs):
+            path = directory / "plan.json"
+            p = json.loads(path.read_bytes())
+            p["workload"]["decode_writeback"] = True
+            path.write_text(json.dumps(p))
+            for row in self.reports[directory]["trials"]["staged"]:
+                row["decode_unsealed_bytes"] = i * 256
+        with self.assertRaisesRegex(ValueError, "unsealed"):
+            select(self.dirs, ["staged"])
+
     def test_foreign_configuration_and_duplicate_trial_rejected(self):
         with self.assertRaises(ValueError):
             select([self.dirs[0]] * 2, ["staged"])

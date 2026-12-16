@@ -12,7 +12,10 @@ from .residency_matrix import require
 
 PHASES = ("planning_ns", "onload_ns", "attention_ns", "verification_ns")
 GROUPS = {
-    "wall": ("traced_layer_ns", *PHASES, "unattributed_layer_ns"),
+    "wall": ("traced_layer_ns", *PHASES, "writeback_ns", "unattributed_layer_ns"),
+    "attention": ("attention_index_ns", "attention_compute_submit_ns", "attention_wait_ns"),
+    "incremental_write": ("write_base_read_ns", "write_bind_ns", "write_submit_ns", "write_drain_ns",
+                          "commit_ns", "write_base_read_bytes", "write_tail_pages", "write_tail_flush_bytes"),
     "metadata": ("host_cache_lookup_ns", "host_cache_pending_lookup_ns", "source_acquire_ns",
                  "export_and_bind_ns", "owner_acquire_ns", "owner_bind_ns"),
     "notification_and_drain": ("read_direct_reserve_ns", "read_direct_queued_ns", "native_pinned_drain_ns",
@@ -52,10 +55,10 @@ def _tail(row, warm):
     result = _measured(row, ("request_id", "step", "own_batch_ns", "other_batch_ns", "outside_layers_ns",
                              "other_own_layer_ns"))
     result.update(itl_ns=sum(result[k] for k in ("own_batch_ns", "other_batch_ns", "outside_layers_ns")),
-                  steady_interval=result["step"] > warm, own_phases_ns=_measured(row["own_layer_phases_ns"], PHASES))
+                  steady_interval=result["step"] > warm, own_phases_ns=_measured(row["own_layer_phases_ns"], (*PHASES, "writeback_ns")))
     if slow:
         result["slowest_own_layer"] = _measured(slow, ("layer", "batch_size", "request_miss_rows",
-                                                       "interval_overlap_ns", "onload_ns", "attention_ns"))
+                                                       "interval_overlap_ns", "onload_ns", "attention_ns", "writeback_ns"))
     return result
 
 
@@ -103,10 +106,12 @@ def _arm(run, trace, plan, arm):
             total.update(selected_onload_bytes=selected, issued_shards=shards)
             if not all(r["step"] >= warm for r in requests):
                 continue
-            values = _measured(event, PHASES)
+            stages = (*PHASES, "writeback_ns") if run.get("decode_writeback") else PHASES
+            values = _measured(event, stages)
             wall = _count(event["end_ns"] - event["start_ns"])
-            if len(values) == len(PHASES):
+            if len(values) == len(stages):
                 values["unattributed_layer_ns"] = _count(wall - sum(values.values()))
+            values.update(_measured(event, GROUPS["attention"]))
             values.update(traced_layer_ns=wall, batch_size=len(requests), planned_miss_rows=planned,
                           issued_shards=shards, selected_onload_bytes=selected)
             for k, v in (event.get("transfer_deltas") or {}).items():
@@ -120,7 +125,8 @@ def _arm(run, trace, plan, arm):
     require(steady and len(steady) == timing["samples"] and
             sum(m["planned_miss_rows"] for _, m in steady) == timing["shadow_miss_rows"],
             "steady trace/report mismatch")
-    for phase in ("onload_ns", "attention_ns"):
+    for phase in (("onload_ns", "attention_ns", "writeback_ns")
+                  if run.get("decode_writeback") else ("onload_ns", "attention_ns")):
         samples = [m[phase] for _, m in steady if phase in m]
         if len(samples) == len(steady):
             require(residency_matrix._quantiles(samples) == timing[phase], "steady timing mismatch")

@@ -14,6 +14,7 @@ from .host_cache import HostPageCache
 from .layout import compile_spans, merge_adjacent_spans
 from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_cached_batch, gather_cached_rows, gather_rows, write_blocks
 from .providers import open_multirail_provider, resolve_device_read_provider
+from .private_tail import PrivateTail, TailPool, append_tail
 from .routing import request_scope
 
 
@@ -230,6 +231,13 @@ class PageTransfer:
         self.batch_cache = os.getenv("HISPARSE_CACHE_BATCH") == "1"
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
         self.pack_reads = os.getenv("HISPARSE_PACK_READS") == "1"
+        self.scoped_reads = (self.batch_acquire and host_cache is None and self.rh2d_mode == "staged"
+                             and os.getenv("HISPARSE_SCOPED_READS") == "1"
+                             and callable(getattr(store, "acquire_scoped_reads", None))
+                             and callable(getattr(store, "shares_read_session", None))
+                             and store.shares_read_session(store) is True)
+        tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))
+        self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
         self.direct_pipeline = None
         if self.rh2d_mode == "required" and host_cache is None:
             from .direct_pipeline import configured_pipeline
@@ -247,11 +255,17 @@ class PageTransfer:
         transfer = copy(self)
         transfer.store = store
         transfer.rh2d_mode = mode
+        if self.scoped_reads:
+            transfer.scoped_reads = self.store.shares_read_session(store) is True
         return transfer
 
     def stats(self):
         with self._lock:
-            return dict(self._counts)
+            result = dict(self._counts)
+        if self.tail_pool:
+            result.update(tail_capacity_bytes=self.tail_pool.capacity, tail_used_bytes=self.tail_pool.used,
+                          tail_peak_bytes=self.tail_pool.peak)
+        return result
 
     def _record(self, direction, started, bound, copied, path, times, pages=1):
         with self._lock:
@@ -599,6 +613,49 @@ class PageTransfer:
         for chunk in self._window_chunks(items, self.store.window_bytes):
             self._gather_chunk(chunk, stream, request_id)
 
+    def _gather_scoped_chunk(self, chunk, stream):
+        transfer, request_id, _ = chunk[0]
+        items = [entry[2] for entry in chunk]
+        if all(entry[0] is transfer and entry[1] == request_id for entry in chunk):
+            return transfer._gather_chunk(items, stream, request_id)
+        started = perf_counter_ns() if self.profile else 0
+        try:
+            leases = self.store.acquire_scoped_reads((tx.store, item[0]) for tx, _, item in chunk)
+        except BufferError as exc:
+            if getattr(exc, "window_reservation_failed", False) is not True:
+                raise
+            if self.profile:
+                with self._lock:
+                    self._counts["read_scoped_window_splits"] += 1
+            mid = len(chunk) // 2
+            self._gather_scoped_chunk(chunk[:mid], stream)
+            self._gather_scoped_chunk(chunk[mid:], stream)
+            return
+        acquired = perf_counter_ns() if self.profile else 0
+        if self.profile:
+            with self._lock:
+                self._counts["read_scoped_batches"] += 1
+                self._counts["read_scoped_pages"] += len(items)
+        if not self.pack_reads or self.mapped or len(leases) != len(items):
+            return self._copy_leases(leases, items, stream, started, acquired, ())
+        # One native GET can span several destinations. Keep each contiguous tensor group packable.
+        begin = 0
+        try:
+            while begin < len(items):
+                end = begin + 1
+                while end < len(items) and items[end][1] is items[begin][1]:
+                    end += 1
+                group, targets = leases[begin:end], items[begin:end]
+                begin = end
+                self._copy_leases(group, targets, stream, started, acquired, ())
+                if self.profile:
+                    started = acquired = perf_counter_ns()
+        except BaseException:
+            with ExitStack() as cleanup:
+                for lease in leases[begin:]:
+                    cleanup.callback(self._release_read, lease)
+            raise
+
     def _gather_chunk(self, items, stream, request_id, admissions=()):
         if len(items) == 1:
             if self.host_cache is None:
@@ -610,61 +667,62 @@ class PageTransfer:
         except BufferError as exc:
             if getattr(exc, "window_reservation_failed", False) is not True:
                 raise
-        else:
-            acquired = perf_counter_ns() if self.profile else 0
-            remaining = iter(leases)
-            try:
-                if len(leases) != len(items):
-                    raise RuntimeError("SDK returned an incomplete batch of read leases")
-                if self.pack_reads and self.rh2d_mode == "staged" and not self.mapped:
-                    from .packed_reads import gather_packed
-
-                    try:
-                        packed = gather_packed(self, leases, items, stream, admissions)
-                    except DrainError:
-                        _quarantined.append(leases)
-                        remaining = ()
-                        raise
-                    if packed is not None:
-                        with ExitStack() as releases:
-                            for lease in remaining:
-                                releases.callback(self._release_read, lease)
-                        if self.profile:
-                            copied, submitted, times = packed
-                            times.update(acquire_ns=acquired - started, gather_submit_ns=submitted - acquired,
-                                         gather_drain_release_ns=perf_counter_ns() - submitted
-                                         - times.get("host_cache_admission_ns", 0))
-                            self._record("read", started, sum(item[0].size for item in items),
-                                         copied, "staging", times, pages=len(items))
-                        return
-                    if self.profile:
-                        with self._lock:
-                            self._counts["read_pack_fallback_batches"] += 1
-                for item in items:
-                    self._copy_read(next(remaining), item, stream, started, acquired, item[0] in admissions)
-                    if self.profile:
-                        # Charge the shared acquire once, to the first copy.
-                        started = acquired = perf_counter_ns()
-            except BaseException:
-                with ExitStack() as cleanup:
-                    for lease in remaining:
-                        cleanup.callback(self._release_read, lease)
-                raise
+            if self.profile:
+                with self._lock:
+                    self._counts["read_window_splits"] += 1
+            mid = len(items) // 2
+            self._gather_chunk(items[:mid], stream, request_id, admissions)
+            self._gather_chunk(items[mid:], stream, request_id, admissions)
             return
+        acquired = perf_counter_ns() if self.profile else 0
+        self._copy_leases(leases, items, stream, started, acquired, admissions)
 
-        if self.profile:
-            with self._lock:
-                self._counts["read_window_splits"] += 1
-        mid = len(items) // 2
-        self._gather_chunk(items[:mid], stream, request_id, admissions)
-        self._gather_chunk(items[mid:], stream, request_id, admissions)
+    def _copy_leases(self, leases, items, stream, started, acquired, admissions):
+        remaining = iter(leases)
+        try:
+            if len(leases) != len(items):
+                raise RuntimeError("SDK returned an incomplete batch of read leases")
+            if self.pack_reads and self.rh2d_mode == "staged" and not self.mapped:
+                from .packed_reads import gather_packed
+
+                try:
+                    packed = gather_packed(self, leases, items, stream, admissions)
+                except DrainError:
+                    _quarantined.append(leases)
+                    remaining = ()
+                    raise
+                if packed is not None:
+                    with ExitStack() as releases:
+                        for lease in remaining:
+                            releases.callback(self._release_read, lease)
+                    if self.profile:
+                        copied, submitted, times = packed
+                        times.update(acquire_ns=acquired - started, gather_submit_ns=submitted - acquired,
+                                     gather_drain_release_ns=perf_counter_ns() - submitted
+                                     - times.get("host_cache_admission_ns", 0))
+                        self._record("read", started, sum(item[0].size for item in items),
+                                     copied, "staging", times, pages=len(items))
+                    return
+                if self.profile:
+                    with self._lock:
+                        self._counts["read_pack_fallback_batches"] += 1
+            for item in items:
+                self._copy_read(next(remaining), item, stream, started, acquired, item[0] in admissions)
+                if self.profile:
+                    # Charge the shared acquire once, to the first copy.
+                    started = acquired = perf_counter_ns()
+        except BaseException:
+            with ExitStack() as cleanup:
+                for lease in remaining:
+                    cleanup.callback(self._release_read, lease)
+            raise
 
     @staticmethod
-    def _window_chunks(items, window):
+    def _window_chunks(items, window, *, scoped=False):
         budget = max(1, window // 2)
         chunk, seen, used = [], set(), 0
         for item in items:
-            ref = item[0]
+            ref = item[2][0] if scoped else item[0]
             if chunk and ref not in seen and used + ref.size > budget:
                 yield chunk
                 chunk, seen, used = [], set(), 0
@@ -775,6 +833,8 @@ class PageTransfer:
         base_ref=None,
         base_store=None,
         executor=None,
+        tail_valid=None,
+        tail_exclusive=False,
     ):
         """Submit on the caller's stream. An executor owns wait and commit until its future resolves."""
         started = perf_counter_ns() if self.profile else 0
@@ -782,14 +842,29 @@ class PageTransfer:
         base_read_ns = 0
         if base_store is not None and base_ref is None:
             raise ValueError("base_store requires base_ref")
+        reader = self.store if base_store is None else base_store
+        if self.tail_pool and tail_valid is not None:
+            tail = append_tail(self, src_tensor, src_layout, dst_layout, pairs, size, tail_valid, tail_exclusive,
+                               base_ref, reader, stream, executor, started)
+            if tail is not None:
+                return tail
         if base_ref is not None:
             if base_ref.size != size:
                 raise ValueError("copy-on-write page size changed")
-            reader = self.store if base_store is None else base_store
-            with reader.acquire_read(base_ref) as base:
-                original = bytes(base.view)
-            if self.profile:
-                base_read_ns = perf_counter_ns() - started
+            if isinstance(base_ref, PrivateTail):
+                if base_ref.transfer.tail_pool is not self.tail_pool or base_ref.transfer.store is not reader:
+                    raise ValueError("private tail outside source scope")
+                reader.check_local_access()
+                original = base_ref.data
+                base_ref = None
+                if self.profile:
+                    with self._lock:
+                        self._counts["write_tail_flush_bytes"] += size
+            else:
+                with reader.acquire_read(base_ref) as base:
+                    original = bytes(base.view)
+                if self.profile:
+                    base_read_ns = perf_counter_ns() - started
         write = self.store.begin_write(op_id, size)
         try:
             if original is not None:

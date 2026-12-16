@@ -17,6 +17,7 @@ import torch
 from hisparse_onload import DrainError, PageTransfer, RowLayout, Segment, ShardLayout, gather_rows
 from hisparse_onload.layout import compile_spans, merge_adjacent_spans
 from hisparse_onload.ops import _quarantined
+from hisparse_onload.private_tail import PrivateTail
 from .replay_lifecycle import ReplayLifecycle
 from .replay_workload import _quantiles
 
@@ -167,6 +168,8 @@ class ReplayKV:
         if self.direct:
             _validate_direct_destination(self.device, owner_id)
         self.shape, self.context_rows, self.layers, self.hot_rows = shape, context_rows, layers, hot_rows
+        self.initial_pages = (context_rows + shape.page_rows - 1) // shape.page_rows
+        self.max_rows = context_rows + getattr(self, "decode_steps", 0)
         if local_copy not in ("packed", "spans"):
             raise ValueError("local_copy must be packed or spans")
         self.local_pinned, self.local_copy, self.verify = local_pinned, local_copy, verify
@@ -218,6 +221,11 @@ class ReplayKV:
         self.sdk_start = store.profile_snapshot() if store is not None else {}
         self.cpu_query = torch.linspace(-0.5, 0.5, shape.head_dim)
         self.query = self.cpu_query.to(self.device)
+        mode = os.getenv("HISPARSE_REPLAY_BATCH_INDEX", "0")
+        if mode not in ("0", "1"):
+            raise ValueError("HISPARSE_REPLAY_BATCH_INDEX must be 0 or 1")
+        self.batch_index = mode == "1"
+        self._index_buffers = None
         self.peak_count = 0
         self.io_workers = io_workers
         self.pool = ThreadPoolExecutor(io_workers) if io_workers > 1 else None
@@ -251,11 +259,14 @@ class ReplayKV:
                         raise AssertionError("required RH2D created a consumer-side object replica")
         self.counts["placement_ns"] += perf_counter_ns() - start
 
+    def _history_objects(self, request_id, layer, page):
+        return self.shape.objects(request_id, layer, page)
+
     def _publish_layer(self, state, request_id, layer, page_count, first=0):
         def items():
             for page in range(first, first + page_count):
                 start = perf_counter_ns()
-                objects = self.shape.objects(request_id, layer, page)
+                objects = self._history_objects(request_id, layer, page)
                 self.counts["build_payload_ns"] += perf_counter_ns() - start
                 for i, raw in enumerate(objects):
                     self.counts["created_object_bytes"] += raw.numel()
@@ -318,7 +329,7 @@ class ReplayKV:
                 continue
             for page in range(n):
                 start = perf_counter_ns()
-                objects = self.shape.objects(request_id, layer, page)
+                objects = self._history_objects(request_id, layer, page)
                 self.counts["build_payload_ns"] += perf_counter_ns() - start
                 start = perf_counter_ns()
                 for i, raw in enumerate(objects):
@@ -350,7 +361,7 @@ class ReplayKV:
             count = end
         return count
 
-    def _fill(self, state, layer, selection, stream):
+    def _fill(self, state, layer, selection, stream, scoped=None):
         pages = defaultdict(list)
         for row, slot in selection.misses:
             page, offset = divmod(row, self.shape.page_rows)
@@ -371,6 +382,9 @@ class ReplayKV:
             for i, (src_layout, dst_layout) in enumerate(self.layouts):
                 source = state.pages[layer, page, i]
                 if state.scope is not None:
+                    if isinstance(source, PrivateTail):
+                        source.gather_batch([(source, dest, src_layout, dst_layout, pairs)], stream=stream)
+                        continue
                     items.append((source, dest, src_layout, dst_layout, pairs))
                     if self.owner_id and len(state.sampled) < 16:
                         state.sampled[source.key] = source
@@ -382,8 +396,30 @@ class ReplayKV:
                 else:
                     gather_rows(source, dest, src_layout, dst_layout, pairs, stream=stream).wait()
         if items:
-            self.transfer.for_store(state.scope.store).gather_batch(items, stream=stream, request_id=str(selection.request_id))
+            transfer = self.transfer.for_store(state.scope.store)
+            request_id = str(selection.request_id)
+            if scoped is None:
+                transfer.gather_batch(items, stream=stream, request_id=request_id)
+            else:
+                scoped.extend((transfer, request_id, item) for item in items)
         return len(pages)
+
+    def _fill_scoped(self, layer, selections, stream):
+        from hisparse_onload.batch_groups import gather_scoped
+
+        reads = []
+        try:
+            pages = sum(self._fill(self.requests[s.request_id], layer, s, stream, reads) for s in selections)
+            gather_scoped(reads, stream=stream)
+            return pages
+        except DrainError:
+            for selection in selections:
+                self.requests[selection.request_id].quarantined = True
+            raise
+        except BaseException:
+            if stream is not None:
+                self._sync(stream, selections)
+            raise
 
     def _read_selection(self, layer, selection, stream):
         state = self.requests[selection.request_id]
@@ -446,13 +482,55 @@ class ReplayKV:
             state = self.requests[selection.request_id]
             pages = dict.fromkeys(row // self.shape.page_rows for row in selection.rows)
             refs = [state.pages[layer + 1, page, i] for page in pages for i in range(len(self.layouts))]
-            self.transfer.for_store(state.scope.store).prefetch(refs)
+            self.transfer.for_store(state.scope.store).prefetch(r for r in refs if not isinstance(r, PrivateTail))
+
+    def _pack_indices(self, plan, selections):
+        for i, selection in enumerate(selections):
+            plan[0, i] = selection.slots
+
+    def _select_indexed(self, layer, selections, indices, out):
+        for selection, rows, dst in zip(selections, indices[0], out, strict=True):
+            torch.index_select(self.requests[selection.request_id].hot[layer], 0, rows, out=dst)
+        return len(selections)
+
+    def _select_batch(self, layer, selections):
+        start = perf_counter_ns() if self.measure_cpu else 0
+        batch, width = len(selections), len(selections[0].rows)
+        if not width or any(len(s.rows) != width or len(s.slots) != width for s in selections):
+            raise ValueError("batch attention needs one row and slot per top-k entry")
+        shape = self.shape
+        planes = getattr(self, "_index_planes", 1)
+        count = batch * width
+        if self._index_buffers is None or count > self._index_buffers[-1].size(0):
+            host = torch.empty(count * planes, dtype=torch.long, device="cpu", pin_memory=self.device.type == "cuda")
+            device = torch.empty_like(host, device=self.device) if self.device.type == "cuda" else host
+            out = torch.empty((count, 2, shape.heads, shape.head_dim), dtype=DTYPES[shape.dtype], device=self.device)
+            self._index_buffers = host, host.numpy(), device, out
+            self.counts["batch_index_scratch_bytes"] = host.nbytes
+            self.counts["batch_index_device_scratch_bytes"] = (device.nbytes + out.nbytes if self.device.type == "cuda" else 0)
+        host, plan, device, out = self._index_buffers
+        size = count * planes
+        self._pack_indices(plan[:size].reshape(planes, batch, width), selections)
+        packed = perf_counter_ns() if self.measure_cpu else 0
+        indices = device[:size]
+        if self.device.type == "cuda":
+            indices.copy_(host[:size], non_blocking=True)
+            self.counts["batch_index_h2d_calls"] += 1
+            self.counts["batch_index_h2d_bytes"] += indices.nbytes
+        selected = out[:count].view(batch, width, 2, shape.heads, shape.head_dim)
+        calls = self._select_indexed(layer, selections, indices.view(planes, batch, width), selected)
+        self.counts["batch_index_batches"] += 1
+        self.counts["batch_index_gather_calls"] += calls
+        if self.measure_cpu:
+            self.counts.update(batch_index_pack_ns=packed - start, batch_index_submit_ns=perf_counter_ns() - packed)
+        return selected
 
     def _sample_replicas(self, layer, selections, phase):
         for selection in selections:
             state = self.requests[selection.request_id]
             pages = dict.fromkeys(row // self.shape.page_rows for row, _ in selection.misses)
             refs = [state.pages[layer, page, i] for page in pages for i in range(len(self.layouts))]
+            refs = [ref for ref in refs if not isinstance(ref, PrivateTail)]
             if not refs:
                 continue
             locations = state.scope.store.locations(refs)
@@ -493,6 +571,8 @@ class ReplayKV:
             pages = 0
         elif batch_fill is not None:
             pages = batch_fill(layer_id, selections, stream)
+        elif self.pool is None and self.transfer is not None and self.transfer.scoped_reads and len(selections) > 1:
+            pages = self._fill_scoped(layer_id, selections, stream)
         elif self.pool is None:
             try:
                 pages = sum(self._read_selection(layer_id, s, stream) for s in selections)
@@ -537,19 +617,40 @@ class ReplayKV:
             if before is not None:
                 detail["transfer_deltas"] = dict(self._transfer_counters() - before)
         start = perf_counter_ns()
-        selected = torch.stack([
-            self.select_rows(layer_id, s) if device_history else
-            self.requests[s.request_id].hot[layer_id].index_select(0, torch.tensor(s.slots, dtype=torch.long, device=self.device))
-            for s in selections
-        ])
-        result = _attention(selected, self.query)
-        if stream is not None:
-            self._sync(stream, selections)
-        attention_ns = perf_counter_ns() - start
+        measure = self.measure_cpu or detail is not None
+        try:
+            if self.batch_index:
+                selected = self._select_batch(layer_id, selections)
+            else:
+                selected = torch.stack([
+                    self.select_rows(layer_id, s) if device_history else
+                    self.requests[s.request_id].hot[layer_id].index_select(0, torch.tensor(s.slots, dtype=torch.long, device=self.device))
+                    for s in selections
+                ])
+            indexed = perf_counter_ns() if measure else 0
+            result = _attention(selected, self.query)
+            submitted = perf_counter_ns() if measure else 0
+        finally:
+            if stream is not None:
+                try:
+                    self._sync(stream, selections)
+                except DrainError:
+                    if self._index_buffers is not None:
+                        _quarantined.append(self._index_buffers)
+                        self._index_buffers = None
+                    raise
+        finished = perf_counter_ns()
+        attention_ns = finished - start
         if recorder:
             recorder(selections, onload_ns, attention_ns, perf_counter_ns() - layer_start)
         self.counts["attention_ns"] += attention_ns
         self.counts["attention_batches"] += 1
+        if measure:
+            times = dict(attention_index_ns=indexed - start, attention_compute_submit_ns=submitted - indexed,
+                         attention_wait_ns=finished - submitted if stream is not None else 0)
+            self.counts.update(times)
+            if detail is not None:
+                detail.update(times)
         if detail is not None:
             detail.update(phase="verification", attention_ns=attention_ns, verification_ns=None if self.verify else 0)
         if self.verify:
@@ -632,6 +733,7 @@ class ReplayKV:
                 del self.requests[request_id]
 
     def close(self):
+        self._index_buffers = None
         if self.pool is not None:
             self.pool.shutdown(wait=True)
         failed = None
@@ -669,13 +771,13 @@ class ReplayKV:
             sdk = {k: n - self.sdk_start.get(k, 0) for k, n in self.store.profile_snapshot().items()}
         if self.direct and self.cache is None and c["issued_shards"] and (
             sdk.get("commits", 0) == 0 or sdk.get("materializations", 0)
-            or transfer.get("read_rh2d_pages", 0) != c["issued_shards"]
+            or transfer.get("read_rh2d_pages", 0) + transfer.get("read_tail_pages", 0) != c["issued_shards"]
             or transfer.get("read_selected_bytes", 0) != selected_bytes
         ):
             raise AssertionError("required RH2D needs profiled zero materializations and exact direct pages/bytes")
         if self.cache is not None and self.direct:
             hits = transfer.get("read_host_cache_pages", 0)
-            if (hits + transfer.get("read_rh2d_pages", 0) != c["issued_shards"]
+            if (hits + transfer.get("read_rh2d_pages", 0) + transfer.get("read_tail_pages", 0) != c["issued_shards"]
                     or transfer.get("read_selected_bytes", 0) != selected_bytes
                     or transfer.get("read_rh2d_fallback_pages", 0)):
                 raise AssertionError("cache hits and direct cold reads do not account for delivered work")

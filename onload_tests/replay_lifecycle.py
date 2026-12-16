@@ -54,10 +54,15 @@ class ReplayLifecycle:
         self.max_active = max_active
         if self.write_bytes:
             per_reader = min(spec.topk, self.pages) * self.shape.page_bytes
-            readers = min(batch_size, data.io_workers, max_active)
+            readers = min(batch_size, max_active)
+            if not getattr(data.transfer, "scoped_reads", False):
+                readers = min(readers, data.io_workers)
             hint = self.store.window_bytes // 2 if data.cache is not None and (
                 data.hint != "none" or data.transfer.group_lookahead) else 0
-            reserved = per_reader * readers + hint
+            reserved = per_reader * readers
+            if hasattr(data, "writes"):
+                reserved = max(reserved, 2 * max(data.writes.depth, 1) * self.shape.max_object_bytes)
+            reserved += hint
             self.counts["foreground_reserve_bytes"] = reserved
             if self.write_bytes + reserved <= self.store.window_bytes:
                 if self.writer is None:

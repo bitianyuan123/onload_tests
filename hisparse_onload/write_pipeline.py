@@ -28,9 +28,10 @@ class WritePipeline:
                 self._pool.shutdown(wait=True)
                 self._pool = None
 
-    def write_layers(self, transfer, op_id, layers, layout, pairs, size):
+    def write_layers(self, transfer, op_id, layers, layout, pairs, size, *, tail_valid=None):
         """Write independent (role, source, base_ref) entries for one private page."""
-        entries = ((role, transfer, (op_id + role, source, layout, layout, pairs, size), dict(base_ref=base))
+        options = {} if tail_valid is None else dict(tail_valid=tail_valid, tail_exclusive=True)
+        entries = ((role, transfer, (op_id + role, source, layout, layout, pairs, size), dict(base_ref=base, **options))
                    for role, source, base in layers)
         return self.write_entries(transfer, entries, size)
 

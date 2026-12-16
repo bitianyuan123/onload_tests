@@ -101,9 +101,9 @@ class _LayerCache:
         self.resident = OrderedDict()
         self.rng = random.Random(f"{spec.seed}:{rid}:{layer}")
 
-    def select(self, spec, rid, step, recorded=None):
+    def select(self, spec, rid, step, recorded=None, *, growing=False):
         rng = self.rng
-        n, unique = spec.context_rows, spec.unique
+        n, unique = spec.context_rows + (step if growing else 0), spec.unique
         locality = spec.locality_rows or max(unique, n // 16)
         if recorded is not None:
             rows = [int(row) for row in recorded]
@@ -115,7 +115,7 @@ class _LayerCache:
             rows.extend(_outside(rng, n, self.resident, cold))
             rng.shuffle(rows)
         elif spec.pattern == "window":
-            start = (n - locality + step) % n
+            start = n - locality if growing else (n - locality + step) % n
             rows = [(start + offset) % n for offset in rng.sample(range(locality), unique)]
         elif spec.pattern == "hotspot":
             hot = sum(rng.random() < spec.hotspot_fraction for _ in range(unique))
@@ -232,6 +232,60 @@ def _traced_layer(emit, clock_ns, run_start, layer, batch, records, plan, backen
     emit(dict(frame, **detail, requests=requests, event="layer_end", status="ok", end_ns=clock_ns()))
 
 
+class _DecodeWindows:
+    """Time each issued batch once, even when several requests share its timestamp."""
+
+    def __init__(self, backend):
+        self.warmup = getattr(backend, "warmup_steps", 0)
+        self.measure_cpu = getattr(backend, "measure_cpu", False)
+        self.cpu = self.warm_cpu = self.tokens = 0
+        self.durations = []
+        self.previous = None
+        self.intervals = {"same_batch": [], "rotated": [], "admit_or_release": []}
+        self.issued = Counter()
+
+    def record(self, batch, records, epoch, start, end, process_ns):
+        self.cpu += process_ns
+        if self.warmup and any(len(records[rid]["tokens"]) < self.warmup for rid in batch):
+            self.previous = None
+            return
+        self.tokens += len(batch)
+        self.warm_cpu += process_ns
+        self.durations.append(end - start)
+        if self.previous is not None:
+            members, previous_epoch, previous_end = self.previous
+            if epoch != previous_epoch:
+                group = "admit_or_release"
+            else:
+                group = "same_batch" if members == batch else "rotated"
+            self.intervals[group].append(end - previous_end)
+            self.issued[group] += len(batch)
+        self.previous = batch, epoch, end
+
+    @staticmethod
+    def _summary(values, tokens):
+        elapsed = sum(values)
+        summary = dict(samples=len(values), tokens=tokens, elapsed_ns=elapsed,
+                       tokens_per_s=tokens * 1e9 / elapsed if elapsed else None)
+        for label, ns in (_quantiles(values) or {}).items():
+            if label != "p99" or len(values) >= 256:
+                summary[label + "_ms"] = ns / 1e6
+        return summary
+
+    def finish(self, layers):
+        groups = {key: self._summary(values, self.issued[key]) for key, values in self.intervals.items()}
+        groups["stable"] = self._summary(self.intervals["same_batch"] + self.intervals["rotated"],
+                                         self.issued["same_batch"] + self.issued["rotated"])
+        active = self._summary(self.durations, self.tokens)
+        result = dict(schema=1, warmup_steps=self.warmup, batches=len(self.durations),
+                      batch_layers=len(self.durations) * layers, tokens=self.tokens,
+                      active_ns=active["elapsed_ns"], active_tokens_per_s=active["tokens_per_s"],
+                      active_batch_ms={k[:-3]: v for k, v in active.items() if k.endswith("_ms")}, intervals=groups)
+        if self.measure_cpu:
+            result["process_cpu_ns"] = self.warm_cpu
+        return result
+
+
 def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_trace=None,
                clock_ns=time.monotonic_ns, sleep=time.sleep):
     """Call layer_trace(record) synchronously for diagnostic runs. Layer timing spans the whole batch."""
@@ -257,6 +311,7 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
     residency_epoch = 0
     residency_itls = {"unchanged": [], "admit_or_release": []}
     schedule = hashlib.sha256()
+    windows = _DecodeWindows(backend)
     start = clock_ns()
     lifecycle = getattr(backend, "lifecycle", None)
     if lifecycle is not None:
@@ -265,12 +320,14 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
     def elapsed():
         return clock_ns() - start
 
+    growing = bool(getattr(backend, "decode_steps", 0))
+
     def plan(layer, batch):
         selections = []
         for rid in batch:
             step = len(records[rid]["tokens"])
             source = None if row_trace is None else row_trace[rid, step, layer]
-            choice = active[rid][layer].select(spec, rid, step, source)
+            choice = active[rid][layer].select(spec, rid, step, source, growing=growing)
             selections.append(choice)
             per_step[step][len(choice.misses)] += 1
             hashes[rid].update(row_vector.pack(*choice.rows))
@@ -304,6 +361,7 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
                 for rid in batch:
                     if rid in lifecycle.pending:
                         records[rid]["backing_ready"] = lifecycle.history_ready(rid) - start
+            cpu_start = time.process_time_ns() if windows.measure_cpu else 0
             sweep_start = elapsed()
             for layer in range(spec.layers):
                 if layer_trace is None:
@@ -311,6 +369,8 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
                 else:
                     _traced_layer(layer_trace, clock_ns, start, layer, batch, records, plan, backend)
             issued = elapsed()
+            cpu_ns = time.process_time_ns() - cpu_start if windows.measure_cpu else 0
+            windows.record(batch, records, residency_epoch, sweep_start, issued, cpu_ns)
             decode_ns += issued - sweep_start
             if lifecycle and (lifecycle.pending or lifecycle.retiring):
                 lifecycle.sweeps.append((start + sweep_start, start + issued))
@@ -357,6 +417,9 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
     for digest in hashes:
         trace.update(digest.digest())
     decode_s = decode_ns / 1e9
+    metrics["steady_decode"] = windows.finish(spec.layers)
+    if windows.measure_cpu:
+        metrics["decode_active_process_cpu_ns"] = windows.cpu
     if layer_trace is not None:
         metrics["run_start_ns"] = start
     cohort_itl = {name: {"samples": len(values), "quantiles_ms": _quantiles(values)}

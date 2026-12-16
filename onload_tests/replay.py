@@ -41,6 +41,8 @@ def parser(argv):
     p.add_argument("--describe", action="store_true", help="print dimensions without allocating KV or opening workers")
     p.add_argument("--backend", choices=("local", "fixture", "datasystem"), default="local")
     p.add_argument("--device", choices=("cuda", "cpu"), default="cpu")
+    p.add_argument("--decode-writeback", action=argparse.BooleanOptionalAction, default=False,
+                   help="append one freshly generated KV row after every request-layer and grow the visible history")
     p.add_argument("--residency-arm", choices=("hbm", "pinned", "ds-local", "staged", "required"),
                    help="collect steady batch-layer distributions with strict history placement")
     p.add_argument("--config", type=Path)
@@ -126,6 +128,11 @@ def execute(a):
                   max_active=a.max_active, batch_size=a.batch_size, io_workers=a.io_workers, verify=a.verify, request_kv_bytes=initial_bytes,
                   max_active_history_bytes=min(a.requests, a.max_active) * initial_bytes)
     arm = a.residency_arm
+    if a.decode_writeback:
+        final = shape.request_bytes(a.context_rows + a.steps, a.layers)
+        result.update(decode_writeback=True, final_kv_bytes_per_request=final,
+                      max_active_history_bytes=min(a.requests, a.max_active) * final,
+                      decode_source_bytes=min(a.requests, a.max_active) * a.steps * a.layers * shape.row_bytes)
     if arm:
         result["residency_arm"] = arm
         expected = ("local", None) if arm in ("hbm", "pinned") else (
@@ -230,18 +237,22 @@ def execute(a):
         backend = {"hbm": DeviceHistory, "ds-local": LocalStoreHistory}.get(arm, TimedReplay)
         if a.local_copy == "vllm":
             backend = NativePinnedHistory
+    if a.decode_writeback:
+        from .growing_replay import growing_backend
+        backend = growing_backend(backend)
     data = backend(shape, context_rows=a.context_rows, layers=a.layers, hot_rows=a.hot_rows,
                     device=a.device, store=store, owner_id=a.owner_id, consumer_id=a.consumer_id,
                     verify=a.verify, local_pinned=pinned, local_copy=("spans" if a.local_copy == "vllm" else a.local_copy or "packed"), io_workers=a.io_workers,
                     cache_bytes=a.host_cache_bytes, admission_hits=a.host_cache_admission_hits, hint=a.host_cache_hint,
                     group_lookahead=a.host_cache_group_lookahead,
                     warmup_steps=a.cache_warmup_steps, sample_placement=a.sample_worker_placement,
-                    configured_fill=a.host_cache_fill, measure_cpu=a.measure_fill_cpu or bool(arm),
+                    configured_fill=a.host_cache_fill, measure_cpu=a.measure_fill_cpu or bool(arm) or a.decode_writeback,
                     reuse_window_bytes=a.reuse_window_bytes,
+                    **({"decode_steps": a.steps} if a.decode_writeback else {}),
                     **({"max_active": min(a.max_active, a.requests)} if a.local_copy == "vllm" else {}))
     provenance = collect_evidence(config={} if arm and store is None else config,
                                   manifest_path=a.deployment_manifest, key_file=a.evidence_key_file, store=store)
-    if a.measure_fill_cpu or arm:
+    if a.measure_fill_cpu or arm or a.decode_writeback:
         session_start = perf_counter_ns()
         cpu_start, main_start = process_time_ns(), thread_time_ns()
     try:
@@ -254,7 +265,7 @@ def execute(a):
                                 row_trace=row_trace, layer_trace=write_layer if trace else None)
     finally:
         data.close()
-    if a.measure_fill_cpu or arm:
+    if a.measure_fill_cpu or arm or a.decode_writeback:
         result["session_wall_ns"] = perf_counter_ns() - session_start
         result["replay_cpu"] = dict(process_ns=process_time_ns() - cpu_start, main_thread_ns=thread_time_ns() - main_start)
     if a.ttft_slo_ms is not None:

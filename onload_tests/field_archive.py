@@ -53,6 +53,9 @@ host_cache_admission_ns host_cache_submit_ns host_cache_drain_release_ns host_ca
 host_cache_miss_pages host_cache_miss_selected_bytes host_cache_batch_pages host_cache_batch_fences
 write_pipeline_pages write_pipeline_wait_ns write_pipeline_bypass_pages write_pipeline_peak
 write_base_read_ns write_bind_ns write_submit_ns write_drain_ns commit_ns
+read_scoped_batches read_scoped_pages read_scoped_window_splits write_base_read_bytes
+write_tail_fork_bytes write_tail_budget_bypasses write_tail_flush_bytes write_tail_pages read_tail_pages
+tail_capacity_bytes tail_used_bytes tail_peak_bytes write_selected_bytes write_object_bytes write_ns
 """
 PROFILE_NUMBERS = set("""
 line cpu thread request_id step layer time_ns end_ns duration_ns count period weight value pct samples
@@ -175,7 +178,7 @@ def run_summary(run):
             and shape["dtype"] in ("float16", "float32", "bfloat16")
             and work["pattern"] in ("controlled", "hotspot", "window", "uniform", "recorded"),
             "unsupported workload or layout")
-    runtime = numbers(run, "max_active batch_size io_workers verify layer_trace_enabled session_wall_ns window_bytes "
+    runtime = numbers(run, "max_active batch_size io_workers verify layer_trace_enabled decode_writeback session_wall_ns window_bytes "
                       "peak_window_bytes process_maxrss_bytes cuda_peak_allocated_bytes request_kv_bytes owner_fill")
     for key, allowed in {"backend": ("local", "fixture", "datasystem", "hbm"),
                          "mode": ("local", "fixture", "staged", "required", "hbm", "ds-local"),
@@ -189,11 +192,27 @@ def run_summary(run):
     require(type(warm) is int and 0 <= warm < work["steps"], "invalid warmup")
     samples["steady_itl_ms"] = [b - a for req in replay["per_request"]
                                 for a, b in zip(req["token_ms"][warm:], req["token_ms"][warm + 1:])]
+    window = replay.get("steady_decode")
+    decoded = {}
+    if window is not None:
+        require(window["schema"] == 1 and window["warmup_steps"] == warm, "unexpected decode timing schema")
+        steady = numbers(window, "schema warmup_steps batches batch_layers tokens active_ns active_tokens_per_s process_cpu_ns")
+        steady["active_batch_ms"] = numbers(window["active_batch_ms"], "p50 p95 p99")
+        steady["intervals"] = {
+            k: numbers(window["intervals"][k], "samples tokens elapsed_ns tokens_per_s p50_ms p95_ms p99_ms")
+            for k in ("stable", "same_batch", "rotated", "admit_or_release")
+        }
+        decoded["steady_decode"] = steady
     timing = data.get("residency_timings") or {}
     phase = numbers(timing, "samples shadow_miss_rows")
-    for key in ("onload_ns", "attention_ns", "layer_ns"):
+    for key in ("onload_ns", "attention_ns", "layer_ns", "writeback_ns"):
         if timing.get(key):
             phase[key] = numbers(timing[key], "p50 p95 p99" if phase["samples"] >= 256 else "p50 p95")
+    for group in ("writeback_boundary", "writeback_partial"):
+        key = group + "_ns"
+        if timing.get(key):
+            count = phase[group + "_samples"] = timing[group + "_samples"]
+            phase[key] = numbers(timing[key], "p50 p95 p99" if count >= 256 else "p50 p95")
     cache = data.get("host_cache") or {}
     phases = {k: numbers(v, "batch_layers request_layers selected_rows hbm_miss_rows selected_bytes "
                             "shard_demands sampled_demand_objects already_on_a_objects host_cache_hit_pages "
@@ -225,8 +244,18 @@ def run_summary(run):
                                   "history_thread_cpu_ns retire_thread_cpu_ns peak_accounted_requests"),
                 throughput=numbers(replay, "wall_s decode_active_s decode_active_tokens_per_s tokens_per_s "
                                    "requests_per_s completed_requests generated_tokens peak_batch"),
-                cpu=numbers(run.get("replay_cpu"), "process_ns main_thread_ns"),
+                cpu=dict(numbers(run.get("replay_cpu"), "process_ns main_thread_ns"),
+                         **numbers(replay, "decode_active_process_cpu_ns")), **decoded,
                 counters=numbers(data, "build_payload_ns created_object_bytes created_objects publish_ns placement_ns "
+                                 "batch_index_batches batch_index_h2d_calls batch_index_h2d_bytes batch_index_scratch_bytes "
+                                 "batch_index_device_scratch_bytes batch_index_gather_calls batch_index_pack_ns "
+                                 "batch_index_submit_ns hbm_upload_calls hbm_upload_bytes hbm_upload_scratch_bytes "
+                                 "attention_index_ns attention_compute_submit_ns attention_wait_ns "
+                                 "decode_source_prepare_ns decode_source_peak_bytes decode_write_receipts_ns "
+                                 "decode_writeback_ns decode_written_rows verified_decode_rows decode_written_bytes decode_commits "
+                                 "decode_committed_bytes decode_tail_updates decode_superseded_objects "
+                                 "decode_replace_discard_ns decode_write_metadata_ns decode_write_owner_ns "
+                                 "decode_write_checksum_ns decode_unsealed_bytes decode_unsealed_shards final_kv_bytes_per_request "
                                  "issued_shards referenced_shard_bytes topk_rows unique_selected_rows miss_rows "
                                  "onload_ns attention_ns attention_batches release_pool_ns hot_hit_unique_rows "
                                  "duplicate_selections selected_onload_bytes verification_ns verified_attention_outputs "
@@ -288,7 +317,9 @@ def layer_rows(path, info, run, keep):
                 origin = row["run_start_ns"]
                 requests = [[r[k] for k in ("request_id", "step", "miss_rows")] for r in row["requests"]]
                 require(all(type(n) is int and n >= 0 for r in requests for n in r), "invalid layer request")
-                sample = numbers(row, "layer planning_ns onload_ns attention_ns verification_ns issued_shards selected_onload_bytes")
+                sample = numbers(row, "layer planning_ns onload_ns attention_ns verification_ns issued_shards "
+                                 "selected_onload_bytes writeback_ns attention_index_ns "
+                                 "attention_compute_submit_ns attention_wait_ns")
                 sample.update(line=line, start_ns=row["start_ns"] - origin, end_ns=row["end_ns"] - origin,
                               requests=requests, transfer=numbers(row.get("transfer_deltas"), TRANSFER))
                 keep(sample["onload_ns"], sample)
