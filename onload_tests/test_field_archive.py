@@ -92,10 +92,13 @@ class ArchiveTests(unittest.TestCase):
         self.selected["profiles"] = [dict(tool="spe", run=9, role="a-worker", path=trace.name, population=1,
                                           lost=0, score="count", clock="aggregate", raw_sha256="f" * 64)]
         patch_text = self.base / "manual.patch"
-        patch_text.write_text("--- a/pkg/module.py\n+++ b/pkg/module.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n")
+        patch_text.write_text("--- a/pkg/module.py\n+++ b/pkg/module.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+                              "--- /dev/null\n+++ b/pkg/new.py\n@@ -0,0 +1 @@\n+x = 2\n"
+                              "--- a/pkg/old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n")
         self.selected["reviewed"] = [dict(kind="patch", path=patch_text.name, sha256=archive.digest(patch_text.read_bytes()))]
         manifest = self.build()
         self.assertEqual(archive.verify(self.out, self.plan), manifest)
+        self.assertEqual((self.out / "review-01-patch.patch").read_bytes(), patch_text.read_bytes())
         self.assertEqual((manifest["samples"], len(manifest["files"])), (7, 4))
         self.assertNotIn("private-site", "".join(p.read_text() for p in self.out.iterdir()))
         summaries = lines(self.out / "runs.jsonl")
@@ -158,8 +161,14 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(archive.verify(self.out, self.plan)["max_files"], 4)
 
     def test_unsanitized_and_binary_review_never_published(self):
+        change = self.base / "change.patch"
+        for line in ("--- /dev/null/other", "+++ /dev/null unsafe", "+++ /private-site/path",
+                     "+save('/dev/null')", "GIT binary patch", "Binary files a/x and b/x differ"):
+            change.write_text("--- /dev/null\n" + line + "\n")
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                archive.inventory(change)
         path = self.base / "handwritten.md"
-        for text in (b"token\x00key\n", b"\xff\n", b"192.0.2.1\n", b"0x1234567890\n", b"api_key=x\n",
+        for text in (b"--- /dev/null\n", b"token\x00key\n", b"\xff\n", b"192.0.2.1\n", b"0x1234567890\n", b"api_key=x\n",
                      b"GIT binary patch\n", b"/private-site/work\n", b"user@site\n", b"sample\n" * 5001,
                      b"x" * archive.MAX_LINE_BYTES + b"\n", b"incomplete"):
             path.write_bytes(text)

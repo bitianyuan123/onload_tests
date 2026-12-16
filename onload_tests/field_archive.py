@@ -136,7 +136,8 @@ def inventory(path):
         for line in f:
             n += 1
             require(n <= MAX_LINES, "file exceeds line limit")
-            check_line(line)
+            if path.suffix != ".patch" or line not in (b"--- /dev/null\n", b"+++ /dev/null\n"):
+                check_line(line)
             if path.suffix == ".jsonl":
                 require(isinstance(strict_json(line), dict), "expected JSONL objects")
             sha.update(line)
