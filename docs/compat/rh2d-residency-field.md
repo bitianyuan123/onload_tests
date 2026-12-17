@@ -1,6 +1,6 @@
 # 交给现场 agent 的完整任务
 
-当前版本请先读 [R4 现场执行任务](residency-r4-field.md)。本页保留旧版复现和专项步骤，R4 的分支、运行约束与安全要求见新入口。
+当前版本请先读 [R4 现场执行任务](residency-r4-field.md)和[新会话环境重建步骤](rh2d-environment.md)。本页保留旧版复现和专项步骤，R4 的分支、运行约束与安全要求见新入口。
 
 本文用于 R2 静态回放。测逐步新增 KV 请使用 [R3 现场任务](residency-r3-field.md)。
 

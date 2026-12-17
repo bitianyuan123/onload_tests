@@ -1,10 +1,10 @@
 # R4 现场 agent 执行任务
 
-建议新开现场会话并直接交给它分隔线后的全文。若已有会话持有现场临时部署状态，可以沿用，但新建工作目录和实验编号，不复用旧试验的运行结果。
+**本轮尚未开始，建议新开会话。** 可以复用已验证的服务、受控配置、插件源码与构建缓存。现场新建隔离工作区、运行编号和证据目录。保留旧会话供查询，不同时启动两套任务争用硬件。以下分隔线之后是完整任务。正文假定执行者没有任何历史对话。
 
-已有 R4 任务在运行时，可直接追加这段指令。
+若界面只适合粘贴一段，使用下面这段启动指令。先在受控目录取得本次发布的 onload_tests，链接均按本仓相对路径解析。
 
-> 继续当前测试，保留现有基线、工作树和已完成的轮次。用单独的 checkout 读取新版任务并运行归档工具，不在正在测量的仓库 pull。按新版 R4 任务第 3.1、4、5 节自主定位瓶颈、改代码、配对复测、决定保留或回滚，再分析下一项。每轮即时记账。最后从干净基线重放各仓补丁、重建并用未参与调参的负载复验。只在现场留存，遵守原有安全和总量限制。若当前保留集已影响过决策，换新种子并预先登记。
+> 你负责 HiSparse R4 双机现场测试、环境恢复、插件改造、性能瓶颈定位及自主迭代。先在独立目录按授权 clone 或 pull bitianyuan123/onload_tests 的 codex/rh2d-multirail，确认包含 docs/compat/rh2d-environment.md。完整阅读 docs/compat/residency-r4-field.md 分隔线后的所有任务和该环境指南，再执行至验收、干净重放及归档。R4 尚未运行。不要改动旧工作树或把旧成绩当基线。可执行的用户态改造自行完成，GPU 直写缺件时继续独立路径。禁止改动全局系统、内核或驱动，禁止传出文件、日志、代码、补丁或原始内容，禁止 push 和 PR。所有材料只留在现场，两端合计最多 50 个 UTF-8 文本文件，单文件最多 5,000 行、每行最多 16 KiB。
 
 ---
 
@@ -16,13 +16,52 @@
 
 **所有采集和改动只留现场。** 仅按授权 clone、pull。禁止外发文件、日志、代码、原始文本和补丁，禁止 push、建 PR、上传、借助外部会话搬运。只操作隔离实例和批准的进程，不改全局内核、驱动、安全策略或生产服务。最终 A+B 合计最多 50 个 UTF-8 文本文件，建议 A 38、B 12，每文件不超过 5,000 行，每行最多 16 KiB。清单、校验回执、方法、结果、失败和补丁均计入。禁止二进制、图片、压缩、perf.data、原始跟踪文件、base64 或拼接规避限制。所有敏感身份、网络地址、绝对路径、密钥、配置、真实请求和载荷必须脱敏。临时原始采集遵守现场更严格的规则。
 
+## 0　新会话的第一项工作
+
+先通读[RH2D 环境重建与 UB 软件栈](rh2d-environment.md)。按以下顺序执行，遇到前置缺件时推进其余相互独立的任务。新会话不得依赖旧 shell 变量、旧令牌、临时文件路径或会话记忆。
+
+| 顺序 | 工作 | 交付证据 |
+|---|---|---|
+| 1 | 两端只读盘点，找到原插件和穿刺交付物。确认旧部署无在途写，保护回滚点 | 记录版本、构建、服务、端口、授权范围和缺项。复用现存健康服务前先证明版本匹配 |
+| 2 | 按环境指南第 1–5 节核对设备、主存互通、部署和站点接口，随后执行本任务第 1 节的开发者测试 | 恢复 host URMA、SDK、双端共享包、认证会话。旧 dualreg 插件只支持主机槽时，实际补齐普通 CPU 和 GPU 子视图的导出、B 端导入以及消费流可见性 |
+| 3 | 按环境指南第 6 节做分层探针，再执行两种 mode 的功能准入 | 每条路径分别列通过、失败或受阻以及复验方法。单口和双口独立判定。先尝试修复可控缺件，再冻结可测路径 |
+| 4 | 第 2–3 节测未调优的 R4、快筛和归因。第 3.1 节从第一轮就记录每次取舍 | 先看无采样基线，再用小范围诊断解释因果。每轮对照修改前后，回滚负结果并重新排序 |
+| 5 | 第 4–5 节用干净重放和未参与选优的负载复测、比较容量并在两端分别归档 | 原始版、当前最优、逐轮负结果、最后补丁与复测能相互追溯。缺硬件能力单列，绝不填零 |
+
+原始对照是本轮四仓固定提交、必要适配修复和默认实现。适配修复单独留档。R2 的历史结果只用于提出假设。默认实现、同版开关选优、现场修改后的净收益、各版本独立选优后的收益分别报告。若要评价从 R2 到 R4 的改进，在相同机器条件下额外重跑可复现的旧版静态负载，不能将旧数据直接减去本轮结果。
+
+~~~mermaid
+flowchart TD
+    A[检查配套版本与现场能力] --> B[冻结本轮原始基线并运行对照]
+    B --> C[分段计时与系统剖析]
+    C --> D{有可验证的改进方向吗}
+    D -->|有| E[提出假设和反例，单项修改并补测试]
+    E --> F{正确性、故障测试及配对收益均通过吗}
+    F -->|通过| G[保留改动，更新当前对照]
+    F -->|未通过| H[记录失败与退化，安全回滚]
+    G --> I[记录每轮结果、证据与补丁]
+    H --> I
+    I --> C
+    D -->|已处理或达到边界| J[从干净基线重放补丁并重建]
+    J --> K[独立保留集复验和现场归档]
+~~~
+
 ## 1　核实版本、拓扑和失败边界
 
-A 挂 GPU，B 提供远端主存。保持现场配套 openEuler、GPU 驱动及 UB B089。更新隔离 checkout，记录真实 HEAD、分支、构建摘要和加载的 Python、客户端 DSO、算子、worker、插件。onload_tests、vLLM、SGLang 均用 bty 的 `codex/rh2d-multirail`，包含本文件、`onload_tests/residency_experiments.py`、`hisparse_onload/async_seal.py`，框架至少分别包含 `81ac44df38`、`f561e12059`。DataSystem 选 `codex/rh2d-multirail-b089` 的 `1ce04e7cf` 或后继，主线 `codex/rh2d-multirail-mainline` 的 `81013ec73` 单开复验。保留旧可用环境以便回滚。不要把历史补丁重复覆盖到新分支。
+A 挂 GPU，B 提供远端主存。保留现场配套 openEuler、驱动和 UB B089。仓库位于 GitHub 的 bitianyuan123 名下。两端先核对实际 HEAD 和差异，再锁定本次部署。不要从旧手册取提交号，也不要把历史补丁整批套用。
 
-在两端按[部署步骤](rh2d-residency-field.md)的“目标、版本和准备”及“首先证明数据路径”准备全新 PRIVATE、A_CONFIG、A_ID、B_ID、ENV_ID、DEPLOYMENT_MANIFEST、EVIDENCE_KEY_FILE、CLIENT、PROOF、MATRIX 和 ROUTES。使用独立测试命名空间、非持久化私有回放配置，owner ID 取目录实测值。重建与当前 SDK 匹配的 pybind 和本仓 CUDA 拷贝库，验证 `SetImmutableBatch` 与 `hisparse_copy_device`。只有 Python 覆盖时明确关闭受阻的原生候选。若已有持久化部署，另开实例验证原协议，禁止在真实请求上切换私有格式。
+| 仓库 | 分支 | 本轮起点 |
+|---|---|---|
+| onload_tests | `codex/rh2d-multirail` | 包含本任务和环境指南的同一发布提交，代码基线 `9fda7d2b5c4fde51d49196b48e6737d208449531`。按本轮指定的发布 SHA 检出，记录实际 HEAD |
+| yuanrong-datasystem | `codex/rh2d-multirail-b089` | `1ce04e7cfbab9a995ff6355b636a7f58e5938d87` |
+| vllm | `codex/rh2d-multirail` | `81ac44df38592e415d0d41775ecff287ed0cd88f` |
+| sglang | `codex/rh2d-multirail` | `f561e12059039465e07715afbbca6387445e8fc8` |
 
-先依次验证单口/双口写主存，再验证单口/双口写 GPU，最后验证稀疏行直写。总深度固定后才增加总深度。检查真实设备导出、注册、授权、B 端写入、哨兵、CQ、消费流可见性、每路完成 WR 与字节、回退为零和 A 的副本变化。确认单路异常、乱序完成、CQ 超时与关停排空。未证明 GPU 直写时将 required 标为 BLOCKED，继续其余四路。物理端口无法区分时注明，不能把两个逻辑连接写成两倍物理带宽。数据错、未知完成、内存泄漏、静默回退应停相关路径，保留未确认资源，查明并修复后重新从 check 开始。
+主线 `codex/rh2d-multirail-mainline` 的 `81013ec73` 不与当前 B089 互换。若另有兼容的独立环境才做主线复测。记录 A/B 实际 Python、客户端 DSO、算子、worker、插件和构建摘要。优先恢复原有现场服务和兼容改动，逐一判断是否仍需要。
+
+在两端按[环境指南](rh2d-environment.md)及[部署准备](rh2d-residency-field.md#目标版本和准备)准备 PRIVATE、A_CONFIG、A_ID、B_ID、ENV_ID、DEPLOYMENT_MANIFEST、EVIDENCE_KEY_FILE、CLIENT、PROOF、MATRIX。使用独立测试命名空间、非持久化私有回放配置，owner ID 取目录实测值。重建与当前 SDK 匹配的 pybind 和本仓 CUDA 拷贝库，验证 `SetImmutableBatch` 与 `hisparse_copy_device`。只有 Python 覆盖时明确关闭受阻的原生候选。若已有持久化部署，另开实例验证原协议，禁止在真实请求上切换私有格式。
+
+完成下方预检后，依次验证单口/双口写主存，再验证单口/双口写 GPU，最后验证稀疏行直写。总深度固定后才增加总深度。检查真实设备导出、注册、授权、B 端写入、哨兵、CQ、消费流可见性、每路完成 WR 与字节、回退为零和 A 的副本变化。确认单路异常、乱序完成、CQ 超时与关停排空。未证明 GPU 直写时将 required 标为 BLOCKED，继续其余四路。物理端口无法区分时注明，不能把两个逻辑连接写成两倍物理带宽。数据错、未知完成、内存泄漏、静默回退应停相关路径，保留未确认资源，查明并修复后重新从 check 开始。
 
 以下 Bash 在 A 端仓库根、已激活的现场环境、同一会话执行。先做独立 CPU 与 CUDA 预检。遇到硬件或构建缺口先排查，不能用 mock 代替现场结果。
 
@@ -58,6 +97,8 @@ done
 ~~~
 
 `residency_smoke` 会新建私有命名空间。预期两种 owner、优化开关前后各验证 64 个输出和新增行，32 次 decode 提交，窗口归零。优化组应有 32 次封页、借用 2,048 B，SET 键 192 → 128。检查 GET 次数和打包实走路径。若没有新原生绑定，先修复该项，或记录受阻并跳过 native、both、retire、history、combo、combo-borrow，继续独立候选。缺 scatter 时单独测分段 H2D，不能声称使用了 scatter。运行[框架验收](rh2d-residency-field.md)中的 vLLM、SGLang 适配测试，含单进程 CUDA、共享前缀、克隆、尾页、最后引用释放、PD 排除、取消和回执丢失。单列因依赖跳过的测试。
+
+在第 2 节前执行[环境指南第 6 节](rh2d-environment.md)的实物探针和 [field_campaign gate](rh2d-residency-field.md#首先证明数据路径)。只在已验证的拓扑和相同部署下设置 ROUTES。双口受阻但单口通过时先用单口做五路径。生产端和消费端有任一组件改变，复验受影响功能并重新冻结对照。若某个独立测试返回 77 或其他非零状态，保留 stderr、退出码、失败阶段和原因，在新目录重试，处理完再继续可执行组。脚本中的 `set -e` 用于避免把失败当成功，不能把首个命令失败当成整轮任务结束。
 
 ## 2　先做小规模验证，再按成本分组
 
@@ -186,7 +227,7 @@ done
 
 `residency_tune` 用于同一软件构建内选策略。跨代码版本分别运行 `residency_matrix compare`，再按第 3.1 节配对，保留各自真实身份。禁止改指纹或混用两种构建选优。测补丁净收益时固定策略，另列每版各自选优后的结果。每个版本用独立目录、输出文件和部署清单。
 
-先在干净基线上按[补丁重放步骤](field-archive.md#现场补丁的生成与重放)重建保留组合，跑通 check。冻结代码、配置、主指标和保护线后，再打开未用于调参的保留集。原始版和最终版都要用相同保留负载测量。若依据保留结果再次改动，该组转为探索数据，另选并预先登记新种子做最终复验。
+先用探索与训练负载完成选优。然后在干净基线上按[补丁重放步骤](field-archive.md#现场补丁的生成与重放)重建保留组合，跑通 check。冻结代码、配置、主指标和保护线后，再打开未用于调参的保留集。原始版和最终版都要用相同保留负载测量。若依据保留结果再次改动，该组转为探索数据，另选并预先登记新种子做最终复验。
 
 先把下列 TRAIN_NAMES 按快筛结果改成有实际触发证据的候选。缺失能力单列 BLOCKED，基线始终放在第一位。先过功能与采样开销关，至少三轮，对有争议的点五轮。不同进程避免缓存污染。每个策略目录内按正序、逆序和轮换顺序执行。跨策略也反转先后独立复测以排查温度漂移。
 
@@ -212,24 +253,31 @@ PY
         --workload "$PRIVATE/r4train.json" --policies "$policy"
     TRAIN_ARGS+=(--matrix "$PRIVATE/r4train-$name")
 done
-HOLD=(--arms "$ARMS" --case origin --rounds 3 --workload "$PRIVATE/r4hold.json")
-run_residency_trial r4hold-base "${HOLD[@]}" --policies "$PRIVATE/r4pol/tail.json"
+SELECTED=()
 for goal in onload decode lifecycle; do
     if python -S -m onload_tests.residency_tune --goal "$goal" --arms "$DS" "${TRAIN_ARGS[@]}" \
         --save "$PRIVATE/r4-$goal.json" >"$PRIVATE/r4-$goal.selection"; then
-        run_residency_trial "r4hold-$goal" "${HOLD[@]}" --policies "$PRIVATE/r4-$goal.json"
+        SELECTED+=("$goal")
     else
         printf '选优未通过，检查稳定性、样本量和运行证据 %s\n' "$goal"
     fi
 done
 ~~~
 
-训练策略在保留集之前冻结。若 required 准入成功，用相同训练负载再跑独立的 required 策略组。纯直写无进程缓存，增量组保留足够私有尾页。带热缓存、单口、双口各独立成组。优选后合并对应 DS 策略，再以相同种子、相同已验证拓扑重跑五路径。下例先用已验收的基础直写，已有 required 选优时用其结果替换 r4direct.json。若训练不稳定，保留基准并披露未决项。
+训练策略在保留集之前冻结。三个目标的选优全部完成后再开启保留集。若 required 准入成功，先用相同训练负载跑独立的 required 策略组。纯直写无进程缓存，增量组保留足够私有尾页。带热缓存、单口、双口各独立成组。优选后合并对应 DS 策略，再以相同种子、相同已验证拓扑重跑五路径。下例先用已验收的基础直写，已有 required 选优时用其结果另存新策略文件，替换下例的 r4direct.json 输入。若训练不稳定，保留基准并披露未决项。下例的 default 是无私有尾页的默认策略，base 是选优使用的 tail 对照。另给出未开尾页、开尾页及最终组合之间的差异。训练和保留集之间若切换终端，按本次成功的选优记录重建 SELECTED 数组，不得凭文件存在认定选优通过。
 
 ~~~bash
+HOLD=(--arms "$ARMS" --case origin --rounds 3 --workload "$PRIVATE/r4hold.json")
+run_residency_trial r4hold-default "${HOLD[@]}" --policies "$PRIVATE/r4pol/base.json"
+run_residency_trial r4hold-base "${HOLD[@]}" --policies "$PRIVATE/r4pol/tail.json"
+for goal in "${SELECTED[@]}"; do
+    run_residency_trial "r4hold-$goal" "${HOLD[@]}" --policies "$PRIVATE/r4-$goal.json"
+done
 if [[ ${ROUTES:-staged} == both ]]; then
-    winner="$PRIVATE/r4-decode.json"
-    if [[ ! -s $winner ]]; then winner="$PRIVATE/r4pol/tail.json"; fi
+    winner="$PRIVATE/r4pol/tail.json"
+    for goal in "${SELECTED[@]}"; do
+        if [[ $goal == decode ]]; then winner="$PRIVATE/r4-decode.json"; fi
+    done
     python - "$winner" "$PRIVATE/r4direct.json" >"$PRIVATE/r4five.json" <<'PY'
 import json,sys
 from pathlib import Path

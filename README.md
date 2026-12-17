@@ -1,6 +1,6 @@
 # HiSparse on DataSystem
 
-**当前版本 R4**　[现场 agent 完整任务](docs/compat/residency-r4-field.md) · [优化设计、接口与验证证据](docs/compat/residency-r4-design.md) · [现场数据留存](docs/compat/field-archive.md)
+**当前版本 R4**　[新会话先读，RH2D 环境重建与 UB 软件栈](docs/compat/rh2d-environment.md) · [现场 agent 完整任务](docs/compat/residency-r4-field.md) · [优化设计、接口与验证证据](docs/compat/residency-r4-design.md) · [现场数据留存](docs/compat/field-archive.md)
 
 **2026-12-16 持续 decode 与增量写回**　[R2 现场复核](docs/compat/residency-r2-evidence.md) · [R3 设计与 CPU 验证](docs/compat/residency-r3-incremental.md) · [R3 现场 agent 任务](docs/compat/residency-r3-field.md)
 
@@ -16,7 +16,7 @@ staged 缓存填充可选择 SDK 整页复制或 B 直接写入 A 的双注册�
 
 持续 decode 的本地 pinned 缓存已接入两个读模式。缓存和 worker 的命中分别计量，现场可直接使用[三级读路径、对照矩阵和 agent prompt](docs/compat/hisparse-host-cache.md)。
 
-本分支可在同一发布物中选择 `staged` 或 `required`。现场从[RH2D 准入、六组容量实验和可复制的 agent prompt](docs/compat/rh2d-campaign.md)开始。[双模式接口与计量口径](docs/compat/hisparse-route-comparison.md)说明配对条件。使用 `python -S -m onload_tests.route_matrix plan` 可在无 GPU 的开发机上列出全部现场用例。
+本分支可在同一发布物中选择 `staged` 或 `required`。旧版[RH2D 准入和六组容量实验](docs/compat/rh2d-campaign.md)用于专项复现。[双模式接口与计量口径](docs/compat/hisparse-route-comparison.md)说明配对条件。使用 `python -S -m onload_tests.route_matrix plan` 可在无 GPU 的开发机上列出全部现场用例。
 
 这个仓库提供共享行搬运算子 `hisparse_onload`、阶段一 CPU mock、双机功能与性能测试，以及三个模块的设计文档。框架和存储适配分别在 vLLM、SGLang 和 Yuanrong DataSystem 的配套分支开发。[设计文档阅读指南](docs/README.md) · [本机回归与双机验收](docs/hisparse-阶段一开发与双机测试.md)
 

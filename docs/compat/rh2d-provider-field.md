@@ -1,5 +1,7 @@
 # RH2D 现场 provider 接入与 staged / required 配对验收
 
+**新会话先读[环境重建、UB 栈和现场改造](rh2d-environment.md)，按 [R4 任务](residency-r4-field.md) 固定版本与安全边界。** 本页提供接口契约和专项复现命令。历史基线不覆盖 R4 版本。
+
 A 是挂 GPU 的消费端，B 持有 DataSystem 的不可变 KV 分片。两个模式都在 B 写回 prefill 和私有 decode 页，使用相同的页身份、前缀、选行计划及 GPU 热槽。staged 在 A 的受限主机窗口物化分片，再送入 GPU。required 把所选范围交给 B，B 直接向 A 本次分配的 GPU 子视图发起 WRITE，消费流可见后才能读热槽。框架、SDK 和数据格式均可沿用 RH 版本。[配套提交与开关](rh2d-field-20261213.md)
 
 ## 现场交付物能接到哪一层
@@ -60,7 +62,7 @@ RPC 代理仅在确实收到本次 bind 的“已拒绝且无注册”应答时�
 
 请在独立 RH2D 会话完成下列任务。目标是用同一套 RH 制品、同一份 A 配置和相同的 B 源分布，验证 staged 与 required 的稀疏换入正确性，并量出相同 miss 负载下的 p99。主存池验收若正在用同一设备，先做版本、插件和命令预检，另约空闲窗口采集性能。记录共享仓提交、B089 worker/SDK 制品、GPU/UB 版本、allocator 类型及物理端口。独立测试命名空间和输出目录留在现场。
 
-1. A checkout `onload_tests` 的 `codex/rh2d-multirail` 指定发布提交，现场 DataSystem 使用 `codex/rh2d-multirail-b089` 的 `9c214434f`。从 checkout 根目录运行测试；确保使用的 Python 同时看见匹配的共享包入口元数据、SDK、torch 和站点插件。单口起步。准备一份私有 `A_CONFIG`，其中 local/owner 分别指向 A/B，两个 mode 只用 CLI 切换。将 `A_ID`、`B_ID` 设为目录报告的两个 worker 身份，`OUT` 用一个新的绝对目录。在 A 执行：
+1. A checkout `onload_tests` 的 `codex/rh2d-multirail` 指定发布提交，现场 DataSystem 使用 `codex/rh2d-multirail-b089`，当前按 R4 的版本表，`9c214434f` 仅用于旧版复现。从 checkout 根目录运行测试；确保使用的 Python 同时看见匹配的共享包入口元数据、SDK、torch 和站点插件。单口起步。准备一份私有 `A_CONFIG`，其中 local/owner 分别指向 A/B，两个 mode 只用 CLI 切换。将 `A_ID`、`B_ID` 设为目录报告的两个 worker 身份，`OUT` 用一个新的绝对目录。在 A 执行：
 
 ```bash
 set -eu
@@ -117,7 +119,7 @@ python -m onload_tests.route_matrix summarize --out "$OUT/$TOPOLOGY" --cell "$CE
   >"$OUT/$TOPOLOGY/$CELL-comparison.json"
 ```
 
-保留原始 capture 用于现场复查。可共享脱敏 JSON、每轮表格、配套提交、已验证的具体设备组合和阻塞项；配置、授权描述符、密钥和原始端点映射留在现场。
+按[本机留存规则](field-archive.md)在现场复查 capture。所有结果和补丁仅限现场。配置、授权描述符、密钥和原始端点映射不得写入最终留档。
 
 ## CUDA-pinned 主存槽注册与现场接线
 
