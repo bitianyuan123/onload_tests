@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -22,6 +23,7 @@ class _Client(NativeKVFixture):
         self.objects["unrelated"] = b"preserve"
         self.pages = set()
         self.exact = 0
+        self.intervals = []
 
     def init(self):
         pass
@@ -34,6 +36,7 @@ class _Client(NativeKVFixture):
 
     def read_intervals(self, items):
         self.exact += len(items)
+        self.intervals.extend(k for k, _, _ in items)
         result = _Intervals(Buffer(self.objects[k][s:s+n]) for k, s, n in items)
         result.native_calls = len(items)
         return result
@@ -72,6 +75,26 @@ class WorkerMetadataProbeTest(unittest.TestCase):
         self.assertEqual(self.config["namespace"], "existing")
         self.assertEqual(out["page_bytes"], 9216)
         self.assertNotIn("query_meta_events", json.dumps(out))
+        self.assertEqual(out["indexed_objects"], 3)
+        self.assertEqual(len(set(self.client.intervals)), 3)
+        self.assertNotEqual(self.client.intervals[0], self.client.intervals[-1])
+        self.assertTrue(all(".m.data2." in key for key in self.client.intervals))
+
+    def test_chunk_and_budget_override_is_scoped(self):
+        with patch.dict(os.environ, HISPARSE_CHUNK_INDEX_MAX_BPS="1", HISPARSE_SPARSE_CHUNK_BYTES="0"):
+            out = probe.probe(self.config, "B", "A", 1024)
+            self.assertEqual(out["chunk_bytes"], 1024)
+            self.assertEqual(os.environ["HISPARSE_CHUNK_INDEX_MAX_BPS"], "1")
+            self.assertEqual(os.environ["HISPARSE_SPARSE_CHUNK_BYTES"], "0")
+
+    def test_fragment_must_never_register_a_complete_replica(self):
+        read = self.client.read_intervals
+        def promote(items):
+            self.client.pages.add(items[0][0])
+            return read(items)
+        with patch.object(self.client, "read_intervals", side_effect=promote):
+            with self.assertRaisesRegex(probe.ProbeError, "exclusively"):
+                probe.probe(self.config, "B", "A")
 
     def test_failure_closes_only_private_request(self):
         with patch.object(self.client, "read_intervals", side_effect=RuntimeError("private address")):
@@ -96,21 +119,95 @@ class MetadataEvidenceTest(unittest.TestCase):
         self.consumer = dict(a_access=[self.access], a_info=[self.a])
         self.owner = dict(b_info=[self.b])
         self.tags = probe._tags(self.run_id)
-        events, query, pulls = [], [], []
+        events, query, pulls, hints = [], [], [], []
         for name, tag in self.tags.items():
             for i in range(3 if name == "three_disjoint" else 1):
                 prefix = f"2026 | I | source |   | tid | {tag};child{i} |  | "
                 events.append(prefix + "0 | DS_POSIX_GET | 15 | 9216 | private-object\n")
                 if name in probe._COLD:
                     query.append(prefix + "Query metadata from master: private-address, object_count: 1, request id: x\n")
+                    if name not in probe._HINTED:
+                        hints.append(query[-1])
                     if name != "page_cold":
+                        hit = int(name in probe._HINTED)
+                        hints.append(prefix + f"HiSparse owner hints: hits={hit}, misses={1-hit}\n")
                         query.append(prefix + "Remote get request:[private-request] object:[private-object]\n")
-                        pulls.append(prefix + f"Processing pull object[private-object] offset[{i*576}] size[576]\n")
+                        hints.append(query[-1])
+                        offset = probe._OFFSETS[name][i] * 576
+                        pulls.append(prefix + f"Processing pull object[private-object] offset[{offset}] size[576]\n")
                     else:
                         pulls.append(prefix + "Processing pull obj[private-object] offset[0] size[0], cost: 0.1ms\n")
         self.access.write_text("".join(events))
         self.a.write_text("".join(query))
         self.b.write_text("".join(pulls))
+        self.hints = "".join(hints)
+
+    def test_saved_queries_must_match_hits_and_remote_pulls(self):
+        self.a.write_text(self.hints)
+        self.assertEqual(probe.scan(self.run_id, **self.consumer)["status"], "INCOMPLETE")
+        a = probe.scan(self.run_id, expect_owner_hints=True, **self.consumer)
+        b = probe.scan(self.run_id, expect_owner_hints=True, **self.owner)
+        self.assertEqual(a["status"], "OBSERVED")
+        self.assertEqual(b["status"], "OBSERVED")
+        self.assertEqual(a["consumer_cold_trace_sha256"], b["owner_cold_trace_sha256"])
+        both = probe.scan(self.run_id, expect_owner_hints=True, **self.consumer, **self.owner)
+        self.assertEqual(both["status"], "OBSERVED")
+        rows = list(both["phases"].values())
+        self.assertEqual([r["query_meta_events"] for r in rows], [1, 0, 1, 0, 0])
+        self.assertEqual([r["owner_hint_hits"] for r in rows], [4, 3, 0, 0, 0])
+        self.assertEqual([r["owner_hint_misses"] for r in rows], [1, 0, 0, 0, 0])
+        self.assertEqual([r["pull_events"] for r in rows], [5, 3, 1, 0, 0])
+
+    def test_bad_or_missing_hits_and_retries_do_not_pass(self):
+        marker = "HiSparse owner hints: hits=1, misses=0"
+        for altered in ("", marker.replace("hits=1", "hits=2"), "Query metadata from master: x, object_count: 1"):
+            self.a.write_text(self.hints.replace(marker, altered, 1))
+            out = probe.scan(self.run_id, expect_owner_hints=True, **self.consumer)
+            self.assertEqual(out["status"], "INCOMPLETE")
+            self.assertIsNone(out["phases"]["disjoint"]["query_meta_events"])
+        hit = next(s for s in self.hints.splitlines() if marker in s)
+        self.a.write_text(self.hints + hit.replace(marker, "Query metadata from master: x, object_count: 1") + "\n")
+        self.assertEqual(probe.scan(self.run_id, expect_owner_hints=True, **self.consumer)["status"], "INCOMPLETE")
+
+    def test_duplicate_and_incorrect_ranges_cannot_substitute_for_cold_reads(self):
+        data = self.b.read_text()
+        self.assertEqual(probe.scan(self.run_id, **self.owner, chunk_bytes=1024)["status"], "INCOMPLETE")
+        for altered in (data.replace("offset[3456]", "offset[0]"), data.replace("size[576]", "size[0]", 1),
+                        data.replace("size[0]", "size[576]"),
+                        data + data.splitlines(keepends=True)[0]):
+            self.b.write_text(altered)
+            self.assertEqual(probe.scan(self.run_id, **self.owner)["status"], "INCOMPLETE")
+
+    def test_missing_get_service_event_blocks_hint_pass(self):
+        self.a.write_text(self.hints.replace("Remote get request:[", "no remote event", 1))
+        out = probe.scan(self.run_id, expect_owner_hints=True, **self.consumer)
+        self.assertFalse(out["remote_get_controls_complete"])
+        self.assertEqual(out["status"], "INCOMPLETE")
+
+    def test_verified_batch_path_requires_singleton_pulls_and_owner_ranges(self):
+        event = "[Get] Remote pull, count: 1, path: TCP"
+        single = "Remote get request:[private-request] object:[private-object]"
+        baseline = self.a.read_text()
+        for enabled, lines in ((False, baseline), (True, self.hints)):
+            def scan():
+                return probe.scan(self.run_id, expect_owner_hints=enabled, expect_batch=True,
+                                  **self.consumer, **self.owner)
+
+            self.a.write_text(lines)
+            self.assertEqual(scan()["status"], "INCOMPLETE")
+            batched = lines.replace(single, event)
+            self.a.write_text(batched)
+            result = scan()
+            self.assertEqual(result["status"], "OBSERVED")
+            self.assertEqual([r["remote_batch_events"] for r in result["phases"].values()], [5, 3, 0, 0, 0])
+            self.assertEqual(result["consumer_cold_trace_sha256"], result["owner_cold_trace_sha256"])
+            for replacement in ("", single, event.replace("1,", "2,")):
+                self.a.write_text(batched.replace(event, replacement, 1))
+                self.assertEqual(scan()["status"], "INCOMPLETE")
+            self.a.write_text(batched)
+            self.b.write_text(self.b.read_text().replace("offset[3456]", "offset[1]"))
+            self.assertEqual(scan()["status"], "INCOMPLETE")
+            self.b.write_text(self.b.read_text().replace("offset[1]", "offset[3456]"))
 
     def test_split_and_combined_aggregate_only(self):
         a = probe.scan(self.run_id, **self.consumer)

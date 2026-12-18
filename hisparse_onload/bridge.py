@@ -62,6 +62,13 @@ def _release_device_read(lease, destination, stream):
 
 def open_store(config, *, require_prefix_candidate=False, host_only=False):
     """Open a session; host-only metadata and whole-page clients need no device provider."""
+    backend = config.get("backend", "datasystem")
+    if backend == "mooncake":
+        from .mooncake import open_mooncake_store
+
+        return open_mooncake_store(config, require_prefix_candidate=require_prefix_candidate, host_only=host_only)
+    if backend != "datasystem":
+        raise ValueError("unsupported HiSparse store backend")
     from yr.datasystem.hisparse import HiSparseStore
 
     if require_prefix_candidate and not callable(
@@ -173,6 +180,10 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
         if limit and (mode != "required" or getattr(store, "device_gather_limit", 0) != limit
                       or not callable(getattr(store, "gather_device_batch", None))):
             raise RuntimeError("owner device gather requires required mode and the matching SDK capability")
+    return _configure_host_cache(store, cache_options, mode, fill_path, profile)
+
+
+def _configure_host_cache(store, cache_options, mode, fill_path, profile):
     if cache_options is not None:
         admission = cache_options.pop("admission_hits", 2)
         hybrid = cache_options.pop("allow_required_hits", False)

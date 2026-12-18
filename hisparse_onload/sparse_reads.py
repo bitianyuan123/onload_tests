@@ -84,11 +84,12 @@ def choose_ranges(store, ref, ranges, policy, *, admit=False, granularity=None):
         starts = [0, *sorted(cuts[:policy.max_ranges-1]), len(segments)]
         segments = [(segments[a][0], segments[b-1][1]) for a, b in zip(starts, starts[1:])]
     total = sum(hi - lo for lo, hi in segments)
+    scratch = len(segments) > 1 and getattr(store, "packed_intervals", False) is not True
     if policy.mode == "auto":
         cost = total + policy.fixed_cost_bytes + (len(segments) - 1) * policy.range_cost_bytes
-        if cost * 100 > ref.size * policy.max_percent or (len(segments) > 1 and 2 * total > ref.size):
+        if cost * 100 > ref.size * policy.max_percent or (scratch and 2 * total > ref.size):
             return full
-    if len(segments) > 1 and 2 * total > getattr(store, "window_bytes", ref.size):
+    if scratch and 2 * total > getattr(store, "window_bytes", ref.size):
         return full
     return tuple((lo, hi - lo) for lo, hi in segments)
 
