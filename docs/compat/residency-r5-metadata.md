@@ -1,5 +1,7 @@
 # R5　从 token 到对象引用，哪些元数据应该留在本地
 
+> 本页保留 R5 基线。R6 已加入可选的 worker 位置提示。当前版本见 [R6 实测与限制](residency-r6-design.md)，现场执行请按 [R6 任务](residency-r6-field.md) 选择版本和探针。
+
 [读取与写入设计](residency-r5-sparse-design.md) · [B 端会话和权限](r5-owner-metadata.md) · [现场验证任务](residency-r5-field.md) · [R4 证据索引](residency-r4-review-and-r5.md)
 
 ## 需求与取舍

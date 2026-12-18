@@ -1,6 +1,10 @@
 # HiSparse on DataSystem
 
-**R5 当前版本**　[元数据分层、只读复用与实测](docs/compat/residency-r5-metadata.md) · [精准读取与分块校验设计、接口和验证](docs/compat/residency-r5-sparse-design.md) · [现场 agent 完整任务](docs/compat/residency-r5-field.md) · [R4 复核与 R5 前缀、池端合批设计](docs/compat/residency-r4-review-and-r5.md)
+**R6 当前版本**　[实测结论、位置提示与区间合并](docs/compat/residency-r6-design.md) · [现场 agent 完整任务](docs/compat/residency-r6-field.md) · [双 worker 诊断与恢复](docs/compat/r6-worker-probe.md) · [逐轮结果](docs/compat/r6-local-results.jsonl)
+
+**跨后端与设备**　[Mooncake 实现和运行方法](docs/compat/mooncake-store.md) · [vLLM、SGLang、昇腾、MemCache 与 LMCache 源码复核](docs/compat/hisparse-ascend-survey.md) · [可执行的 KV 页契约](docs/compat/portable-page-schema.md)
+
+**R5 基线**　[元数据分层、只读复用与实测](docs/compat/residency-r5-metadata.md) · [精准读取与分块校验设计、接口和验证](docs/compat/residency-r5-sparse-design.md) · [现场 agent 完整任务](docs/compat/residency-r5-field.md) · [R4 复核与 R5 前缀、池端合批设计](docs/compat/residency-r4-review-and-r5.md)
 
 **R4 基线**　[RH2D 环境重建与 UB 软件栈](docs/compat/rh2d-environment.md) · [R4 历史任务](docs/compat/residency-r4-field.md) · [优化设计、接口与验证证据](docs/compat/residency-r4-design.md) · [现场数据留存](docs/compat/field-archive.md)
 
