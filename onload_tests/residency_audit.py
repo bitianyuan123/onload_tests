@@ -13,14 +13,14 @@ from .replay_workload import _quantiles, request_latency_samples
 from .residency_matrix import _decode_metrics
 
 
-def _load(root):
+def _load(root, *, parse_receipt=strict_json, include_system=False):
     review = root / "review"
     manifest = strict_json((review / "manifest.json").read_bytes())
     require(manifest["schema"] == 1 and manifest["policy"] == "local-only", "unsupported archive")
     original = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     receipt = root / "final" / "archive-verify.json"
     if receipt.exists():
-        verification = strict_json(receipt.read_bytes())
+        verification = parse_receipt(receipt.read_bytes())
         require(verification["manifest_sha256"] == digest(original) and verification["mode"] == "verify"
                 and verification["status"] == "LOCAL_REVIEW", "receipt mismatch")
     runs, sources, samples = {}, {}, defaultdict(list)
@@ -47,9 +47,13 @@ def _load(root):
         rid, kind = meta["run"], meta["kind"]
         require(rid in runs and len(rows) == meta["kept"] <= meta["population"], "source count mismatch")
         if kind == "profile":
-            continue
-        require(kind in ("requests", "layers") and kind not in indexed[rid], "unexpected replay source")
-        require(meta["replay_sha256" if kind == "layers" else "sha256"] == runs[rid]["sha256"],
+            if not (include_system and meta.get("system")):
+                continue
+            kind = "system"
+        else:
+            require(kind in ("requests", "layers"), "unexpected replay source")
+        require(kind not in indexed[rid], "duplicate replay source")
+        require(meta["sha256" if kind == "requests" else "replay_sha256"] == runs[rid]["sha256"],
                 "unrelated source")
         require(meta["population"] == meta["kept"] and all(r["selection"] == "all" for r in rows),
                 "subsampled evidence cannot reconstruct exact distributions")

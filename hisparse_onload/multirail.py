@@ -56,7 +56,7 @@ class MultiRailProvider:
     def __init__(self, transport, rails, *, stripe_threshold_bytes, max_wr_bytes,
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
                  require_queue_depth=False, batch_control=True, time_control_calls=False, owner_fill=False,
-                 grouped_post=False):
+                 grouped_post=False, device_gather_limit=0):
         if isinstance(rails, str):
             raise ValueError("rails must be a sequence of distinct connection names")
         self.rails = tuple(rails)
@@ -100,6 +100,19 @@ class MultiRailProvider:
         self._next = 0
         self._next_wr_id = 1
         self._profile = {rail: Counter() for rail in self.rails} if profile else {}
+        if type(device_gather_limit) is not int or not 0 <= device_gather_limit <= 64:
+            raise ValueError("device_gather_limit must be an integer in [0,64]")
+        self.device_gather_limit = device_gather_limit
+        self._batch_client = None
+        if device_gather_limit:
+            from .owner_gather import DeviceGatherClient
+
+            self._batch_client = DeviceGatherClient(self)
+
+    def gather_verified_device_batch(self, items, destination, *, stream):
+        if self._batch_client is None:
+            raise NotImplementedError("owner device gather is disabled")
+        return self._batch_client.gather(items, destination, stream)
 
     @property
     def supports_request_affinity(self):

@@ -5,9 +5,17 @@ def _names(prefix, names):
     return tuple(prefix + name for name in names.split())
 
 
-TUNING = _names("HISPARSE_", """PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS
+SPARSE_TUNING = _names("HISPARSE_", """SPARSE_CHUNK_BYTES CHUNK_INDEX_MAX_BPS READ_POLICY READ_MAX_RANGES READ_MAX_PERCENT
+READ_RANGE_COST_BYTES READ_MERGE_GAP_BYTES READ_FIXED_COST_BYTES READ_PROMOTE_RANGES
+READ_PROMOTE_BUDGET_BYTES READ_TRACK_PAGES""")
+_SPARSE_FIELDS = "policy_pages auto_pages capable_pages fallback_pages pages ranges bytes saved_bytes pack_bytes"
+SPARSE = _names("read_sparse_", _SPARSE_FIELDS + " admit_pages logical_bytes plan_ns promoted_pages promoted_bytes")
+SPARSE_SDK = _names("sparse_", """pages ranges selected_bytes fallback_pages unindexed_pages backend_missing_pages
+aligned_full_pages copy_bytes copy_ns""")
+TUNING = SPARSE_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
-WRITE = _names("write_", """metadata_prepare_ns queue_ns task_ns native_batch_calls native_fallback_groups
+WRITE = _names("write_", """indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
+metadata_prepare_ns queue_ns task_ns native_batch_calls native_fallback_groups
 data_receipts failed_groups intent_set_ns intent_set_calls intent_set_keys data_set_ns data_set_calls data_set_keys
 receipt_set_ns receipt_set_calls receipt_set_keys intent_verify_ns intent_verify_calls receipt_verify_ns receipt_verify_calls""")
 FALLBACK = _names("read_pack_fallback_", "non_cuda destinations empty overlap payload descriptors no_scatter quota oom")
@@ -16,6 +24,16 @@ wait_ns scatter_available_batches scatter_missing_batches planned_batches planne
 runs_2_batches runs_3_4_batches runs_5p_batches reject_ns""")
 CACHE = _names("cache_", """ordered_groups range_check_ns mixed_groups group_hot_pages group_cold_pages
 hot_wait_ns cold_service_ns hot_deferred_groups""")
+GATHER = _names("owner_sparse_", _SPARSE_FIELDS) + tuple("""device_gather_calls device_gather_objects owner_read_groups owner_logical_bytes
+owner_cached_pages owner_cached_bytes owner_copy_bytes
+owner_policy_mismatches owner_resolve_ns owner_resolve_keys owner_local_metadata_hits owner_resolve_calls
+owner_native_calls owner_native_keys owner_materialized_bytes owner_native_ns owner_checksum_ns owner_unmeasured_groups
+device_export_ns device_rpc_ns owner_check_ns owner_claim_ns owner_acquire_ns owner_bind_ns
+owner_transfer_ns owner_release_ns owner_zero_length_cqes post_batch_calls""".split())
+RESOLVE = tuple("""resolve_calls resolve_keys resolve_unique_keys resolve_hits resolve_ns retain_snapshot_calls
+resolve_manifest_hits resolve_manifest_fetch_keys resolve_manifest_fetch_calls resolve_manifest_get_keys resolve_manifest_get_calls
+live_manifest_bytes live_manifest_pages live_manifest_rejections retain_validation_calls retain_validation_ns retain_validation_keys
+read_reservations read_requested_refs read_joined_refs""".split())
 SEAL = _names("seal_", "inline submitted confirmed copy_bytes borrowed_bytes peak commit_ns wait_ns enqueue_ns")
 OBSERVE = ("attention_deferred", "seal_poll_ns") + _names("observe_", """ordinal batch main_cpu_ns process_cpu_ns voluntary_switches
 involuntary_switches gc_count gc_ns cuda_index_ns cuda_compute_ns cuda_attention_ns read_queue_ns read_wall_ns
@@ -39,13 +57,56 @@ def metrics(data, env):
         raise ValueError("pending seal")
     if env.get("HISPARSE_SEAL_BORROW") and tx.get("seal_copy_bytes"):
         raise ValueError("sealed write borrow fell back to a copy")
-    result = {k: sdk.get(k, 0) for k in (*WRITE, "write_metadata_ns", "write_owner_ns", "write_checksum_ns",
+    if env.get("HISPARSE_DIRECT_ASYNC_SEAL") and data.get("decode_commits") and not tx.get("seal_confirmed"):
+        raise ValueError("no asynchronous direct seals confirmed")
+    limit = data.get("device_gather_limit", 0)
+    rails = data.get("rail_profile", {})
+    owner = {key: sum(rail.get(key, 0) for rail in rails.values()) for key in GATHER}
+    if env.get("HISPARSE_REQUIRE_OWNER_METADATA") and tx.get("read_rh2d_pages") and (
+            not limit or owner["owner_local_metadata_hits"] != tx["read_rh2d_pages"]):
+        raise ValueError("missing owner metadata coverage")
+    if owner["owner_policy_mismatches"]:
+        raise ValueError("owner read policy differs from client trial")
+    if limit or tx.get("read_owner_batches") or owner["device_gather_calls"]:
+        calls, pages = owner["device_gather_calls"], owner["device_gather_objects"]
+        if not (type(limit) is int and 1 <= limit <= 64 and 0 < calls <= pages <= limit * calls
+                and calls == tx.get("read_owner_batches")
+                and pages == tx.get("read_owner_batch_pages") == tx.get("read_rh2d_pages")
+                and owner["owner_logical_bytes"] >= tx.get("read_rh2d_selected_bytes", 0)
+                and owner["owner_resolve_keys"] == pages
+                and 0 <= owner["owner_local_metadata_hits"] <= pages
+                and owner["owner_resolve_calls"] == pages - owner["owner_local_metadata_hits"]
+                and 0 <= owner["owner_cached_pages"] <= pages
+                and 0 <= owner["owner_read_groups"] <= pages - owner["owner_cached_pages"]):
+            raise ValueError("device gather activation or accounting mismatch")
+    result = {k: sdk.get(k, 0) for k in (*WRITE, *RESOLVE, *SPARSE_SDK, "materialized_bytes", "write_metadata_ns", "write_owner_ns", "write_checksum_ns",
               "read_native_calls", "read_native_keys", "read_native_ns", "read_checksum_ns")}
-    result.update({k: tx.get(k, 0) for k in (*PACK, *CACHE, *SEAL,
+    result.update({k: tx.get(k, 0) for k in (*PACK, *CACHE, *SEAL, *SPARSE,
                    "read_pack_batches", "read_pack_fallback_batches", "read_pack_scatter_batches",
                    "read_scoped_batches", "read_scoped_pages", "read_host_cache_pages", "read_tail_pages",
+                   "read_owner_batches", "read_owner_batch_pages", "read_owner_batch_ns", "read_sealing_pages",
                    "read_pack_fences", "read_pack_h2d_bytes", "read_pack_selected_bytes")})
     result.update({k: data.get(k, 0) for k in ("publish_ns", "release_pool_ns", "placement_ns", "build_payload_ns")})
+    if limit:
+        result.update(owner, device_gather_limit=limit, objects_per_owner_call=pages / calls)
+    prefix = "owner_sparse_" if limit else "read_sparse_"
+    mode = env.get("HISPARSE_READ_POLICY", 0)
+    eligible = result[prefix + "policy_pages"]
+    auto = result[prefix + "auto_pages"]
+    sparse = result[prefix + "pages"]
+    capable = result[prefix + "capable_pages"]
+    fallback = result[prefix + "fallback_pages"]
+    size = result[prefix + "bytes"]
+    saved = result[prefix + "saved_bytes"]
+    ranges = result[prefix + "ranges"]
+    logical = owner["owner_logical_bytes"] if limit else result["read_sparse_logical_bytes"]
+    if (not 0 <= sparse <= capable <= eligible or not eligible - capable <= fallback <= eligible - sparse
+            or auto != (eligible if mode == 2 else 0) or (not mode and eligible)
+            or not sparse <= ranges <= size or not sparse <= saved or size + saved > logical
+            or not 0 <= result[prefix + "pack_bytes"] <= size
+            or (not sparse and (ranges or size or saved))
+            or (limit and mode and eligible != pages - owner["owner_cached_pages"])):
+        raise ValueError("sparse read policy or coverage accounting mismatch")
     for key in WRITE:
         if "decode_" + key in data:
             result["decode_" + key] = data["decode_" + key]

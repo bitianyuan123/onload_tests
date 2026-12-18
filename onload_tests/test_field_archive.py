@@ -25,6 +25,11 @@ def lines(path):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_site_auth_variables_are_private(self):
+        for name in ("HS_DUALREG_TOKEN", "SITE_TOKEN", "rpc-token", "accessToken"):
+            self.assertRegex(name + "=example", archive.UNSAFE)
+        self.assertNotRegex("cpu_ms_per_token=1", archive.UNSAFE)
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)

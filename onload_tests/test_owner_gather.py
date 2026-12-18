@@ -1,0 +1,498 @@
+import json
+import os
+from dataclasses import replace
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from hisparse_onload import DrainError, PageTransfer, RowLayout
+from hisparse_onload.multirail import MultiRailProvider, RailLimits
+from hisparse_onload.owner_gather import OwnerGatherService
+from hisparse_onload.owner_metadata import OwnerMetadata
+from hisparse_onload.registered_transport import DataSystemPoolEndpoint, RegisteredRailTransport
+from hisparse_onload.sparse_reads import ReadPolicy
+from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
+from .test_multirail import MemoryTransport, MemoryWrites
+
+
+class DeviceGatherTests(unittest.TestCase):
+    def setUp(self):
+        self.log, self.targets, self.objects = [], {}, {}
+        self.groups = []
+        self.kv = NativeKVFixture()
+        self.sdk = load_test_sdk()
+        quarantine = patch.object(self.sdk, "_device_gather_quarantine", [])
+        quarantine.start()
+        self.addCleanup(quarantine.stop)
+        self.owner = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True)
+        self.limits = {name: RailLimits(32, 4, 2, True) for name in ("first", "second")}
+        self.response_hook = lambda r: r
+        self.fail_cq = False
+        self.endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=self.resolve, bind_registered_group=self.bind)
+        self.service = OwnerGatherService(self.endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=4,
+                                          max_src_sge=4, queue_depth=2, max_source_bytes=2048)
+        self.endpoint.gather_device_batch = self.rpc
+        self.transport = RegisteredRailTransport(self.endpoint, self)
+        self.provider = self.make_provider()
+        self.consumer = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True,
+                                                rh2d_mode="required", device_read_provider=self.provider)
+        self.tx = PageTransfer(self.consumer, profile=True)
+        self.dst = torch.full((128,), 255, dtype=torch.uint8)
+        self.rows = RowLayout.linear(4, 4)
+        self.refs = []
+        for i in range(4):
+            ref = self.consumer.put(f"p{i}", bytes(range(i * 16, i * 16 + 16)))
+            self.objects[ref.key] = ref
+            self.refs.append(ref)
+        for key in ("hisparse_onload.owner_gather._quarantined", "hisparse_onload.bridge._quarantined",
+                    "hisparse_onload.multirail._quarantined", "hisparse_onload.registered_transport._quarantined"):
+            handle = patch(key, [])
+            handle.start()
+            self.addCleanup(handle.stop)
+        handle = patch("hisparse_onload.bridge._rh2d_destination",
+                       side_effect=lambda tensor, stream: (memoryview(tensor.numpy()), stream))
+        handle.start()
+        self.addCleanup(handle.stop)
+
+    def make_provider(self, limit=4):
+        return MultiRailProvider(self.transport, tuple(self.limits), stripe_threshold_bytes=8,
+                                 max_wr_bytes=4, max_src_sge=4, queue_depth=2,
+                                 time_control_calls=True, profile=True, device_gather_limit=limit)
+
+    def export_device_batch(self, destination, *, stream, call_id, rails, regions):
+        self.log.append("export")
+        self.assertFalse(self.targets)
+        self.targets[call_id] = (rails, regions, destination)
+        def release():
+            self.log.append("release")
+            self.targets.pop(call_id)
+        return SimpleNamespace(descriptor=call_id, release=release,
+                               wait_visible=lambda **kw: self.log.append("visible"))
+
+    def test_accounting_rejects_silent_bypass_and_partial_coverage(self):
+        from .residency_counters import metrics
+        self.tx.gather_batch([self.item(i, i) for i in range(4)])
+        data = dict(device_gather_limit=4, rail_profile=self.provider.stats(), transfer=self.tx.stats())
+        self.assertEqual(metrics(data, {})["objects_per_owner_call"], 4)
+        for change in (dict(device_gather_limit=0), dict(rail_profile={}),
+                       dict(transfer=dict(self.tx.stats(), read_rh2d_pages=5))):
+            with self.assertRaisesRegex(ValueError, "accounting mismatch"):
+                metrics(dict(data, **change), {})
+
+    def claim(self, grant, *, call_id, rails, regions, destination_bytes):
+        self.assertEqual(grant, call_id)
+        allowed, spans, dst = self.targets[grant]
+        self.assertEqual((allowed, spans, len(dst)), (rails, regions, destination_bytes))
+        self.log.append("claim")
+        return SimpleNamespace(descriptor=dst, release=lambda: self.log.append("revoke"),
+                               owner_scopes=getattr(self, "owner_scopes", ()))
+
+    def resolve(self, key):
+        return self.owner, self.objects[key]
+
+    def bind(self, view, dst, *, rails):
+        self.log.append("bind")
+        transport = MemoryTransport()
+        transport.data = view
+        if self.fail_cq:
+            transport.cq_hook = lambda batch: [replace(c, status=1) if c.rail == "second" else c for c in batch]
+        group = MemoryWrites(transport, dst, rails)
+        self.groups.append(group)
+        group.release = lambda: self.log.append("unbind")
+        return group
+
+    def rpc(self, request):
+        self.log.append("rpc")
+        response = self.service.gather_device_batch(json.loads(json.dumps(request)))
+        return self.response_hook(json.loads(json.dumps(response)))
+
+    def item(self, index, slot, *, dest=None, nrows=1):
+        return self.refs[index], self.dst if dest is None else dest, self.rows, self.rows, [
+            (r, slot + r) for r in range(nrows)]
+
+    def enable_sparse(self, policy="auto", *, source_cache_bytes=0, budget=2048):
+        self.intervals = []
+
+        def read_intervals(triples):
+            self.intervals.extend(triples)
+            return [Buffer(self.kv.objects[key][offset:offset + length]) for key, offset, length in triples]
+
+        self.kv.supports_read_intervals = lambda: True
+        self.kv.read_intervals = read_intervals
+        self.owner = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True, sparse_chunk_bytes=256)
+        self.provider.max_wr_bytes = 32
+        self.service = OwnerGatherService(self.endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=32,
+                                          max_src_sge=4, queue_depth=2, max_source_bytes=budget,
+                                          source_cache_bytes=source_cache_bytes,
+                                          read_policy=ReadPolicy(policy) if policy else None)
+        self.payload = bytes((i + (i // 256) * 53) % 256 for i in range(1024))
+        ref = self.owner.put("chunked", self.payload)
+        self.objects[ref.key] = ref
+        self.layout = RowLayout.linear(64, 16)
+        return ref
+
+    def sparse_item(self, ref, pairs):
+        return ref, self.dst, self.layout, self.layout, pairs
+
+    def total(self, name):
+        return sum(c.get(name, 0) for c in self.provider.stats().values())
+
+    def use_metadata(self):
+        self.table = OwnerMetadata()
+        self.allowed = set(self.refs)
+        self.owner_scopes = (self.table.install("decode", 1, self.owner, self.refs, is_live=self.allowed.__contains__),)
+        endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=self.table, bind_registered_group=self.bind)
+        self.service = OwnerGatherService(endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=4,
+                                          max_src_sge=4, queue_depth=2, max_source_bytes=2048,
+                                          source_cache_bytes=128, admission_hits=1)
+
+    def test_local_authority_still_checks_warm_owner_pages(self):
+        self.use_metadata()
+        for _ in range(2):
+            self.tx.gather_batch([self.item(0, 0), self.item(1, 1)])
+        self.assertEqual(self.total("owner_cached_pages"), 2)
+        self.assertEqual(self.total("owner_resolve_keys"), 4)
+        self.assertEqual(self.total("owner_local_metadata_hits"), 4)
+        self.assertEqual(self.total("owner_resolve_calls"), 0)
+        self.assertGreaterEqual(self.total("owner_acquire_ns"), self.total("owner_resolve_ns"))
+        self.allowed.remove(self.refs[1])
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.item(1, 1)])
+        self.assertEqual(self.log.count("bind"), 4)
+        self.table.close()
+
+    def test_grant_expiring_during_acquire_never_binds(self):
+        self.use_metadata()
+        read = self.owner.acquire_reads_with_stats
+
+        def expire(refs):
+            result = read(refs)
+            self.allowed.remove(refs[-1])
+            return result
+
+        with patch.object(self.owner, "acquire_reads_with_stats", expire), self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.item(1, 1)])
+        self.assertNotIn("bind", self.log)
+        self.assertFalse(self.owner.window_used)
+        self.table.close()
+
+    def test_unconfirmed_completion_holds_metadata_grants(self):
+        self.use_metadata()
+        self.fail_cq = True
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 0, nrows=2))
+        with self.assertRaises(TimeoutError):
+            self.table.close()
+
+    def test_owner_must_account_for_every_resolved_identity(self):
+        def corrupt(result):
+            result["reads"]["owner_resolve_calls"] -= 1
+            return result
+
+        self.response_hook = corrupt
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 0))
+        self.assertNotIn("visible", self.log)
+
+    def test_trial_rejects_owner_tuning_drift_even_with_identical_bytes(self):
+        from .residency_counters import metrics
+        self.response_hook = lambda result: dict(result, read_policy=["auto", 1, 50, 512, 0])
+        self.tx.gather_batch([self.item(0, 0)])
+        data = dict(device_gather_limit=4, rail_profile=self.provider.stats(), transfer=self.tx.stats())
+        with self.assertRaisesRegex(ValueError, "owner read policy"):
+            metrics(data, {})
+
+    def test_compact_owner_rebases_per_rail_without_repacking_sges(self):
+        with patch.dict(os.environ, HISPARSE_READ_POLICY="2"):
+            ref = self.enable_sparse(None)
+        self.tx.gather(*self.sparse_item(ref, [(48, 0), (2, 1), (49, 2)]))
+        self.assertEqual(self.intervals, [(ref.key, 0, 256), (ref.key, 768, 256)])
+        self.assertEqual(bytes(self.dst[:48]), self.payload[768:784] + self.payload[32:48] + self.payload[784:800])
+        self.assertTrue((self.dst[48:] == 255).all())
+        posts = sorted(self.groups[0].posted, key=lambda p: p[3])
+        self.assertEqual([p[2] for p in posts], [((256, 16), (32, 8)), ((40, 8), (272, 16))])
+        for metric, value in dict(posted_wrs=2, posted_sges=4, completed_bytes=48, owner_sparse_policy_pages=1,
+                                  owner_sparse_auto_pages=1, owner_sparse_capable_pages=1, owner_sparse_pages=1,
+                                  owner_sparse_ranges=2, owner_sparse_bytes=512, owner_sparse_saved_bytes=512,
+                                  owner_sparse_pack_bytes=512, owner_native_keys=2, owner_materialized_bytes=512,
+                                  owner_sparse_fallback_pages=0).items():
+            self.assertEqual(self.total(metric), value, metric)
+        self.assertFalse(self.owner.window_used)
+        self.assertFalse(self.consumer.profile_snapshot().get("materializations"))
+
+    def test_auto_mixes_old_and_dense_full_pages_with_single_interval(self):
+        ref = self.enable_sparse()
+        self.tx.gather_batch([self.sparse_item(ref, [(35, 0)]), self.sparse_item(ref, [(0, 1), (16, 2), (32, 3)]),
+                              self.item(0, 16)])
+        self.assertEqual(self.intervals, [(ref.key, 512, 256)])
+        self.assertEqual(bytes(self.dst[:64]), b"".join(self.payload[i:i + 16] for i in (560, 0, 256, 512)))
+        self.assertEqual(self.dst[64:68].tolist(), [0, 1, 2, 3])
+        self.assertEqual(self.total("owner_sparse_auto_pages"), 3)
+        self.assertEqual(self.total("owner_sparse_capable_pages"), 2)
+        self.assertEqual(self.total("owner_sparse_fallback_pages"), 1)
+        self.assertEqual(self.total("owner_sparse_saved_bytes"), 768)
+        self.assertEqual(self.total("owner_sparse_pack_bytes"), 0)
+
+    def test_auto_hot_promotion_never_caches_a_fragment_as_a_page(self):
+        ref = self.enable_sparse(source_cache_bytes=1024)
+        for row in (57, 1, 40):
+            self.tx.gather(*self.sparse_item(ref, [(row, 0)]))
+            self.assertEqual(bytes(self.dst[:16]), self.payload[row * 16:row * 16 + 16])
+        self.assertEqual(self.total("owner_sparse_pages"), 1)
+        self.assertEqual(self.total("owner_copy_bytes"), 1024)
+        self.assertEqual(self.total("owner_cached_pages"), 1)
+        self.assertEqual(self.total("owner_materialized_bytes"), 1280)
+        self.service.close()
+
+    def test_sparse_capability_and_temporary_budget_fall_back_before_binding(self):
+        ref = self.enable_sparse("sparse", budget=1024)
+        self.tx.gather(*self.sparse_item(ref, [(0, 0), (32, 1), (48, 2)]))
+        self.kv.supports_read_intervals = lambda: False
+        self.tx.gather(*self.sparse_item(ref, [(17, 0)]))
+        self.assertFalse(self.intervals)
+        self.assertEqual(self.total("owner_sparse_fallback_pages"), 2)
+        self.assertEqual(self.total("owner_materialized_bytes"), 2048)
+        self.assertEqual(bytes(self.dst[:16]), self.payload[272:288])
+
+    def test_corrupt_selected_block_aborts_whole_batch_before_first_bind(self):
+        ref = self.enable_sparse()
+        self.kv.objects[ref.key] = self.payload[:-1] + bytes([self.payload[-1] ^ 1])
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.sparse_item(ref, [(49, 1)])])
+        self.assertEqual(self.intervals, [(ref.key, 768, 256)])
+        self.assertFalse(self.groups)
+        self.assertFalse(self.owner.window_used)
+        self.assertTrue((self.dst == 255).all())
+
+    def test_ambiguous_cq_retains_compact_source_and_destination(self):
+        ref = self.enable_sparse()
+        self.fail_cq = True
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(53, 0)]))
+        self.assertEqual(self.owner.window_used, 256)
+        self.assertTrue(self.targets)
+        self.assertNotIn("release", self.log)
+
+    def test_wrong_compact_offsets_fail_before_binding_any_page(self):
+        ref = self.enable_sparse()
+        acquire = self.owner.acquire_sparse_reads
+
+        def misplaced(items):
+            leases, stats = acquire(items)
+            leases[-1].ranges = ((0, len(leases[-1].view)),)
+            return leases, stats
+
+        with patch.object(self.owner, "acquire_sparse_reads", misplaced), self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.sparse_item(ref, [(57, 1)])])
+        self.assertFalse(self.groups)
+        self.assertFalse(self.owner.window_used)
+        self.assertNotIn("visible", self.log)
+        self.assertTrue((self.dst == 255).all())
+
+    def test_inconsistent_compact_receipt_quarantines_destination(self):
+        ref = self.enable_sparse()
+
+        def inflate(receipt):
+            receipt["reads"]["owner_sparse_saved_bytes"] += 1
+            return receipt
+
+        self.response_hook = inflate
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(52, 0)]))
+        self.assertTrue(self.targets)
+        self.assertNotIn("visible", self.log)
+        self.assertNotIn("release", self.log)
+
+    def test_one_call_one_registration_multi_object_reordered_completions(self):
+        self.tx.gather_batch([self.item(i, 3*i, nrows=2) for i in range(4)], request_id="request")
+        self.assertEqual(self.log, ["export", "rpc", "claim"] + ["bind", "unbind"] * 4 +
+                         ["revoke", "visible", "release"])
+        self.assertEqual(self.dst.tolist()[:48], sum([list(range(i*16, i*16+8)) + [255]*4 for i in range(4)], []))
+        self.assertEqual(self.owner.profile_snapshot()["read_native_calls"], 1)
+        self.assertEqual(self.total("owner_resolve_calls"), 4)
+        self.assertEqual(self.total("owner_local_metadata_hits"), 0)
+        self.assertEqual(sum(c.get("owner_materialized_bytes", 0) for c in self.provider.stats().values()), 64)
+        self.assertEqual(self.consumer.profile_snapshot().get("materializations", 0), 0)
+        self.assertEqual(self.tx.stats()["read_owner_batch_pages"], 4)
+        self.assertEqual(self.tx.stats()["read_rh2d_selected_bytes"], 32)
+        stats = self.provider.stats()
+        self.assertEqual(sum(c["completed_bytes"] for c in stats.values()), 32)
+        self.assertEqual(sum(c.get("device_gather_calls", 0) for c in stats.values()), 1)
+        self.assertEqual(self.owner.window_used, 0)
+        self.assertFalse(self.targets)
+
+    def test_budget_alias_and_empty_split(self):
+        self.provider.device_gather_limit = 2
+        tx = PageTransfer(self.consumer, profile=True)
+        tx.gather_batch([self.item(0, 0), self.item(1, 1), self.item(2, 2), self.item(3, 2),
+                         self.item(1, 3, dest=self.dst.view(-1)), self.item(1, 3, nrows=0)])
+        self.assertEqual(self.log.count("rpc"), 4)
+        self.assertEqual(self.dst[8:12].tolist(), [48, 49, 50, 51])
+        self.assertEqual(tx.stats()["read_rh2d_pages"], 5)
+
+    def test_one_page_and_missing_capability(self):
+        with patch.object(self.owner, "acquire_reads_with_stats", None):
+            self.tx.gather(*self.item(1, 1))
+        self.assertEqual(self.log.count("rpc"), 1)
+        self.assertEqual(sum(r.get("owner_unmeasured_groups", 0) for r in self.provider.stats().values()), 1)
+        self.transport.gather_device_batch = None
+        with self.assertRaises(NotImplementedError):
+            self.make_provider()
+        with patch.dict(os.environ, HISPARSE_DIRECT_DEPTH="2", HISPARSE_DIRECT_CONCURRENT="1"):
+            with self.assertRaises(ValueError):
+                PageTransfer(self.consumer)
+
+    def test_growing_decode_with_sparse_owner_and_async_seal(self):
+        with patch.dict(os.environ, HISPARSE_READ_POLICY="2"):
+            self.kv.supports_read_intervals = lambda: True
+            self.kv.read_intervals = lambda batch: [
+                Buffer(self.kv.objects[k][start:start+n]) for k, start, n in batch]
+            self.service = OwnerGatherService(self.endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=4,
+                                              max_src_sge=4, queue_depth=2, max_source_bytes=2048)
+            self.provider = self.make_provider()
+            self.consumer = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True,
+                                                   rh2d_mode="required", device_read_provider=self.provider,
+                                                   sparse_chunk_bytes=16)
+            stats = self._growing_case()
+        self.assertGreater(self.total("owner_sparse_pages"), 0)
+        self.assertGreater(self.total("owner_sparse_saved_bytes"), 0)
+        self.assertEqual(self.total("owner_policy_mismatches"), 0)
+        self.assertFalse(stats["sdk"].get("materializations"))
+        self.assertGreater(stats["cache_phases"]["later"]["owner_sparse_pages"], 0)
+
+    def test_growing_decode_batches_selected_rows_and_seals_private_tails(self):
+        self._growing_case()
+
+    def _growing_case(self):
+        from .growing_replay import GrowingHistory
+        from .replay_kv import KVShape
+        from .replay_workload import ReplaySpec, run_replay
+
+        spec = ReplaySpec(requests=2, steps=10, layers=2, context_rows=16, topk=4,
+                          hot_rows=4, pattern="controlled", miss_count=3)
+        readers = {}
+
+        def authorize(key):
+            for state in history.requests.values():
+                for ref in state.pages.values():
+                    if getattr(ref, "key", None) == key:
+                        name = state.scope.store._source_scope
+                        if name not in readers:
+                            readers[name] = self.sdk.HiSparseStore(self.kv, 2048, namespace=name)
+                        return readers[name], ref
+            raise PermissionError("outside active requests")
+
+        def export(tensor, stream):
+            return memoryview(tensor.view(torch.uint8).numpy()).cast("B"), stream
+
+        self.endpoint._resolve = authorize
+        self.kv.get_object_locations = lambda keys: [(len(self.kv.objects[k]), ["B"]) for k in keys]
+        with (patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="2048", HISPARSE_DIRECT_ASYNC_SEAL="1",
+                         HISPARSE_ASYNC_SEAL_DEPTH="4", HISPARSE_SEAL_BORROW="1"),
+              patch("onload_tests.replay_kv._validate_direct_destination"),
+              patch("hisparse_onload.bridge._rh2d_destination", export)):
+            history = GrowingHistory(KVShape(4, 1, 4), context_rows=16, decode_steps=10, layers=2,
+                                     hot_rows=4, owner_id="B", consumer_id="A", store=self.consumer, verify=True,
+                                     warmup_steps=2)
+            try:
+                run_replay(spec, history, max_active=2, batch_size=2)
+            finally:
+                history.close()
+        stats = history.stats()
+        tx = stats["transfer"]
+        self.assertEqual(stats["verified_attention_outputs"], 40)
+        self.assertEqual(stats["verified_decode_rows"], 40)
+        self.assertEqual(tx["seal_confirmed"], 8)
+        self.assertEqual(tx["read_owner_batches"], self.log.count("rpc"))
+        self.assertLess(tx["read_owner_batches"], tx["read_rh2d_pages"])
+        self.assertEqual(tx["read_owner_batch_pages"], tx["read_rh2d_pages"])
+        self.assertFalse(self.targets)
+        self.assertFalse(any(reader.window_used for reader in readers.values()))
+        self.assertEqual(self.consumer.window_used, 0)
+        return stats
+
+    def test_bounded_owner_cache_rechecks_identity_without_another_native_get(self):
+        self.service = OwnerGatherService(self.endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=4,
+                                          max_src_sge=4, queue_depth=2, max_source_bytes=2048,
+                                          source_cache_bytes=16, admission_hits=2)
+        for _ in range(3):
+            self.tx.gather(*self.item(0, 0))
+        self.assertEqual(self.owner.profile_snapshot()["read_native_calls"], 2)
+        stats = self.provider.stats()
+        self.assertEqual(sum(r.get("owner_copy_bytes", 0) for r in stats.values()), 16)
+        self.assertEqual(sum(r.get("owner_cached_bytes", 0) for r in stats.values()), 16)
+        self.assertEqual(sum(r.get("owner_materialized_bytes", 0) for r in stats.values()), 32)
+        self.assertEqual(sum(r.get("owner_native_calls", 0) for r in stats.values()), 2)
+        self.assertFalse(any(r.get("owner_unmeasured_groups") for r in stats.values()))
+        self.assertEqual(self.owner.window_used, 0)
+        self.objects[self.refs[0].key] = self.refs[1]
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 1))
+        self.assertEqual(self.log.count("bind"), 3)
+
+    def test_owner_cache_eviction_and_close(self):
+        self.service = OwnerGatherService(self.endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=4,
+                                          max_src_sge=4, queue_depth=2, max_source_bytes=2048,
+                                          source_cache_bytes=16, admission_hits=1)
+        for i in (0, 1, 0):
+            self.tx.gather(*self.item(i, i))
+        self.assertEqual(self.owner.profile_snapshot()["read_native_calls"], 3)
+        self.service.close()
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 2))
+
+    def test_owner_lost_reply_keeps_private_guard_and_destination(self):
+        scope = self.consumer.private_request()
+        ref = scope.store.put("private", bytes(range(16)))
+        self.endpoint._resolve = lambda key: (scope.store, ref)
+        self.response_hook = lambda _: (_ for _ in ()).throw(TimeoutError())
+        with self.assertRaises(DrainError):
+            self.tx.for_store(scope.store).gather(ref, *self.item(0, 0)[1:])
+        self.assertTrue(self.targets)
+        with self.assertRaises(BufferError):
+            scope.close()
+
+    def test_cross_scope_and_unverified_source_never_post(self):
+        scope = self.consumer.private_request()
+        try:
+            with self.assertRaises(ValueError):
+                self.tx.for_store(scope.store).gather_batch([self.item(0, 1)])
+        finally:
+            scope.close()
+        self.assertFalse(self.log)
+        self.objects[self.refs[1].key] = self.refs[2]
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.item(1, 1)])
+        self.assertNotIn("bind", self.log)
+        self.assertEqual(self.owner.window_used, 0)
+
+    def test_bad_receipt_blocks_reuse(self):
+        self.response_hook = lambda r: dict(r, call="0"*32)
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(1, 1))
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(1, 1))
+        self.assertEqual(self.log.count("rpc"), 1)
+        self.assertTrue(self.targets)
+        self.assertNotIn("visible", self.log)
+
+    def test_single_rail_failure_quarantines_batch(self):
+        self.fail_cq = True
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(1, 1, nrows=2), self.item(3, 3)])
+        self.assertEqual(self.log.count("bind"), 1)
+        self.assertTrue(self.targets)
+        self.assertNotIn("visible", self.log)
+        self.assertNotIn("release", self.log)
+        self.assertGreater(self.owner.window_used, 0)
+
+    def test_sparse_spans_with_overlap_or_foreign_ranges_rejected_before_claim(self):
+        ref = self.refs[0]
+        for spans in ([[0, 1, 2], [1, 2, 2]], [[15, 0, 2]], [[1, 31, 2]], [[1, 1, True]]):
+            request = dict(version=1, call="0"*32, grant="invalid", destination_bytes=32,
+                           entries=[(ref.key, ref.size, ref.digest, spans, ["first"])])
+            with self.assertRaises(ValueError):
+                self.service.gather_device_batch(request)
+        self.assertFalse(self.log)

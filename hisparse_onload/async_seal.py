@@ -40,6 +40,7 @@ class DeferredSeals:
     def __init__(self):
         self.depth = int(os.getenv("HISPARSE_ASYNC_SEAL_DEPTH", "0"))
         self.borrow = os.getenv("HISPARSE_SEAL_BORROW") == "1"
+        self.allow_direct = os.getenv("HISPARSE_DIRECT_ASYNC_SEAL") == "1"
         self.workers = int(os.getenv("HISPARSE_ASYNC_SEAL_WORKERS", "1"))
         if self.depth not in (0, 1, 2, 4, 8, 16, 32, 64) or self.workers not in (1, 2, 4):
             raise ValueError("invalid async seal depth or worker count")
@@ -49,8 +50,10 @@ class DeferredSeals:
         self.held = 0
 
     def accepts(self, base):
-        return bool(self.depth and isinstance(base, PrivateTail)
-                    and base.transfer.rh2d_mode == "staged" and not getattr(base.transfer.store, "durable", True))
+        if not self.depth or not isinstance(base, PrivateTail) or getattr(base.transfer.store, "durable", True):
+            return False
+        mode = base.transfer.rh2d_mode
+        return mode == "staged" or (mode == "required" and self.allow_direct)
 
     def _complete(self, job):
         future, tail, install = job
@@ -104,7 +107,7 @@ class DeferredSeals:
 
     def _submit(self, tail, op_id, install):
         if not self.accepts(tail) or not tail.complete:
-            raise ValueError("only completed staged private tails can be sealed")
+            raise ValueError("asynchronous seal requires an eligible complete private tail")
         tx = tail.transfer
         store = tx.store
         self.poll()

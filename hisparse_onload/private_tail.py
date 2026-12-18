@@ -64,7 +64,8 @@ class PrivateTail:
                 _quarantined.append(self)
                 raise
             if self.transfer.profile:
-                self.transfer._record("read", start, self.size, done.copied_bytes, "tail", {})
+                counts = dict(read_sealing_pages=1, read_sealing_bytes=done.copied_bytes) if self.complete else {}
+                self.transfer._record("read", start, self.size, done.copied_bytes, "tail", counts)
 
 
 def _finish(tail, done, start, base_bytes, base_ns, fork_bytes):
@@ -91,7 +92,7 @@ def append_tail(tx, src, source, target, pairs, size, mask, exclusive, base, rea
     mask = index(mask)
     full = (1 << target.page_rows) - 1
     if defer_seal and (mask != full or not isinstance(base, PrivateTail) or base.complete
-                       or tx.rh2d_mode != "staged" or not exclusive):
+                       or tx.rh2d_mode not in ("staged", "required") or not exclusive):
         raise ValueError("deferred seal requires an exclusive incomplete private base")
     if size != target.page_bytes or not 0 < mask <= full - int(not defer_seal):
         raise ValueError("expected one incomplete private page")

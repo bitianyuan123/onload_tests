@@ -96,9 +96,12 @@ def multirail_settings(settings):
         transport_settings["transport_options"] = dict(per_transport)
     defaults = dict(stripe_threshold_bytes=65536, max_wr_bytes=262144, max_src_sge=8,
                     queue_depth=8, completion_timeout_s=30.0, require_queue_depth=False, batch_control=True,
-                    time_control_calls=False, owner_fill=False, grouped_post=False)
+                    time_control_calls=False, owner_fill=False, grouped_post=False, device_gather_limit=0)
     if options.keys() - defaults.keys():
         raise ValueError(f"unknown rh2d_multirail settings: {sorted(options.keys() - defaults.keys())}")
+    limit = options.get("device_gather_limit", 0)
+    if type(limit) is not int or not 0 <= limit <= 64:
+        raise ValueError("device_gather_limit must be an integer in [0,64]")
     return transport_name, tuple(rails), transport_settings, defaults | options
 
 

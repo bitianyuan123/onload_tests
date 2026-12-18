@@ -88,6 +88,11 @@ class TestProviderPreflight(unittest.TestCase):
                          {'ambiguous_entry_point', 'entry_point_missing', 'cuda_unavailable'})
 
     def test_old_sdk_and_source_checkouts(self):
+        with patch.dict(self.spec["rh2d_multirail"], device_gather_limit=4):
+            self.assertEqual(self.run_mode("staged")[0], 0)
+            rc, report = self.run_mode("required")
+            self.assertEqual(rc, 77)
+            self.assertTrue(any(r.get("missing") == ["gather_device_batch"] for r in report["checks"]))
         del self.sdk.acquire_device_read
         preflight.metadata.version.side_effect = preflight.metadata.PackageNotFoundError
         self.assertEqual(self.run_mode('staged')[0], 0)
@@ -102,7 +107,8 @@ class TestProviderPreflight(unittest.TestCase):
 
     def test_unknown_multirail_option_and_duplicate_rails(self):
         options = self.spec['rh2d_multirail']
-        for changes in ({'private-typo': 2}, {'rails': ['private-rail', 'private-rail']}):
+        for changes in ({'private-typo': 2}, {'rails': ['private-rail', 'private-rail']},
+                        {'device_gather_limit': 65}, {'device_gather_limit': True}):
             with self.subTest(changes=changes):
                 self.spec['rh2d_multirail'] = {**options, **changes}
                 self.assertEqual(self.run_mode('required')[0], 1)

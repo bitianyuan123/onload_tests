@@ -1,15 +1,20 @@
 """Bind a DataSystem owner service to allocation-scoped, registered WRITE queues."""
 
+from contextlib import ExitStack
 from threading import Lock
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
 from .host_cache_transport import HostSlot
 from .multirail import Completion, PostRejected, _optional_method
+from .owner_metadata import OwnerMetadata
 from .ops import DrainError, _quarantined
 
 
 _registered_groups = set()
 _registered_lock = Lock()
+_OWNER_SPARSE = ("owner_sparse_policy_pages", "owner_sparse_auto_pages", "owner_sparse_capable_pages",
+                 "owner_sparse_pages", "owner_sparse_ranges", "owner_sparse_bytes", "owner_sparse_saved_bytes",
+                 "owner_sparse_fallback_pages", "owner_sparse_pack_bytes")
 
 
 def _confirm_release(release):
@@ -37,23 +42,180 @@ class DataSystemPoolEndpoint:
         self.posted_length_on_zero = posted_length_on_zero
         self._limits = dict(limits)
         self._resolve = resolve_object
+        self._metadata = resolve_object if isinstance(resolve_object, OwnerMetadata) else None
         self._bind = bind_registered_group
 
     def limits(self, rail):
         return self._limits[rail]
 
     def acquire_verified_source(self, key, size, digest):
+        if self._metadata is not None:
+            raise PermissionError("owner metadata requires a batch with authenticated scopes")
         store, ref = self._resolve(key)
         if (ref.key, ref.size, ref.digest) != (key, size, digest):
             raise ValueError("requested source differs from the authorized object version")
         # The owner SDK pins the local immutable buffer and verifies the bytes under its window budget.
         return _PinnedSource(self, store.acquire_read(ref))
 
+    def acquire_verified_sources(self, identities, *, cache=None, admission_hits=2,
+                                 source_ranges=None, read_policy=None, max_source_bytes=None, owner_grant=None):
+        """Resolve all grants before accessing bytes. Cache hits still require an active scope."""
+        groups, admissions = {}, set()
+        hits = hit_bytes = fills = 0
+        stats = dict(owner_native_calls=0, owner_native_keys=0, owner_materialized_bytes=0,
+                     owner_native_ns=0, owner_checksum_ns=0, owner_unmeasured_groups=0)
+        stats.update(dict.fromkeys(_OWNER_SPARSE, 0))
+        with ExitStack() as cleanup:
+            started = perf_counter_ns()
+            permits = []
+            if self._metadata is not None:
+                resolved, permits = self._metadata.acquire(getattr(owner_grant, "owner_scopes", ()), identities)
+                for permit in permits:
+                    cleanup.callback(permit.release)
+            else:
+                resolved = []
+                for key, size, digest in identities:
+                    store, ref = self._resolve(key)
+                    if (ref.key, ref.size, ref.digest) != (key, size, digest):
+                        raise ValueError("requested source differs from the authorized object version")
+                    resolved.append((store, ref))
+            stats.update(owner_resolve_ns=perf_counter_ns() - started, owner_resolve_keys=len(resolved),
+                         owner_local_metadata_hits=len(permits), owner_resolve_calls=len(resolved) - len(permits))
+            sources = [None] * len(resolved)
+            for index, (store, ref) in enumerate(resolved):
+                if cache is not None and ref.size <= cache.capacity_bytes:
+                    guard = None if permits else store.acquire_cached_read_guard(ref)
+                    try:
+                        cached, admit = cache.observe(store, ref, admission_hits)
+                    except BaseException:
+                        if guard is not None:
+                            guard.release()
+                        raise
+                    if cached is not None:
+                        read = _CachedSource(cached, guard) if guard is not None else cached
+                        cleanup.callback(read.release)
+                        sources[index] = _PinnedSource(self, read)
+                        hits += 1
+                        hit_bytes += ref.size
+                        continue
+                    if guard is not None:
+                        guard.release()
+                    if admit:
+                        admissions.add(index)
+                groups.setdefault(id(store), (store, []))[1].append((index, ref))
+            cold_bytes = sum(ref.size for _, ref in resolved) - hit_bytes
+            extra_budget = max_source_bytes - cold_bytes if max_source_bytes is not None else 0
+            for store, group in groups.values():
+                requests = None
+                if read_policy is not None and read_policy.mode != "page":
+                    available = getattr(store, "window_bytes", cold_bytes) - getattr(store, "window_used", 0)
+                    slack = min(extra_budget, available - cold_bytes)
+                    requests = _owner_requests(store, group, source_ranges, read_policy, admissions, slack, stats)
+                if requests is not None:
+                    leases, counts = store.acquire_sparse_reads(requests)
+                elif measured := _optional_method(store, "acquire_reads_with_stats"):
+                    leases, counts = measured([ref for _, ref in group])
+                else:
+                    leases = store.acquire_reads([ref for _, ref in group])
+                    counts = None
+                    stats["owner_unmeasured_groups"] += 1
+                for lease in leases:
+                    cleanup.callback(lease.release)
+                if counts is not None:
+                    for key in ("native_calls", "native_keys", "materialized_bytes", "native_ns", "checksum_ns"):
+                        stats["owner_" + key] += counts[key]
+                    if requests is not None:
+                        stats["owner_sparse_pack_bytes"] += counts["sparse_copy_bytes"]
+                for pos, ((index, ref), lease) in enumerate(zip(group, leases, strict=True)):
+                    cold_bytes -= ref.size
+                    mapping = None
+                    if requests is not None:
+                        mapping = _verified_mapping(lease, ref, requests[pos][1], source_ranges[index], stats)
+                    if index in admissions and mapping is None and cache.admit(store, ref, lease.view):
+                        fills += ref.size
+                    sources[index] = _PinnedSource(self, lease, mapping)
+            if permits:
+                started = perf_counter_ns()
+                for source, permit in zip(sources, permits, strict=True):
+                    permit.check()
+                    source._permit = permit
+                stats["owner_resolve_ns"] += perf_counter_ns() - started
+            cleanup.pop_all()
+        return sources, dict(stats, owner_read_groups=len(groups), owner_cached_pages=hits,
+                             owner_cached_bytes=hit_bytes, owner_copy_bytes=fills)
+
+
+def _owner_requests(store, group, ranges, policy, admissions, slack, stats):
+    from .sparse_reads import choose_ranges
+
+    stats["owner_sparse_policy_pages"] += len(group)
+    if policy.mode == "auto":
+        stats["owner_sparse_auto_pages"] += len(group)
+    granularity = _optional_method(store, "sparse_read_granularity")
+    if granularity is None or _optional_method(store, "acquire_sparse_reads") is None:
+        stats["owner_sparse_fallback_pages"] += len(group)
+        return None
+    requests = []
+    partial = False
+    for index, ref in group:
+        full = ((0, ref.size),)
+        block = granularity(ref)
+        if not block:
+            stats["owner_sparse_fallback_pages"] += 1
+            requests.append((ref, full))
+            continue
+        stats["owner_sparse_capable_pages"] += 1
+        selected = choose_ranges(store, ref, ranges[index], policy, admit=index in admissions, granularity=block)
+        # A multi-range lease temporarily owns native buffers and the packed copy.
+        if len(selected) > 1:
+            extra = max(0, 2 * sum(n for _, n in selected) - ref.size)
+            if extra > max(slack, 0):
+                stats["owner_sparse_fallback_pages"] += 1
+                selected = full
+            else:
+                slack -= extra
+        partial |= selected != full
+        requests.append((ref, selected))
+    return requests if partial else None
+
+
+def _verified_mapping(lease, ref, planned, requested, stats):
+    from .sparse_reads import RangeMap
+
+    size = len(lease.view)
+    actual = tuple(lease.ranges)
+    mapping = RangeMap(actual, size, ref.size)
+    if size == ref.size:
+        stats["owner_sparse_fallback_pages"] += int(planned != ((0, ref.size),))
+        return None
+    if actual != planned:
+        raise ValueError("owner lease does not match planned byte ranges")
+    for start, length in requested:
+        mapping.offset(start, length)
+    stats["owner_sparse_pages"] += 1
+    stats["owner_sparse_ranges"] += len(actual)
+    stats["owner_sparse_bytes"] += size
+    stats["owner_sparse_saved_bytes"] += ref.size - size
+    return mapping
+
+
+class _CachedSource:
+    def __init__(self, cached, guard):
+        self.view = cached.view
+        self._cached = cached
+        self._guard = guard
+
+    def release(self):
+        self._cached.release()
+        self._guard.release()
+
 
 class _PinnedSource:
-    def __init__(self, endpoint, read):
+    def __init__(self, endpoint, read, mapping=None):
         self._endpoint = endpoint
         self._read = read
+        self.mapping = mapping
+        self._permit = None
         self._lock = Lock()
         self._group = None
         self._uncertain = False
@@ -64,6 +226,11 @@ class _PinnedSource:
         with self._lock:
             if self._read is None or self._group is not None or self._uncertain:
                 raise DrainError("source lease is closed or already bound")
+            if self._permit is not None:
+                try:
+                    self._permit.check()
+                except Exception as exc:
+                    raise BindRejected("owner grant invalid before binding") from exc
             try:
                 backend = self._endpoint._bind(self._read.view, export, rails=rails)
             except NotImplementedError as exc:
@@ -86,6 +253,9 @@ class _PinnedSource:
             if self._read is not None:
                 try:
                     _confirm_release(self._read.release)
+                    if self._permit is not None:
+                        self._permit.release()
+                        self._permit = None
                 except BaseException:
                     self._uncertain = True
                     _quarantined.append(self)
@@ -249,6 +419,8 @@ class RegisteredRailTransport:
     def __init__(self, owner_endpoint, export_destination):
         self._owner = owner_endpoint
         self.fill_host_slot = _optional_method(owner_endpoint, "fill_host_slot")
+        self.gather_device_batch = _optional_method(owner_endpoint, "gather_device_batch")
+        self.export_device_batch = _optional_method(export_destination, "export_device_batch")
         self._export = export_destination
 
     def limits(self, rail):

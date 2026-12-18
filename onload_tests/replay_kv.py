@@ -20,6 +20,7 @@ from hisparse_onload.ops import _quarantined
 from hisparse_onload.private_tail import PrivateTail
 from .replay_lifecycle import ReplayLifecycle
 from .replay_workload import _quantiles
+from .residency_counters import GATHER
 
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
@@ -533,6 +534,16 @@ class ReplayKV:
     def layer(self, layer_id, selections):
         self.layer_with_diagnostics(layer_id, selections, None)
 
+    def _phase_counters(self):
+        if self.transfer is None:
+            return {}
+        counters = self.transfer.stats()
+        if self.transfer.device_gather_limit:
+            for rail in self.store.device_read_stats().values():
+                for key in ("owner_sparse_pages", "owner_sparse_bytes", "owner_sparse_saved_bytes"):
+                    counters[key] = counters.get(key, 0) + rail.get(key, 0)
+        return counters
+
     def _transfer_counters(self):
         if self.transfer is None:
             return Counter({k: v for k, v in self.counts.items() if k.startswith("native_pinned_")})
@@ -542,7 +553,7 @@ class ReplayKV:
         if isinstance(rails, dict):
             for rail in rails.values():
                 if isinstance(rail, dict):
-                    counters.update({key: value for key, value in rail.items() if key in (
+                    counters.update({key: value for key, value in rail.items() if key in (*GATHER,
                         "source_acquire_ns", "export_and_bind_ns", "post_ack_ns", "cq_wait_ns",
                         "visibility_ns", "release_ns", "posted_wrs", "posted_sges", "cq_batches")})
         counters.update({"sdk_" + k: v for k, v in self.store.profile_snapshot().items()
@@ -678,7 +689,7 @@ class ReplayKV:
         if self.warmup_steps or self.sample_placement:
             early = [s.step < self.warmup_steps for s in selections]
             phase = "initial" if all(early) else "later" if not any(early) else "mixed_steps"
-            phase_before = self.transfer.stats() if self.transfer else {}
+            phase_before = self._phase_counters()
             if self.sample_placement:
                 self._sample_replicas(layer_id, selections, phase)
         if self.measure_cpu:
@@ -719,9 +730,11 @@ class ReplayKV:
             tally["hbm_miss_rows"] += misses
             tally["selected_bytes"] += misses * self.shape.row_bytes
             tally["shard_demands"] += pages * len(self.layouts)
-            after = self.transfer.stats() if self.transfer else {}
+            after = self._phase_counters()
             for key in ("host_cache_hit_pages", "host_cache_hit_selected_bytes", "read_host_cache_pages",
-                        "read_host_cache_selected_bytes", "read_rh2d_pages"):
+                        "read_host_cache_selected_bytes", "read_rh2d_pages", "owner_sparse_pages",
+                        "owner_sparse_bytes", "owner_sparse_saved_bytes", "read_sparse_pages",
+                        "read_sparse_bytes", "read_sparse_saved_bytes"):
                 tally[key] += after.get(key, 0) - phase_before.get(key, 0)
             if misses:
                 self.phase_latencies[phase].append(onload_ns)

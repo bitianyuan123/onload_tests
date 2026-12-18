@@ -1,0 +1,356 @@
+"""One authenticated owner call for a disjoint set of reads into one live device view."""
+
+from collections import Counter
+from threading import Lock
+from time import monotonic, perf_counter_ns
+from uuid import uuid4
+
+from .host_cache import HostPageCache
+from .host_cache_transport import _HostWrites
+from .multirail import MultiRailProvider, _Gather, _optional_method
+from .ops import DrainError, _quarantined
+from .rail_plan import WriteRequest, plan_writes
+from .registered_transport import BindRejected, _OWNER_SPARSE, _confirm_release
+from .routing import current_request
+from .sparse_reads import ReadPolicy
+
+
+_MAX_SPANS = 4096
+_MAX_WRITES = 65536
+_STAGES = ("owner_check_ns", "owner_claim_ns", "owner_acquire_ns", "owner_bind_ns",
+           "owner_transfer_ns", "owner_release_ns")
+_COUNTS = ("posted_bytes", "completed_bytes", "posted_wrs", "completed_wrs", "posted_sges",
+           "cq_batches", "cq_errors", "post_batch_calls")
+_READ = ("owner_read_groups", "owner_cached_pages", "owner_cached_bytes", "owner_copy_bytes",
+         "owner_resolve_ns", "owner_resolve_keys", "owner_local_metadata_hits", "owner_resolve_calls",
+         "owner_native_calls", "owner_native_keys", "owner_materialized_bytes",
+         "owner_native_ns", "owner_checksum_ns", "owner_unmeasured_groups", *_OWNER_SPARSE)
+
+
+def _plan(provider, entries, bound, limit):
+    if (type(bound) is not int or not 0 < bound < 1 << 63 or not isinstance(entries, list)
+            or not 0 < len(entries) <= limit):
+        raise ValueError("invalid destination or batch length")
+    plans, regions, expected = [], [], {}
+    total_wrs = 0
+    for key, size, digest, spans, names in entries:
+        if (not isinstance(key, str) or not key or not isinstance(digest, str) or not digest
+                or type(size) is not int or not 0 < size < 1 << 63
+                or not isinstance(names, (tuple, list)) or not names or len(names) > len(provider.rails)
+                or len(set(names)) != len(names) or not set(names).issubset(provider.rails)
+                or not isinstance(spans, (tuple, list)) or not 0 < len(spans) <= _MAX_SPANS - len(regions)):
+            raise ValueError("malformed device gather entry")
+        routes = tuple(provider.rails.index(name) for name in names)
+        limits = [provider.limits[i] for i in routes]
+        if len(routes) > 1 and not all(lim.independent_byte_writes for lim in limits):
+            raise ValueError("parallel connections require independent byte writes")
+        max_bytes = min(provider.max_wr_bytes, *(lim.max_wr_bytes for lim in limits))
+        for src, dst, length in spans:
+            if (type(src) is not int or type(dst) is not int or type(length) is not int or
+                    src < 0 or dst < 0 or length < 1 or src + length > size or dst + length > bound
+                    or length > max_bytes * _MAX_WRITES):
+                raise ValueError("device gather range out of bounds")
+            regions.append((dst, length))
+        if not len(routes) <= sum(row[2] for row in spans) <= max_bytes * (_MAX_WRITES - total_wrs):
+            raise ValueError("owner WR budget exceeded")
+        writes = plan_writes(spans, source_bytes=size, destination_bytes=bound, rails=routes,
+                             max_wr_bytes=max_bytes,
+                             max_src_sge=min(provider.max_src_sge, *(lim.max_src_sge for lim in limits)))
+        total_wrs += len(writes)
+        if total_wrs > _MAX_WRITES:
+            raise ValueError("owner WR budget exceeded")
+        for wr in writes:
+            counts = expected.setdefault(provider.rails[wr.rail], Counter())
+            counts.update(posted_bytes=wr.nbytes, posted_wrs=1, posted_sges=len(wr.src_sges))
+        plans.append((tuple(names), writes))
+    regions.sort()
+    if any(a + n > b for (a, n), (b, _) in zip(regions, regions[1:])):
+        raise ValueError("overlapping destination in device gather")
+    return plans, tuple(regions), expected
+
+
+def _compact_writes(writes, mapping):
+    # Preserve the authenticated WR boundaries, rail choices and SGE counts.
+    return tuple(WriteRequest(wr.rail, wr.dst_offset,
+                              tuple((mapping.offset(src, n), n) for src, n in wr.src_sges),
+                              wr.nbytes) for wr in writes)
+
+
+class OwnerGatherService:
+    """B owns the CQ through drain. Use one service per authenticated, exclusive queue set."""
+
+    def __init__(self, endpoint, rails, *, claim, max_wr_bytes, max_src_sge, queue_depth,
+                 max_source_bytes, timeout_s=30.0, batch_limit=64, source_cache_bytes=0, admission_hits=2,
+                 read_policy=None):
+        if (type(max_source_bytes) is not int or max_source_bytes < 1 or not callable(claim)
+                or type(batch_limit) is not int or not 1 <= batch_limit <= 64):
+            raise ValueError("invalid owner gather limits or grant verifier")
+        self._endpoint = endpoint
+        self._claim = claim
+        self._limit = batch_limit
+        self._budget = max_source_bytes
+        self._policy = ReadPolicy.from_env() if read_policy is None else read_policy
+        if not isinstance(self._policy, ReadPolicy):
+            raise TypeError("expected owner ReadPolicy")
+        self._scheduler = MultiRailProvider(endpoint, rails, stripe_threshold_bytes=1, max_wr_bytes=max_wr_bytes,
+                                            max_src_sge=max_src_sge, queue_depth=queue_depth, profile=True,
+                                            completion_timeout_s=timeout_s, grouped_post=endpoint.post_chain > 1)
+        self._lock = Lock()
+        self._failed = False
+        if type(source_cache_bytes) is not int or source_cache_bytes < 0 or type(admission_hits) is not int or admission_hits < 1:
+            raise ValueError("invalid owner cache capacity or threshold")
+        self._cache = HostPageCache(source_cache_bytes, pin_memory=False) if source_cache_bytes else None
+        self._admission_hits = admission_hits
+        self._closed = False
+
+    def close(self):
+        with self._lock:
+            if self._failed:
+                raise DrainError("owner mappings still quarantined")
+            self._closed = True
+            if self._cache is not None:
+                self._cache.close()
+
+    def gather_device_batch(self, request):
+        started = perf_counter_ns()
+        deadline = monotonic() + self._scheduler.timeout
+        if (not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != 1
+                or not isinstance(request.get("call"), str) or len(request["call"]) != 32
+                or not isinstance(request.get("grant"), str) or not request["grant"]):
+            raise ValueError("invalid authenticated device grant")
+        entries, bound = request["entries"], request["destination_bytes"]
+        plans, regions, expected = _plan(self._scheduler, entries, bound, self._limit)
+        identities = [(key, size, digest) for key, size, digest, _, _ in entries]
+        if sum(size for _, size, _ in identities) > self._budget:
+            raise BufferError("owner source window exceeded")
+        if not self._lock.acquire(timeout=max(0, deadline - monotonic())):
+            raise TimeoutError("owner queue busy")
+        try:
+            if self._failed or self._closed or monotonic() >= deadline:
+                raise DrainError("owner session unavailable")
+            return self._execute(request, identities, plans, regions, tuple(expected), started, deadline)
+        finally:
+            self._lock.release()
+
+    def _execute(self, request, identities, plans, regions, rails, started, deadline):
+        checked = perf_counter_ns()
+        grant = group = None
+        sources = []
+        counts = _HostWrites(self._scheduler)
+        bind_ns = transfer_ns = release_ns = zeros = 0
+        try:
+            grant = self._claim(request["grant"], call_id=request["call"], rails=rails,
+                                destination_bytes=request["destination_bytes"], regions=regions)
+            claimed = perf_counter_ns()
+            source_ranges = None
+            if self._policy.mode != "page":
+                source_ranges = [tuple((src, length) for src, _, length in spans)
+                                 for _, _, _, spans, _ in request["entries"]]
+            sources, reads = self._endpoint.acquire_verified_sources(
+                identities, cache=self._cache, admission_hits=self._admission_hits,
+                source_ranges=source_ranges, read_policy=self._policy, max_source_bytes=self._budget,
+                owner_grant=grant)
+            if reads["owner_sparse_pages"]:
+                plans = [(names, _compact_writes(writes, src.mapping) if src.mapping is not None else writes)
+                         for src, (names, writes) in zip(sources, plans, strict=True)]
+            acquired = perf_counter_ns()
+            for source, (names, writes) in zip(sources, plans, strict=True):
+                if monotonic() >= deadline:
+                    raise TimeoutError("owner deadline expired")
+                before = perf_counter_ns()
+                try:
+                    group = source.bind(grant.descriptor, rails=names)
+                except BindRejected:
+                    for unbound in sources:
+                        unbound.release()
+                    raise
+                bound = perf_counter_ns()
+                done = _Gather(source, counts, group, writes, deadline=deadline)
+                done.start()
+                if done.wait_visible() != sum(wr.nbytes for wr in writes):
+                    raise DrainError("short owner device write")
+                finished = perf_counter_ns()
+                zeros += group.zero_length_cqes
+                group.release()
+                group = None
+                source.release()
+                bind_ns += bound - before
+                transfer_ns += finished - bound
+                release_ns += perf_counter_ns() - finished
+            before = perf_counter_ns()
+            _confirm_release(grant.release)
+            release_ns += perf_counter_ns() - before
+        except BaseException:
+            # Never detach a mapping or release an object after an ambiguous partial batch.
+            self._failed = True
+            _quarantined.append((self, grant, group, sources))
+            raise
+        report = counts.stats()
+        return dict(version=1, call=request["call"], read_policy=self._policy.signature(), objects=len(sources), reads=reads, zeros=zeros,
+                    rails={name: report[f"rail_{self._scheduler.rails.index(name)}"] for name in rails},
+                    segments_ns=[checked - started, claimed - checked, acquired - claimed,
+                                 bind_ns, transfer_ns, release_ns])
+
+
+def _receipt(result, request, expected):
+    n = len(request["entries"])
+    logical = sum(e[1] for e in request["entries"])
+    if (not isinstance(result, dict) or type(result.get("version")) is not int or result["version"] != 1
+            or result.get("call") != request["call"] or type(result.get("objects")) is not int
+            or result["objects"] != n or not isinstance(result.get("reads"), dict)
+            or set(result["reads"]) != set(_READ)
+            or any(type(v) is not int or v < 0 for v in result["reads"].values())
+            or type(result.get("zeros")) is not int or not 0 <= result["zeros"] <= sum(
+                counts["posted_wrs"] for counts in expected.values())
+            or not isinstance(result.get("segments_ns"), list) or len(result["segments_ns"]) != len(_STAGES)
+            or any(type(v) is not int or v < 0 for v in result["segments_ns"])
+            or not isinstance(result.get("rails"), dict) or result["rails"].keys() != expected.keys()):
+        raise DrainError("invalid owner gather receipt")
+    reads = result["reads"]
+    cold = n - reads["owner_cached_pages"]
+    sparse = reads["owner_sparse_pages"]
+    ranges = reads["owner_sparse_ranges"]
+    compact = reads["owner_sparse_bytes"]
+    saved = reads["owner_sparse_saved_bytes"]
+    policy = reads["owner_sparse_policy_pages"]
+    capable = reads["owner_sparse_capable_pages"]
+    fallback = reads["owner_sparse_fallback_pages"]
+    if (not int(cold > 0) <= reads["owner_read_groups"] <= cold
+            or reads["owner_resolve_keys"] != n or reads["owner_resolve_calls"] not in (0, n)
+            or reads["owner_resolve_calls"] + reads["owner_local_metadata_hits"] != n
+            or reads["owner_resolve_ns"] > result["segments_ns"][2]
+            or reads["owner_unmeasured_groups"] > reads["owner_read_groups"]
+            or policy not in (0, cold) or reads["owner_sparse_auto_pages"] not in (0, policy)
+            or not sparse <= capable <= policy or not policy - capable <= fallback <= policy - sparse
+            or not sparse <= ranges <= _MAX_SPANS or (not sparse and ranges)
+            or saved < sparse or compact < ranges or (not sparse and (saved or compact))
+            or reads["owner_sparse_pack_bytes"] > compact
+            or not reads["owner_native_calls"] <= reads["owner_native_keys"] <= cold - sparse + ranges
+            or reads["owner_materialized_bytes"] + reads["owner_cached_bytes"] + saved > logical
+            or reads["owner_copy_bytes"] + reads["owner_cached_bytes"] + saved + compact > logical
+            or (cold == 0) != (reads["owner_cached_bytes"] == logical)):
+        raise DrainError("invalid owner source accounting")
+    for name, counts in result["rails"].items():
+        if (not isinstance(counts, dict) or not counts.keys() <= set(_COUNTS)
+                or any(type(v) is not int or v < 0 for v in counts.values())
+                or any(counts.get(k) != v for k, v in expected[name].items())
+                or counts.get("completed_bytes") != counts["posted_bytes"]
+                or counts.get("completed_wrs") != counts["posted_wrs"] or counts.get("cq_errors") != 0
+                or not 1 <= counts.get("cq_batches", 0) <= counts["posted_wrs"]):
+            raise DrainError("unconfirmed owner gather completions")
+
+
+class DeviceGatherClient:
+    def __init__(self, provider):
+        self._provider = provider
+        self._expected_policy = ReadPolicy.from_env().signature()
+        self._export = _optional_method(provider.transport, "export_device_batch")
+        self._call = _optional_method(provider.transport, "gather_device_batch")
+        if self._export is None or self._call is None:
+            raise NotImplementedError("device_gather_limit requires an authenticated batch exporter and owner RPC")
+        self._lock = Lock()
+        self._failed = False
+
+    def gather(self, items, destination, stream):
+        provider = self._provider
+        entries = []
+        for key, size, digest, spans in items:
+            routes = provider._routes(sum(row[2] for row in spans), current_request())
+            entries.append((key, size, digest, spans, tuple(provider.rails[i] for i in routes)))
+        _, regions, expected = _plan(provider, entries, len(destination), provider.device_gather_limit)
+        call_id = uuid4().hex
+        with self._lock:
+            if self._failed:
+                raise DrainError("device gather session quarantined")
+            target = None
+            try:
+                start = perf_counter_ns()
+                deadline = monotonic() + provider.timeout
+                target = self._export(destination, stream=stream, call_id=call_id, rails=tuple(expected), regions=regions)
+                request = dict(version=1, call=call_id, grant=target.descriptor,
+                               destination_bytes=len(destination), entries=entries)
+                if not isinstance(target.descriptor, str) or not target.descriptor or monotonic() >= deadline:
+                    raise DrainError("invalid or expired export")
+                exported = perf_counter_ns()
+                result = self._call(request)
+                replied = perf_counter_ns()
+                _receipt(result, request, expected)
+                remaining = deadline - monotonic()
+                if remaining <= 0 or target.wait_visible(timeout_s=remaining) is not None or monotonic() >= deadline:
+                    raise DrainError("missing consumer visibility")
+                visible = perf_counter_ns()
+                _confirm_release(target.release)
+            except BaseException as exc:
+                self._failed = True
+                _quarantined.append((self, target, destination, stream, entries))
+                raise DrainError("device batch outcome uncertain, do not replay") from exc
+        if provider._profile:
+            counters = result["rails"]
+            first = next(iter(expected))
+            counters[first].update(device_gather_calls=1, device_gather_objects=len(entries),
+                                   owner_policy_mismatches=int(result.get("read_policy") != self._expected_policy),
+                                   **result["reads"], owner_zero_length_cqes=result["zeros"],
+                                   owner_logical_bytes=sum(e[1] for e in entries))
+            if provider.time_control_calls:
+                counters[first].update(zip(_STAGES, result["segments_ns"]))
+                counters[first].update(device_export_ns=exported - start, device_rpc_ns=replied - exported,
+                                       visibility_ns=visible - replied, release_ns=perf_counter_ns() - visible)
+            provider._record(counters)
+        return sum(length for _, length in regions)
+
+
+def gather_plans(transfer, items, stream):
+    """Preserve ordered writes. Flush before changing the view, exceeding budget or aliasing."""
+    from .direct_pipeline import _overlaps
+    from .layout import compile_spans
+
+    pending = []
+    ranges = []
+    budget = transfer.store.window_bytes
+    used = spans_count = 0
+    tensor = None
+
+    def flush():
+        start = perf_counter_ns() if transfer.profile else 0
+        try:
+            visible = transfer.store.gather_device_batch(pending, destination, stream=consumer)
+        except BaseException as exc:
+            if getattr(exc, "device_gather_drain_unknown", False) is True:
+                raise DrainError("owner device gather was not confirmed") from exc
+            raise
+        if type(visible) is not int or visible != sum(hi - lo for lo, hi in ranges):
+            _quarantined.append((transfer, destination, consumer, tuple(pending)))
+            raise DrainError("short device gather receipt")
+        if transfer.profile:
+            transfer._record("read", start, used, visible, "rh2d", {
+                "read_rh2d_spans": spans_count, "read_rh2d_selected_bytes": visible,
+                "read_owner_batches": 1, "read_owner_batch_pages": len(pending),
+                "read_owner_batch_ns": perf_counter_ns() - start,
+            }, pages=len(pending))
+
+    for item in items:
+        ref, target, src_layout, dst_layout, pairs = item
+        if not len(pairs):
+            compile_spans(src_layout, dst_layout, pairs, ref.size, 0)
+            continue
+        if ref.size > budget:
+            raise BufferError("device gather source exceeds the window")
+        _, view, spans, current_stream = transfer._plan_rh2d(*item, stream)
+        if len(spans) > _MAX_SPANS:
+            raise ValueError("too many spans in one owner gather object")
+        current = sorted((dst, dst + size) for _, dst, size in spans.tolist())
+        if pending and (target is not tensor or current_stream != consumer
+                        or len(pending) >= transfer.device_gather_limit or used + ref.size > budget
+                        or spans_count + len(spans) > _MAX_SPANS or _overlaps(ranges, current)):
+            flush()
+            pending.clear()
+            ranges.clear()
+            used = spans_count = 0
+        if not pending:
+            tensor, destination, consumer = target, view, current_stream
+        ranges = sorted(ranges + current)
+        pending.append((ref, spans))
+        used += ref.size
+        spans_count += len(spans)
+    if pending:
+        flush()

@@ -34,7 +34,8 @@ UNSAFE = re.compile(
     r"\b(?:https?|ssh|file|grpc)://|\b[\w.-]+@[\w.-]+\b|\b(?:\d{1,3}\.){3}\d{1,3}\b|"
     r"(?:[\da-f]{2}:){5}[\da-f]{2}|(?:[\da-f]{1,4}:){4}|\b0x[\da-f]{9,}\b|"
     r"(?<![\w.])/(?:[\w.~-]+/){1,}|"
-    r"(?:password|passwd|private[_-]?key|authorization|api[_-]?key|secret|access[_-]?token|credential)"
+    r"(?:password|passwd|private[_-]?key|authorization|api[_-]?key|secret|"
+    r"(?:access|auth|session|site|rpc|dualreg|api)[_-]?token|credential)"
     r"[\x22']?\s*[:=]\s*\S+|\bbearer\s+\S+|[A-Za-z0-9+/=_-]{120,}"
 )
 TRANSFER = """
@@ -55,11 +56,12 @@ host_cache_miss_pages host_cache_miss_selected_bytes host_cache_batch_pages host
 write_pipeline_pages write_pipeline_wait_ns write_pipeline_bypass_pages write_pipeline_peak
 write_base_read_ns write_bind_ns write_submit_ns write_drain_ns commit_ns
 read_scoped_batches read_scoped_pages read_scoped_window_splits write_base_read_bytes
+read_rh2d_spans read_owner_batches read_owner_batch_pages read_owner_batch_ns read_sealing_pages read_sealing_bytes
 write_tail_fork_bytes write_tail_budget_bypasses write_tail_flush_bytes write_tail_pages read_tail_pages
 tail_capacity_bytes tail_used_bytes tail_peak_bytes write_selected_bytes write_object_bytes write_ns
 """
-TRANSFER += " ".join((*counters.CACHE, *counters.PACK, *counters.SEAL,
-                      *("sdk_" + k for k in counters.WRITE if k.endswith("_ns"))))
+TRANSFER += " ".join((*counters.SPARSE, *counters.CACHE, *counters.PACK, *counters.SEAL, *counters.GATHER,
+                      *("sdk_" + k for k in (*counters.WRITE, *counters.SPARSE_SDK) if k.endswith("_ns"))))
 PROFILE_NUMBERS = set("""
 line cpu thread request_id step layer time_ns end_ns duration_ns count period weight value pct samples
 lost offset cycles instructions bytes wr sge cqe doorbell errors running_pct latency_ns runqueue_ns
@@ -221,14 +223,15 @@ def run_summary(run):
     phases = {k: numbers(v, "batch_layers request_layers selected_rows hbm_miss_rows selected_bytes "
                             "shard_demands sampled_demand_objects already_on_a_objects host_cache_hit_pages "
                             "host_cache_hit_selected_bytes read_host_cache_pages read_host_cache_selected_bytes "
-                            "read_rh2d_pages process_onload_cpu_ns main_thread_onload_cpu_ns miss_batch_samples")
+                            "owner_sparse_pages owner_sparse_bytes owner_sparse_saved_bytes read_sparse_pages "
+                            "read_sparse_bytes read_sparse_saved_bytes read_rh2d_pages process_onload_cpu_ns main_thread_onload_cpu_ns miss_batch_samples")
               for k, v in (data.get("cache_phases") or {}).items() if k in ("initial", "later", "mixed_steps")}
     reg = cache.get("registration") or {}
     rails = {}
     for name, collection in (("device", data.get("rail_profile")), ("host", reg.get("rail_profile"))):
         rails[name] = {k: numbers(v, "posted_bytes completed_bytes posted_wrs completed_wrs posted_sges cq_batches "
                                  "cq_errors source_acquire_ns export_and_bind_ns post_ack_ns cq_wait_ns "
-                                 "visibility_ns release_ns finish_cq_calls")
+                                 "visibility_ns release_ns finish_cq_calls " + " ".join(counters.GATHER))
                        for k, v in (collection or {}).items() if re.fullmatch(r"rail_[0-9]+", k)}
     return dict(ids=ids, gaps=len(proof.get("evidence_gaps", [])), runtime=runtime,
                 shape=dict(numbers(shape, "page_rows heads head_dim"), layout=shape["layout"], dtype=shape["dtype"]),
@@ -263,7 +266,7 @@ def run_summary(run):
                                  "issued_shards referenced_shard_bytes topk_rows unique_selected_rows miss_rows "
                                  "onload_ns attention_ns attention_batches release_pool_ns hot_hit_unique_rows "
                                  "duplicate_selections selected_onload_bytes verification_ns verified_attention_outputs "
-                                 "publish_workers close_batch_size sdk_current_window_bytes configured_rail_count "
+                                 "publish_workers close_batch_size sdk_current_window_bytes configured_rail_count device_gather_limit "
                                  "native_pinned_allocate_ns native_pinned_pool_bytes native_pinned_registered_bytes "
                                  "native_pinned_kernel_calls native_pinned_plan_bytes native_pinned_plan_ns "
                                  "native_pinned_submit_ns native_pinned_drain_ns native_pinned_unregisters native_pinned_unpin_ns "
@@ -274,7 +277,8 @@ def run_summary(run):
                             "write_batch_groups write_batch_verify_calls close_batch_groups close_batch_ops "
                             "read_native_calls read_native_keys read_native_ns materializations materialized_bytes "
                             "read_checksum_ns read_batches read_batch_reads host_cache_registered_fills "
-                            "host_cache_registered_bytes host_cache_registered_fill_ns host_cache_registered_checksum_ns " + " ".join(counters.WRITE)),
+                            "host_cache_registered_bytes host_cache_registered_fill_ns host_cache_registered_checksum_ns "
+                            + " ".join((*counters.WRITE, *counters.RESOLVE, *counters.SPARSE_SDK))),
                 cache=numbers(cache, "lookups hits misses admissions admission_bytes evictions prefetch_submitted "
                               "prefetch_useful_hits prefetch_failures registered_fill_pages registered_fill_bytes "
                               "cpu_copy_bytes quarantined_bytes pipeline_peak_active pipeline_submitted pipeline_pending "

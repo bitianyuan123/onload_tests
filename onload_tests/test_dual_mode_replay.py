@@ -1,6 +1,7 @@
 """Both read protocols on an identical recorded sparse workload with CPU endpoint doubles."""
 
 import unittest
+import os
 from contextlib import ExitStack
 from dataclasses import replace
 from unittest.mock import patch
@@ -69,6 +70,41 @@ class DualModeReplayTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CUDA destination"):
             ReplayKV(KVShape(4, 2, 4), context_rows=11, layers=2, hot_rows=3,
                      device="cpu", owner_id="B", consumer_id="A", store=store)
+
+    def test_required_async_private_seal_matches_synchronous_decode(self):
+        from .growing_replay import GrowingHistory
+        from . import residency_matrix
+        spec = ReplaySpec(requests=2, steps=10, layers=2, context_rows=12, topk=4,
+                          hot_rows=4, pattern="window", locality_rows=4)
+        outcomes = []
+        for enabled in (0, 1):
+            store, _ = self.store("required", ("p0",))
+            env = dict(HISPARSE_PRIVATE_TAIL_BYTES=8192, HISPARSE_DIRECT_ASYNC_SEAL=enabled,
+                       HISPARSE_ASYNC_SEAL_DEPTH=4 * enabled, HISPARSE_SEAL_BORROW=enabled)
+            residency_matrix.plan("smoke", arms=["required"], workload=dict(decode_writeback=True,
+                                  context_rows=12, page_rows=4, heads=2, head_dim=4, steps=10, topk=4, hot_rows=4),
+                                  policies={"required": dict(env=env)})
+            def export(dst, stream):
+                return memoryview(dst.view(torch.uint8).numpy()).cast("B"), stream
+            with (patch.dict(os.environ, {k: str(v) for k, v in env.items()}),
+                  patch("onload_tests.replay_kv._validate_direct_destination"),
+                  patch("hisparse_onload.bridge._rh2d_destination", export)):
+                data = GrowingHistory(KVShape(4, 2, 4), context_rows=12, decode_steps=10, layers=2,
+                                      hot_rows=4, owner_id="B", consumer_id="A", store=store, verify=True)
+                try:
+                    replay = run_replay(spec, data, max_active=2, batch_size=2)
+                finally:
+                    data.close()
+            stats = data.stats()
+            tx = stats["transfer"]
+            self.assertEqual(tx.get("seal_confirmed", 0), 8 * enabled)
+            self.assertEqual(tx.get("seal_submitted", 0), 8 * enabled)
+            self.assertEqual(stats["sdk"].get("materializations", 0), 0)
+            self.assertEqual(stats["verified_attention_outputs"], 40)
+            self.assertEqual(stats["verified_decode_rows"], 40)
+            self.assertEqual(tx["tail_used_bytes"], 0)
+            outcomes.append((replay["trace_id"], stats["decode_commits"], stats["decode_unsealed_bytes"]))
+        self.assertEqual(outcomes[0], outcomes[1])
 
     def test_layouts_and_routes_deliver_the_same_recorded_steps(self):
         shapes = (("linear", "float32"), ("padded", "float16"), ("plane-major", "bfloat16"),

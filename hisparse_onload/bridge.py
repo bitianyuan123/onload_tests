@@ -16,6 +16,7 @@ from .providers import open_multirail_provider, resolve_device_read_provider
 from .async_seal import commit_confirmed
 from .private_tail import PrivateTail, TailPool, append_tail
 from .routing import request_scope
+from .sparse_reads import RangeHistory, ReadPolicy, acquire_staged
 
 
 class _RH2DUnavailable(NotImplementedError):
@@ -167,6 +168,11 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     )
     if mode == "required" and getattr(store, "rh2d_mode", None) != mode:
         raise RuntimeError("DataSystem SDK did not enable required RH2D reads")
+    if mode != "staged" and provider == "multirail":
+        limit = config["rh2d_multirail"].get("device_gather_limit", 0)
+        if limit and (mode != "required" or getattr(store, "device_gather_limit", 0) != limit
+                      or not callable(getattr(store, "gather_device_batch", None))):
+            raise RuntimeError("owner device gather requires required mode and the matching SDK capability")
     if cache_options is not None:
         admission = cache_options.pop("admission_hits", 2)
         hybrid = cache_options.pop("allow_required_hits", False)
@@ -205,7 +211,7 @@ class _CachedRead:
 
 class PageTransfer:
     def __init__(self, store, *, mapped=None, profile=None, host_cache=None, admission_hits=2,
-                 allow_required_hits=False, group_lookahead=True):
+                 allow_required_hits=False, group_lookahead=True, read_policy=None):
         self.store = store
         self.rh2d_mode = _read_mode(getattr(store, "rh2d_mode", "staged"))
         configured = getattr(store, "_hisparse_host_cache_settings", None)
@@ -229,6 +235,11 @@ class PageTransfer:
         if profile is None:
             profile = store._hisparse_host_cache_profile if configured is not None else os.getenv("HISPARSE_PROFILE") == "1"
         self.profile = profile
+        self.read_policy = ReadPolicy.from_env() if read_policy is None else read_policy
+        if not isinstance(self.read_policy, ReadPolicy):
+            raise TypeError("expected ReadPolicy")
+        self.range_history = RangeHistory.from_env(self.read_policy, self.rh2d_mode, host_cache)
+        self.sparse_staged = self.rh2d_mode == "staged" and self.read_policy.mode != "page"
         self.observe_cache = os.getenv("HISPARSE_CACHE_OBSERVE", "1") != "0" and type(host_cache) is HostPageCache
         self.batch_cache = os.getenv("HISPARSE_CACHE_BATCH") == "1"
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
@@ -237,6 +248,7 @@ class PageTransfer:
                               and not self.group_lookahead)
         eligible = host_cache is None or (self.cache_overlap and host_cache.fill_path == "copy")
         self.scoped_reads = (self.batch_acquire and eligible and self.rh2d_mode == "staged"
+                             and not self.sparse_staged
                              and os.getenv("HISPARSE_SCOPED_READS") == "1"
                              and callable(getattr(store, "acquire_scoped_reads", None))
                              and callable(getattr(store, "shares_read_session", None))
@@ -244,12 +256,24 @@ class PageTransfer:
         tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))
         self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
         self.direct_pipeline = None
+        self.device_gather_limit = self._device_limit(store)
         if self.rh2d_mode == "required" and host_cache is None:
             from .direct_pipeline import configured_pipeline
 
             self.direct_pipeline = configured_pipeline(store)
         self._counts = Counter()
         self._lock = Lock()
+
+    @staticmethod
+    def _device_limit(store):
+        limit = getattr(store, "device_gather_limit", 0)
+        if type(limit) is not int or not limit:
+            return 0
+        if (not 1 <= limit <= 64 or getattr(store, "rh2d_mode", None) != "required"
+                or not callable(getattr(store, "gather_device_batch", None))
+                or os.getenv("HISPARSE_DIRECT_DEPTH", "1") != "1"):
+            raise ValueError("device gather requires required mode, SDK batch support and direct depth 1")
+        return limit
 
     def for_store(self, store):
         mode = _read_mode(getattr(store, "rh2d_mode", self.rh2d_mode))
@@ -260,6 +284,9 @@ class PageTransfer:
         transfer = copy(self)
         transfer.store = store
         transfer.rh2d_mode = mode
+        transfer.sparse_staged = mode == "staged" and transfer.read_policy.mode != "page"
+        if self.device_gather_limit and self._device_limit(store) != self.device_gather_limit:
+            raise ValueError("device gather capability changed across scopes")
         if self.scoped_reads:
             transfer.scoped_reads = self.store.shares_read_session(store) is True
         return transfer
@@ -290,6 +317,8 @@ class PageTransfer:
 
     def _gather_source(self, item, stream, request_id, admit=False):
         ref, dst_tensor, src_layout, dst_layout, pairs = item
+        if self.sparse_staged:
+            return self._gather_selected([item], stream, (ref,) if admit else ())
         started = perf_counter_ns() if self.profile else 0
         if self.rh2d_mode != "staged":
             if len(pairs) == 0:
@@ -523,7 +552,9 @@ class PageTransfer:
 
             def flush():
                 if cold:
-                    if self.rh2d_mode == "staged" and self.batch_acquire and callable(getattr(self.store, "acquire_reads", None)):
+                    if self.device_gather_limit:
+                        self._owner_gather(cold, stream, request_id)
+                    elif self.rh2d_mode == "staged" and self.batch_acquire and callable(getattr(self.store, "acquire_reads", None)):
                         self._gather_chunk(cold, stream, request_id, copy_admissions)
                     else:
                         for item in cold:
@@ -610,6 +641,8 @@ class PageTransfer:
                 else:
                     self._cached_chunk(chunk, stream, request_id)
             return
+        if self.device_gather_limit:
+            return self._owner_gather(items, stream, request_id)
         if self.rh2d_mode == "required" and self.direct_pipeline is not None:
             return self.direct_pipeline.gather(self, items, stream, request_id)
         if (
@@ -674,6 +707,8 @@ class PageTransfer:
             if self.host_cache is None:
                 return self.gather(*items[0], stream=stream, request_id=request_id)
             return self._gather_source(items[0], stream, request_id, items[0][0] in admissions)
+        if self.sparse_staged:
+            return self._gather_selected(items, stream, admissions)
         started = perf_counter_ns() if self.profile else 0
         try:
             leases = self.store.acquire_reads([item[0] for item in items])
@@ -689,6 +724,35 @@ class PageTransfer:
             return
         acquired = perf_counter_ns() if self.profile else 0
         self._copy_leases(leases, items, stream, started, acquired, admissions)
+
+    def _gather_selected(self, items, stream, admissions):
+        active = []
+        for item in items:
+            if len(item[4]):
+                active.append(item)
+            else:
+                compile_spans(item[2], item[3], item[4], item[0].size, 0)
+        if not active:
+            return
+        started = perf_counter_ns() if self.profile else 0
+        try:
+            leases, mapped = acquire_staged(self, active, admissions)
+        except BufferError as exc:
+            if getattr(exc, "window_reservation_failed", False) is not True:
+                raise
+            if len(active) > 1:
+                if self.profile:
+                    with self._lock:
+                        self._counts["read_window_splits"] += 1
+                mid = len(active) // 2
+                self._gather_selected(active[:mid], stream, admissions)
+                return self._gather_selected(active[mid:], stream, admissions)
+            if self.host_cache is None:
+                raise
+            self.host_cache.wait_prefetch()
+            leases, mapped = acquire_staged(self, active, admissions)
+        acquired = perf_counter_ns() if self.profile else 0
+        self._copy_leases(leases, mapped, stream, started, acquired, admissions)
 
     def _copy_leases(self, leases, items, stream, started, acquired, admissions):
         remaining = iter(leases)
@@ -746,7 +810,15 @@ class PageTransfer:
         if chunk:
             yield chunk
 
+    def _owner_gather(self, items, stream, request_id):
+        from .owner_gather import gather_plans
+
+        with request_scope(request_id) if request_id is not None and self.request_affinity else nullcontext():
+            gather_plans(self, items, stream)
+
     def _gather_rh2d(self, ref, tensor, src_layout, dst_layout, pairs, stream, started):
+        if self.device_gather_limit:
+            return self._owner_gather(((ref, tensor, src_layout, dst_layout, pairs),), stream, None)
         if self.direct_pipeline is not None:
             item = (ref, tensor, src_layout, dst_layout, pairs)
             return self.direct_pipeline.gather(self, (item,), stream, None)

@@ -132,7 +132,28 @@ def _compile_small_spans(src, dst, pairs, src_size, dst_size):
     return np.array(spans, dtype=np.int64)
 
 
+@dataclass(frozen=True, slots=True)
+class CompactSource:
+    layout: RowLayout
+    mapping: object
+
+    @property
+    def segments(self):
+        return self.layout.segments
+
+
 def compile_spans(src, dst, pairs, src_size, dst_size):
+    if type(src) is CompactSource:
+        mapping = src.mapping
+        if src_size != mapping.packed_size:
+            raise ValueError("compact source changed after read")
+        spans = compile_spans(src.layout, dst, pairs, mapping.logical_size, dst_size)
+        for span in spans:
+            offset = mapping.offset(int(span[0]), int(span[2]))
+            if type(offset) is not int or offset < 0 or offset + int(span[2]) > src_size:
+                raise ValueError("invalid compact span")
+            span[0] = offset
+        return spans
     if _SMALL_PLAN:
         small = _small_pairs(pairs)
         if small is not None:

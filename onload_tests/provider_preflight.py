@@ -90,6 +90,9 @@ def _runtime(checks, config, mode):
             methods.append("acquire_device_read")
             if config.get("rh2d_provider") == "multirail":
                 methods.append("device_read_stats")
+                settings = config.get("rh2d_multirail")
+                if isinstance(settings, dict) and settings.get("device_gather_limit"):
+                    methods.append("gather_device_batch")
         _api(checks, "hisparse_store_api", getattr(sdk, "HiSparseStore", None), methods)
     kv = _module(checks, "yr.datasystem.kv_client")
     if kv:

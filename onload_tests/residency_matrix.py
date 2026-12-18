@@ -89,6 +89,25 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                 all(type(v) is int and v >= 0 for v in env.values()), "invalid tuning environment")
         require(env.get("HISPARSE_DIRECT_DEPTH", 1) in (1, 2, 4, 8), "unsupported direct depth")
         require(env.get("HISPARSE_WRITE_PIPELINE", 0) in (0, 1, 2, 4), "unsupported write depth")
+        chunk = env.get("HISPARSE_SPARSE_CHUNK_BYTES", 0)
+        policy = env.get("HISPARSE_READ_POLICY", 0)
+        require(chunk < (1 << 63) and env.get("HISPARSE_CHUNK_INDEX_MAX_BPS", 0) <= 10000, "invalid sparse chunk")
+        require(policy in (0, 1, 2) and 1 <= env.get("HISPARSE_READ_MAX_RANGES", 8) <= 4096
+                and 1 <= env.get("HISPARSE_READ_MAX_PERCENT", 65) <= 100
+                and max(env.get("HISPARSE_READ_RANGE_COST_BYTES", 0), env.get("HISPARSE_READ_FIXED_COST_BYTES", 0),
+                        env.get("HISPARSE_READ_MERGE_GAP_BYTES", 0)) <= (1 << 40), "invalid sparse policy")
+        if policy:
+            require(0 < chunk < page // (2 if args["layout"] == "split-kv" else 1)
+                    and not env.get("HISPARSE_SCOPED_READS") and
+                    (arm != "required" or env.get("HISPARSE_DIRECT_DEPTH", 1) == 1),
+                    "sparse reads need indexed objects, independent scopes and direct depth one")
+        if any(k in env for k in ("HISPARSE_READ_PROMOTE_RANGES", "HISPARSE_READ_PROMOTE_BUDGET_BYTES",
+                                  "HISPARSE_READ_TRACK_PAGES")):
+            require(arm == "staged" and policy == 2 and not opts["host_cache_bytes"]
+                    and 1 <= env.get("HISPARSE_READ_PROMOTE_RANGES", 0) <= 1 << 30
+                    and 0 < env.get("HISPARSE_READ_PROMOTE_BUDGET_BYTES", 0) < 1 << 63
+                    and 1 <= env.get("HISPARSE_READ_TRACK_PAGES", 4096) <= 1 << 20,
+                    "worker promotion requires bounded staged auto without an A cache")
         overlap = env.get("HISPARSE_CACHE_OVERLAP")
         if env.get("HISPARSE_REPLAY_COMPLETED_READS"):
             require(arm != "required" and opts["io_workers"] > 1, "worker drain elision requires parallel staged reads")
@@ -105,9 +124,13 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                     and env.get("HISPARSE_BATCH_ACQUIRE", 1), "packed staging is disabled")
         tail = env.get("HISPARSE_PRIVATE_TAIL_BYTES", 0)
         depth = env.get("HISPARSE_ASYNC_SEAL_DEPTH", 0)
+        direct_seal = env.get("HISPARSE_DIRECT_ASYNC_SEAL", 0)
+        require(not direct_seal or (depth and arm == "required"), "direct seal requires required and async depth")
         require(depth in (0, 1, 2, 4, 8, 16, 32, 64) and env.get("HISPARSE_ASYNC_SEAL_WORKERS", 1) in (1, 2, 4)
-                and (not depth or (arm != "required" and rows > 1 and tail))
-                and (depth or ("HISPARSE_ASYNC_SEAL_WORKERS" not in env and not env.get("HISPARSE_SEAL_BORROW"))), "async seal requires staged private tails")
+                and (not depth or ((arm != "required" or direct_seal) and rows > 1 and tail))
+                and (depth or ("HISPARSE_ASYNC_SEAL_WORKERS" not in env and not env.get("HISPARSE_SEAL_BORROW"))), "async seal requires eligible private tails")
+        if direct_seal:
+            require(tail >= page * (work.layers * active + depth), "reserve room for pending direct seals")
         require(growing or not (tail or env.get("HISPARSE_WRITE_PIPELINE")), "write optimizations need decode_writeback")
         if growing and arm == "required":
             require(work.context_rows % rows == 0 and (rows == 1 or tail >= page * work.layers * active),
@@ -116,6 +139,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
             require(arm == "required" and not opts["host_cache_bytes"] and env.get("HISPARSE_DIRECT_CONCURRENT") == 1,
                     "concurrent RH2D requires confirmed CQ isolation and no host cache")
         require(all(env.get(k, 0) in (0, 1) for k in TUNABLE if k not in (
+            *counters.SPARSE_TUNING,
             "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
             "HISPARSE_ASYNC_SEAL_WORKERS", "HISPARSE_ASYNC_SEAL_DEPTH", "HISPARSE_PACK_MAX_COPIES", "HISPARSE_PACK_REUSE_BYTES",
             "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
@@ -340,6 +364,9 @@ def validate(run, p, phase, arm):
     result.update({k: data.get(k, 0) for k in counters.RUN})
     if arm in ARMS[2:]:
         result.update(counters.metrics(data, opts["env"]))
+        key = "owner_sparse_pages" if arm == "required" else "read_sparse_pages"
+        result["sparse_steady_pages"] = data["cache_phases"]["later"].get(key, 0)
+        require(0 <= result["sparse_steady_pages"] <= result.get(key, 0), "invalid steady sparse count")
     if growing:
         result["decode_writeback_ms_per_token"] = data["decode_writeback_ns"] / count / 1e6
         require(timings["writeback_boundary_samples"] + timings["writeback_partial_samples"] == timings["samples"],

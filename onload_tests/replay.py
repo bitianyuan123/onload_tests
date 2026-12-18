@@ -198,6 +198,10 @@ def execute(a):
         config = {**config, "profile": True, "rh2d_mode": mode}
         if mode not in ("staged", "required"):
             raise ValueError("use an explicit staged or required route for performance comparisons")
+        if (mode == "required" and os.getenv("HISPARSE_READ_POLICY", "page") not in ("0", "page")
+                and (config.get("rh2d_provider") != "multirail"
+                     or not config.get("rh2d_multirail", {}).get("device_gather_limit"))):
+            raise ValueError("sparse required trials need the owner device gather protocol")
         if a.layer_trace and mode == "required" and config.get("rh2d_provider") == "multirail":
             config["rh2d_multirail"] = {**config["rh2d_multirail"], "time_control_calls": True}
         effective = config
@@ -289,6 +293,8 @@ def execute(a):
     names = settings.get("rails", ()) if multirail and isinstance(settings, dict) else ()
     names = names if isinstance(names, list) and all(isinstance(n, str) for n in names) else ()
     stats["configured_rail_count"] = len(names)
+    if mode == "required" and names:
+        stats["device_gather_limit"] = settings.get("device_gather_limit", 0)
     if not multirail and not (isinstance(after, dict) and all(isinstance(v, dict) for v in after.values())):
         after = {}
     stats["rail_profile"] = {
