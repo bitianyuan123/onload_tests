@@ -1,6 +1,8 @@
 # HiSparse on DataSystem
 
-**当前版本 R4**　[新会话先读，RH2D 环境重建与 UB 软件栈](docs/compat/rh2d-environment.md) · [现场 agent 完整任务](docs/compat/residency-r4-field.md) · [优化设计、接口与验证证据](docs/compat/residency-r4-design.md) · [现场数据留存](docs/compat/field-archive.md)
+**R5 当前版本**　[元数据分层、只读复用与实测](docs/compat/residency-r5-metadata.md) · [精准读取与分块校验设计、接口和验证](docs/compat/residency-r5-sparse-design.md) · [现场 agent 完整任务](docs/compat/residency-r5-field.md) · [R4 复核与 R5 前缀、池端合批设计](docs/compat/residency-r4-review-and-r5.md)
+
+**R4 基线**　[RH2D 环境重建与 UB 软件栈](docs/compat/rh2d-environment.md) · [R4 历史任务](docs/compat/residency-r4-field.md) · [优化设计、接口与验证证据](docs/compat/residency-r4-design.md) · [现场数据留存](docs/compat/field-archive.md)
 
 **2026-12-16 持续 decode 与增量写回**　[R2 现场复核](docs/compat/residency-r2-evidence.md) · [R3 设计与 CPU 验证](docs/compat/residency-r3-incremental.md) · [R3 现场 agent 任务](docs/compat/residency-r3-field.md)
 
