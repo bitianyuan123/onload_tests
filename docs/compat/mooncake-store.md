@@ -80,7 +80,7 @@ sequenceDiagram
 
 ### 配置示例
 
-使用当前配套的 HiSparse SDK，或将环境变量 HISPARSE_PROTOCOL_FILE 设置为受信任、只读的本地配套源码文件绝对路径，例如下文的命令。该变量指定的 Python 文件会被执行。不要让远端请求或不受信客户端设置它。Mooncake 库独立安装。只有启用该后端时才加载。
+[R8](residency-r8-design.md) 默认使用包内页协议，无需安装 DataSystem。只在做兼容性对照时，将环境变量 HISPARSE_PROTOCOL_FILE 设置为受信任、只读的本地配套源码文件绝对路径。该变量指定的 Python 文件会被执行。不要让远端请求或不受信客户端设置它。Mooncake 库独立安装。只有启用该后端时才加载。
 
 ~~~python
 from hisparse_onload import open_store, PageTransfer, ReadPolicy
@@ -132,7 +132,7 @@ transfer = PageTransfer(store, read_policy=ReadPolicy("auto"), profile=True)
 在共享仓库根目录激活隔离的 Python 3.11 环境。以下命令在无业务的私有测试机执行。探针只启动本机短生命周期 master，绑定回环地址，创建两个真实 Store 客户端，使用随机命名空间，设置 MC_STORE_MEMCPY=0 和测试租期 250 ms。不要调整业务 master 的租期。准备对应版本的 CPU/TCP 构建或配套的正式 wheel 和运行依赖。
 
 ~~~bash
-export HISPARSE_PROTOCOL_FILE="$DS_TREE/python/yr/datasystem/hisparse.py"
+unset HISPARSE_PROTOCOL_FILE
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 python -B -m unittest -q onload_tests.test_mooncake
 python -m onload_tests.mooncake_probe --master-bin "$MOONCAKE_MASTER" --whole

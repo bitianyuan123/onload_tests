@@ -1,6 +1,10 @@
 # HiSparse on DataSystem
 
-**R7 当前版本**　[多区间读、公共接口与验证](docs/compat/residency-r7-design.md) · [现场 agent 完整任务](docs/compat/residency-r7-field.md) · [逐轮记录](docs/compat/r7-local-results.jsonl) · [Mooncake 双模式与注册池](docs/compat/mooncake-transports.md) · [vLLM-Ascend 与 LMCache 页交换](docs/compat/r7-ascend-bridge.md)
+**R8 当前版本**　[上游可行性、架构与开发机实测](docs/compat/residency-r8-design.md) · [现场 agent 任务与版本](docs/compat/residency-r8-field.md) · [框架插件配置](docs/compat/r8-framework-upstream.md) · [vLLM 移植](docs/compat/r8-vllm-port.md) · [DataSystem 多节点读取](docs/compat/r8-datasystem-native.md) · [Mooncake 快照](docs/compat/r8-mooncake.md) · [逐轮记录](docs/compat/r8-local-results.jsonl)
+
+整页前缀缓存优先使用框架原版工厂。逐层稀疏换入使用对应的 worker 分支。R8 的时延来自 CPU 回环及合成缺行，GPU、NPU、双机 URMA 和模型性能按现场手册单独验收。
+
+**R7 基线**　[多区间读、公共接口与验证](docs/compat/residency-r7-design.md) · [现场 agent 完整任务](docs/compat/residency-r7-field.md) · [逐轮记录](docs/compat/r7-local-results.jsonl) · [Mooncake 双模式与注册池](docs/compat/mooncake-transports.md) · [vLLM-Ascend 与 LMCache 页交换](docs/compat/r7-ascend-bridge.md)
 
 **R6 基线**　[实测结论、位置提示与区间合并](docs/compat/residency-r6-design.md) · [现场 agent 完整任务](docs/compat/residency-r6-field.md) · [双 worker 诊断与恢复](docs/compat/r6-worker-probe.md) · [逐轮结果](docs/compat/r6-local-results.jsonl)
 

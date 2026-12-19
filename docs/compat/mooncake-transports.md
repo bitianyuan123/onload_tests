@@ -101,7 +101,7 @@ endpoint = open_registered_pool_endpoint(
 
 ## 开发机复验和现场验收
 
-在 [原生 TCP 探针环境](mooncake-store.md) 额外安装 CPU PyTorch。以下命令依次对 B089 和较新开发线的纯 Python 页协议执行。使用未运行其他业务的独立测试环境。
+在 [原生 TCP 探针环境](mooncake-store.md) 额外安装 CPU PyTorch。[R8](r8-mooncake.md) 默认使用包内协议。兼容测试可按下列命令依次指定 B089 和较新开发线的纯 Python 页协议。使用未运行其他业务的独立测试环境。
 
 ~~~bash
 export HISPARSE_PROTOCOL_FILE="$DS_TREE/python/yr/datasystem/hisparse.py"
