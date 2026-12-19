@@ -12,7 +12,8 @@ import torch
 from .bridge import PageTransfer
 from .layout import RowLayout
 from .portable import PageSchema
-from .session import negotiate
+from .prefix_snapshot import retain_resolved
+from .session import _retain_layers, negotiate
 from .sparse_reads import ReadPolicy
 
 
@@ -66,6 +67,33 @@ def _plan(source, destination, counts, mask, state, capacity, block, attention_s
         attention = np.full(dst.shape, -1, dtype=np.int32)
         attention[valid] = (dst[valid] // block) * attention_stride + dst[valid] % block
     return list(pairs.items()), attention
+
+
+@contextmanager
+def admit_ascend_layers(sources, prefixes, *, local_blocks=()):
+    """Install verified Host block identities on all participating layers before forward."""
+    sources = tuple(sources)
+    if not sources or any(s.transfer.store is not sources[0].transfer.store for s in sources):
+        raise ValueError("one store session is required for all layers")
+    prefixes, local = dict(prefixes), set(local_blocks)
+    if (
+        0 in prefixes
+        or local.intersection(prefixes)
+        or any(type(i) is not int or not 0 <= i < 2**31 for i in local | prefixes.keys())
+    ):
+        raise ValueError("invalid or ambiguous Host block ID")
+    started = perf_counter_ns() if any(s._profile for s in sources) else 0
+    with ExitStack() as held:
+        keys, retained = _retain_layers(held, sources[0].transfer.store, [s.schema for s in sources],
+                                        prefixes.values(), grouped=True, require_all=True)
+        for source in sources:
+            pages = {i: (None, None) for i in local}
+            group = keys[source.schema.layer]
+            manifests = source.schema.bind_manifests(source._packed, (retained[key] for key in group))
+            for block, key, (refs, _) in zip(prefixes, group, manifests, strict=True):
+                pages[block] = key, refs[source.role]
+            held.enter_context(source._install(pages, started))
+        yield sources
 
 
 class AscendPageSource:
@@ -149,8 +177,9 @@ class AscendPageSource:
         snapshot = self.transfer.store.resolve_snapshot(keys)
         with ExitStack() as held:
             items = []
+            retained = retain_resolved(held, snapshot, keys)
             for key, page in zip(keys, rows.split(self.page_rows), strict=True):
-                refs = held.enter_context(snapshot.retain(key))
+                refs = retained[key]
                 bound = self.schema.bind_manifest(self._packed, refs)
                 items.append(
                     (
@@ -165,44 +194,32 @@ class AscendPageSource:
     @contextmanager
     def admit(self, prefixes, *, local_blocks=()):
         """Install all bindings atomically. Unlisted blocks are never read from the old mirror."""
-        keys = {block: self.schema.page_key(prefix) for block, prefix in prefixes.items()}
-        local = set(local_blocks)
-        if (
-            0 in keys
-            or local.intersection(keys)
-            or any(type(i) is not int or not 0 <= i < 2**31 for i in local | keys.keys())
-        ):
-            raise ValueError("invalid or ambiguous Host block ID")
-        started = perf_counter_ns() if self._profile else 0
-        with ExitStack() as held:
-            pages = {i: (None, None) for i in local}
-            if keys:
-                snapshot = self.transfer.store.resolve_snapshot(list(keys.values()))
-                for block, key in keys.items():
-                    refs = held.enter_context(snapshot.retain(key))
-                    self.schema.bind_manifest(self._packed, refs)
-                    pages[block] = key, refs[self.role]
-            token = object()
+        with admit_ascend_layers([self], prefixes, local_blocks=local_blocks):
+            yield self
+
+    @contextmanager
+    def _install(self, pages, started):
+        token = object()
+        with self._lock:
+            if self._profile:
+                self._stats["admission_ns"] += perf_counter_ns() - started
+            if self._failed:
+                raise RuntimeError("failed gather requires worker reset")
+            for block, (key, _) in pages.items():
+                active = self._bindings.get(block)
+                if active and next(iter(active.values()))[0] != key:
+                    raise ValueError("an active Host block cannot be rebound")
+            for block, entry in pages.items():
+                self._bindings.setdefault(block, {})[token] = entry
+        try:
+            yield self
+        finally:
             with self._lock:
-                if self._profile:
-                    self._stats["admission_ns"] += perf_counter_ns() - started
-                if self._failed:
-                    raise RuntimeError("failed gather requires worker reset")
-                for block, (key, _) in pages.items():
-                    active = self._bindings.get(block)
-                    if active and next(iter(active.values()))[0] != key:
-                        raise ValueError("an active Host block cannot be rebound")
-                for block, entry in pages.items():
-                    self._bindings.setdefault(block, {})[token] = entry
-            try:
-                yield self
-            finally:
-                with self._lock:
-                    for block in pages:
-                        active = self._bindings[block]
-                        del active[token]
-                        if not active:
-                            del self._bindings[block]
+                for block in pages:
+                    active = self._bindings[block]
+                    del active[token]
+                    if not active:
+                        del self._bindings[block]
 
     def stats(self):
         with self._lock:

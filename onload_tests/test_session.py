@@ -1,7 +1,8 @@
+from dataclasses import replace
 from unittest import TestCase
 from unittest.mock import patch
 
-from hisparse_onload import MissingRows, PageTransfer, admit_prefix, negotiate
+from hisparse_onload import MissingRows, PageTransfer, admit_layers, admit_prefix, negotiate
 from hisparse_onload.testing import fixture_store
 from .test_portable import split_kv
 
@@ -18,6 +19,29 @@ class SessionTest(TestCase):
 
     def admit(self):
         return admit_prefix(self.tx, self.schema, self.schema, ["0", "1", "2"], device="cpu")
+
+    def test_one_snapshot_intersects_required_layers_and_stops_at_first_hole(self):
+        second = replace(self.schema, layer=12)
+        for i in ("0", "3"):
+            refs = {role: self.store.put(f"{role}other{i}", bytes([12])*32) for role in ("K", "V")}
+            self.store.publish_manifest(second.page_key(i), refs, op_id=f"other{i}", required_roles=set(refs))
+        layers = [(self.schema, self.schema), (second, second)]
+        with patch.object(self.store, "resolve_snapshot", wraps=self.store.resolve_snapshot) as resolve:
+            with admit_layers(self.tx, layers, ["0", "2", "0"], device="cpu") as held:
+                self.assertEqual({i: len(p) for i, p in held.items()}, {7: 1, 12: 1})
+                dst = bytearray(32)
+                for layer, byte in ((7, 0), (12, 12)):
+                    held[layer].gather([MissingRows(0, "K", [(0, 0)])], {"K": dst})
+                    self.assertEqual(dst[0], byte)
+                self.assertEqual(resolve.call_count, 1)
+            self.assertFalse(any(self.store._reader.refcounts.values()))
+            with self.assertRaises(RuntimeError):
+                held[7].gather([], {})
+        with self.assertRaises(ValueError), admit_layers(self.tx, layers*2, ["0"], device="cpu"):
+            self.fail()
+        with self.assertRaises(ValueError), admit_layers(self.tx, [layers[0], (second, self.schema)], ["0"], device="cpu"):
+            self.fail()
+        self.assertFalse(any(self.store._reader.refcounts.values()))
 
     def test_resolve_once_stop_at_gap_skip_hits_and_close(self):
         with patch.object(self.store, "resolve_snapshot", wraps=self.store.resolve_snapshot) as query:
@@ -62,3 +86,31 @@ class SessionTest(TestCase):
         with self.assertRaises(NotImplementedError):
             with admit_prefix(self.tx, self.schema, self.schema, [], device="npu"):
                 self.fail("mapped staging must go through the NPU adapter")
+
+    def test_grouped_pages_warm_range_metadata_once_and_release(self):
+        warm = lambda refs: len(refs)
+        with patch.object(self.store, "prepare_read_ranges", side_effect=warm, create=True) as prepare:
+            with admit_prefix(self.tx, self.schema, self.schema, ["0", "2", "0"], device="cpu",
+                              warm_ranges=True) as prefix:
+                self.assertEqual(prefix.prepared_keys, 4)
+                self.assertEqual(len(prefix), 3)
+                self.assertEqual(prepare.call_count, 1)
+                self.assertEqual(prefix.reference(0, "V"), prefix.reference(2, "V"))
+                self.assertEqual(sum(self.store._reader.refcounts.values()), 4)
+        self.assertFalse(any(self.store._reader.refcounts.values()))
+        with patch.object(self.store, "prepare_read_ranges", return_value=8, create=True):
+            with self.assertRaisesRegex(RuntimeError, "prepared range"):
+                with admit_prefix(self.tx, self.schema, self.schema, ["0"], device="cpu", warm_ranges=True):
+                    self.fail()
+        self.assertFalse(any(self.store._reader.refcounts.values()))
+
+    def test_small_plans_reject_bad_indices_and_keep_order(self):
+        dst = bytearray(32)
+        with self.admit() as prefix:
+            for pairs in ([(-1, 0)], [(4, 0)], [(0, 0), (1, 0)], [(0, -1)]):
+                with self.assertRaises(ValueError):
+                    prefix.gather([MissingRows(0, "K", pairs)], {"K": dst})
+            self.assertEqual(dst, bytearray(32))
+            prefix.gather([MissingRows(0, "K", [(1, 2), (0, 0), (1, 2)])], {"K": dst})
+            self.assertEqual(dst[16:24], bytes(range(8, 16)))
+            self.assertEqual(dst[:8], bytes(range(8)))

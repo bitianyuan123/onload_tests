@@ -10,6 +10,7 @@ from .owner_metadata import OwnerMetadata
 from .ops import DrainError, _quarantined
 
 
+_MAX_SPANS = 4096
 _registered_groups = set()
 _registered_lock = Lock()
 _OWNER_SPARSE = ("owner_sparse_policy_pages", "owner_sparse_auto_pages", "owner_sparse_capable_pages",
@@ -105,12 +106,15 @@ class DataSystemPoolEndpoint:
                 groups.setdefault(id(store), (store, []))[1].append((index, ref))
             cold_bytes = sum(ref.size for _, ref in resolved) - hit_bytes
             extra_budget = max_source_bytes - cold_bytes if max_source_bytes is not None else 0
+            extra_spans = 0
+            if source_ranges and read_policy is not None and read_policy.share_ranges:
+                extra_spans = max(0, _MAX_SPANS - sum(map(len, source_ranges))) // max(len(groups), 1)
             for store, group in groups.values():
                 requests = None
                 if read_policy is not None and read_policy.mode != "page":
                     available = getattr(store, "window_bytes", cold_bytes) - getattr(store, "window_used", 0)
                     slack = min(extra_budget, available - cold_bytes)
-                    requests = _owner_requests(store, group, source_ranges, read_policy, admissions, slack, stats)
+                    requests = _owner_requests(store, group, source_ranges, read_policy, admissions, slack, stats, extra_spans)
                 if requests is not None:
                     leases, counts = store.acquire_sparse_reads(requests)
                 elif measured := _optional_method(store, "acquire_reads_with_stats"):
@@ -147,8 +151,8 @@ class DataSystemPoolEndpoint:
                              owner_cached_bytes=hit_bytes, owner_copy_bytes=fills)
 
 
-def _owner_requests(store, group, ranges, policy, admissions, slack, stats):
-    from .sparse_reads import choose_ranges
+def _owner_requests(store, group, ranges, policy, admissions, slack, stats, extra_spans=0):
+    from .sparse_reads import choose_ranges, share_ranges
 
     stats["owner_sparse_policy_pages"] += len(group)
     if policy.mode == "auto":
@@ -177,6 +181,8 @@ def _owner_requests(store, group, ranges, policy, admissions, slack, stats):
                 slack -= extra
         partial |= selected != full
         requests.append((ref, selected))
+    if partial and policy.share_ranges:
+        share_ranges(store, requests, policy, max_spans=extra_spans + sum(len(ranges[i]) for i, _ in group))
     return requests if partial else None
 
 

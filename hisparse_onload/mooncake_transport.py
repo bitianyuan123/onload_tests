@@ -71,14 +71,15 @@ class MooncakeDeviceProvider:
         return stats() if callable(stats) else {}
 
     def acquire_verified_device_read(self, key, size, digest):
-        with self._client._using():
-            lease = self._provider.acquire_verified_device_read(key, size, digest)
+        with self._client._using((key,)):
+            lease = _DeviceLease(self._client, self._provider.acquire_verified_device_read(key, size, digest))
             with self._client._lock:
                 self._client._device_reads += 1
-            return _DeviceLease(self._client, lease)
+                self._client._active_keys[lease] = (key,)
+            return lease
 
     def gather_verified_device_batch(self, items, destination, *, stream):
-        with self._client._using():
+        with self._client._using(tuple(item[0] for item in items)):
             return self._provider.gather_verified_device_batch(items, destination, stream=stream)
 
 
@@ -104,6 +105,7 @@ class _DeviceLease:
                 self._lease = None
                 with self._client._lock:
                     self._client._device_reads -= 1
+                    del self._client._active_keys[self]
 
 
 class _UnknownRegistration(RuntimeError):
@@ -130,6 +132,8 @@ class _HostRegistration:
         self.slab = slab
         self.base = slab.data_ptr()
         self.fills = self.transferred = 0
+        self._active = set()
+        self._closing = False
         with client._using() as store:
             try:
                 rc = store.register_buffer(self.base, self.size)
@@ -142,16 +146,26 @@ class _HostRegistration:
                 client._registered_hosts += 1
 
     def fill(self, key, size, digest, offset):
-        if self.slab is None or not 0 <= offset <= self.size - size or size < 1:
+        if type(offset) is not int or type(size) is not int or not 0 <= offset <= self.size - size or size < 1:
             raise ValueError("invalid Mooncake host slot")
-        with self.client._using() as store:
+        interval = offset, offset + size
+        with self.client._using((key,)) as store:
+            with self.client._lock:
+                if self._closing or self.slab is None:
+                    raise BufferError("Mooncake host registration not available")
+                if any(lo < interval[1] and offset < hi for lo, hi in self._active):
+                    raise BufferError("Mooncake host slot overlaps an active fill")
+                self._active.add(interval)
             try:
                 self.client._transfer(store, (key,), self.base, [[offset]], [[0]], [[size]], self)
             except BaseException as exc:
                 if self.client._poisoned:
                     raise _UnknownRegistration("Mooncake registered fill uncertain") from exc
+                with self.client._lock:
+                    self._active.remove(interval)
                 raise
             with self.client._lock:
+                self._active.remove(interval)
                 self.fills += 1
                 self.transferred += size
                 if self.client._profile is not None:
@@ -167,6 +181,12 @@ class _HostRegistration:
         if self.slab is None:
             return
         with self.client._using() as store:
+            with self.client._lock:
+                if self.slab is None:
+                    return
+                if self._active or self._closing:
+                    raise BufferError("Mooncake host registration is busy")
+                self._closing = True
             try:
                 rc = store.unregister_buffer(self.base)
                 if type(rc) is not int or rc:
@@ -176,7 +196,7 @@ class _HostRegistration:
                 raise _UnknownRegistration("Mooncake host registration revocation uncertain") from exc
             with self.client._lock:
                 self.client._registered_hosts -= 1
-            self.slab = None
+                self.slab = None
 
 
 class MooncakeSourcePool:

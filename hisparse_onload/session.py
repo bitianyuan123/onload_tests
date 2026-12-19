@@ -3,8 +3,10 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import Lock
+from types import MappingProxyType
 
-from .layout import compile_spans, row_pairs
+from .layout import _small_pairs, compile_spans, row_pairs
+from .prefix_snapshot import retain_resolved
 from .ops import _bytes, _tensor
 from .portable import PageSchema
 
@@ -44,8 +46,11 @@ def negotiate(transfer, device, *, require_packed=False, require_direct=False, r
     if mode == "required" and transfer.device_gather_limit:
         intervals = "owner"
     elif transfer.sparse_staged:
-        supports = getattr(getattr(store, "_reader", None), "supports_read_intervals", None)
-        if callable(supports) and supports() is True and callable(getattr(store, "acquire_sparse_reads", None)):
+        supports = getattr(store, "supports_read_intervals", None)
+        if supports is None:
+            supports = getattr(getattr(store, "_reader", None), "supports_read_intervals", None)
+        if (callable(supports) and supports() is True and callable(getattr(store, "acquire_sparse_reads", None))
+                and callable(getattr(store, "sparse_read_granularity", None))):
             intervals = "packed" if getattr(store, "packed_intervals", False) is True else "rounds"
     if require_packed and intervals != "packed":
         raise NotImplementedError("packed reads not negotiated locally")
@@ -64,7 +69,8 @@ class MissingRows:
 
 
 class AdmittedPrefix:
-    def __init__(self, transfer, pages, capabilities):
+    def __init__(self, transfer, pages, capabilities, prepared_keys):
+        self.prepared_keys = prepared_keys
         self._transfer, self._pages = transfer, pages
         self.capabilities = capabilities
         self._lock = Lock()
@@ -89,14 +95,21 @@ class AdmittedPrefix:
             if (not isinstance(entry, MissingRows) or type(entry.page) is not int
                     or not 0 <= entry.page < len(self) or entry.role not in self._pages[entry.page][0]):
                 raise ValueError("miss outside the admitted page or role")
-            groups.setdefault((entry.page, entry.role), []).extend(row_pairs(entry.pairs).tolist())
+            small = _small_pairs(entry.pairs)
+            groups.setdefault((entry.page, entry.role), []).extend(
+                map(tuple, small) if small is not None else row_pairs(entry.pairs).tolist()
+            )
         for (page, role), pairs in groups.items():
             if not pairs:
                 continue
             refs, layouts = self._pages[page]
             src, dst = layouts[role]
-            pairs = row_pairs(pairs)
-            if int(pairs[:, 0].max()) >= src.page_rows:
+            if len(pairs) > 4:
+                pairs = row_pairs(pairs)
+                last = int(pairs[:, 0].max())
+            else:
+                last = max(s for s, _ in pairs)
+            if last >= src.page_rows:
                 raise ValueError("source row crosses an admitted page")
             if role not in buffers:
                 target = destinations[role]
@@ -130,25 +143,59 @@ class AdmittedPrefix:
 
 
 @contextmanager
-def admit_prefix(transfer, storage: PageSchema, destination: PageSchema, prefixes, *, device, **requirements):
+def admit_prefix(transfer, storage: PageSchema, destination: PageSchema, prefixes, *, device,
+                 group_refs=True, warm_ranges=False, **requirements):
     """Retain the longest complete prefix for this layer and TP rank once per request."""
-    if device not in ("cpu", "cuda"):
-        raise NotImplementedError("use AscendPageSource for NPU mapped staging")
-    capabilities = negotiate(transfer, device, **requirements)
+    with admit_layers(transfer, [(storage, destination)], prefixes, device=device, group_refs=group_refs,
+                      warm_ranges=warm_ranges, **requirements) as layers:
+        yield layers[storage.layer]
+
+
+def _retain_layers(holds, store, schemas, prefixes, *, grouped, require_all=False):
     if isinstance(prefixes, (str, bytes)):
         raise TypeError("expected cumulative prefix identities in logical page order")
-    keys = [storage.page_key(prefix) for prefix in prefixes]
-    pages = []
+    prefixes = tuple(prefixes)
+    if not schemas or len({s.layer for s in schemas}) != len(schemas):
+        raise ValueError("expected distinct layers")
+    if len({(s.model_digest, s.tp_rank, s.tp_size, s.page_tokens) for s in schemas}) != 1:
+        raise ValueError("all layers must share one model, TP shard and logical page size")
+    keys = {s.layer: [s.page_key(prefix) for prefix in prefixes] for s in schemas}
+    if not prefixes:
+        return keys, {}
+    snapshot = store.resolve_snapshot([k for group in keys.values() for k in group])
+    if not require_all:
+        stop = next((i for i, group in enumerate(zip(*keys.values())) if any(snapshot[k] is None for k in group)),
+                    len(prefixes))
+        keys = {layer: group[:stop] for layer, group in keys.items()}
+    held = retain_resolved(holds, snapshot, (k for group in keys.values() for k in group), grouped=grouped)
+    return keys, held
+
+
+@contextmanager
+def admit_layers(transfer, layers, prefixes, *, device, group_refs=True, warm_ranges=False, **requirements):
+    """Return the intersection of the continuous prefixes for all required local layers."""
+    if device not in ("cpu", "cuda"):
+        raise NotImplementedError("use AscendPageSource for NPU mapped staging")
+    if type(group_refs) is not bool or type(warm_ranges) is not bool:
+        raise TypeError("admission switches must be booleans")
+    capabilities = negotiate(transfer, device, **requirements)
+    warm = getattr(transfer.store, "prepare_read_ranges", None)
+    if warm_ranges and (not callable(warm) or capabilities.route != "staged"):
+        raise NotImplementedError("reader cannot prepare staged range metadata")
+    layers = tuple(layers)
     with ExitStack() as refs:
-        if keys:
-            snapshot = transfer.store.resolve_snapshot(keys)
-            for key in keys:
-                if snapshot[key] is None:
-                    break
-                held = refs.enter_context(snapshot.retain(key))
-                pages.append((held, storage.bind_manifest(destination, held)))
-        bound = AdmittedPrefix(transfer, pages, capabilities)
-        try:
-            yield bound
-        finally:
-            bound._close()
+        keys, held = _retain_layers(refs, transfer.store, [src for src, _ in layers], prefixes, grouped=group_refs)
+        bound = {}
+        for storage, destination in layers:
+            selected = keys[storage.layer]
+            pages = list(storage.bind_manifests(destination, (held[k] for k in selected)))
+            prepared = 0
+            if warm_ranges and pages:
+                objects = {ref.key: ref for page, _ in pages for ref in page.values()}
+                prepared = warm(list(objects.values()))
+                if type(prepared) is not int or not 0 <= prepared <= len(objects):
+                    raise RuntimeError("invalid prepared range count")
+            scope = AdmittedPrefix(transfer, pages, capabilities, prepared)
+            refs.callback(scope._close)
+            bound[storage.layer] = scope
+        yield MappingProxyType(bound)

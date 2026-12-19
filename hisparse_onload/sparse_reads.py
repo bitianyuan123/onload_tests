@@ -21,8 +21,11 @@ class ReadPolicy:
     merge_gap_bytes: int = 0
     fixed_cost_bytes: int = 0
     sge_cost_bytes: int = 0
+    share_ranges: bool = False
 
     def __post_init__(self):
+        if type(self.share_ranges) is not bool:
+            raise TypeError("share_ranges must be boolean")
         if self.mode not in ("page", "sparse", "auto"):
             raise ValueError("invalid read policy")
         for value, lo, hi in ((self.max_ranges, 1, 4096), (self.max_percent, 1, 100),
@@ -34,19 +37,27 @@ class ReadPolicy:
     def signature(self):
         if self.mode == "page":
             return ["page"]
-        return [self.mode, self.max_ranges, self.max_percent, self.range_cost_bytes, self.merge_gap_bytes,
-                self.fixed_cost_bytes] + ([self.sge_cost_bytes] if self.sge_cost_bytes else [])
+        fields = [self.mode, self.max_ranges, self.max_percent, self.range_cost_bytes, self.merge_gap_bytes,
+                  self.fixed_cost_bytes]
+        if self.sge_cost_bytes or self.share_ranges:
+            fields.append(self.sge_cost_bytes)
+        if self.share_ranges:
+            fields.append(1)
+        return fields
 
     @classmethod
     def from_env(cls):
         mode = os.getenv("HISPARSE_READ_POLICY", "page")
+        share = os.getenv("HISPARSE_SHARE_RANGES", "0")
+        if share not in ("0", "1"):
+            raise ValueError("HISPARSE_SHARE_RANGES must be 0 or 1")
         return cls({"0": "page", "1": "sparse", "2": "auto"}.get(mode, mode),
                    int(os.getenv("HISPARSE_READ_MAX_RANGES", "8")),
                    int(os.getenv("HISPARSE_READ_MAX_PERCENT", "65")),
                    int(os.getenv("HISPARSE_READ_RANGE_COST_BYTES", "0")),
                    int(os.getenv("HISPARSE_READ_MERGE_GAP_BYTES", "0")),
                    int(os.getenv("HISPARSE_READ_FIXED_COST_BYTES", "0")),
-                   int(os.getenv("HISPARSE_READ_SGE_COST_BYTES", "0")))
+                   int(os.getenv("HISPARSE_READ_SGE_COST_BYTES", "0")), share == "1")
 
 
 def _bounded(offset, length, size):
@@ -96,6 +107,46 @@ def choose_ranges(store, ref, ranges, policy, *, admit=False, granularity=None):
     if scratch and 2 * total > getattr(store, "window_bytes", ref.size):
         return full
     return tuple((lo, hi - lo) for lo, hi in segments)
+
+
+def share_ranges(store, requests, policy, *, max_spans=None):
+    """Join identical immutable sources in one scope without bridging any unrequested gap."""
+    if len(requests) < 2 or not policy.share_ranges or getattr(store, "packed_intervals", False) is not True:
+        return
+    by_ref = {}
+    for pos, (ref, ranges) in enumerate(requests):
+        by_ref.setdefault(ref, []).append(pos)
+    remaining = None if max_spans is None else max_spans - sum(len(parts) for _, parts in requests)
+    for ref, indexes in by_ref.items():
+        if len(indexes) < 2:
+            continue
+        base = requests[indexes[0]][1]
+        if all(requests[i][1] == base for i in indexes):
+            continue
+        parts = sorted(part for i in indexes for part in requests[i][1])
+        merged = []
+        for offset, length in parts:
+            end = offset + length
+            if merged and offset <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([offset, end])
+        if len(merged) > min(policy.max_ranges, 256):
+            continue
+        selected = tuple((a, b-a) for a, b in merged)
+        size = sum(n for _, n in selected)
+        if size >= ref.size or size > min(store.window_bytes, 64 << 20):
+            continue
+        cost = size + policy.fixed_cost_bytes + (len(selected) - 1) * policy.sge_cost_bytes
+        if policy.mode == "auto" and cost * 100 > policy.max_percent * ref.size:
+            continue
+        if remaining is not None:
+            extra = len(selected) * len(indexes) - len(parts)
+            if extra > remaining:
+                continue
+            remaining -= extra
+        for i in indexes:
+            requests[i] = ref, selected
 
 
 class RangeHistory:
@@ -196,6 +247,8 @@ def acquire_staged(transfer, items, admissions):
             counts["read_sparse_fallback_pages"] += int(not granularity)
             counts["read_sparse_admit_pages"] += int(admit)
             counts["read_sparse_logical_bytes"] += ref.size
+    if partial and policy.share_ranges:
+        share_ranges(store, requests, policy)
     if transfer.profile:
         counts["read_sparse_plan_ns"] += perf_counter_ns() - started
     if partial:

@@ -10,12 +10,11 @@ from .host_cache_transport import _HostWrites
 from .multirail import MultiRailProvider, _Gather, _optional_method
 from .ops import DrainError, _quarantined
 from .rail_plan import WriteRequest, plan_writes
-from .registered_transport import BindRejected, _OWNER_SPARSE, _confirm_release
+from .registered_transport import BindRejected, _MAX_SPANS, _OWNER_SPARSE, _confirm_release
 from .routing import current_request
 from .sparse_reads import ReadPolicy
 
 
-_MAX_SPANS = 4096
 _MAX_WRITES = 65536
 _STAGES = ("owner_check_ns", "owner_claim_ns", "owner_acquire_ns", "owner_bind_ns",
            "owner_transfer_ns", "owner_release_ns")

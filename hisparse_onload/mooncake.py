@@ -5,9 +5,11 @@ import os
 import sys
 import threading
 import time
-from collections import Counter, OrderedDict
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
+
+from .mooncake_snapshots import SnapshotCache
 
 
 _loader_lock = threading.Lock()
@@ -20,7 +22,7 @@ _HAS_LEASE = -706
 def _protocol():
     path = os.environ.get("HISPARSE_PROTOCOL_FILE")
     if not path:
-        from yr.datasystem import hisparse
+        from . import page_store as hisparse
         return hisparse
     path = Path(path).resolve(strict=True)
     with _loader_lock:
@@ -87,7 +89,8 @@ class MooncakeClient:
 
     packed_intervals = True
 
-    def __init__(self, store, replication, *, pool=None, snapshot_keys=0, remove_timeout_ms=15000, profile=False):
+    def __init__(self, store, replication, *, pool=None, snapshot_keys=0, snapshot_cover_factor=1,
+                 remove_timeout_ms=15000, profile=False):
         if type(snapshot_keys) is not int or not 0 <= snapshot_keys <= 1 << 20:
             raise ValueError("invalid Mooncake snapshot key budget")
         if type(remove_timeout_ms) is not int or not 0 <= remove_timeout_ms <= 600000:
@@ -104,17 +107,16 @@ class MooncakeClient:
         self._device_reads = 0
         self._registering = False
         self._registered_hosts = 0
-        self._snapshot_keys = snapshot_keys
-        self._snapshots = OrderedDict()
-        self._used = self._generation = 0
         self._timeout = remove_timeout_ms / 1000
         self._lock = threading.Lock()
         self._holds = Counter()
         self._deleting = set()
+        self._active_keys = {}
         self._active = 0
         self._closed = self._poisoned = False
         self._pid = os.getpid()
         self._profile = Counter() if profile else None
+        self._snapshots = SnapshotCache(snapshot_keys, snapshot_cover_factor, self._lock, self._profile)
         self.supports_immutable_batch = callable(getattr(store, "put_batch", None))
 
     def _check(self):
@@ -127,20 +129,29 @@ class MooncakeClient:
             _quarantine.append((self, owner))
 
     @contextmanager
-    def _using(self):
+    def _using(self, keys=()):
         self._check()
+        scope = object() if keys else None
         with self._lock:
             self._check()
+            if scope is not None:
+                group = tuple(keys)
+                if self._deleting and not self._deleting.isdisjoint(group):
+                    raise BufferError("Mooncake cleanup in progress")
+                self._active_keys[scope] = group
             self._active += 1
         try:
             yield self._native
         finally:
             with self._lock:
                 self._active -= 1
+                if scope is not None:
+                    del self._active_keys[scope]
 
     def stats(self):
         with self._lock:
-            result = dict(self._profile or {}, mooncake_snapshot_keys=self._used,
+            result = dict(self._profile or {}, mooncake_snapshot_keys=self._snapshots.used,
+                          mooncake_snapshot_pending_keys=self._snapshots.pending,
                           mooncake_logical_holds=sum(self._holds.values()),
                           mooncake_registered_hosts=self._registered_hosts, mooncake_device_reads=self._device_reads,
                           mooncake_storage_bytes=self._storage.capacity if self._storage is not None else 0)
@@ -184,9 +195,8 @@ class MooncakeClient:
             if self._storage is not None:
                 self._storage.unmount()
                 self._storage = None
-                self._generation += 1
-                self._snapshots.clear()
-                self._used = 0
+                with self._lock:
+                    self._snapshots.clear()
 
     def close(self):
         if self._closed:
@@ -202,7 +212,6 @@ class MooncakeClient:
                 raise BufferError("Mooncake source slots still held")
             self._closed = True
             self._snapshots.clear()
-            self._used = 0
         try:
             if self._source_pool is not None:
                 self._source_pool._close()
@@ -216,7 +225,8 @@ class MooncakeClient:
     def set_immutable(self, key, value, *, durable, dependencies=()):
         if durable:
             raise ValueError("Mooncake hard pinning is volatile")
-        with self._using() as store:
+        dependencies = tuple(dependencies)
+        with self._using((key, *dependencies)) as store:
             if dependencies and not all(self.exist(list(dependencies))):
                 raise KeyError("missing Mooncake manifest dependency")
             try:
@@ -229,7 +239,7 @@ class MooncakeClient:
         if durable:
             raise ValueError("Mooncake hard pinning is volatile")
         keys, values = zip(*entries, strict=True)
-        with self._using() as store:
+        with self._using(keys) as store:
             try:
                 _ok(store.put_batch(list(keys), list(values), self._replication), "put_batch")
             except BaseException:
@@ -237,11 +247,11 @@ class MooncakeClient:
                 raise
 
     def get(self, keys):
-        with self._using() as store:
+        with self._using(keys) as store:
             return [item or None for item in _batch(store.get_batch(keys), len(keys))]
 
     def exist(self, keys):
-        with self._using() as store:
+        with self._using(keys) as store:
             statuses = _batch(store.batch_is_exist(keys), len(keys))
             if any(type(code) is not int or code not in (0, 1) for code in statuses):
                 raise RuntimeError("Mooncake existence check failed")
@@ -256,7 +266,7 @@ class MooncakeClient:
     def get_object_locations(self, keys):
         if not keys:
             return []
-        with self._using() as store:
+        with self._using(keys) as store:
             replicas = store.batch_get_replica_desc(keys)
             result = []
             for key in keys:
@@ -271,7 +281,7 @@ class MooncakeClient:
         if self._source_pool is not None and keys:
             # HiSparse._check_ref has already bound the payload size to the immutable key.
             return self.read_intervals([(key, 0, int(key.rsplit(".", 2)[-2])) for key in keys])
-        with self._using() as store:
+        with self._using(keys) as store:
             handles = _batch(store.batch_get_buffer(keys), len(keys))
             return [None if item is None else _Buffer(item) for item in handles]
 
@@ -298,16 +308,14 @@ class MooncakeClient:
     def delete(self, keys):
         keys = tuple(dict.fromkeys(keys))
         pending = list(keys)
+        deleting = set(keys)
         with self._using() as store:
             with self._lock:
-                if self._deleting.intersection(pending) or any(k in self._holds for k in pending):
+                if (not self._deleting.isdisjoint(deleting) or any(k in self._holds for k in pending)
+                        or any(not deleting.isdisjoint(group) for group in self._active_keys.values())):
                     raise BufferError("Mooncake object still held or being reclaimed")
                 self._deleting.update(pending)
-                self._generation += 1
-                for group in list(self._snapshots):
-                    if self._deleting.intersection(group):
-                        self._used -= len(group)
-                        del self._snapshots[group]
+                self._snapshots.invalidate(keys)
             try:
                 deadline = time.monotonic() + self._timeout
                 delay = 0.002
@@ -330,30 +338,16 @@ class MooncakeClient:
     def supports_read_intervals(self):
         return self._pool is not None
 
-    def _snapshot(self, store, keys):
-        if len(keys) > self._snapshot_keys:
-            return None
-        with self._lock:
-            generation = self._generation
-            existing = self._snapshots.get(keys)
-            if existing is not None:
-                self._snapshots.move_to_end(keys)
-                if self._profile is not None:
-                    self._profile["mooncake_snapshot_reuses"] += 1
-                return existing
-        snapshot = store.prepare_get_into_ranges_snapshot(list(keys))
-        with self._lock:
-            if self._profile is not None:
-                self._profile["mooncake_snapshot_prepares"] += 1
-            if generation == self._generation and keys not in self._snapshots and not self._deleting.intersection(keys):
-                while self._used + len(keys) > self._snapshot_keys:
-                    self._used -= len(self._snapshots.popitem(last=False)[0])
-                self._snapshots[keys] = snapshot
-                self._used += len(keys)
-        return snapshot
+    def prepare_read_ranges(self, keys):
+        if not keys or len(keys) > self._snapshots.budget:
+            return 0
+        with self._using(keys) as store:
+            handle = self._snapshots.get(store, keys)
+            return len(keys) if handle is not None else 0
 
     def _transfer(self, store, keys, base, dsts, srcs, lengths, owner):
-        snapshot = self._snapshot(store, keys)
+        snapshot = self._snapshots.get(store, keys)
+        self._check()
         args = ([base], [list(keys)], [dsts], [srcs], [lengths])
         try:
             if snapshot is None:
@@ -382,9 +376,9 @@ class MooncakeClient:
             lengths.append(size)
             offsets.append((total, total + size))
             total += size
-        keys = tuple(sorted(groups)) if len(groups) <= self._snapshot_keys else tuple(groups)
+        keys = tuple(sorted(groups)) if len(groups) <= self._snapshots.budget else tuple(groups)
         dsts, srcs, lengths = map(list, zip(*(groups[key] for key in keys)))
-        with self._using() as store:
+        with self._using(keys) as store:
             if self._source_pool is None:
                 lease = self._pool.acquire(total, block=False)
             else:
@@ -427,7 +421,8 @@ def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=Fal
         raise ValueError("select either Mooncake native host fills or an explicit provider")
     setup = dict(config["mooncake"])
     options = config.get("mooncake_options", {})
-    if not isinstance(options, dict) or set(options) - {"snapshot_keys", "remove_timeout_ms", "ranges"}:
+    if not isinstance(options, dict) or set(options) - {
+            "snapshot_keys", "snapshot_cover_factor", "remove_timeout_ms", "ranges"}:
         raise ValueError("unknown Mooncake adapter option")
     ranges = options.get("ranges", "auto")
     if ranges not in ("auto", "required", "off"):
@@ -445,6 +440,16 @@ def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=Fal
 
         def profile_snapshot(self):
             return {**super().profile_snapshot(), **self._reader.stats()}
+
+        def prepare_read_ranges(self, refs):
+            """Warm a bounded, caller-authorized key set without reading KV payload."""
+            keys = set()
+            for ref in refs:
+                self._check_ref(ref)
+                keys.add(ref.key)
+                if len(keys) > self._reader._snapshots.budget:
+                    return 0
+            return self._reader.prepare_read_ranges(tuple(sorted(keys)))
 
         def mount_mooncake_storage(self, capacity_bytes):
             if setup.get("global_segment_size") != 0 or setup.get("protocol") not in ("ub", "rdma", "tcp"):
@@ -496,6 +501,7 @@ def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=Fal
             raise RuntimeError("Mooncake native ranges and BufferPool required")
         client = MooncakeClient(native, replication, pool=pool, profile=profile,
                                 snapshot_keys=options.get("snapshot_keys", 0),
+                                snapshot_cover_factor=options.get("snapshot_cover_factor", 1),
                                 remove_timeout_ms=options.get("remove_timeout_ms", 15000))
         kwargs = {}
         if fill == "mooncake":

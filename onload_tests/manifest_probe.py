@@ -12,6 +12,8 @@ from uuid import uuid4
 
 from hisparse_onload import PageTransfer, ReadPolicy, RowLayout, open_store
 
+from hisparse_onload.prefix_snapshot import retain_resolved
+
 from .sparse_probe import ProbeError, Unsupported, _expect, _placement, _stage
 
 
@@ -58,7 +60,7 @@ def _decode(tx, held, data, request, steps, digest):
     return elapsed
 
 
-def _exercise(store, published, data, requests, steps, overlap, limit):
+def _exercise(store, published, data, requests, steps, overlap, limit, group_refs=False):
     tx = PageTransfer(store, mapped=False, profile=True, read_policy=ReadPolicy("page"))
     digest = hashlib.sha256()
     admission, decode = Counter(), Counter()
@@ -74,7 +76,9 @@ def _exercise(store, published, data, requests, steps, overlap, limit):
                     raise ProbeError("logical metadata survived a serial request")
                 started = perf_counter_ns()
                 snapshot = store.resolve_snapshot(published)
-                held = {key: active.enter_context(snapshot.retain(key)) for key in published}
+                if group_refs and not callable(getattr(type(snapshot), "retain_group", None)):
+                    raise Unsupported("upgrade the DataSystem SDK for grouped references")
+                held = retain_resolved(active, snapshot, published, grouped=group_refs)
                 elapsed = perf_counter_ns() - started
                 del snapshot
                 if any(dict(held[key]) != expected for key, expected in published.items()):
@@ -85,7 +89,9 @@ def _exercise(store, published, data, requests, steps, overlap, limit):
                 counts = _delta(before, admitted)
                 _expect(counts, resolve_calls=1, resolve_keys=pages, resolve_hits=pages, resolve_manifest_hits=hits,
                         resolve_manifest_fetch_keys=pages - hits, resolve_manifest_get_keys=pages - hits,
-                        retain_snapshot_calls=pages, retain_validation_keys=objects + pages, read_native_calls=0)
+                        retain_snapshot_calls=pages, retain_validation_keys=objects + pages, read_native_calls=0,
+                        retain_validation_calls=(objects + pages + 9999) // 10000 if group_refs
+                        else pages * ((objects // pages + 10000) // 10000))
                 live = _gauges(admitted)
                 if live["live_manifest_bytes"] > limit or (not limit and live["live_manifest_pages"]):
                     raise ProbeError("live manifest budget exceeded")
@@ -121,12 +127,12 @@ def _exercise(store, published, data, requests, steps, overlap, limit):
 
 
 def probe(config, owner_id, consumer_id, *, pages=4, roles=2, requests=4, steps=6, overlap=False,
-          live_manifest_bytes=None):
+          live_manifest_bytes=None, group_refs=False):
     if (not owner_id.strip() or not consumer_id.strip() or owner_id == consumer_id
             or not config.get("owner") or not config.get("local") or config["owner"] == config["local"]
             or config.get("expected_owner_id") not in (None, owner_id)):
         raise ProbeError("configure distinct A/B workers matching the expected owner")
-    if type(overlap) is not bool or any(type(n) is not int or n < 1 for n in (pages, roles, requests, steps)):
+    if type(group_refs) is not bool or type(overlap) is not bool or any(type(n) is not int or n < 1 for n in (pages, roles, requests, steps)):
         raise ProbeError("positive page, role, request and step counts required")
     if config.get("window_bytes", 0) < PAGE_BYTES:
         raise ProbeError("window_bytes must hold at least one 9216-byte object")
@@ -159,7 +165,7 @@ def probe(config, owner_id, consumer_id, *, pages=4, roles=2, requests=4, steps=
         _placement(store, refs, owner_id, consumer_id, initial=True)
         publication = {k: v for k, v in store.profile_snapshot().items() if k.startswith("write_")}
     with _stage("admission and decode"):
-        result = _exercise(store, published, data, requests, steps, overlap, live_manifest_bytes)
+        result = _exercise(store, published, data, requests, steps, overlap, live_manifest_bytes, group_refs)
     with _stage("purge"):
         if store.window_used:
             raise ProbeError("window still in use before cleanup")
@@ -167,7 +173,7 @@ def probe(config, owner_id, consumer_id, *, pages=4, roles=2, requests=4, steps=
         if any(item is not None for item in store.resolve(published)) or store.window_used:
             raise ProbeError("isolated manifest cleanup did not drain")
     return dict(status="VERIFIED", mode="staged_cpu", pages=pages, roles=roles, requests=requests,
-                steps=steps, overlap=overlap, live_manifest_bytes=live_manifest_bytes,
+                steps=steps, overlap=overlap, group_refs=group_refs, live_manifest_bytes=live_manifest_bytes,
                 page_rows=ROWS, row_bytes=WIDTH, initial_owner_only_objects=len(refs), publication=publication,
                 window_used=store.window_used, purged_operations=len(operations), **result)
 
@@ -179,6 +185,7 @@ def main(argv=None):
     parser.add_argument("--consumer-id", required=True)
     for name, default in (("pages", 4), ("roles", 2), ("requests", 4), ("steps", 6)):
         parser.add_argument("--" + name, type=int, default=default)
+    parser.add_argument("--group-refs", action="store_true", help="retain all admitted pages in one scope")
     parser.add_argument("--overlap", action="store_true", help="retain earlier requests until all have decoded")
     parser.add_argument("--live-manifest-bytes", type=int, help="override HISPARSE_LIVE_MANIFEST_BYTES")
     parser.add_argument("--output", type=Path)
@@ -186,7 +193,7 @@ def main(argv=None):
     if args.output and args.output.resolve() == args.config.resolve():
         parser.error("use a different path for the report")
     try:
-        work = {k: getattr(args, k) for k in ("pages", "roles", "requests", "steps", "overlap", "live_manifest_bytes")}
+        work = {k: getattr(args, k) for k in ("pages", "roles", "requests", "steps", "overlap", "live_manifest_bytes", "group_refs")}
         report = probe(json.loads(args.config.read_bytes()), args.owner_id, args.consumer_id, **work)
         status = 0
     except Unsupported as exc:

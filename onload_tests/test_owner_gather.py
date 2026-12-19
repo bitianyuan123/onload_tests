@@ -246,6 +246,23 @@ class DeviceGatherTests(unittest.TestCase):
         self.assertEqual(self.total("owner_materialized_bytes"), 1280)
         self.service.close()
 
+    def test_shared_owner_reads_each_chunk_once_and_preserves_write_targets(self):
+        with patch.dict(os.environ, HISPARSE_SHARE_RANGES="1", HISPARSE_READ_POLICY="1"):
+            ref = self.enable_sparse(None)
+        self.kv.packed_intervals = True
+        read = self.kv.read_intervals
+
+        class Result(list):
+            def compact_view(self, start, count):
+                return b"".join(bytes(buf.immutable_data()) for buf in self[start:start+count])
+
+        self.kv.read_intervals = lambda requests: Result(read(requests))
+        self.tx.gather_batch([self.sparse_item(ref, [(0, 0), (32, 1)]), self.sparse_item(ref, [(32, 2), (48, 3)])])
+        self.assertEqual(self.intervals, [(ref.key, 0, 256), (ref.key, 512, 512)])
+        self.assertEqual(self.total("owner_sparse_contiguous_bytes"), 768)
+        self.assertEqual(bytes(self.dst[:64]), self.payload[:16]+self.payload[512:528]*2+self.payload[768:784])
+        self.assertEqual(self.owner.window_used, 0)
+
     def test_packed_owner_fits_without_second_window_and_proves_compact_bytes(self):
         ref = self.enable_sparse("sparse", budget=1024)
         self.kv.packed_intervals = True

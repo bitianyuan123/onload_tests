@@ -10,7 +10,7 @@ from hisparse_onload import PageTransfer, ReadPolicy, RowLayout, Segment
 from hisparse_onload.host_cache import HostPageCache
 from hisparse_onload.layout import CompactSource, compile_spans
 from hisparse_onload.packed_reads import _plan
-from hisparse_onload.sparse_reads import RangeMap, acquire_staged, choose_ranges
+from hisparse_onload.sparse_reads import RangeMap, acquire_staged, choose_ranges, share_ranges
 from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
 from . import residency_counters as counters, residency_matched as matched
 
@@ -45,6 +45,52 @@ class StagedReads(unittest.TestCase):
 
     def item(self, page, pairs):
         return self.refs[page], self.dst, self.src, self.src, pairs
+
+    def packed(self):
+        self.kv.packed_intervals = True
+        read = self.kv.read_intervals
+
+        class Result(list):
+            def compact_view(self, start, count):
+                return b"".join(bytes(x.immutable_data()) for x in self[start:start+count])
+
+        self.kv.read_intervals = lambda requests: Result(read(requests))
+        self.tx.read_policy = ReadPolicy("sparse", share_ranges=True)
+
+    def test_shared_page_joins_one_physical_read_with_disjoint_destinations(self):
+        self.packed()
+        a, b = self.refs
+        self.tx.gather_batch([self.item(0, [(1, 0), (7, 1)]), self.item(0, [(7, 2), (15, 3)]),
+                              self.item(1, [(1, 4)])])
+        self.assertEqual(self.kv.calls, [[(a.key, 4, 4), (a.key, 28, 4), (a.key, 60, 4), (b.key, 4, 4)]])
+        self.assertEqual(self.dst[:16], b"".join(bytes(range(i, i+4)) for i in (4, 28, 28, 60)))
+        self.assertEqual(self.dst[16:20], self.kv.objects[b.key][4:8])
+        self.assertEqual(self.dst[20:], bytes([255])*236)
+        self.assertEqual(self.store.profile_snapshot()["read_joined_refs"], 1)
+        self.assertEqual(self.store.profile_snapshot()["materialized_bytes"], 16)
+
+    def test_shared_corruption_stops_entire_batch(self):
+        self.packed()
+        self.kv.corrupt = self.refs[0].key
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.tx.gather_batch([self.item(0, [(1, 0)]), self.item(0, [(12, 3)])])
+        self.assertEqual(self.dst, bytes([255])*256)
+
+    def test_union_respects_receipt_budget_and_policy(self):
+        self.packed()
+        a = self.refs[0]
+        original = [(a, ((0, 4),)), (a, ((8, 4),))]
+        for policy, cap in ((ReadPolicy("sparse"), None), (self.tx.read_policy, 3),
+                            (ReadPolicy("auto", sge_cost_bytes=170, share_ranges=True), 4),
+                            (ReadPolicy("sparse", max_ranges=1, share_ranges=True), None)):
+            requests = original.copy()
+            share_ranges(self.store, requests, policy, max_spans=cap)
+            self.assertEqual(requests, original)
+        requests = original.copy()
+        share_ranges(self.store, requests, self.tx.read_policy, max_spans=4)
+        self.assertEqual(requests, [(a, ((0, 4), (8, 4)))]*2)
+        with patch.dict(os.environ, HISPARSE_SHARE_RANGES="bad"), self.assertRaises(ValueError):
+            ReadPolicy.from_env()
 
     def test_compact_cross_page_permuted_and_repeated_rows(self):
         self.tx.gather_batch([self.item(0, [(42, 1), (17, 7), (3, 0), (17, 2)]), self.item(1, [(6, 3)])])

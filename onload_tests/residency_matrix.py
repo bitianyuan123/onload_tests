@@ -97,6 +97,10 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                 and max(env.get("HISPARSE_READ_RANGE_COST_BYTES", 0), env.get("HISPARSE_READ_SGE_COST_BYTES", 0), env.get("HISPARSE_READ_FIXED_COST_BYTES", 0),
                         env.get("HISPARSE_READ_MERGE_GAP_BYTES", 0)) <= (1 << 40), "invalid sparse policy")
         packed = env.get("HISPARSE_PACKED_INTERVALS", 0)
+        if "HISPARSE_PACKED_REORDER" in env:
+            require(packed and env["HISPARSE_PACKED_REORDER"] in (0, 1), "reordering requires packed reads")
+        share = env.get("HISPARSE_SHARE_RANGES", 0)
+        require(share in (0, 1) and (not share or packed), "sharing sparse ranges requires packed reads")
         require(packed in (0, 1) and (not packed or (policy and env.get("HISPARSE_READ_MAX_RANGES", 8) <= 256)),
                 "packed intervals require a sparse policy with at most 256 ranges")
         if policy:

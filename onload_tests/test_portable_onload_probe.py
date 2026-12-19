@@ -24,6 +24,19 @@ class TestPortableProbe(MooncakeFixture):
         self.args = dict(mode="staged", steps=6, warmup=2, seed=7, objects=2, page_rows=8, row_bytes=576,
                          ranges=2, cold_groups=2)
 
+    def test_shared_readers_keep_logical_bytes_and_reduce_physical_bytes(self):
+        opts = dict(self.args, page_rows=16, fanout=2)
+        runs = []
+        for enabled in ("0", "1"):
+            with patch.dict(os.environ, HISPARSE_SHARE_RANGES=enabled, HISPARSE_READ_POLICY="1"):
+                runs.append(probe.run(self.config, **opts))
+        a, b = runs
+        self.assertEqual(a["output_sha256"], b["output_sha256"])
+        self.assertEqual(a["selected_bytes"], b["selected_bytes"])
+        self.assertEqual(a["evidence"]["sdk"]["materialized_bytes"], a["selected_bytes"])
+        self.assertEqual(b["evidence"]["sdk"]["materialized_bytes"], b["selected_bytes"] * 3 // 4)
+        self.assertGreater(b["evidence"]["sdk"]["read_joined_refs"], 0)
+
     def test_backends_use_identical_trace_and_separate_admissions(self):
         original = self.config.copy()
         mc = probe.run(self.config, **self.args)

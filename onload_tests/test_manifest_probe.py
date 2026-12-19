@@ -109,6 +109,15 @@ class ManifestProbeTests(unittest.TestCase):
         self.assertEqual(len(namespaces), 4)
         self.assertEqual(self.clients, ["reader", "writer"] * 4)
 
+    def test_grouped_holds_have_the_same_validation_coverage(self):
+        result = manifest_probe.probe(self.config, "B", "A", overlap=True, live_manifest_bytes=65536, group_refs=True)
+        self.assertEqual((self.kv.increases, self.kv.decreases, self.kv.peak), (4, 4, 4))
+        self.assertEqual(result["admission"]["retain_validation_calls"], 4)
+        self.assertEqual(result["admission"]["retain_validation_keys"], 48)
+        self.assertEqual(result["admission"]["resolve_manifest_hits"], 12)
+        self.assertEqual(result["decode"]["retain_validation_calls"], 0)
+        self.assertFalse(any(self.kv.refcounts.values()))
+
     def test_partial_budget_and_single_page_window(self):
         config = dict(self.config, window_bytes=9216)
         report = manifest_probe.probe(config, "B", "A", pages=2, roles=1, requests=2, steps=2,

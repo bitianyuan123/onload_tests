@@ -68,7 +68,7 @@ class _Native:
         return tuple(keys)
 
     def get_into_ranges_from_snapshot(self, snapshot, ptr, keys, dst, src, lengths):
-        if snapshot != tuple(keys[0]):
+        if not set(keys[0]).issubset(snapshot):
             raise AssertionError("snapshot key drift")
         return self.get_into_ranges(ptr, keys, dst, src, lengths)
 

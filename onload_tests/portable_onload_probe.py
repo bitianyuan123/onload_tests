@@ -67,28 +67,29 @@ def _payload(seed, page, rows, width):
     return np.random.default_rng([seed, page]).integers(0, 255, (rows, width), dtype=np.uint8)
 
 
-def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups):
+def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout=1):
     hot = pattern == "hot" or (pattern == "mixed" and step % 2 == 0)
     position = 0 if hot else step if pattern == "cold" else step // 2
     group = 0 if hot else int(pattern == "mixed") + position % cold_groups
-    expected = np.full((objects * ranges * 2 + 1, width), 255, np.uint8)
+    expected = np.full((objects * fanout * ranges * 2 + 1, width), 255, np.uint8)
     misses = []
-    for i in range(objects):
-        page = group * objects + i
+    for i in range(objects * fanout):
+        page = group * objects + i // fanout
         payload = _payload(seed, page, rows, width)
-        pairs = [((seed + page + position + 2 * j) % rows, 1 + 2 * (i * ranges + j)) for j in range(ranges)]
+        pairs = [((seed + page + position + 2 * (j + i % fanout)) % rows, 1 + 2 * (i * ranges + j)) for j in range(ranges)]
         for row, slot in pairs:
             expected[slot] = payload[row]
-        misses.append(MissingRows(page, "kv", pairs))
+        misses.append(MissingRows(page * fanout + i % fanout, "kv", pairs))
     return "hot" if hot else "cold", misses, expected.ravel()
 
 
 def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10, seed=1, objects=4,
-        ranges=2, row_bytes=576, page_rows=64, pattern="mixed", cold_groups=4, announce=None):
+        ranges=2, row_bytes=576, page_rows=64, pattern="mixed", cold_groups=4, announce=None,
+        group_refs=True, warm_ranges=False, fanout=1):
     _settings(config, writer_config, mode, device)
-    if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups))
+    if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups, fanout))
             or type(seed) is not int or seed < 0 or type(warmup) is not int or warmup < 0
-            or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed")):
+            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed")):
         raise ValueError("invalid trace dimensions or seed")
     count = objects * (1 if pattern == "hot" else cold_groups + int(pattern == "mixed"))
     page = page_rows * row_bytes
@@ -98,7 +99,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
     if announce:
         announce(namespace, count)
     reader_config = dict(config, namespace=namespace, profile=True, rh2d_mode=mode)
-    dst, reset, fence, visible = _destination(device, (2 * ranges * objects + 1) * row_bytes)
+    dst, reset, fence, visible = _destination(device, (2 * ranges * objects * fanout + 1) * row_bytes)
     schema = PageSchema(sha256(b"portable-onload-v1").hexdigest(), 0, 1, 0, 1,
                         (ShardLayout("kv", "u8", (row_bytes,), RowLayout.linear(page_rows, row_bytes)),))
     context = ExitStack()
@@ -115,7 +116,8 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         tx = PageTransfer(reader, profile=True)
         retained.append(tx)
         caps = negotiate(tx, device, require_direct=mode == "required")
-        if caps.route != mode or caps.backend != config.get("backend", "datasystem"):
+        expected = config.get("backend", "datasystem")
+        if caps.route != mode or (expected != "plugin" and caps.backend != expected):
             raise RuntimeError("backend or route mismatch")
         prefixes = [f"prefix-{i}" for i in range(count)]
         start = perf_counter_ns()
@@ -126,13 +128,16 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
             writer.publish_manifest(schema.page_key(prefix), {"kv": ref}, op_id=pub, required_roles={"kv"})
             refs.append(ref)
         publication = perf_counter_ns() - start
+        handles = [prefix for prefix in prefixes for _ in range(fanout)]
         before = _counters(tx)
         start = perf_counter_ns()
-        admission = context.enter_context(admit_prefix(tx, schema, schema, prefixes, device=device,
+        admission = context.enter_context(admit_prefix(tx, schema, schema, handles, device=device,
+                                                      group_refs=group_refs, warm_ranges=warm_ranges,
                                                       require_direct=mode == "required"))
         admit_ns = perf_counter_ns() - start
         admission_delta = _delta(_counters(tx), before)
-        if len(admission) != count or any(admission.reference(i, "kv") != ref for i, ref in enumerate(refs)):
+        if len(admission) != len(handles) or any(admission.reference(i, "kv") != refs[i // fanout]
+                                                 for i in range(len(handles))):
             raise RuntimeError("incomplete or mismatched admission")
         samples, digest = [], sha256()
         for step in range(-warmup, steps):
@@ -140,7 +145,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 if tx.host_cache is not None:
                     tx.host_cache.wait_prefetch()
                 before = _counters(tx)
-            label, misses, expected = _plan(step, seed, objects, ranges, pattern, page_rows, row_bytes, cold_groups)
+            label, misses, expected = _plan(step, seed, objects, ranges, pattern, page_rows, row_bytes, cold_groups, fanout)
             prior = tx.stats()
             reset()
             fence()
@@ -163,10 +168,11 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
             tx.host_cache.wait_prefetch()
         evidence = _delta(_counters(tx), before)
         route = evidence["transfer"]
-        selected = steps * objects * ranges * row_bytes
-        if (route.get("read_pages") != steps * objects or route.get("read_selected_bytes") != selected
+        read_pages = steps * objects * fanout
+        selected = read_pages * ranges * row_bytes
+        if (route.get("read_pages") != read_pages or route.get("read_selected_bytes") != selected
                 or route.get("read_rh2d_fallback_pages") or route.get("read_rh2d_pages", 0) !=
-                (steps * objects if mode == "required" else 0)):
+                (read_pages if mode == "required" else 0)):
             raise RuntimeError("incomplete transfer accounting or route fallback")
         unchanged = tx.stats()
         admission.gather([], {"kv": dst})
@@ -180,23 +186,29 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 metrics = ("call_ns", "thread_cpu_ns", "wall_ns", "submit_accounted_ns")
                 timing[group] = {name: _stats([s[i] for s in rows]) for i, name in enumerate(metrics, 1)
                                  if all(s[i] is not None for s in rows)}
+        start = perf_counter_ns()
         context.close()
+        release_ns = perf_counter_ns() - start
         if tx.host_cache is not None:
             tx.host_cache.close()
         if reader.window_used or writer.window_used:
             raise BufferError("outstanding windows after drain")
         if reader is not writer and callable(getattr(reader, "close", None)):
             reader.close()
+        start = perf_counter_ns()
         writer.purge_offline(inventory)
+        purge_ns = perf_counter_ns() - start
         if callable(getattr(writer, "close", None)):
             writer.close()
     except BaseException:
         _quarantine.append(retained)
         raise
     return dict(status="verified", namespace=namespace, cleanup="purged", capabilities=asdict(caps),
-                trace=dict(steps=steps, warmup=warmup, seed=seed, objects=objects, published=count, ranges=ranges,
+                trace=dict(steps=steps, warmup=warmup, seed=seed, objects=objects, published=count, ranges=ranges, fanout=fanout,
                            row_bytes=row_bytes, page_rows=page_rows, pattern=pattern, cold_groups=cold_groups),
                 publication_ns=publication, admission_ns=admit_ns, admission=admission_delta,
+                release_ns=release_ns, purge_ns=purge_ns,
+                group_refs=group_refs, prepared_range_keys=admission.prepared_keys,
                 selected_bytes=selected, output_sha256=digest.hexdigest(), steps=timing, evidence=evidence,
                 all_hit_unchanged=True, physical_transport_verified=False)
 
@@ -205,10 +217,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--writer-config", type=Path)
+    parser.add_argument("--group-refs", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--warm-ranges", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--mode", choices=("staged", "required"), required=True)
     parser.add_argument("--pattern", choices=("hot", "cold", "mixed"), default="mixed")
-    for name, default in (("steps", 100), ("warmup", 10), ("seed", 1), ("objects", 4), ("ranges", 2),
+    for name, default in (("steps", 100), ("warmup", 10), ("seed", 1), ("objects", 4), ("ranges", 2), ("fanout", 1),
                           ("row-bytes", 576), ("page-rows", 64), ("cold-groups", 4)):
         parser.add_argument("--" + name, type=int, default=default)
     args = vars(parser.parse_args())

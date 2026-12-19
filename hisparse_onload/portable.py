@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+from types import MappingProxyType
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -122,6 +123,21 @@ class PageSchema:
             raise ValueError("manifest does not cover exactly the expected roles")
         return {role: _align(src, dst, getattr(refs[role], "size", None))
                 for role, (src, dst) in self._compatible_layouts(destination).items()}
+
+    def bind_manifests(self, destination, manifests):
+        """Share immutable geometry within an admission, checking every page's roles and length."""
+        layouts = None
+        for refs in manifests:
+            if layouts is None:
+                layouts = MappingProxyType(self.bind_manifest(destination, refs))
+            else:
+                if not isinstance(refs, Mapping) or refs.keys() != layouts.keys():
+                    raise ValueError("manifest does not cover exactly the expected roles")
+                for role, (src, _) in layouts.items():
+                    size = getattr(refs[role], "size", None)
+                    if type(size) is not int or size != src.page_bytes:
+                        raise ValueError("object size differs from the stored page")
+            yield refs, layouts
 
     def read_layouts(self, destination, role, object_bytes):
         """Validate the whole page contract before binding one source object to a destination."""

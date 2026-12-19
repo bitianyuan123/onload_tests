@@ -1,6 +1,16 @@
 """One prefix lookup per admission, with a fallback for pre-snapshot SDKs."""
 
 
+def retain_resolved(holds, snapshot, keys, *, grouped=True):
+    """Use only for pages released together. Page-level eviction keeps snapshot.retain."""
+    unique = tuple(dict.fromkeys(keys))
+    if not unique:
+        return {}
+    if grouped and callable(getattr(type(snapshot), "retain_group", None)):
+        return holds.enter_context(snapshot.retain_group(unique))
+    return {key: holds.enter_context(snapshot.retain(key)) for key in unique}
+
+
 class PrefixLookup:
     def __init__(self, store, keys):
         self._store = store

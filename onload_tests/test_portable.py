@@ -32,6 +32,17 @@ class PortablePages(unittest.TestCase):
         with self.assertRaises(ValueError):
             storage.page_key("")
 
+    def test_admission_shares_only_verified_immutable_geometry(self):
+        src = split_kv()
+        refs = {role: SimpleNamespace(size=32) for role in ("K", "V")}
+        first, second = src.bind_manifests(src, [refs, refs.copy()])
+        self.assertIs(first[1], second[1])
+        with self.assertRaises(TypeError):
+            first[1]["K"] = None
+        for invalid in ({"K": refs["K"]}, dict(refs, V=SimpleNamespace(size=31)), dict(refs, V=None)):
+            with self.assertRaises(ValueError):
+                list(src.bind_manifests(src, [refs, invalid]))
+
     def test_strict_wire_format_and_geometry(self):
         storage = split_kv()
         for delta in (dict(version=2), dict(version=True), dict(layer=-1), dict(tp_rank=2), dict(tp_size=0),

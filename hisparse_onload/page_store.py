@@ -1,0 +1,2836 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
+
+"""Immutable HiSparse pages and bounded host access over an authenticated KVClient."""
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import stat
+import tempfile
+import threading
+import uuid
+import weakref
+from collections import Counter
+from collections.abc import Mapping
+from concurrent.futures import CancelledError, Future
+from contextlib import ExitStack, contextmanager
+from copy import copy
+from dataclasses import dataclass, field
+from functools import partial
+from numbers import Integral
+from pathlib import Path
+from time import perf_counter_ns
+from types import MappingProxyType
+
+
+_DATA_RECEIPT_SECRET = re.compile(r"dr1-[0-9a-f]{32}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_MAX_CHUNKS = 4096
+_MAX_CHUNK_BYTES = (1 << 63) - 1
+_DIGEST_BYTES = hashlib.sha256().digest_size
+_STAGED_ID = re.compile(r"prefix-shard/([0-9a-f]{64}/[0-9a-f]{32})/[0-9a-f]{64}")
+_logger = logging.getLogger(__name__)
+_PACKED_PER_KEY = 256
+_PACKED_BYTES = 64 * 1024 * 1024
+_NATIVE_GET_LIMIT = 10000  # OBJECT_KEYS_MAX_SIZE_LIMIT in common/util/validator.h
+
+
+def _encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _identifier(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError("expected a non-empty identifier")
+    return _digest(value.encode())
+
+
+def _equal_content(left, right):
+    return left.keys() == right.keys() and all(
+        (ref.digest, ref.size) == (right[role].digest, right[role].size) for role, ref in left.items()
+    )
+
+
+class CommitConflict(RuntimeError):
+    """The durable operation identity or page name already denotes different bytes."""
+
+
+def _chunk_identity(size, digest, chunk_bytes, table):
+    binding = hashlib.sha256(f"hs2:{size}:{digest}:{chunk_bytes}:".encode())
+    binding.update(table)
+    return binding.hexdigest()
+
+
+@dataclass(frozen=True)
+class ObjectRef:
+    key: str
+    size: int
+    digest: str
+    durable: bool
+    op_id: str
+    chunk_bytes: int = 0
+    chunk_digests: bytes = field(default=b"", repr=False, hash=False)
+    _binding: str = field(init=False, default="", repr=False, compare=False)
+
+    def __post_init__(self):
+        chunk = self.chunk_bytes
+        if type(chunk) is not int or type(self.chunk_digests) is not bytes:
+            raise ValueError("invalid chunk descriptor")
+        if not chunk and not self.chunk_digests:
+            return
+        if (type(self.size) is not int or not 0 < chunk < self.size <= _MAX_CHUNK_BYTES
+                or not isinstance(self.digest, str) or not _DIGEST.fullmatch(self.digest)):
+            raise ValueError("invalid chunk shape")
+        count = (self.size + chunk - 1) // chunk
+        if count > _MAX_CHUNKS or len(self.chunk_digests) != count * _DIGEST_BYTES:
+            raise ValueError("incorrect chunk checksum count")
+        object.__setattr__(self, "_binding", _chunk_identity(self.size, self.digest, chunk, self.chunk_digests))
+
+    def to_dict(self):
+        record = dict(key=self.key, size=self.size, digest=self.digest, durable=self.durable, op_id=self.op_id)
+        if self.chunk_bytes:
+            record.update(chunk_bytes=self.chunk_bytes, chunk_digests=base64.b64encode(self.chunk_digests).decode())
+        return record
+
+    @classmethod
+    def from_dict(cls, record):
+        if "chunk_digests" in record or "chunk_bytes" in record:
+            table = record.get("chunk_digests")
+            if (not isinstance(table, str) or not table or not record.get("chunk_bytes")
+                    or len(table) > 4 * ((_MAX_CHUNKS * _DIGEST_BYTES + 2) // 3)):
+                raise ValueError("invalid chunk checksums")
+            record = dict(record, chunk_digests=base64.b64decode(table, validate=True))
+        return cls(**record)
+
+
+@dataclass(frozen=True)
+class _SparsePlan:
+    ref: ObjectRef
+    ranges: tuple
+    size: int
+
+    @property
+    def op_id(self):
+        return self.ref.op_id
+
+
+def _merge_intervals(intervals):
+    merged = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _requested_intervals(ref, ranges):
+    intervals = []
+    for start, length in ranges:
+        if any(isinstance(n, bool) or not isinstance(n, Integral) for n in (start, length)):
+            raise ValueError("expected integer byte range")
+        start, length = int(start), int(length)
+        if start < 0 or length < 1 or start + length > ref.size:
+            raise ValueError("sparse range outside object")
+        intervals.append((start, start + length))
+    if not intervals:
+        raise ValueError("empty sparse read")
+    intervals.sort()
+    return _merge_intervals(intervals)
+
+
+def _verify_slice(ref, view, offset, length):
+    if view.nbytes != length:
+        raise ValueError("short sparse read")
+    chunk = ref.chunk_bytes
+    for pos in range(0, length, chunk):
+        index = (offset + pos) // chunk * _DIGEST_BYTES
+        expected = ref.chunk_digests[index:index + _DIGEST_BYTES]
+        if hashlib.sha256(view[pos:pos + chunk]).digest() != expected:
+            raise ValueError("sparse chunk checksum mismatch")
+
+
+def _verified_part(ref, buffer, offset, length):
+    if buffer is None:
+        raise KeyError(ref.key)
+    view = buffer.immutable_data().cast("B").toreadonly()
+    try:
+        _verify_slice(ref, view, offset, length)
+        return view
+    except BaseException:
+        view.release()
+        raise
+
+
+def _interval_reader(client, enabled, durable):
+    if enabled is not None and type(enabled) is not bool:
+        raise TypeError("packed_intervals must be a bool or None")
+    if not callable(getattr(type(client), "set_packed_intervals", None)):
+        if enabled and getattr(client, "packed_intervals", False) is not True:
+            raise RuntimeError("reader lacks packed interval support")
+        return client
+    if durable and enabled:
+        raise ValueError("packed DataSystem intervals require in-memory objects")
+    if durable:
+        enabled = False
+    elif enabled is None:
+        setting = os.getenv("HISPARSE_PACKED_INTERVALS")
+        if setting is None:
+            return client
+        if setting not in ("0", "1"):
+            raise ValueError("HISPARSE_PACKED_INTERVALS must be 0 or 1")
+        enabled = setting == "1"
+    if getattr(client, "packed_intervals", False) is enabled:
+        return client
+    reader = copy(client)
+    reader.set_packed_intervals(enabled)
+    if getattr(reader, "packed_intervals", False) is not enabled:
+        raise RuntimeError("reader did not select the requested interval mode")
+    return reader
+
+
+def _packed_batches(plans):
+    seen = set()
+    start = count = size = 0
+    for pos, plan in enumerate(plans):
+        key, n = plan.ref.key, len(plan.ranges)
+        if n > _PACKED_PER_KEY or n > _NATIVE_GET_LIMIT or (n > 1 and plan.size > _PACKED_BYTES):
+            raise ValueError("one sparse plan exceeds packed Get limits")
+        # Singleton-only batches keep the regular ReadIntervals transport and its byte limits.
+        multi = count > len(seen) or n > 1
+        if key in seen or count + n > _NATIVE_GET_LIMIT or (multi and size + plan.size > _PACKED_BYTES):
+            yield plans[start:pos]
+            start, count, size = pos, 0, 0
+            seen.clear()
+        seen.add(key)
+        count += n
+        size += plan.size
+    if start < len(plans):
+        yield plans[start:] if start else plans
+
+
+def _packed_rounds(plans, batches):
+    # A native batch accepts a key only once. Interleave repeated keys without widening any lease.
+    if len(batches) <= 2:
+        return batches, None
+    depth, rounds = {}, []
+    for i, plan in enumerate(plans):
+        key = plan.ref.key
+        level = depth.get(key, 0)
+        if level + 1 >= len(batches):
+            return batches, None
+        if level == len(rounds):
+            rounds.append([])
+        rounds[level].append(i)
+        depth[key] = level + 1
+    if len(rounds) == 1:
+        return batches, None
+    order = [i for group in rounds for i in group]
+    interleaved = list(_packed_batches([plans[i] for i in order]))
+    if len(interleaved) >= len(batches):
+        return batches, None
+    return interleaved, order
+
+
+def _compact_read(plan, buffers, index, stats):
+    if len(plan.ranges) == 1:
+        buffer = buffers[index]
+        return buffer, _verified_part(plan.ref, buffer, *plan.ranges[0])
+    packed = getattr(buffers, "compact_view", None)
+    if callable(packed):
+        owner = packed(index, len(plan.ranges))
+        view = memoryview(owner).cast("B").toreadonly()
+        try:
+            if view.nbytes != plan.size:
+                raise ValueError("wrong packed sparse size")
+            offset = 0
+            for start, length in plan.ranges:
+                _verify_slice(plan.ref, view[offset:offset + length], start, length)
+                offset += length
+            stats["sparse_contiguous_bytes"] += offset
+            return owner, view
+        except BaseException:
+            view.release()
+            raise
+    payload = bytearray(plan.size)
+    offset = 0
+    with memoryview(payload) as target:
+        for i, (start, length) in enumerate(plan.ranges, index):
+            with _verified_part(plan.ref, buffers[i], start, length) as view:
+                before = perf_counter_ns()
+                target[offset:offset + length] = view
+                stats["sparse_copy_ns"] += perf_counter_ns() - before
+                offset += length
+    stats["sparse_copy_bytes"] += offset
+    return payload, memoryview(payload).toreadonly()
+
+
+class _Profile:
+    def __init__(self):
+        self.counts = Counter()
+        self.lock = threading.Lock()
+
+    def add(self, **samples):
+        with self.lock:
+            self.counts.update(samples)
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.counts)
+
+
+class ReadWindowFull(BufferError):
+    """The host window could not reserve new buffers; no native read has started."""
+
+    window_reservation_failed = True
+
+
+class _Window:
+    def __init__(self, size):
+        if type(size) is not int or size <= 0:
+            raise ValueError("window_bytes must be a positive integer")
+        self.limit = size
+        self.used = 0
+        self.peak = 0
+        self.lock = threading.Lock()
+
+    def reserve(self, size):
+        if type(size) is not int or size <= 0:
+            raise ValueError("empty or invalid KV object")
+        with self.lock:
+            if size > self.limit - self.used:
+                raise ReadWindowFull("HiSparse window exhausted")
+            self.used += size
+            self.peak = max(self.peak, self.used)
+
+    def release(self, size):
+        with self.lock:
+            self.used -= size
+
+
+class ReadLease:
+    """Release only after the last device access to view has drained."""
+
+    def __init__(self, view, release):
+        self.view = view
+        self._release = release
+        self._lock = threading.Lock()
+
+    def release(self):
+        with self._lock:
+            if self._release is not None:
+                self.view.release()
+                self._release()
+                self._release = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+class HostCacheDrainError(RuntimeError):
+    """The registered target or its access permissions must remain live until process recovery."""
+
+    host_cache_drain_unknown = True
+
+
+_host_cache_quarantine = []
+_live_host_registrations = set()
+_host_registration_lock = threading.Lock()
+
+
+class _RegisteredHostCache:
+    _counters = ("registered_rails", "registered_segments", "capacity_bytes", "registrations", "unregisters",
+                 "confirmed_fills", "confirmed_bytes", "slot_exports", "owner_fill_calls", "owner_fill_rpc_ns",
+                 "owner_zero_length_cqes", "owner_acquire_ns", "owner_bind_ns", "owner_queue_ns", "owner_transfer_ns",
+                 "owner_release_ns")
+    _rail_counters = ("posted_wrs", "posted_sges", "posted_bytes", "completed_wrs", "completed_bytes", "cq_errors",
+                      "cq_batches", "finish_cq_calls", "source_acquire_ns", "export_and_bind_ns", "release_ns",
+                      "post_ack_ns", "cq_wait_ns", "visibility_ns")
+
+    def __init__(self, provider, slab, window):
+        try:
+            view = memoryview(slab)
+        except TypeError:
+            array = slab.numpy()
+            if array.__array_interface__["data"][0] != slab.data_ptr():
+                raise ValueError("host cache registration requires a zero-copy CPU view")
+            view = memoryview(array)
+        self._view = view.cast("B")
+        if self._view.readonly or not self._view.nbytes:
+            raise ValueError("host cache requires a nonempty writable contiguous allocation")
+        self._window = window
+        self._slab = slab
+        self._lock = threading.Lock()
+        self._active = {}
+        self._poisoned = False
+        self._capacity_bytes = self._view.nbytes
+        self._closed_stats = {}
+        try:
+            self._handle = provider.register_host_cache(slab)
+        except BaseException as exc:
+            if getattr(exc, "host_cache_drain_unknown", False) is True or not isinstance(exc, Exception):
+                _host_cache_quarantine.append((self, provider))
+                raise HostCacheDrainError("host cache registration did not confirm rollback") from exc
+            raise
+        if not all(callable(getattr(self._handle, name, None)) for name in ("fill", "close")):
+            _host_cache_quarantine.append((self, provider))
+            raise HostCacheDrainError("provider returned a registration without a valid fill and close contract")
+        with _host_registration_lock:
+            _live_host_registrations.add(self)
+
+    @property
+    def capacity_bytes(self):
+        return self._capacity_bytes
+
+    @staticmethod
+    def _counters_from(raw, fields):
+        return {k: raw[k] for k in fields if type(raw.get(k)) is int and raw[k] >= 0}
+
+    def _stats(self):
+        if self._handle is None:
+            raw = self._closed_stats
+        else:
+            get_stats = getattr(self._handle, "stats", None)
+            raw = get_stats() if callable(get_stats) else {}
+        if not isinstance(raw, Mapping):
+            return {}
+        result = self._counters_from(raw, self._counters)
+        if type(raw.get("quarantined")) is bool:
+            result["quarantined"] = raw["quarantined"]
+        if isinstance(raw.get("rail_profile"), Mapping):
+            result["rail_profile"] = {
+                k: self._counters_from(v, self._rail_counters) for k, v in raw["rail_profile"].items()
+                if isinstance(k, str) and re.fullmatch(r"rail_[0-9]+", k) and isinstance(v, Mapping)
+            }
+        return result
+
+    def stats(self):
+        with self._lock:
+            return self._stats()
+
+    def _begin(self, offset, size):
+        if type(offset) is not int or not 0 <= offset <= self.capacity_bytes - size:
+            raise ValueError("host cache fill outside registered allocation")
+        end = offset + size
+        with self._lock:
+            if self._handle is None or self._poisoned:
+                raise RuntimeError("host cache registration closed or quarantined")
+            if any(offset < hi and lo < end for lo, hi in self._active.items()):
+                raise BufferError("overlapping in-flight host cache fills")
+            self._window.reserve(size)
+            self._active[offset] = end
+
+    def _fill(self, store, ref, offset):
+        guard = store.acquire_cached_read_guard(ref)
+        try:
+            self._begin(offset, ref.size)
+        except BaseException:
+            guard.release()
+            raise
+        profile = store._profile
+        started = perf_counter_ns() if profile else 0
+        uncertain = False
+        try:
+            try:
+                visible = self._handle.fill(ref.key, ref.size, ref.digest, offset)
+                if type(visible) is not int or not 0 <= visible <= ref.size:
+                    raise HostCacheDrainError("invalid provider completion for registered host fill")
+            except BaseException as exc:
+                if getattr(exc, "host_cache_drain_unknown", False) is True or not isinstance(exc, Exception):
+                    uncertain = True
+                    with self._lock:
+                        self._poisoned = True
+                        _host_cache_quarantine.append((self, guard))
+                    if profile:
+                        profile.add(host_cache_registered_uncertain=1)
+                    raise HostCacheDrainError("registered host fill has unknown completion") from exc
+                raise
+            filled = perf_counter_ns() if profile else 0
+            if visible != ref.size or _digest(self._view[offset:offset + ref.size]) != ref.digest:
+                raise ValueError("registered host cache fill length or checksum mismatch")
+            if profile:
+                profile.add(host_cache_registered_fills=1, host_cache_registered_bytes=visible,
+                            host_cache_registered_fill_ns=filled - started,
+                            host_cache_registered_checksum_ns=perf_counter_ns() - filled)
+            return visible
+        except BaseException:
+            if profile:
+                profile.add(host_cache_registered_failures=1)
+            raise
+        finally:
+            if not uncertain:
+                with self._lock:
+                    del self._active[offset]
+                    self._window.release(ref.size)
+                guard.release()
+
+    def close(self):
+        with self._lock:
+            if self._handle is None:
+                return
+            if self._poisoned:
+                raise HostCacheDrainError("registered host cache requires process recovery")
+            if self._active:
+                raise BufferError("registered host cache has in-flight fills")
+            try:
+                if self._handle.close() is not None:
+                    raise HostCacheDrainError("provider did not confirm deregistration")
+            except BaseException as exc:
+                self._poisoned = True
+                _host_cache_quarantine.append(self)
+                raise HostCacheDrainError("host cache deregistration did not complete") from exc
+            try:
+                self._closed_stats = self._stats()
+            finally:
+                self._handle = self._slab = None
+                self._view.release()
+                with _host_registration_lock:
+                    _live_host_registrations.discard(self)
+
+
+class _CachedReadVersion:
+    __slots__ = ("__weakref__",)
+
+
+class _CachedReadGuard:
+    def __init__(self, on_release=None):
+        self._release = on_release
+        self._lock = threading.Lock() if on_release is not None else None
+
+    def release(self):
+        if self._lock is not None:
+            with self._lock:
+                if self._release is not None:
+                    self._release()
+                    self._release = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+_PUBLIC_READ_GUARD = _CachedReadGuard()
+
+
+class DeviceGatherDrainError(RuntimeError):
+    """Device batch completion is unknown. Keep all source and target resources isolated."""
+
+    device_gather_drain_unknown = True
+
+
+_device_gather_quarantine = []
+
+
+def _checked_device_spans(spans, source_size, destination_size, intervals):
+    checked = []
+    for src, dst, size in spans:
+        if any(not isinstance(n, Integral) or isinstance(n, bool) for n in (src, dst, size)):
+            raise ValueError("expected integer device offsets and length")
+        src, dst, size = int(src), int(dst), int(size)
+        if src < 0 or dst < 0 or size <= 0 or src + size > source_size or dst + size > destination_size:
+            raise ValueError("device gather span outside source or destination")
+        intervals.append((dst, dst + size))
+        checked.append((src, dst, size))
+    if not checked:
+        raise ValueError("empty device gather plan")
+    return tuple(checked)
+
+
+class _PrivateDeviceReadLease:
+    def __init__(self, lease, store, op_id):
+        self._lease = lease
+        self._store = store
+        self._op_id = op_id
+        self._lock = threading.Lock()
+
+    def prepare_destination(self, destination, *, stream=None):
+        with self._lock:
+            if self._lease is None:
+                raise ValueError("device read lease already released")
+            prepare = getattr(self._lease, "prepare_destination", None)
+            if prepare is not None:
+                prepare(destination, stream=stream)
+
+    def prepare_plan(self, destination, spans, *, stream=None):
+        with self._lock:
+            if self._lease is None:
+                raise ValueError("device read lease already released")
+            if callable(getattr(type(self._lease), "prepare_plan", None)):
+                self._lease.prepare_plan(destination, spans, stream=stream)
+            else:
+                prepare = getattr(self._lease, "prepare_destination", None)
+                if prepare is not None:
+                    prepare(destination, stream=stream)
+
+    def submit_gather(self, destination, spans, *, stream=None):
+        with self._lock:
+            if self._lease is None:
+                raise ValueError("device read lease already released")
+            return self._lease.submit_gather(destination, spans, stream=stream)
+
+    def release(self):
+        with self._lock:
+            if self._lease is not None:
+                self._lease.release()
+                self._store._leave_op(self._op_id)
+                self._lease = None
+
+
+@dataclass
+class _Fetch:
+    ready: Future = field(default_factory=Future)
+    users: int = 0
+    buffer: object = None
+    view: memoryview = None
+
+
+class _ReadPool:
+    def __init__(self, window, profile):
+        self._window = window
+        self._profile = profile
+        self._pending = {}
+        self._lock = threading.Lock()
+
+    def reserve(self, refs):
+        with self._lock:
+            fresh = {ref: _Fetch() for ref in dict.fromkeys(refs) if ref not in self._pending}
+            entries = [(ref, self._pending.get(ref) or fresh[ref]) for ref in refs]
+            if fresh:
+                self._window.reserve(sum(ref.size for ref in fresh))
+                self._pending.update(fresh)
+            for _, group in entries:
+                group.users += 1
+        if self._profile and entries:
+            self._profile.add(read_reservations=1, read_requested_refs=len(entries),
+                              read_joined_refs=len(entries) - len(fresh))
+        return entries, fresh
+
+    def _drop(self, ref, group, on_release):
+        with self._lock:
+            group.users -= 1
+            if not group.users:
+                del self._pending[ref]
+                group.ready = None
+                if group.view is not None:
+                    group.view.release()
+                    group.view = group.buffer = None
+                self._window.release(ref.size)
+        if on_release is not None:
+            on_release(ref)
+
+    @staticmethod
+    def _fetch_batch(fresh, load):
+        needed = list(fresh)
+        for start in range(0, len(needed), _NATIVE_GET_LIMIT):
+            chunk = needed[start:start + _NATIVE_GET_LIMIT]
+            try:
+                results = load(chunk)
+            except BaseException as exc:
+                exc = exc.with_traceback(None)
+                for ref in chunk:
+                    fresh[ref].ready.set_exception(exc)
+            else:
+                for ref, result in zip(chunk, results):
+                    group = fresh[ref]
+                    if isinstance(result, BaseException):
+                        group.ready.set_exception(result)
+                    else:
+                        group.buffer, group.view = result
+                        group.ready.set_result(None)
+
+    def acquire_one(self, ref, group, first, load, on_release):
+        try:
+            if first:
+                try:
+                    group.buffer, group.view = load(ref)
+                except BaseException as exc:
+                    group.ready.set_exception(exc)
+                    raise
+                group.ready.set_result(None)
+            else:
+                group.ready.result()
+            return ReadLease(group.view[:], partial(self._drop, ref, group, on_release))
+        except BaseException:
+            self._drop(ref, group, on_release)
+            raise
+
+    def acquire_batch(self, entries, fresh, load, on_release, scoped=None):
+        self._fetch_batch(fresh, load)
+        leases = []
+        try:
+            for idx, (ref, group) in enumerate(entries):
+                group.ready.result()
+                release = on_release if scoped is None else scoped[idx]._end_read
+                leases.append(ReadLease(group.view[:], partial(self._drop, ref, group, release)))
+        except BaseException:
+            for lease in leases:
+                lease.release()
+            for idx in range(len(leases), len(entries)):
+                ref, group = entries[idx]
+                self._drop(ref, group, on_release if scoped is None else scoped[idx]._end_read)
+            raise
+        return leases
+
+    def subscribe(self, ref, load, executor, on_release):
+        with self._lock:
+            group = self._pending.get(ref)
+            first = group is None
+            if first:
+                self._window.reserve(ref.size)
+                group = self._pending[ref] = _Fetch()
+            group.users += 1
+
+        if self._profile:
+            self._profile.add(read_reservations=1, read_requested_refs=1, read_joined_refs=int(not first))
+        drop = partial(self._drop, ref, group, on_release)
+        ticket = Future()
+
+        def deliver(ready):
+            if not ticket.set_running_or_notify_cancel():
+                drop()
+                return
+            try:
+                ready.result()
+                lease = ReadLease(group.view[:], drop)
+            except BaseException as exc:
+                drop()
+                ticket.set_exception(exc)
+            else:
+                ticket.set_result(lease)
+
+        def fetch():
+            try:
+                group.buffer, group.view = load(ref)
+            except BaseException as exc:
+                group.ready.set_exception(exc)
+            else:
+                group.ready.set_result(None)
+
+        group.ready.add_done_callback(deliver)
+        if first:
+            if executor is None:
+                fetch()
+            else:
+                try:
+                    job = executor.submit(fetch)
+                except BaseException as exc:
+                    group.ready.set_exception(exc)
+                else:
+                    def cancelled(future):
+                        if future.cancelled():
+                            group.ready.set_exception(CancelledError())
+                    job.add_done_callback(cancelled)
+        return ticket
+
+
+class WriteLease:
+    def __init__(self, store, op_id, size, *, sealed=None):
+        self.store = store
+        self.op_id = op_id
+        self.size = size
+        self.view = memoryview(bytearray(size)) if sealed is None else sealed.cast("B")
+        self._lock = threading.Lock()
+        self._state = "open"
+        self._receipt = None
+        self._on_release = None
+
+    def _finish(self, state):
+        self.view.release()
+        self.store._window.release(self.size)
+        self._state = state
+        if self._on_release:
+            self._on_release()
+
+
+class PrefixUnavailableError(KeyError):
+    """This request can recompute the prefix. No shard references remain held by this attempt."""
+
+
+class IncompleteRelease(RuntimeError):
+    def __init__(self, logical_ref):
+        super().__init__("retry release on logical_ref")
+        self.logical_ref = logical_ref
+
+
+class IncompletePublication(RuntimeError):
+    """The candidate still owns staging objects. Retry candidate.close()."""
+
+    def __init__(self, candidate):
+        super().__init__(f"retry prefix candidate cleanup: {candidate.page_key} {candidate.attempt_id}")
+        self.candidate = candidate
+
+
+@dataclass
+class _LiveManifest:
+    shards: Mapping
+    size: int
+    users: int = 1
+
+
+class _LiveManifests:
+    """One authenticated reader, one namespace. Never hold the lock across a client call."""
+
+    def __init__(self, limit, profile):
+        self._limit = limit
+        self._profile = profile
+        self._pid = os.getpid()
+        self._lock = threading.Lock()
+        self._entries = {}
+        self._used = self._revision = 0
+        if profile:
+            profile.add(live_manifest_bytes=0, live_manifest_pages=0)
+
+    def _check_process(self):
+        if self._pid != os.getpid():
+            raise RuntimeError("create a new authenticated HiSparseStore after fork")
+
+    def lookup(self, keys):
+        self._check_process()
+        if any(not isinstance(key, str) or not key for key in keys):
+            raise ValueError("expected a non-empty identifier")
+        with self._lock:
+            return self._revision, {key: self._entries[key] for key in keys if key in self._entries}
+
+    def revision(self):
+        self._check_process()
+        with self._lock:
+            return self._revision
+
+    def _remove(self, key):
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            self._used -= entry.size
+            if self._profile:
+                self._profile.add(live_manifest_bytes=-entry.size, live_manifest_pages=-1)
+
+    def invalidate(self, keys=None):
+        self._check_process()
+        with self._lock:
+            self._revision += 1
+            if keys is None:
+                keys = list(self._entries)
+            for key in keys:
+                self._remove(key)
+
+    def observe(self, keys, resolved):
+        self._check_process()
+        with self._lock:
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is not None and entry.shards != resolved[key]:
+                    self._remove(key)
+                    self._revision += 1
+
+    def attach(self, key, shards, size, revision):
+        self._check_process()
+        with self._lock:
+            if revision != self._revision:
+                raise PrefixUnavailableError(key)
+            entry = self._entries.get(key)
+            if entry is not None:
+                if entry.shards is not shards and entry.shards != shards:
+                    self._remove(key)
+                    self._revision += 1
+                    raise CommitConflict("conflicting active page manifests")
+                entry.users += 1
+            elif size > self._limit - self._used:
+                if self._profile:
+                    self._profile.add(live_manifest_rejections=1)
+                return None
+            else:
+                entry = self._entries[key] = _LiveManifest(shards, size)
+                self._used += size
+                if self._profile:
+                    self._profile.add(live_manifest_bytes=size, live_manifest_pages=1)
+            return partial(self._drop, key, entry)
+
+    def _drop(self, key, entry):
+        self._check_process()
+        with self._lock:
+            if self._entries.get(key) is entry:
+                entry.users -= 1
+                if not entry.users:
+                    self._remove(key)
+
+
+class LogicalRef(Mapping):
+    """Request ownership of immutable shards, independent of physical read leases."""
+
+    def __init__(self, client, shards, keys):
+        self._client = client
+        self._shards = shards
+        self._keys = keys
+        self._drop_manifest = None
+        self._lock = threading.Lock()
+
+    def __getitem__(self, role):
+        return self._shards[role]
+
+    def __iter__(self):
+        return iter(self._shards)
+
+    def __len__(self):
+        return len(self._shards)
+
+    def release(self):
+        with self._lock:
+            if self._keys:
+                if self._drop_manifest is not None:
+                    self._drop_manifest()
+                    self._drop_manifest = None
+                try:
+                    self._keys = self._client.decrease_refs(self._keys)
+                except Exception as exc:
+                    raise IncompleteRelease(self) from exc
+                if self._keys:
+                    raise IncompleteRelease(self)
+                self._shards = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+class _ResolvedPages(Mapping):
+    """Read-only page metadata for one admission. Each retain acquires an independent logical reference."""
+
+    def __init__(self, store, page_keys):
+        self._store = store
+        self._epoch = store._cached_read_epoch
+        live = store._live_manifests
+        if live is None:
+            self._pages = MappingProxyType({
+                key: None if refs is None else MappingProxyType(refs)
+                for key, refs in store._resolve_unique(page_keys).items()
+            })
+        else:
+            self._revision, hits = live.lookup(page_keys)
+            self._sizes = {}
+            pages = store._resolve_unique(page_keys, hits=hits, sizes=self._sizes)
+            self._pages = MappingProxyType({
+                key: refs if refs is None or key in hits else MappingProxyType(refs)
+                for key, refs in pages.items()
+            })
+
+    def __getitem__(self, key):
+        return self._pages[key]
+
+    def __iter__(self):
+        return iter(self._pages)
+
+    def __len__(self):
+        return len(self._pages)
+
+    @contextmanager
+    def retain_group(self, page_keys):
+        """Hold one verified set of immutable pages until a common request boundary."""
+        store = self._store
+        keys = tuple(dict.fromkeys(store._page_keys(page_keys)))
+        pages = {key: self._pages[key] for key in keys}
+        if not pages:
+            yield MappingProxyType(pages)
+            return
+        for key, shards in pages.items():
+            if shards is None or self._epoch != store._cached_read_epoch:
+                raise PrefixUnavailableError(key)
+        live = store._live_manifests
+        if live is not None:
+            revision = live.revision()
+            if revision != self._revision:
+                for key, fresh in zip(keys, store.resolve(keys), strict=True):
+                    if fresh != pages[key]:
+                        raise PrefixUnavailableError(key)
+        dependencies = list(dict.fromkeys(ref.key for shards in pages.values() for ref in shards.values()))
+        check = dependencies + [store._key("manifest", key) for key in keys]
+        with ExitStack() as holds:
+            try:
+                for start in range(0, len(dependencies), _NATIVE_GET_LIMIT):
+                    group = dependencies[start:start + _NATIVE_GET_LIMIT]
+                    holds.enter_context(store._hold_keys(keys[0], {}, group))
+                store._validate_retained(keys[0], check)
+                if self._epoch != store._cached_read_epoch:
+                    raise PrefixUnavailableError(keys[0])
+                if live is not None:
+                    for key, shards in pages.items():
+                        drop = live.attach(key, shards, self._sizes[key], revision)
+                        if drop is not None:
+                            holds.callback(drop)
+            except BaseException:
+                if live is not None:
+                    live.invalidate(keys)
+                raise
+            if store._profile:
+                store._profile.add(retain_snapshot_calls=len(keys), retain_groups=1,
+                                   retain_group_keys=len(dependencies))
+            yield MappingProxyType(pages)
+
+    def retain(self, page_key):
+        if self._epoch != self._store._cached_read_epoch:
+            raise PrefixUnavailableError(page_key)
+        store = self._store
+        live = store._live_manifests
+        if live is not None:
+            revision = live.revision()
+        if store._profile:
+            store._profile.add(retain_snapshot_calls=1)
+        shards = self._pages[page_key]
+        if live is None or shards is None:
+            return store._retain_shards(page_key, shards, check_manifest=True)
+        if revision != self._revision and store.resolve([page_key])[0] != shards:
+            raise PrefixUnavailableError(page_key)
+        try:
+            held = store._retain_shards(page_key, shards, check_manifest=True)
+        except BaseException:
+            live.invalidate([page_key])
+            raise
+        try:
+            if self._epoch != store._cached_read_epoch:
+                raise PrefixUnavailableError(page_key)
+            held._drop_manifest = live.attach(page_key, shards, self._sizes[page_key], revision)
+            return held
+        except BaseException:
+            held.release()
+            raise
+
+
+class _CandidateJournal:
+    def __init__(self, directory, scope, writer):
+        self.directory = Path(directory).absolute()
+        created_parents = []
+        parent = self.directory
+        while not parent.exists():
+            parent = parent.parent
+            created_parents.append(parent)
+        self.directory.mkdir(mode=0o700, exist_ok=True, parents=True)
+        info = self.directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("candidate journal requires an owner-only directory")
+        for parent in reversed(created_parents):
+            self._sync(parent)
+        self.domain = _digest(_encode([scope, getattr(writer, "_tenant", ""), getattr(writer, "_endpoint", None)]))
+
+    def path(self, attempt_id):
+        return self.directory / f"{self.domain}.{attempt_id}.candidate.json"
+
+    @staticmethod
+    def _sync(path):
+        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def save(self, candidate):
+        path = self.path(candidate.attempt_id)
+        record = {"domain": self.domain, "page": candidate.page_key, "attempt": candidate.attempt_id,
+                  "roles": sorted(candidate.roles)}
+        fd, tmp = tempfile.mkstemp(prefix=".pending-", dir=self.directory)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(_encode(record))
+                out.flush()
+                os.fsync(out.fileno())
+            os.link(tmp, path)
+            self._sync(self.directory)
+        finally:
+            os.unlink(tmp)
+
+    def remove(self, attempt_id):
+        self.path(attempt_id).unlink(missing_ok=True)
+        self._sync(self.directory)
+
+    def read(self, path):
+        path = Path(path)
+        path = self.directory / path if path.parent == Path(".") else path.absolute()
+        if path.parent != self.directory or not path.name.startswith(self.domain + "."):
+            raise ValueError("candidate journal belongs to another store or directory")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as src:
+            info = os.fstat(src.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError("invalid candidate journal file")
+            record = json.load(src)
+        attempt = uuid.UUID(hex=record["attempt"]).hex
+        if record["domain"] != self.domain or self.path(attempt) != path:
+            raise ValueError("misaddressed candidate journal")
+        return record
+
+
+class PrefixCandidate:
+    """Single-producer staging for a shared prefix. Only a complete manifest becomes visible."""
+
+    def __init__(self, store, page_key, attempt_id, roles):
+        self.store = store
+        self.page_key = page_key
+        if isinstance(roles, (str, bytes)):
+            raise TypeError("supply a collection of candidate roles")
+        self.roles = frozenset(roles) if roles is not None else None
+        if self.roles is not None and (not self.roles or any(not isinstance(r, str) or not r for r in self.roles)):
+            raise ValueError("expected nonempty role names")
+        self.attempt_id = uuid.uuid4().hex if attempt_id is None else uuid.UUID(hex=attempt_id).hex
+        self.publish_op_id = "prefix-manifest/" + page_key
+        identifier = f"{_identifier(page_key)}/{self.attempt_id}"
+        self._prefix = f"prefix-shard/{identifier}/"
+        self._staging_key = store._key("candidate", identifier)
+        self._registered = None
+        self._journaled = False
+        self._closing = False
+        self._ops = {}
+        self._proposal = None
+        self._winner = {}
+        self._confirmed = False
+        self._closed = False
+        self.matches = False
+
+    def _start(self):
+        if self._closing or self._proposal is not None:
+            raise ValueError("prefix candidate is sealed")
+        if self.store._journal is not None and not self._journaled:
+            if self.roles is None:
+                raise ValueError("record all candidate roles before staging to a journal")
+            self.store._journal.save(self)
+            self._journaled = True
+
+    def shard_id(self, role):
+        if self.roles is not None and role not in self.roles:
+            raise ValueError("unknown prefix candidate role")
+        self._start()
+        op_id = self._prefix + _identifier(role)
+        self._ops[op_id] = role
+        if self._registered is not True:
+            self._registered = False
+            _logger.debug("Staging HiSparse prefix %s attempt %s", self.page_key, self.attempt_id)
+            self.store._checked_record(self._staging_key, {"page": self.page_key})
+            self._registered = True
+        return op_id
+
+    def _confirm(self, record):
+        self._winner = self.store._manifest_refs(record)
+        self.store._checked_record(self.store._key("intent", self.publish_op_id), record)
+        self.store._checked_record(self.store._key("receipt", self.publish_op_id), record)
+        self._confirmed = True
+
+    def publish(self, shards, *, required_roles):
+        if self.roles is not None and self.roles != set(shards):
+            raise ValueError("candidate shards do not match the declared role set")
+        self._start()
+        self._proposal = self.store._prepare_manifest(self.page_key, shards, required_roles, self._ops)
+        self._confirm(self.store._select_manifest(self._proposal))
+        if self._winner.keys() != shards.keys():
+            raise ValueError("published manifest has incompatible shard roles")
+        self.matches = _equal_content(self._winner, shards)
+        return dict(self._winner)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closing = True
+        try:
+            # Repeat the exact NX after a lost reply, before deleting anything it could reference.
+            if self._proposal is not None and not self._confirmed:
+                self._confirm(self.store._select_manifest(self._proposal))
+            for ref in self._winner.values():
+                self._ops.pop(ref.op_id, None)
+            for op_id in tuple(self._ops):
+                intent = self.store._key("intent", op_id)
+                record, = self.store._owner_records(intent)
+                if record is not None:
+                    ref = ObjectRef.from_dict(record["ref"])
+                    self.store._check_ref(ref)
+                    if record["type"] != "object" or ref.op_id != op_id:
+                        raise ValueError("misaddressed candidate shard intent")
+                    self.store._delete_existing([ref.key, self.store._key("receipt", op_id)])
+                    self.store._delete_existing([intent])
+                del self._ops[op_id]
+            if self._registered is not None:
+                self.store._delete_existing([self._staging_key])
+            if self._journaled:
+                self.store._journal.remove(self.attempt_id)
+        except Exception as exc:
+            raise IncompletePublication(self) from exc
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, _traceback):
+        if kind is not None and self._proposal is None and self._ops:
+            try:
+                receipts = self.store._owner_records(*(self.store._key("receipt", op) for op in self._ops))
+                pending = any(receipt is None for receipt in receipts)
+            except Exception:
+                pending = True
+            if pending:
+                # A timed-out shard RPC can arrive after a successful existence check and deletion.
+                self._closing = True
+                _logger.warning("Drain and reconcile HiSparse prefix candidate %s attempt %s: %s",
+                                self.page_key, self.attempt_id, type(error).__name__)
+                return
+        self.close()
+
+
+class HiSparseStore:
+    """One fixed write owner and one local reader, using the same authenticated tenant."""
+
+    def __init__(self, client, window_bytes, *, owner_client=None, namespace="hisparse", durable=False, profile=False,
+                 candidate_journal_dir=None, rh2d_mode="staged", device_read_provider=None, host_cache_provider=None,
+                 expected_owner_id=None, sparse_chunk_bytes=None, sparse_index_max_bps=None, live_manifest_bytes=None,
+                 packed_intervals=None):
+        if sparse_chunk_bytes is None:
+            sparse_chunk_bytes = int(os.getenv("HISPARSE_SPARSE_CHUNK_BYTES", "0"))
+        if type(sparse_chunk_bytes) is not int or not 0 <= sparse_chunk_bytes <= _MAX_CHUNK_BYTES:
+            raise ValueError("sparse_chunk_bytes must be an integer in [0, 2**63 - 1]")
+        if sparse_index_max_bps is None:
+            sparse_index_max_bps = int(os.getenv("HISPARSE_CHUNK_INDEX_MAX_BPS", "0"))
+        if type(sparse_index_max_bps) is not int or not 0 <= sparse_index_max_bps <= 10000:
+            raise ValueError("sparse_index_max_bps must be an integer in [0, 10000]")
+        self.sparse_chunk_bytes = sparse_chunk_bytes
+        self.sparse_index_max_bps = sparse_index_max_bps
+        self._reader = _interval_reader(client, packed_intervals, durable)
+        reorder = os.getenv("HISPARSE_PACKED_REORDER", "1")
+        if reorder not in ("0", "1"):
+            raise ValueError("HISPARSE_PACKED_REORDER must be 0 or 1")
+        self._packed_reorder = reorder == "1"
+        self._ds_packed = self.packed_intervals and callable(getattr(type(self._reader), "set_packed_intervals", None))
+        self._writer = client if owner_client is None else owner_client
+        if expected_owner_id is not None and (not isinstance(expected_owner_id, str) or not expected_owner_id.strip()):
+            raise ValueError("expected_owner_id must be a nonempty directory worker ID")
+        self._expected_owner_id = expected_owner_id
+        if rh2d_mode not in ("staged", "auto", "required"):
+            raise ValueError("rh2d_mode must be staged, auto or required")
+        if device_read_provider is not None and not callable(
+                getattr(device_read_provider, "acquire_verified_device_read", None)):
+            raise TypeError("device_read_provider must support acquire_verified_device_read")
+        if host_cache_provider is not None and not callable(getattr(host_cache_provider, "register_host_cache", None)):
+            raise TypeError("host_cache_provider must support register_host_cache")
+        self._host_cache_provider = host_cache_provider
+        self.rh2d_mode = rh2d_mode
+        self._device_read_provider = device_read_provider
+        self._window = _Window(window_bytes)
+        self._profile = _Profile() if profile else None
+        self._scope_write_profile = None
+        if live_manifest_bytes is None:
+            live_manifest_bytes = int(os.getenv("HISPARSE_LIVE_MANIFEST_BYTES", "0"))
+        if type(live_manifest_bytes) is not int or not 0 <= live_manifest_bytes <= (1 << 63) - 1:
+            raise ValueError("live_manifest_bytes must be an integer in [0, 2**63 - 1]")
+        self._live_manifests = _LiveManifests(live_manifest_bytes, self._profile) if live_manifest_bytes else None
+        self._reads = _ReadPool(self._window, self._profile)
+        self._device_gather_fault = threading.Event()
+        self._cached_read_epoch = 0
+        if type(durable) is not bool:
+            raise TypeError("durable must be bool")
+        self.durable = durable
+        self._native_nx_batch = os.getenv("HISPARSE_NATIVE_NX_BATCH") == "1"
+        self._private_data_receipts = not durable and os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1"
+        self._data_receipt = False
+        self._claim_registry = None
+        self._scope = "hs1." + _identifier(namespace) + (".p" if durable else ".m")
+        self._journal = (_CandidateJournal(candidate_journal_dir, self._scope, self._writer)
+                         if candidate_journal_dir is not None else None)
+
+    @property
+    def window_bytes(self):
+        return self._window.limit
+
+    @property
+    def window_used(self):
+        with self._window.lock:
+            return self._window.used
+
+    @property
+    def peak_window_bytes(self):
+        with self._window.lock:
+            return self._window.peak
+
+    def profile_snapshot(self):
+        return self._profile.snapshot() if self._profile is not None else {}
+
+    def register_host_cache(self, slab):
+        """Register an exclusively owned host allocation. Close the returned handle after all consumers drain."""
+        provider = self._host_cache_provider if self._host_cache_provider is not None else self._reader
+        if not callable(getattr(provider, "register_host_cache", None)):
+            raise NotImplementedError("registered host cache fills are unavailable for this session")
+        return _RegisteredHostCache(provider, slab, self._window)
+
+    def read_into_host_cache(self, ref, registration, offset):
+        """Fill one exclusive slot and verify the visible immutable bytes before they can feed H2D."""
+        if not isinstance(registration, _RegisteredHostCache) or registration._window is not self._window:
+            raise ValueError("host cache registration belongs to another session")
+        return registration._fill(self, ref, offset)
+
+    def cached_read_version(self, ref):
+        return self._cached_read_epoch
+
+    def acquire_cached_read_guard(self, ref):
+        """Validate the scope before reusing previously verified immutable bytes."""
+        self._check_ref(ref)
+        return _PUBLIC_READ_GUARD
+
+    def _key(self, kind, identifier):
+        return self._scope + "." + kind + "." + _identifier(identifier)
+
+    def _checked_record(self, key, record):
+        self._checked_bytes(key, _encode(record))
+
+    def _checked_bytes(self, key, data):
+        self._writer.set_immutable(key, data, durable=self.durable)
+        actual = self._writer.get([key])[0]
+        if actual is None:
+            raise RuntimeError("immutable record disappeared after write")
+        if actual != data:
+            raise CommitConflict(f"immutable record conflict: {key}")
+
+    def _data_key(self, op_id, digest, size):
+        return f"{self._key('data', op_id)}.{size}.{digest}"
+
+    def _payload_ref(self, op_id, data):
+        size, digest = data.nbytes, _digest(data)
+        chunk = self.sparse_chunk_bytes
+        limit = _MAX_CHUNKS
+        if chunk and self.sparse_index_max_bps:
+            # Each complete quartet in the Base64 budget carries at most three digest bytes.
+            quartets = size * self.sparse_index_max_bps // (10000 * 4)
+            limit = min(limit, quartets * 3 // _DIGEST_BYTES)
+        if not chunk or size <= chunk or limit < 2:
+            return ObjectRef(self._data_key(op_id, digest, size), size, digest, self.durable, op_id)
+        chunk <<= ((size - 1) // (chunk * limit)).bit_length()
+        table = b"".join(hashlib.sha256(data[i:i + chunk]).digest() for i in range(0, size, chunk))
+        binding = _chunk_identity(size, digest, chunk, table)
+        key = f"{self._key('data2', op_id)}.{size}.{binding}"
+        return ObjectRef(key, size, digest, self.durable, op_id, chunk, table)
+
+    def _check_ref(self, ref):
+        if (type(ref) is not ObjectRef or type(ref.size) is not int or ref.size <= 0
+                or type(ref.durable) is not bool or not isinstance(ref.digest, str)
+                or not _DIGEST.fullmatch(ref.digest)):
+            raise ValueError("invalid HiSparse object reference")
+        key = (f"{self._key('data2', ref.op_id)}.{ref.size}.{ref._binding}" if ref.chunk_bytes
+               else self._data_key(ref.op_id, ref.digest, ref.size))
+        if ref.durable != self.durable or key != ref.key:
+            raise ValueError("object reference outside store scope or confirmation policy")
+
+    def _present(self, client, keys):
+        if self.durable:
+            return [size > 0 for size in client.query_object_sizes(keys)]
+        return client.exist(keys)
+
+    def _read_records(self, keys, *, sizes=None, samples=None):
+        if not keys:
+            return []
+        unique = list(dict.fromkeys(keys))
+        records = {}
+        for start in range(0, len(unique), 1000):
+            chunk = unique[start:start + 1000]
+            present = self._present(self._reader, chunk)
+            if len(present) != len(chunk):
+                raise RuntimeError("incomplete directory response")
+            hits = [key for key, ok in zip(chunk, present) if ok]
+            if samples is not None:
+                samples["resolve_manifest_fetch_calls"] += 1
+                samples["resolve_manifest_fetch_keys"] += len(chunk)
+                samples["resolve_manifest_get_calls"] += int(bool(hits))
+                samples["resolve_manifest_get_keys"] += len(hits)
+            if hits:
+                values = self._reader.get(hits)
+                if len(values) != len(hits):
+                    raise RuntimeError("incomplete object response")
+                for key, value in zip(hits, values):
+                    if value is None:
+                        raise RuntimeError("object disappeared during resolution")
+                    records[key] = json.loads(value)
+                    if sizes is not None:
+                        sizes[key] = len(value)
+        return [records.get(key) for key in keys]
+
+    def _delete_existing(self, keys):
+        present = self._present(self._writer, keys)
+        if len(present) != len(keys):
+            raise RuntimeError("incomplete cleanup lookup")
+        found = [key for key, ok in zip(keys, present) if ok]
+        self._delete_known(found)
+
+    def _delete_known(self, keys):
+        if keys and self._writer.delete(keys):
+            raise RuntimeError("partial object cleanup")
+
+    def purge_offline(self, op_ids):
+        """Delete an entire quiesced namespace given its complete writer operation inventory."""
+        if isinstance(op_ids, (str, bytes)):
+            raise TypeError("supply a collection of operation IDs")
+        ops = list(dict.fromkeys(op_ids))
+        self._cached_read_epoch += 1
+        if self._live_manifests is not None:
+            self._live_manifests.invalidate()
+        for kind in ("manifest", "object"):
+            for start in range(0, len(ops), 1000):
+                batch = ops[start:start + 1000]
+                intents = [self._key("intent", op_id) for op_id in batch]
+                records = self._read_records(intents)
+                payloads, completed = {}, []
+                for op_id, intent, record in zip(batch, intents, records, strict=True):
+                    if record is None:
+                        continue
+                    if record["type"] not in ("manifest", "object"):
+                        raise ValueError("unknown cleanup intent")
+                    if record["type"] != kind:
+                        continue
+                    if kind == "manifest":
+                        target = self._key("manifest", record["page"])
+                    else:
+                        ref = ObjectRef.from_dict(record["ref"])
+                        self._check_ref(ref)
+                        if ref.op_id != op_id:
+                            raise ValueError("misaddressed cleanup intent")
+                        target = ref.key
+                    payloads.update(dict.fromkeys(self._payload_keys(op_id, target)))
+                    completed.append(intent)
+                keys = list(payloads)
+                for pos in range(0, len(keys), 1000):
+                    self._delete_existing(keys[pos:pos + 1000])
+                if completed:
+                    self._delete_existing(completed)
+
+    def begin_write(self, op_id, size):
+        _identifier(op_id)
+        self._window.reserve(size)
+        try:
+            return WriteLease(self, op_id, size)
+        except BaseException:
+            self._window.release(size)
+            raise
+
+    def _payload_keys(self, op_id, target):
+        return [target] if self._data_receipt else [target, self._key("receipt", op_id)]
+
+    def _commit_bytes(self, op_id, data):
+        if self._profile:
+            return self._commit_group({op_id: data}, None, batch=False)[0]
+        ref = self._payload_ref(op_id, data)
+        record = _encode({"type": "object", "ref": ref.to_dict()})
+        self._checked_bytes(self._key("intent", op_id), record)
+        self._writer.set_immutable(ref.key, data, durable=self.durable)
+        if not self._data_receipt:
+            self._checked_bytes(self._key("receipt", op_id), record)
+        return ref
+
+    def commit(self, write):
+        if write.store is not self:
+            raise ValueError("write lease belongs to another session")
+        with write._lock:
+            if write._state == "committed":
+                return write._receipt
+            if write._state != "open":
+                raise ValueError("write lease has been aborted")
+            write._receipt = self._commit_bytes(write.op_id, write.view)
+            write._finish("committed")
+            return write._receipt
+
+    def abort(self, write):
+        """Drain device work first. An uncertain remote commit is still queryable."""
+        if write.store is not self:
+            raise ValueError("write lease belongs to another session")
+        with write._lock:
+            if write._state == "open":
+                write._finish("aborted")
+            return write._receipt
+
+    def put(self, op_id, data):
+        view = memoryview(data).cast("B")
+        self._window.reserve(view.nbytes)
+        try:
+            stable = view if isinstance(view.obj, bytes) else memoryview(bytes(view))
+            return self._commit_bytes(op_id, stable)
+        finally:
+            self._window.release(view.nbytes)
+
+    @staticmethod
+    def _timed_set(ticket, write, args, durable):
+        ticket.append(perf_counter_ns())
+        try:
+            write(*args, durable=durable)
+        finally:
+            ticket.append(perf_counter_ns())
+
+    def _write_group(self, entries, executor, stage, samples):
+        many = len(entries) > 1
+        requested = many and self._native_nx_batch
+        native = requested and getattr(self._writer, "supports_immutable_batch", False) is True
+        if native:
+            write = self._writer.set_immutable_batch
+            # Keep owner RPCs overlapped when the caller supplies a publication pool.
+            chunk = min(4, max(1, len(entries) // 2)) if executor is not None else len(entries)
+            tasks = ((entries[i:i + chunk],) for i in range(0, len(entries), chunk))
+        else:
+            write = self._writer.set_immutable
+            tasks = entries
+        profile = samples is not None
+        if profile:
+            prefix = "write_" + stage
+            tickets = []
+            calls = keys = 0
+            start = perf_counter_ns()
+        parallel = many and executor is not None
+        try:
+            if parallel:
+                # Drain every submitted operation before releasing its source window.
+                with ExitStack() as drain:
+                    for args in tasks:
+                        if profile:
+                            ticket = [perf_counter_ns()]
+                            future = executor.submit(self._timed_set, ticket, write, args, self.durable)
+                            tickets.append(ticket)
+                            calls += 1
+                            keys += len(args[0]) if native else 1
+                        else:
+                            future = executor.submit(write, *args, durable=self.durable)
+                        drain.callback(future.result)
+            else:
+                for args in tasks:
+                    if profile:
+                        calls += 1
+                        keys += len(args[0]) if native else 1
+                    write(*args, durable=self.durable)
+        finally:
+            if profile:
+                elapsed = perf_counter_ns() - start
+                samples[prefix + "_set_ns"] = elapsed
+                samples[prefix + "_set_calls"] = calls
+                samples[prefix + "_set_keys"] = keys
+                if native:
+                    samples["write_native_batch_calls"] += calls
+                elif requested:
+                    samples["write_native_fallback_groups"] += 1
+                samples["write_queue_ns"] += sum(t[1] - t[0] for t in tickets if len(t) == 3)
+                samples["write_task_ns"] += (sum(t[2] - t[1] for t in tickets if len(t) == 3)
+                                             if parallel else elapsed)
+        if stage == "data":
+            return
+        if profile:
+            start = perf_counter_ns()
+        try:
+            values = self._writer.get([key for key, _ in entries])
+            if len(values) != len(entries):
+                raise RuntimeError("incomplete immutable record read-back")
+            for (key, expected), actual in zip(entries, values):
+                if actual is None:
+                    raise RuntimeError("immutable record disappeared after write")
+                if actual != expected:
+                    raise CommitConflict(f"immutable record conflict: {key}")
+        finally:
+            if profile:
+                samples[prefix + "_verify_ns"] = perf_counter_ns() - start
+                samples[prefix + "_verify_calls"] = 1
+
+    def _record_write_sizes(self, samples, refs, records):
+        indexed = payload = raw = encoded = 0
+        for ref in refs:
+            length = len(ref.chunk_digests)
+            if length:
+                indexed += 1
+                payload += ref.size
+                raw += length
+                encoded += 4 * ((length + 2) // 3)
+        copies = 1 if self._data_receipt else 2
+        samples.update(write_indexed_objects=indexed, write_indexed_bytes=payload,
+                       write_chunk_count=raw // _DIGEST_BYTES, write_chunk_table_bytes=raw,
+                       write_chunk_base64_bytes=encoded, write_record_bytes=copies * sum(map(len, records)))
+
+    def _commit_group(self, pending, executor, *, batch=True):
+        profile = self._profile
+        samples = Counter() if profile else None
+        start = perf_counter_ns() if profile else 0
+        refs = [self._payload_ref(op_id, data) for op_id, data in pending.items()]
+        hashed = perf_counter_ns() if profile else 0
+        records = [_encode({"type": "object", "ref": ref.to_dict()}) for ref in refs]
+        intents = [(self._key("intent", op_id), record) for op_id, record in zip(pending, records)]
+        if not self._data_receipt:
+            receipts = [(self._key("receipt", op_id), record) for op_id, record in zip(pending, records)]
+        if profile:
+            samples["write_checksum_ns"] = hashed - start
+            samples["write_metadata_prepare_ns"] = perf_counter_ns() - hashed
+        try:
+            self._write_group(intents, executor, "intent", samples)
+            sending = perf_counter_ns() if profile else 0
+            self._write_group([(ref.key, pending[ref.op_id]) for ref in refs], executor, "data", samples)
+            received = perf_counter_ns() if profile else 0
+            if not self._data_receipt:
+                self._write_group(receipts, executor, "receipt", samples)
+        except BaseException:
+            if profile:
+                profile.add(write_failed_groups=1, **samples)
+            raise
+        if profile:
+            samples["write_metadata_ns"] = (sending - hashed) + (perf_counter_ns() - received)
+            samples["write_owner_ns"] = received - sending
+            if batch:
+                samples.update(write_batch_groups=1, write_batch_verify_calls=1 if self._data_receipt else 2)
+            if self._data_receipt:
+                samples["write_data_receipts"] = len(refs)
+            self._record_write_sizes(samples, refs, records)
+            profile.add(commits=len(refs), committed_bytes=sum(ref.size for ref in refs), **samples)
+            if self._scope_write_profile is not None:
+                self._scope_write_profile.add(**samples)
+        return refs
+
+    def put_batch(self, items, *, executor=None):
+        """Commit ordered (op_id, buffer) pairs. Retry the same IDs and bytes after a partial failure.
+
+        Each window-sized group checks all intents before writing data. Receipts are per object.
+        An optional caller-owned thread pool overlaps independent owner writes within each stage.
+        """
+        results, pending = [], {}
+        held = 0
+
+        def flush():
+            nonlocal held
+            if pending:
+                results.extend(self._commit_group(pending, executor))
+                pending.clear()
+                self._window.release(held)
+                held = 0
+
+        try:
+            for op_id, data in items:
+                _identifier(op_id)
+                view = memoryview(data).cast("B")
+                if op_id in pending or held + view.nbytes > self.window_bytes:
+                    flush()
+                try:
+                    self._window.reserve(view.nbytes)
+                except ReadWindowFull:
+                    if not pending:
+                        raise
+                    flush()
+                    self._window.reserve(view.nbytes)
+                held += view.nbytes
+                pending[op_id] = view if isinstance(view.obj, bytes) else memoryview(bytes(view))
+                del view
+                if len(pending) >= min(256, _NATIVE_GET_LIMIT) or held == self.window_bytes:
+                    flush()
+            flush()
+            return results
+        finally:
+            if held:
+                self._window.release(held)
+
+    def query_commit(self, op_id):
+        """Return a confirmed ref/manifest; None means no confirmation is visible."""
+        record, = self._read_records([self._key("receipt", op_id)])
+        if record is None:
+            return None
+        if record["type"] == "object":
+            ref = ObjectRef.from_dict(record["ref"])
+            self._check_ref(ref)
+            return ref
+        return self._manifest_refs(record)
+
+    def _manifest_refs(self, record):
+        if (record["type"] != "manifest" or not isinstance(record["shards"], dict)
+                or not record["shards"] or any(not name for name in record["shards"])):
+            raise ValueError("invalid page manifest")
+        refs = {name: ObjectRef.from_dict(value) for name, value in record["shards"].items()}
+        for ref in refs.values():
+            self._check_ref(ref)
+        return refs
+
+    def _prepare_manifest(self, page_key, shards, required_roles, staged=None):
+        _identifier(page_key)
+        if not shards or any(not isinstance(name, str) or not name for name in shards):
+            raise ValueError("manifest must contain named required shards")
+        if required_roles is not None and set(required_roles) != set(shards):
+            raise ValueError("the required shard roles do not match the manifest")
+        refs = list(shards.values())
+        published = {}
+        for ref in refs:
+            self._check_ref(ref)
+        receipts = self._read_records([self._key("receipt", ref.op_id) for ref in refs])
+        for (role, ref), receipt in zip(shards.items(), receipts):
+            if receipt != {"type": "object", "ref": ref.to_dict()}:
+                raise ValueError("missing matching shard receipt")
+            if staged is not None and ref.op_id in staged:
+                if staged[ref.op_id] != role:
+                    raise ValueError("staged prefix shard role mismatch")
+            elif match := _STAGED_ID.fullmatch(ref.op_id):
+                attempt = match[1]
+                if attempt not in published:
+                    marker, = self._owner_records(self._key("candidate", attempt))
+                    if marker is None:
+                        published[attempt] = None
+                    else:
+                        origin, = self._owner_records(self._key("manifest", marker["page"]))
+                        published[attempt] = set(self._manifest_refs(origin).values()) if origin is not None else set()
+                if published[attempt] is not None and ref not in published[attempt]:
+                    raise ValueError("cannot reference another producer's staged prefix shard")
+        present = self._present(self._writer, [ref.key for ref in refs])
+        if len(present) != len(refs) or not all(present):
+            raise KeyError("manifest has a missing required shard")
+        return {"type": "manifest", "page": page_key,
+                "shards": {name: ref.to_dict() for name, ref in shards.items()}}
+
+    def _select_manifest(self, record):
+        target = self._key("manifest", record["page"])
+        self._writer.set_immutable(target, _encode(record), durable=self.durable,
+                                   dependencies={ref["key"] for ref in record["shards"].values()})
+        existing = json.loads(self._writer.get([target])[0])
+        if existing.get("page") != record["page"]:
+            raise ValueError("misaddressed page manifest")
+        return existing
+
+    def publish_manifest(self, page_key, shards, *, op_id, required_roles=None):
+        record = self._prepare_manifest(page_key, shards, required_roles)
+        self._checked_record(self._key("intent", op_id), record)
+        existing = self._select_manifest(record)
+        current = self._manifest_refs(existing)
+        if not _equal_content(current, shards):
+            raise CommitConflict(f"page already published with different shards: {page_key}")
+        self._checked_record(self._key("receipt", op_id), existing)
+        return current
+
+    def prefix_candidate(self, page_key, *, roles=None, attempt_id=None):
+        """Stage one independent producer's shards for a first-complete-writer election."""
+        return PrefixCandidate(self, page_key, attempt_id, roles)
+
+    def reconcile_candidate_offline(self, page_key, attempt_id, roles):
+        """Reconcile one stopped producer after all its submitted service operations have drained."""
+        candidate = self.prefix_candidate(page_key, attempt_id=attempt_id, roles=roles)
+        marker, existing = self._owner_records(candidate._staging_key, self._key("manifest", page_key))
+        if marker is not None and marker != {"page": page_key}:
+            raise ValueError("misaddressed prefix candidate")
+        if marker:
+            candidate._registered = True
+            candidate._ops = {candidate._prefix + _identifier(role): role for role in candidate.roles}
+        if existing is not None:
+            if existing.get("page") != page_key:
+                raise ValueError("misaddressed page manifest")
+            candidate._confirm(existing)
+        candidate.close()
+
+    def reconcile_journal_offline(self, path):
+        """Replay one durable local inventory only after its original writer and RPCs have drained."""
+        if self._journal is None:
+            raise ValueError("configure candidate_journal_dir for offline recovery")
+        record = self._journal.read(path)
+        if record is not None:
+            self.reconcile_candidate_offline(record["page"], record["attempt"], record["roles"])
+            self._journal.remove(record["attempt"])
+
+    @staticmethod
+    def _page_keys(page_keys):
+        if isinstance(page_keys, (str, bytes)):
+            raise TypeError("supply a collection of page keys")
+        return list(page_keys)
+
+    def _resolve_unique(self, page_keys, *, hits=None, sizes=None):
+        profile = self._profile
+        start = perf_counter_ns() if profile else 0
+        result = dict.fromkeys(page_keys)
+        fetch = result
+        if hits:
+            fetch = [page for page in result if page not in hits]
+            for page, entry in hits.items():
+                result[page] = entry.shards
+                sizes[page] = entry.size
+        keys = [self._key("manifest", name) for name in fetch]
+        lengths = {} if sizes is not None else None
+        samples = (Counter(resolve_manifest_fetch_calls=0, resolve_manifest_fetch_keys=0,
+                           resolve_manifest_get_calls=0, resolve_manifest_get_keys=0) if profile else None)
+        try:
+            records = self._read_records(keys, sizes=lengths, samples=samples)
+            for page, key, record in zip(fetch, keys, records):
+                if record is not None:
+                    if record.get("page") != page:
+                        raise ValueError("misaddressed page manifest")
+                    result[page] = self._manifest_refs(record)
+                    if lengths is not None:
+                        sizes[page] = lengths[key]
+        except BaseException:
+            if self._live_manifests is not None:
+                self._live_manifests.invalidate(fetch)
+            raise
+        if self._live_manifests is not None and fetch:
+            self._live_manifests.observe(fetch, result)
+        if profile:
+            profile.add(resolve_calls=1, resolve_keys=len(page_keys), resolve_unique_keys=len(result),
+                        resolve_hits=sum(value is not None for value in result.values()),
+                        resolve_manifest_hits=len(hits) if hits else 0, **samples,
+                        resolve_ns=perf_counter_ns() - start)
+        return result
+
+    def resolve(self, page_keys):
+        keys = self._page_keys(page_keys)
+        unique = self._resolve_unique(keys)
+        if len(unique) == len(keys):
+            return list(unique.values())
+        return [None if unique[key] is None else unique[key].copy() for key in keys]
+
+    def resolve_snapshot(self, page_keys):
+        """Resolve once for this admission, then call snapshot.retain(key) for each page in use."""
+        return _ResolvedPages(self, self._page_keys(page_keys))
+
+    def locations(self, refs):
+        """Query directory placement without fetching payloads."""
+        refs = list(refs)
+        for ref in refs:
+            self._check_ref(ref)
+        result = []
+        for start in range(0, len(refs), 64):
+            batch = refs[start:start + 64]
+            locations = self._reader.get_object_locations([r.key for r in batch])
+            if len(locations) != len(batch):
+                raise RuntimeError("incomplete location response")
+            result.extend(locations)
+        return result
+
+    def retain(self, page_key):
+        """Shared manifests and dependencies use immutable, non-TTL keys."""
+        shards, = self.resolve([page_key])
+        try:
+            return self._retain_shards(page_key, shards, check_manifest=False)
+        except BaseException:
+            if self._live_manifests is not None and shards is not None:
+                self._live_manifests.invalidate([page_key])
+            raise
+
+    def _retain_shards(self, page_key, shards, *, check_manifest):
+        if shards is None:
+            raise PrefixUnavailableError(page_key)
+        keys = list(dict.fromkeys(ref.key for ref in shards.values()))
+        held = self._hold_keys(page_key, shards, keys)
+        try:
+            check = keys + [self._key("manifest", page_key)] if check_manifest else keys
+            self._validate_retained(page_key, check)
+        except BaseException:
+            held.release()
+            raise
+        return held
+
+    def _hold_keys(self, page_key, shards, keys):
+        failed = set(self._reader.increase_refs(keys))
+        held = LogicalRef(self._reader, shards, [key for key in keys if key not in failed])
+        if failed:
+            held.release()
+            if failed < set(keys):
+                raise PrefixUnavailableError(page_key)
+            raise RuntimeError("incomplete logical reference acquisition")
+        return held
+
+    def _validate_retained(self, page_key, check):
+        for start in range(0, len(check), _NATIVE_GET_LIMIT):
+            group = check if len(check) <= _NATIVE_GET_LIMIT else check[start:start + _NATIVE_GET_LIMIT]
+            if self._profile:
+                started = perf_counter_ns()
+                try:
+                    exists = self._present(self._reader, group)
+                finally:
+                    self._profile.add(retain_validation_calls=1, retain_validation_keys=len(group),
+                                      retain_validation_ns=perf_counter_ns() - started)
+            else:
+                exists = self._present(self._reader, group)
+            if len(exists) != len(group):
+                raise RuntimeError("incomplete directory response")
+            if not all(exists):
+                raise PrefixUnavailableError(page_key)
+
+    @staticmethod
+    def _verified_buffer(ref, buffer):
+        if buffer is None:
+            raise KeyError(ref.key)
+        view = buffer.immutable_data().cast("B").toreadonly()
+        try:
+            if view.nbytes != ref.size or _digest(view) != ref.digest:
+                raise ValueError("KV content length or checksum mismatch")
+        except BaseException:
+            view.release()
+            raise
+        return buffer, view
+
+    def _get_read_buffers(self, keys):
+        if not self._profile:
+            return self._reader.get_read_only_buffers(keys)
+        start = perf_counter_ns()
+        try:
+            return self._reader.get_read_only_buffers(keys)
+        finally:
+            self._profile.add(read_native_calls=1, read_native_keys=len(keys), read_native_ns=perf_counter_ns() - start)
+
+    def _load_read(self, ref):
+        profile = self._profile
+        buffer, = self._get_read_buffers([ref.key])
+        fetched = perf_counter_ns() if profile else 0
+        result = self._verified_buffer(ref, buffer)
+        if profile:
+            profile.add(materializations=1, materialized_bytes=ref.size,
+                        read_checksum_ns=perf_counter_ns() - fetched)
+        return result
+
+    def _load_read_batch(self, refs, *, stats=None):
+        profile = self._profile
+        start = perf_counter_ns() if stats is not None else 0
+        buffers = self._get_read_buffers([ref.key for ref in refs])
+        fetched = perf_counter_ns() if profile or stats is not None else 0
+        if len(buffers) != len(refs):
+            raise RuntimeError("incomplete batch read response")
+        results = []
+        for ref, buffer in zip(refs, buffers):
+            try:
+                results.append(self._verified_buffer(ref, buffer))
+            except Exception as exc:
+                results.append(exc.with_traceback(None))
+        if stats is not None:
+            stats["native_ns"] += fetched - start
+            stats["checksum_ns"] += perf_counter_ns() - fetched
+            stats["native_calls"] += 1
+            stats["native_keys"] += len(refs)
+            stats["materialized_bytes"] += sum(ref.size for ref in refs)
+        if profile:
+            sizes = [ref.size for ref, result in zip(refs, results) if not isinstance(result, BaseException)]
+            profile.add(materializations=len(sizes), materialized_bytes=sum(sizes),
+                        read_checksum_ns=perf_counter_ns() - fetched, read_batches=1, read_batch_reads=len(refs))
+        return results
+
+    def _reserve_reads(self, refs):
+        return self._reads.reserve(refs)
+
+    _end_read = None
+
+    def acquire_reads(self, refs):
+        """Return independent leases in input order. Failure releases the whole caller batch."""
+        return self._acquire_reads(refs, self._load_read_batch)
+
+    def acquire_reads_with_stats(self, refs):
+        """Attribute fresh SDK reads to this call, excluding joined reads and concurrent callers."""
+        stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0)
+        leases = self._acquire_reads(refs, partial(self._load_read_batch, stats=stats))
+        return leases, stats
+
+    def supports_read_intervals(self):
+        """Advertise interval RPC support. Each reference must still carry a verified chunk index."""
+        supports = getattr(self._reader, "supports_read_intervals", None)
+        return (callable(supports) and supports() is True
+                and callable(getattr(self._reader, "read_intervals", None)))
+
+    @property
+    def packed_intervals(self):
+        return getattr(self._reader, "packed_intervals", False) is True
+
+    def sparse_read_granularity(self, ref):
+        """Return zero for legacy objects and clients without verified interval support."""
+        self._check_ref(ref)
+        return ref.chunk_bytes if ref.chunk_bytes and self.supports_read_intervals() else 0
+
+    @staticmethod
+    def _read_plan(ref, ranges, supported, stats):
+        requested = _requested_intervals(ref, ranges)
+        selected = sum(end - start for start, end in requested)
+        stats["sparse_selected_bytes"] += selected
+        if selected == ref.size:
+            return ref
+        chunk = ref.chunk_bytes
+        if not chunk:
+            stats["sparse_unindexed_pages"] += 1
+        elif not supported:
+            stats["sparse_backend_missing_pages"] += 1
+        else:
+            aligned = _merge_intervals((a // chunk * chunk, min(ref.size, (b + chunk - 1) // chunk * chunk))
+                                       for a, b in requested)
+            intervals = tuple((a, b - a) for a, b in aligned)
+            size = sum(n for _, n in intervals)
+            if size < ref.size:
+                stats["sparse_pages"] += 1
+                stats["sparse_ranges"] += len(intervals)
+                return _SparsePlan(ref, intervals, size)
+            stats["sparse_aligned_full_pages"] += 1
+        stats["sparse_fallback_pages"] += 1
+        return ref
+
+    def acquire_sparse_reads(self, items):
+        """Gather verified byte ranges in source order. Use lease.ranges to address each compact view."""
+        stats = dict(native_calls=0, native_keys=0, materialized_bytes=0, native_ns=0, checksum_ns=0,
+                     sparse_pages=0, sparse_ranges=0, sparse_selected_bytes=0, sparse_fallback_pages=0,
+                     sparse_unindexed_pages=0, sparse_backend_missing_pages=0, sparse_aligned_full_pages=0,
+                     sparse_copy_bytes=0, sparse_copy_ns=0, sparse_contiguous_bytes=0)
+        plans = []
+        supported = self.supports_read_intervals()
+        for ref, ranges in items:
+            self._check_ref(ref)
+            plans.append(self._read_plan(ref, ranges, supported, stats))
+        entries, fresh = self._reserve_reads(plans)
+        load = partial(self._load_sparse_batch, stats=stats)
+        leases = self._reads.acquire_batch(entries, fresh, load, self._end_read)
+        for lease, plan in zip(leases, plans):
+            lease.ranges = plan.ranges if isinstance(plan, _SparsePlan) else ((0, plan.size),)
+        if self._profile:
+            self._profile.add(**{k: v for k, v in stats.items() if k.startswith("sparse_")})
+        return leases, stats
+
+    def _load_sparse_batch(self, entries, *, stats):
+        partials = [p for p in entries if isinstance(p, _SparsePlan)]
+        if not partials:
+            return self._load_read_batch(entries, stats=stats)
+        packed = self.packed_intervals
+        temporary = 0 if packed else sum(p.size for p in partials if len(p.ranges) > 1)
+        if temporary:
+            self._window.reserve(temporary)
+        try:
+            compact = self._read_intervals(partials, stats, packed)
+        finally:
+            if temporary:
+                self._window.release(temporary)
+        if len(partials) == len(entries):
+            return compact
+        full = iter(self._load_read_batch([p for p in entries if isinstance(p, ObjectRef)], stats=stats))
+        parts = iter(compact)
+        return [next(parts) if isinstance(p, _SparsePlan) else next(full) for p in entries]
+
+    def _read_intervals(self, plans, stats, packed):
+        if not self._ds_packed:
+            return self._read_interval_batch(plans, stats, packed)
+        batches = list(_packed_batches(plans))
+        if len(batches) == 1:
+            return self._read_interval_batch(plans, stats, packed)
+        order = None
+        if self._packed_reorder:
+            original = len(batches)
+            batches, order = _packed_rounds(plans, batches)
+            if order is not None and self._profile:
+                self._profile.add(read_reordered_batches=1, read_reordered_calls_saved=original - len(batches))
+        results = []
+        for batch in batches:
+            results.extend(self._read_interval_batch(batch, stats, packed))
+        if order is not None:
+            restored = [None] * len(plans)
+            for index, value in zip(order, results, strict=True):
+                restored[index] = value
+            return restored
+        return results
+
+    def _read_interval_batch(self, plans, stats, packed):
+        requests = [(p.ref.key, start, length) for p in plans for start, length in p.ranges]
+        start = perf_counter_ns()
+        buffers = self._reader.read_intervals(requests)
+        fetched = perf_counter_ns()
+        if packed and not callable(getattr(buffers, "compact_view", None)):
+            raise RuntimeError("missing packed interval view")
+        calls = getattr(buffers, "native_calls", None if self._ds_packed else 1)
+        keys = len(plans) if self._ds_packed else getattr(buffers, "native_keys", len(requests))
+        max_calls = 1 if self._ds_packed else len(requests)
+        if (len(buffers) != len(requests) or type(calls) is not int or not 1 <= calls <= max_calls
+                or type(keys) is not int or not calls <= keys <= len(requests)):
+            raise RuntimeError("incomplete interval response or invalid native batch count")
+        prior_copy = stats["sparse_copy_ns"]
+        results = []
+        index = size = count = 0
+        for plan in plans:
+            try:
+                results.append(_compact_read(plan, buffers, index, stats))
+                size += plan.size
+                count += 1
+            except Exception as exc:
+                results.append(exc.with_traceback(None))
+            index += len(plan.ranges)
+        checked = perf_counter_ns() - fetched - (stats["sparse_copy_ns"] - prior_copy)
+        stats["native_calls"] += calls
+        stats["native_keys"] += keys
+        stats["materialized_bytes"] += size
+        stats["native_ns"] += fetched - start
+        stats["checksum_ns"] += checked
+        if self._profile:
+            self._profile.add(read_native_calls=calls, read_native_keys=keys, read_native_ns=fetched - start,
+                              materializations=count, materialized_bytes=size, read_checksum_ns=checked,
+                              read_batches=calls, read_batch_reads=len(plans))
+        return results
+
+    def _acquire_reads(self, refs, load):
+        refs = list(refs)
+        for ref in refs:
+            self._check_ref(ref)
+        entries, fresh = self._reserve_reads(refs)
+        return self._reads.acquire_batch(entries, fresh, load, self._end_read)
+
+    def _subscribe(self, ref, executor, on_release=None):
+        self._check_ref(ref)
+        return self._reads.subscribe(ref, self._load_read, executor, on_release)
+
+    def shares_read_session(self, other):
+        """Only the original staged reader and its private stores share a batch domain."""
+        return (type(self) in (HiSparseStore, _PrivateStore) and type(other) in (HiSparseStore, _PrivateStore)
+                and self.rh2d_mode == other.rh2d_mode == "staged"
+                and self._reader is other._reader and self._reads is other._reads)
+
+    def acquire_scoped_reads(self, items):
+        """Read ordered (store, ref) pairs together while pinning each source's private lifetime."""
+        refs, scopes = [], []
+        try:
+            for scope, ref in items:
+                if not self.shares_read_session(scope):
+                    raise ValueError("scoped reads require the same staged reader and window")
+                scope._check_ref(ref)
+                if type(scope) is _PrivateStore:
+                    scope._enter_op(ref.op_id, writing=False)
+                scopes.append(scope)
+                refs.append(ref)
+            entries, fresh = self._reads.reserve(refs)
+        except BaseException:
+            for scope, ref in zip(scopes, refs):
+                if scope._end_read is not None:
+                    scope._end_read(ref)
+            raise
+        return self._reads.acquire_batch(entries, fresh, self._load_read_batch, None, scopes)
+
+    def acquire_read(self, ref):
+        self._check_ref(ref)
+        entries, fresh = self._reserve_reads((ref,))
+        return self._reads.acquire_one(ref, entries[0][1], bool(fresh), self._load_read, self._end_read)
+
+    def acquire_device_read(self, ref):
+        """Acquire an authenticated provider lease for one immutable object in this scope."""
+        self._check_ref(ref)
+        if self._device_gather_fault.is_set():
+            raise DeviceGatherDrainError("device read session is quarantined")
+        return self._open_device_read(ref)
+
+    @property
+    def device_gather_limit(self):
+        provider = self._device_read_backend
+        limit = getattr(provider, "device_gather_limit", 0)
+        if type(limit) is not int or limit < 1 or not callable(getattr(provider, "gather_verified_device_batch", None)):
+            return 0
+        return limit
+
+    def gather_device_batch(self, items, destination, *, stream):
+        """Synchronously gather one scope into a byte view. Return bytes visible on the consumer stream."""
+        if self._device_gather_fault.is_set():
+            raise DeviceGatherDrainError("device read session is quarantined")
+        limit = self.device_gather_limit
+        if not limit:
+            raise NotImplementedError("verified device batch reads are unavailable for this session")
+        items = tuple(items)
+        if not 1 <= len(items) <= limit:
+            raise ValueError("invalid device gather batch size")
+        gather = self._device_read_backend.gather_verified_device_batch
+        guards, batch, intervals = [], [], []
+        try:
+            for ref, spans in items:
+                guards.append(self.acquire_cached_read_guard(ref))
+                checked = _checked_device_spans(spans, ref.size, len(destination), intervals)
+                batch.append((ref.key, ref.size, ref.digest, checked))
+            intervals.sort()
+            expected = end = 0
+            for lo, hi in intervals:
+                if lo < end:
+                    raise ValueError("overlapping device gather destinations")
+                expected += hi - lo
+                end = hi
+            if self._device_gather_fault.is_set():
+                raise DeviceGatherDrainError("device read session is quarantined")
+            try:
+                visible = gather(batch, destination, stream=stream)
+                if type(visible) is not int or visible != expected:
+                    raise ValueError("invalid device gather completion length")
+            except BaseException as exc:
+                self._device_gather_fault.set()
+                _device_gather_quarantine.append((self, guards, batch, destination, stream))
+                guards = ()
+                raise DeviceGatherDrainError("device batch visibility or drain unknown") from exc
+            return visible
+        finally:
+            for guard in guards:
+                guard.release()
+
+    @property
+    def _device_read_backend(self):
+        if self.rh2d_mode != "staged":
+            return self._reader if self._device_read_provider is None else self._device_read_provider
+        return None
+
+    @property
+    def supports_request_affinity(self):
+        return getattr(self._device_read_backend, "supports_request_affinity", False) is True
+
+    def device_read_stats(self):
+        provider = self._device_read_backend
+        if (not callable(getattr(provider, "acquire_verified_device_read", None))
+                or not callable(getattr(type(provider), "stats", None))):
+            return {}
+        return provider.stats()
+
+    def _open_device_read(self, ref):
+        acquire = getattr(self._device_read_backend, "acquire_verified_device_read", None)
+        if not callable(acquire):
+            raise NotImplementedError("verified device reads are unavailable for this session")
+        return acquire(ref.key, ref.size, ref.digest)
+
+    def prefetch(self, ref, *, executor):
+        """Reserve now and fetch on the supplied executor. The ticket yields a ReadLease."""
+        return self._subscribe(ref, executor)
+
+    def _owner_records(self, *keys):
+        present = self._present(self._writer, list(keys))
+        if len(present) != len(keys):
+            raise RuntimeError("incomplete handoff lookup")
+        found = [key for key, exists in zip(keys, present) if exists]
+        values = self._writer.get(found) if found else []
+        if len(values) != len(found) or any(v is None for v in values):
+            raise RuntimeError("incomplete handoff read; retry")
+        records = dict(zip(found, values))
+        return [json.loads(records[key]) if key in records else None for key in keys]
+
+    def handoff_status(self, ticket):
+        end, gate = self._owner_records(self._key("handoff-end", ticket), self._key("handoff-gate", ticket))
+        if end is not None:
+            return end["state"]
+        if gate is not None:
+            return gate["state"]
+        exists, = self._present(self._writer, [self._key("handoff-offer", ticket)])
+        return "offered" if exists else "missing"
+
+    def claim_handoff(self, ticket, claimant):
+        """Claim one snapshot for this live client session. Retry with the same nonce."""
+        _identifier(claimant)
+        with self._window.lock:
+            if self._claim_registry is None:
+                self._claim_registry = _Claims()
+            registry = self._claim_registry
+        with registry.lock:
+            claim = registry.claims.get(ticket)
+            if claim is None:
+                claim = ClaimedHandoff(self, ticket, claimant, registry)
+                registry.claims[ticket] = claim
+            if claim.claimant != claimant:
+                raise CommitConflict("ticket belongs to another claimant")
+        try:
+            return claim._open()
+        except (KeyError, ValueError, CommitConflict):
+            if claim.store is None:
+                registry.remove(claim)
+            raise
+
+    def purge_handoffs_offline(self, tickets):
+        """Reclaim retired control records in a quiesced namespace; tickets cannot be reused."""
+        for ticket in dict.fromkeys(tickets):
+            owner = self._key("handoff-owner", ticket)
+            journal = self._key("handoff-gc", ticket)
+            reservation, cleanup = self._owner_records(owner, journal)
+            if cleanup is None:
+                if reservation is None:
+                    continue
+                scope = _PrivateStore(self, reservation["source"])
+                retired, = self._owner_records(scope._retired_key)
+                if retired != {"ticket": _identifier(ticket)}:
+                    raise BufferError("source has not finished retiring the handoff")
+                cleanup = {"retired": scope._retired_key, "fence": scope._fence_key}
+                self._checked_record(journal, cleanup)
+            self._delete_existing([owner, self._key("handoff-offer", ticket),
+                                   self._key("handoff-gate", ticket), self._key("handoff-end", ticket),
+                                   cleanup["retired"], cleanup["fence"]])
+            self._delete_existing([journal])
+
+    def private_request(self, request_secret=None):
+        restoring = request_secret is not None
+        if not restoring:
+            request_secret = ("dr1-" if self._private_data_receipts else "") + uuid.uuid4().hex
+        data_receipt = isinstance(request_secret, str) and bool(_DATA_RECEIPT_SECRET.fullmatch(request_secret))
+        if isinstance(request_secret, str) and re.match(r"dr[0-9]+-", request_secret) and not data_receipt:
+            raise ValueError("unsupported private request secret version")
+        scope = self._key("private-d1" if data_receipt else "private", request_secret)
+        private = _PrivateStore(self, scope)
+        if restoring:
+            fence, retired = self._owner_records(private._fence_key, private._retired_key)
+            if fence is None and retired is None:
+                try:
+                    self._checked_record(private._fence_key, {"state": "reopened"})
+                except CommitConflict:
+                    fence, retired = self._owner_records(private._fence_key, private._retired_key)
+            if fence and fence["state"] == "sealed":
+                private._sealed_ticket = fence["ticket"]
+                private._ops.update(fence["ops"])
+            if retired:
+                private._sealed_ticket = retired["ticket"]
+                private._closed = private._retired = True
+        return PrivateRequest(private, request_secret)
+
+
+class _PrivateStore(HiSparseStore):
+    def __init__(self, parent, scope):
+        prefix, _, suffix = scope.rpartition(".") if isinstance(scope, str) else ("", "", "")
+        data_receipt = prefix == parent._scope + ".private-d1"
+        if (not _DIGEST.fullmatch(suffix) or (data_receipt and parent.durable)
+                or (not data_receipt and prefix != parent._scope + ".private")):
+            raise ValueError("handoff references a different namespace or unsupported private format")
+        super().__init__(parent._reader, parent.window_bytes, owner_client=parent._writer,
+                         namespace=scope, durable=parent.durable, rh2d_mode=parent.rh2d_mode,
+                         device_read_provider=parent._device_read_provider,
+                         host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
+                         sparse_chunk_bytes=parent.sparse_chunk_bytes,
+                         sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0,
+                         packed_intervals=parent.packed_intervals)
+        self._window = parent._window
+        self._reads = parent._reads
+        self._device_gather_fault = parent._device_gather_fault
+        self._profile = parent._profile
+        self._data_receipt = data_receipt
+        self._native_nx_batch = parent._native_nx_batch
+        self._packed_reorder = parent._packed_reorder
+        self._parent = parent
+        self._source_scope = scope
+        self._sealed_ticket = None
+        self._cached_versions = None
+        self._retired = False
+        self._ops = set()
+        self._active = {}
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def _fence_key(self):
+        return self._key("handoff", "source")
+
+    @property
+    def _retired_key(self):
+        return self._key("handoff", "retired")
+
+    def _require_mutable(self):
+        if self._sealed_ticket is not None:
+            raise RuntimeError("source is sealed for a P/D handoff")
+
+    def scope_write_snapshot(self):
+        """Start on first call and count successful write stages for this private handle only."""
+        if self._profile is None:
+            return {}
+        with self._lock:
+            if self._scope_write_profile is None:
+                self._scope_write_profile = _Profile()
+                return {}
+        return self._scope_write_profile.snapshot()
+
+    def check_local_access(self):
+        """Check a worker-serialized private tail. Does not pin storage or replace a read lease."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("private request closed")
+            self._require_mutable()
+
+    def purge_offline(self, op_ids):
+        with self._lock:
+            self._require_mutable()
+            if self._active:
+                raise BufferError("private request still has active accesses")
+            super().purge_offline(op_ids)
+            self._delete_existing([self._fence_key])
+
+    def _enter_op(self, op_id, *, writing):
+        if writing:
+            _identifier(op_id)
+        with self._lock:
+            if self._closed:
+                raise ValueError("private request closed")
+            self._require_mutable()
+            if writing:
+                self._ops.add(op_id)
+            self._active[op_id] = self._active.get(op_id, 0) + 1
+
+    def _leave_op(self, op_id):
+        with self._lock:
+            self._active[op_id] -= 1
+            if not self._active[op_id]:
+                del self._active[op_id]
+
+    def begin_sealed_write(self, op_id, payload):
+        """Borrow frozen private bytes until commit succeeds or abort releases the lease.
+
+        The caller must drain all writers and forbid writes through any alias until release.
+        """
+        if self.durable:
+            raise ValueError("sealed writes require a non-durable private request")
+        if not isinstance(payload, memoryview):
+            raise TypeError("sealed payload must be a memoryview")
+        if (not payload.readonly or not payload.c_contiguous or not payload.nbytes
+                or payload.itemsize != 1 or payload.format not in ("B", "b", "c")):
+            raise ValueError("sealed payload must contain nonempty read-only contiguous bytes")
+        size = payload.nbytes
+        self._enter_op(op_id, writing=True)
+        try:
+            self._window.reserve(size)
+            try:
+                lease = WriteLease(self, op_id, size, sealed=payload)
+                lease._on_release = lambda: self._leave_op(op_id)
+                return lease
+            except BaseException:
+                self._window.release(size)
+                raise
+        except BaseException:
+            self._leave_op(op_id)
+            raise
+
+    def begin_write(self, op_id, size):
+        self._enter_op(op_id, writing=True)
+        try:
+            lease = super().begin_write(op_id, size)
+            lease._on_release = lambda: self._leave_op(op_id)
+            return lease
+        except BaseException:
+            self._leave_op(op_id)
+            raise
+
+    def put(self, op_id, data):
+        self._enter_op(op_id, writing=True)
+        try:
+            return super().put(op_id, data)
+        finally:
+            self._leave_op(op_id)
+
+    def put_batch(self, items, *, executor=None):
+        active = []
+
+        def guarded():
+            for op_id, data in items:
+                self._enter_op(op_id, writing=True)
+                active.append(op_id)
+                yield op_id, data
+
+        try:
+            return super().put_batch(guarded(), executor=executor)
+        finally:
+            for op_id in active:
+                self._leave_op(op_id)
+
+    def _reserve_reads(self, refs):
+        with self._lock:
+            if self._closed:
+                raise ValueError("private request closed")
+            self._require_mutable()
+            reserved = self._reads.reserve(refs)
+            for ref in refs:
+                self._active[ref.op_id] = self._active.get(ref.op_id, 0) + 1
+            return reserved
+
+    def _end_read(self, ref):
+        self._leave_op(ref.op_id)
+
+    def _subscribe(self, ref, executor, on_release=None):
+        self._check_ref(ref)
+        self._enter_op(ref.op_id, writing=False)
+        try:
+            return self._reads.subscribe(ref, self._load_read, executor, self._end_read)
+        except BaseException:
+            self._leave_op(ref.op_id)
+            raise
+
+    def cached_read_version(self, ref):
+        with self._lock:
+            if self._cached_versions is None:
+                self._cached_versions = weakref.WeakValueDictionary()
+            token = self._cached_versions.get(ref.op_id)
+            if token is None:
+                token = self._cached_versions[ref.op_id] = _CachedReadVersion()
+            return self._cached_read_epoch, token
+
+    def acquire_cached_read_guard(self, ref):
+        self._check_ref(ref)
+        guard = _CachedReadGuard(lambda: self._leave_op(ref.op_id))
+        self._enter_op(ref.op_id, writing=False)
+        return guard
+
+    def _open_device_read(self, ref):
+        self._enter_op(ref.op_id, writing=False)
+        try:
+            lease = super()._open_device_read(ref)
+        except BaseException:
+            self._leave_op(ref.op_id)
+            raise
+        return _PrivateDeviceReadLease(lease, self, ref.op_id)
+
+    def publish_manifest(self, page_key, shards, *, op_id, required_roles=None):
+        raise ValueError("request-private shards cannot be published")
+
+    def prefix_candidate(self, page_key, *, roles=None, attempt_id=None):
+        raise ValueError("request-private shards cannot be published")
+
+    def _private_intent_ref(self, op_id, record):
+        if not isinstance(record, dict) or record.get("type") != "object":
+            raise CommitConflict("intent does not match the private operation")
+        ref = ObjectRef.from_dict(record["ref"])
+        self._check_ref(ref)
+        if ref.op_id != op_id:
+            raise CommitConflict("intent does not match the private operation")
+        return ref
+
+    def _confirm_payloads(self, refs):
+        owner = self._expected_owner_id
+        confirmed = True
+        for ref, (size, workers) in zip(refs, self.locations(refs)):
+            if size == 0 or not workers:
+                confirmed = False
+            elif size != ref.size:
+                raise CommitConflict("private payload length differs from immutable intent")
+            elif owner is not None and owner not in workers:
+                raise RuntimeError("private payload is missing from the fixed owner")
+        return confirmed
+
+    def query_commit(self, op_id):
+        if not self._data_receipt:
+            return super().query_commit(op_id)
+        record, = self._owner_records(self._key("intent", op_id))
+        if record is None:
+            return None
+        ref = self._private_intent_ref(op_id, record)
+        return ref if self._confirm_payloads([ref]) else None
+
+    def _confirm_handoff(self, refs):
+        kind = "intent" if self._data_receipt else "receipt"
+        for offset in range(0, len(refs), 1000):
+            chunk = refs[offset:offset + 1000]
+            keys = [self._key(kind, ref.op_id) for ref in chunk]
+            records = self._owner_records(*keys) if self._data_receipt else self._read_records(keys)
+            for ref, record in zip(chunk, records):
+                if record != {"type": "object", "ref": ref.to_dict()}:
+                    raise ValueError("handoff contains an unconfirmed private shard")
+            if self._data_receipt and not self._confirm_payloads(chunk):
+                raise ValueError("handoff contains an unconfirmed private payload")
+
+    def _discard(self, op_id, expected=None):
+        if op_id in self._active:
+            raise BufferError("private object still has active accesses")
+        if self._cached_versions is not None:
+            self._cached_versions.pop(op_id, None)
+        intent = self._key("intent", op_id)
+        record, = self._owner_records(intent)
+        if record is not None:
+            ref = self._private_intent_ref(op_id, record)
+            if expected is not None and ref != expected:
+                raise CommitConflict("ref does not match the private operation")
+            self._delete_existing(self._payload_keys(op_id, ref.key))
+            self._delete_known([intent])
+        self._ops.discard(op_id)
+
+    def discard(self, ref):
+        self._check_ref(ref)
+        with self._lock:
+            self._require_mutable()
+            self._discard(ref.op_id, ref)
+
+    def _discard_group(self, op_ids):
+        intents = [self._key("intent", op_id) for op_id in op_ids]
+        records = self._owner_records(*intents)
+        targets, live_intents = [], []
+        for op_id, intent, record in zip(op_ids, intents, records):
+            if record is None:
+                continue
+            ref = self._private_intent_ref(op_id, record)
+            targets.extend(self._payload_keys(op_id, ref.key))
+            live_intents.append(intent)
+        # Keep intents available to a retry until every payload and receipt has been removed.
+        if targets:
+            self._delete_existing(targets)
+            self._delete_known(live_intents)
+        self._ops.difference_update(op_ids)
+        if self._profile:
+            self._profile.add(close_batch_groups=1, close_batch_ops=len(op_ids))
+
+    def close(self, *, batch_size=1):
+        if type(batch_size) is not int or not 1 <= batch_size <= PrivateRequest.max_close_batch_size:
+            raise ValueError("close batch_size must be in [1, 500]")
+        with self._lock:
+            if self._retired:
+                return
+            self._require_mutable()
+            if self._active:
+                raise BufferError("private request still has active accesses")
+            self._closed = True
+            ops = tuple(self._ops)
+            if batch_size == 1:
+                for op_id in ops:
+                    self._discard(op_id)
+            else:
+                if self._cached_versions is not None:
+                    self._cached_versions.clear()
+                for offset in range(0, len(ops), batch_size):
+                    self._discard_group(ops[offset:offset + batch_size])
+
+
+class PrivateRequest:
+    max_close_batch_size = 500
+
+    def __init__(self, store, secret):
+        self.store = store
+        self.secret = secret
+
+    def put(self, op_id, data):
+        return self.store.put(op_id, data)
+
+    def put_batch(self, items, *, executor=None):
+        return self.store.put_batch(items, executor=executor)
+
+    def discard(self, ref):
+        self.store.discard(ref)
+
+    def close(self, *, batch_size=1):
+        """Call after handoff and all local and remote consumers have drained."""
+        self.store.close(batch_size=batch_size)
+
+
+    def seal_handoff(self, ticket, shards, metadata):
+        """Freeze the source owner and publish an immutable private snapshot."""
+        ticket_hash = _identifier(ticket)
+        store = self.store
+        parent = store._parent
+        if not isinstance(metadata, dict) or not isinstance(shards, Mapping):
+            raise TypeError("handoff requires JSON metadata and a shard mapping")
+        refs = {}
+        for role, ref in shards.items():
+            _identifier(role)
+            store._check_ref(ref)
+            refs[role] = ref.to_dict()
+        record = {"source": store._source_scope, "shards": refs, "metadata": metadata}
+        payload = _encode(record)
+        reservation = {"source": store._source_scope, "digest": _digest(payload)}
+        with store._lock:
+            if store._closed or store._sealed_ticket not in (None, ticket_hash):
+                raise CommitConflict("source already retired or sealed for a different ticket")
+            if store._active:
+                raise BufferError("drain source accesses before sealing")
+            existing, = parent._owner_records(parent._key("handoff-owner", ticket))
+            if existing is not None and existing != reservation:
+                raise CommitConflict("ticket already reserved for different snapshot bytes")
+            unique = list(dict.fromkeys(shards.values()))
+            store._confirm_handoff(unique)
+            previous = store._sealed_ticket
+            store._sealed_ticket = ticket_hash
+            fence = {"state": "sealed", "ticket": ticket_hash, "ops": sorted(store._ops),
+                     "offer_digest": reservation["digest"]}
+            try:
+                store._checked_record(store._fence_key, fence)
+            except CommitConflict:
+                store._sealed_ticket = previous
+                raise
+            parent._checked_record(parent._key("handoff-owner", ticket), reservation)
+            status = parent.handoff_status(ticket)
+            if status in ("acked", "aborted"):
+                return
+            if status == "cancelled":
+                raise CommitConflict("handoff was cancelled")
+            key = parent._key("handoff-offer", ticket)
+            parent._writer.set_immutable(key, payload, durable=store.durable,
+                                         dependencies=sorted({r.key for r in shards.values()}))
+            if parent._writer.get([key])[0] != payload:
+                raise CommitConflict("handoff snapshot already differs")
+
+    def cancel_handoff(self, ticket):
+        """Return false if decode already won the claim/cancel race."""
+        with self.store._lock:
+            self._check_ticket(ticket)
+            parent = self.store._parent
+            owner_key = parent._key("handoff-owner", ticket)
+            fence, reservation = parent._owner_records(self.store._fence_key, owner_key)
+            if reservation is None and fence and fence.get("ticket") == _identifier(ticket):
+                reservation = {"source": self.store._source_scope, "digest": fence["offer_digest"]}
+                parent._checked_record(owner_key, reservation)
+            if reservation is None or reservation["source"] != self.store._source_scope:
+                raise CommitConflict("ticket belongs to another source")
+            key = parent._key("handoff-gate", ticket)
+            try:
+                parent._checked_record(key, {"state": "cancelled"})
+            except CommitConflict:
+                return False
+            return True
+
+    def _check_ticket(self, ticket):
+        if self.store._sealed_ticket != _identifier(ticket):
+            raise ValueError("handoff ticket does not belong to this source")
+
+    def finish_handoff(self, ticket):
+        """Retire source objects after a winning cancellation or a drained decoder."""
+        store = self.store
+        parent = store._parent
+        with store._lock:
+            self._check_ticket(ticket)
+            reservation, = parent._owner_records(parent._key("handoff-owner", ticket))
+            owns_ticket = reservation is not None and reservation["source"] == store._source_scope
+            if reservation is None or (owns_ticket and parent.handoff_status(ticket) not in
+                                       ("acked", "aborted", "cancelled")):
+                raise BufferError("handoff has no terminal receipt")
+            if store._active:
+                raise BufferError("source has active readers")
+            store._closed = True
+            if owns_ticket:
+                parent._delete_existing([parent._key("handoff-offer", ticket)])
+            for op_id in tuple(store._ops):
+                store._discard(op_id)
+            store._checked_record(store._retired_key, {"ticket": _identifier(ticket)})
+            store._delete_existing([store._fence_key])
+            store._retired = True
+
+
+class _Claims:
+    def __init__(self):
+        self.session_id = uuid.uuid4().hex
+        self.lock = threading.Lock()
+        self.claims = {}
+
+    def remove(self, claim):
+        with self.lock:
+            if self.claims.get(claim.ticket) is claim:
+                del self.claims[claim.ticket]
+
+
+class _SnapshotReader:
+    def __init__(self, store, refs):
+        self._store = store
+        self._allowed = frozenset(refs)
+
+    def cached_read_version(self, ref):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.cached_read_version(ref)
+
+    def acquire_cached_read_guard(self, ref):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.acquire_cached_read_guard(ref)
+
+    def read_into_host_cache(self, ref, registration, offset):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.read_into_host_cache(ref, registration, offset)
+
+    def _checked_refs(self, refs):
+        refs = list(refs)
+        if any(ref not in self._allowed for ref in refs):
+            raise ValueError("shard outside claimed snapshot")
+        return refs
+
+    def acquire_reads(self, refs):
+        return self._store.acquire_reads(self._checked_refs(refs))
+
+    def acquire_reads_with_stats(self, refs):
+        return self._store.acquire_reads_with_stats(self._checked_refs(refs))
+
+    @property
+    def packed_intervals(self):
+        return self._store.packed_intervals
+
+    def sparse_read_granularity(self, ref):
+        self._checked_refs([ref])
+        return self._store.sparse_read_granularity(ref)
+
+    def acquire_sparse_reads(self, items):
+        items = [(ref, ranges) for ref, ranges in items]
+        self._checked_refs(ref for ref, _ in items)
+        return self._store.acquire_sparse_reads(items)
+
+    def acquire_read(self, ref):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.acquire_read(ref)
+
+    @property
+    def rh2d_mode(self):
+        return self._store.rh2d_mode
+
+    @property
+    def supports_request_affinity(self):
+        return self._store.supports_request_affinity
+
+    def acquire_device_read(self, ref):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.acquire_device_read(ref)
+
+    @property
+    def device_gather_limit(self):
+        return self._store.device_gather_limit
+
+    def gather_device_batch(self, items, destination, *, stream):
+        items = [(ref, spans) for ref, spans in items]
+        if any(ref not in self._allowed for ref, _ in items):
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.gather_device_batch(items, destination, stream=stream)
+
+    def prefetch(self, ref, *, executor):
+        if ref not in self._allowed:
+            raise ValueError("shard outside claimed snapshot")
+        return self._store.prefetch(ref, executor=executor)
+
+    @property
+    def window_bytes(self):
+        return self._store.window_bytes
+
+    @property
+    def window_used(self):
+        return self._store.window_used
+
+
+class ClaimedHandoff:
+    def __init__(self, parent, ticket, claimant, registry):
+        self._parent = parent
+        self._registry = registry
+        self.ticket = ticket
+        self.claimant = claimant
+        self._gate = {"state": "claimed", "claimant": _identifier(claimant), "session": registry.session_id}
+        self._lock = threading.Lock()
+        self._verdict = None
+        self.store = None
+
+    def _open(self):
+        with self._lock:
+            if self.store is not None:
+                return self
+            p = self._parent
+            offer, end, reservation = p._owner_records(
+                p._key("handoff-offer", self.ticket), p._key("handoff-end", self.ticket),
+                p._key("handoff-owner", self.ticket))
+            if end is not None:
+                raise CommitConflict("handoff already concluded")
+            if offer is None:
+                raise KeyError("handoff has no live offer")
+            source = offer["source"]
+            self._source = _PrivateStore(p, source)
+            if reservation != {"source": source, "digest": _digest(_encode(offer))}:
+                raise CommitConflict("handoff offer differs from the owner's reservation")
+            shards = {role: ObjectRef.from_dict(record) for role, record in offer["shards"].items()}
+            for ref in shards.values():
+                self._source._check_ref(ref)
+            if not isinstance(offer["metadata"], dict):
+                raise ValueError("invalid handoff metadata")
+            p._checked_record(p._key("handoff-gate", self.ticket), self._gate)
+            self.shards = MappingProxyType(shards)
+            self.metadata = offer["metadata"]
+            self.store = _SnapshotReader(self._source, shards.values())
+            return self
+
+    def _finish(self, verdict):
+        with self._lock:
+            if self._verdict not in (None, verdict):
+                raise CommitConflict("receiver already selected another handoff outcome")
+            with self._source._lock:
+                if self._source._active:
+                    raise BufferError("drain snapshot DMA and release read leases before acknowledging")
+                self._source._closed = True
+            self._verdict = verdict
+            self._parent._checked_record(self._parent._key("handoff-end", self.ticket),
+                                         {"state": verdict, "claimant": self._gate["claimant"]})
+            self._registry.remove(self)
+
+    def ack(self):
+        self._finish("acked")
+
+    def abort(self):
+        self._finish("aborted")

@@ -1,0 +1,7 @@
+yuanrong-datasystem
+Copyright 2025-2025 Huawei Technologies Co., Ltd
+
+hisparse_onload/page_store.py is the portable edition of
+python/yr/datasystem/hisparse.py from the yuanrong-datasystem project.
+This distribution includes HiSparse changes for immutable pages, request-scoped
+leases, verified range reads, grouped admission and offline cleanup.

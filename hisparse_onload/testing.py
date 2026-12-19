@@ -1,10 +1,7 @@
 """In-process KV transport for framework adapter tests."""
 
-import importlib.util
 import os
-import sys
 import threading
-from pathlib import Path
 
 
 class NativeKVFixture:
@@ -70,21 +67,8 @@ def load_test_sdk():
             "yr.datasystem._build_features",
         }:
             raise
-        path = (
-            Path(__file__).resolve().parents[1]
-            / "yuanrong-datasystem/python/yr/datasystem/hisparse.py"
-        )
-        if not path.is_file():
-            raise
-    else:
-        return hisparse
-    name = "_acceptance_yr_hisparse"
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    return sys.modules[name]
+        from . import page_store as hisparse
+    return hisparse
 
 
 def fixture_store(window_bytes, namespace="acceptance", client=None):

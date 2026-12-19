@@ -5,7 +5,7 @@ def _names(prefix, names):
     return tuple(prefix + name for name in names.split())
 
 
-SPARSE_TUNING = _names("HISPARSE_", """SPARSE_CHUNK_BYTES CHUNK_INDEX_MAX_BPS PACKED_INTERVALS READ_POLICY READ_MAX_RANGES READ_MAX_PERCENT
+SPARSE_TUNING = _names("HISPARSE_", """SPARSE_CHUNK_BYTES CHUNK_INDEX_MAX_BPS PACKED_INTERVALS PACKED_REORDER SHARE_RANGES READ_POLICY READ_MAX_RANGES READ_MAX_PERCENT
 READ_RANGE_COST_BYTES READ_SGE_COST_BYTES READ_MERGE_GAP_BYTES READ_FIXED_COST_BYTES READ_PROMOTE_RANGES
 READ_PROMOTE_BUDGET_BYTES READ_TRACK_PAGES""")
 _SPARSE_FIELDS = "policy_pages auto_pages capable_pages fallback_pages pages ranges bytes saved_bytes pack_bytes"
@@ -33,7 +33,7 @@ owner_transfer_ns owner_release_ns owner_zero_length_cqes post_batch_calls""".sp
 RESOLVE = tuple("""resolve_calls resolve_keys resolve_unique_keys resolve_hits resolve_ns retain_snapshot_calls
 resolve_manifest_hits resolve_manifest_fetch_keys resolve_manifest_fetch_calls resolve_manifest_get_keys resolve_manifest_get_calls
 live_manifest_bytes live_manifest_pages live_manifest_rejections retain_validation_calls retain_validation_ns retain_validation_keys
-read_reservations read_requested_refs read_joined_refs""".split())
+read_reservations read_requested_refs read_joined_refs read_reordered_batches read_reordered_calls_saved""".split())
 SEAL = _names("seal_", "inline submitted confirmed copy_bytes borrowed_bytes peak commit_ns wait_ns enqueue_ns")
 OBSERVE = ("attention_deferred", "seal_poll_ns") + _names("observe_", """ordinal batch main_cpu_ns process_cpu_ns voluntary_switches
 involuntary_switches gc_count gc_ns cuda_index_ns cuda_compute_ns cuda_attention_ns read_queue_ns read_wall_ns

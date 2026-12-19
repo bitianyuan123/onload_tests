@@ -63,6 +63,11 @@ def _release_device_read(lease, destination, stream):
 def open_store(config, *, require_prefix_candidate=False, host_only=False):
     """Open a session; host-only metadata and whole-page clients need no device provider."""
     backend = config.get("backend", "datasystem")
+    if backend == "plugin":
+        from .store_plugins import open_plugin
+
+        return open_plugin(config, require_prefix_candidate=require_prefix_candidate, host_only=host_only,
+                           profile=config.get("profile", os.getenv("HISPARSE_PROFILE") == "1"))
     if backend == "mooncake":
         from .mooncake import open_mooncake_store
 

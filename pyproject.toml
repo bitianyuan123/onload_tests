@@ -15,4 +15,4 @@ registered = "hisparse_onload.providers:open_registered_transport"
 packages = ["hisparse_onload"]
 
 [tool.setuptools.package-data]
-hisparse_onload = ["native/*.h", "native/*.c", "native/*.cpp", "native/*.cu", "native/CMakeLists.txt"]
+hisparse_onload = ["LICENSE.datasystem", "NOTICE.datasystem", "native/*.h", "native/*.c", "native/*.cpp", "native/*.cu", "native/CMakeLists.txt"]

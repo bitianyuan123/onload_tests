@@ -6,6 +6,7 @@ import runpy
 import sys
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from hisparse_onload import RowLayout, ShardLayout, mooncake, open_store
-from hisparse_onload.ascend import AscendPageSource
+from hisparse_onload.ascend import AscendPageSource, admit_ascend_layers
 from hisparse_onload.ascend_lmcache import publish_lmcache_group, restore_lmcache_group
 from hisparse_onload.portable import PageSchema
 from hisparse_onload.testing import load_test_sdk
@@ -55,6 +56,25 @@ def _gather(source, host, hot, ids, dst, counts=None, mask=None, state=None, att
 
 
 class AscendPages(unittest.TestCase):
+    def test_grouped_layer_admission_and_failed_second_binding_rollback(self):
+        store = _store()
+        layers = [AscendPageSource(store, replace(_schema(), layer=i)) for i in (0, 1)]
+        data = torch.arange(32, dtype=torch.uint8).reshape(4, 8)
+        for source in layers:
+            source.publish("A", data, valid_rows=4)
+        with patch.object(store, "resolve_snapshot", wraps=store.resolve_snapshot) as resolve:
+            with admit_ascend_layers(layers, {1: "A"}, local_blocks=[2]):
+                self.assertEqual([s.stats()["active_blocks"] for s in layers], [2, 2])
+                self.assertEqual(resolve.call_count, 1)
+        with layers[1].admit({}, local_blocks=[1]):
+            with self.assertRaisesRegex(ValueError, "rebound"), admit_ascend_layers(layers, {1: "A"}):
+                self.fail()
+            self.assertEqual([s.stats()["active_blocks"] for s in layers], [0, 1])
+        self.assertEqual([s.stats()["active_blocks"] for s in layers], [0, 0])
+        with self.assertRaises(ValueError), admit_ascend_layers(layers + [AscendPageSource(_store(), _schema())], {}):
+            self.fail()
+        self.assertEqual(store.window_used, 0)
+
     def _exercise(self, store):
         source = AscendPageSource(store, _schema(), staging_rows=2, profile=True)
         rows = torch.arange(64, dtype=torch.uint8).reshape(8, 8)
