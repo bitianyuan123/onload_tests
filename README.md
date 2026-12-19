@@ -1,6 +1,10 @@
 # HiSparse on DataSystem
 
+**R9 精准读取**　[根因、元数据和接口](docs/compat/r9-exact-reads.md) · [版本与验证](docs/compat/r9-exact-results.md) · [现场 agent 完整任务](docs/compat/r9-exact-field.md)
+
 **R9 独立兼容分支**　[vLLM 详细设计与接口](docs/compat/residency-r9-design.md) · [现场 agent 完整任务](docs/compat/residency-r9-field.md) · [开发机验证记录](docs/compat/r9-local-results.jsonl)
+
+**跨框架与稀疏读**　[社区接口、读放大和元数据预算](docs/compat/hisparse-ecosystem-read-design.md) · [CPU 回放脚本](docs/compat/read_cost_probe.py) · [134 项结果](docs/compat/read_cost.csv)
 
 **R8 设计与实现**　[需求、架构与接口](docs/hisparse-r8-design.html) · [多步 decode](docs/hisparse-r8-design.html#walk) · [增量写回与发布](docs/hisparse-r8-design.html#write) · [页块、布局与地址演算](docs/hisparse-r8-layout-atlas.html) · [CPU 读写示例](docs/hisparse-r8-design.html#example)
 

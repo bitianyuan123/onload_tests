@@ -1,5 +1,7 @@
 # Mooncake 的 staged、RH2D 与注册内存
 
+> 本文记录前一阶段基线。R9 的精准读取、可信易失对象和 owner v2 以[读路径设计](r9-exact-reads.md)和[现场任务](r9-exact-field.md)为准。原有 strict 配置继续有效。
+
 [Store 协议与源码对照](mooncake-store.md) · [会话](../../hisparse_onload/mooncake.py) · [注册实现](../../hisparse_onload/mooncake_transport.py) · [双模式测试](../../onload_tests/test_mooncake_transport.py) · [两框架接入测试](../../onload_tests/test_mooncake_frameworks.py)
 
 ## 设计目标与状态

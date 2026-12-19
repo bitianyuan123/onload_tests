@@ -1,6 +1,10 @@
 # HiSparse on DataSystem 设计文档
 
+**R9 精准读取**　[根因、元数据和接口](compat/r9-exact-reads.md) · [版本与验证](compat/r9-exact-results.md) · [现场 agent 完整任务](compat/r9-exact-field.md)
+
 **R9 独立兼容分支**　[vLLM 详细设计与接口](compat/residency-r9-design.md) · [现场 agent 完整任务](compat/residency-r9-field.md) · [开发机验证记录](compat/r9-local-results.jsonl)
+
+**跨框架与稀疏读**　[社区接口、读放大和元数据预算](compat/hisparse-ecosystem-read-design.md) · [CPU 回放脚本](compat/read_cost_probe.py) · [134 项结果](compat/read_cost.csv)
 
 **R8 设计正文与图册**　将 [架构与详细设计](hisparse-r8-design.html) 和 [页块与内存布局图册](hisparse-r8-layout-atlas.html) 放在同一目录，用浏览器离线阅读。两份文档可互相跳转，源码链接按提交固定。
 

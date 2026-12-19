@@ -1,5 +1,7 @@
 # R9　vLLM HiSparse 外部页源、Indexer 与图执行
 
+> 本文记录前一阶段基线。R9 的精准读取、可信易失对象和 owner v2 以[读路径设计](r9-exact-reads.md)和[现场任务](r9-exact-field.md)为准。原有 strict 配置继续有效。
+
 本轮工程从 R8 现场版本独立分支。新功能和验收范围见本文，[现场任务](residency-r9-field.md)可直接交给测试 agent。[R8 架构与写回](../hisparse-r8-design.html)和[布局图册](../hisparse-r8-layout-atlas.html)继续定义存储协议、传输和地址格式。本文更新 vLLM 的接入方式、发布条件、元数据路径及 CUDA Graph 边界。
 
 | 范围 | 基线 | 新分支 `codex/hisparse-r9-compat` |
