@@ -1,5 +1,14 @@
 # HiSparse on DataSystem 设计文档
 
+**R8 设计正文与图册**　将 [架构与详细设计](hisparse-r8-design.html) 和 [页块与内存布局图册](hisparse-r8-layout-atlas.html) 放在同一目录，用浏览器离线阅读。两份文档可互相跳转，源码链接按提交固定。
+
+| 阅读目的 | 入口 |
+|---|---|
+| 跟随一次请求 | [多步 decode 时序](hisparse-r8-design.html#walk) → [写回、提交和发布](hisparse-r8-design.html#write) → [框架实际调用点](hisparse-r8-design.html#frameworks) |
+| 核对 API 和实际数据 | [字段级 IPO](hisparse-r8-design.html#fields) → [配置](hisparse-r8-design.html#config) → [算子](hisparse-r8-design.html#operators) → [地址演算](hisparse-r8-layout-atlas.html#calc) |
+| 确认读放大与传输边界 | [读取粒度](hisparse-r8-design.html#policy) → [DataSystem](hisparse-r8-design.html#datasystem) → [staged 与 RH2D](hisparse-r8-design.html#transport) → [完成与失败](hisparse-r8-design.html#safety) |
+| 核对验收证据 | [实现边界](hisparse-r8-design.html#evidence) · [可运行的 CPU 示例](hisparse-r8-design.html#example) · [现场验收手册](compat/residency-r8-field.md) |
+
 **R8 当前版本**　[上游可行性、架构与开发机实测](compat/residency-r8-design.md) · [现场 agent 任务与版本](compat/residency-r8-field.md) · [框架插件配置](compat/r8-framework-upstream.md) · [vLLM 移植](compat/r8-vllm-port.md) · [DataSystem 多节点读取](compat/r8-datasystem-native.md) · [Mooncake 快照](compat/r8-mooncake.md) · [逐轮记录](compat/r8-local-results.jsonl)
 
 整页前缀缓存优先使用框架原版工厂。逐层稀疏换入使用对应的 worker 分支。R8 的时延来自 CPU 回环及合成缺行，GPU、NPU、双机 URMA 和模型性能按现场手册单独验收。
@@ -34,7 +43,9 @@ staged 缓存填充可选择 SDK 整页复制或 B 直接写入 A 的双注册�
 
 使用固定的 openEuler SP3、UMDK B089、4090 D / 570.144 环境时，实测人员可直接使用[双机测试 agent 任务](compat/field-agent-prompt.md)和[配套提交](compat/dual-sdk-tests.md#field-release)。开发者可查阅[稳定版移植设计与 API](compat/datasystem-b089.md)、[CUDA 12.8 算子验证](compat/cuda-570.md)和[双版本 SDK 回归](compat/dual-sdk-tests.md)。
 
-先看[全景视图（离线 HTML）](hisparse-onload-on-datasystem-架构与场景图册.html)。同一页里可以沿一个请求追踪 KV 写回、跨请求复用、远端缺页和取消，查看每个组件持有什么状态，以及 API 和算子交付什么结果。偏好 Markdown 可从[目标架构与模块协作](hisparse-onload-on-datasystem-设计总览.md)开始。
+## 阶段一设计与历史依据
+
+[早期全景视图](hisparse-onload-on-datasystem-架构与场景图册.html)和[目标架构与模块协作](hisparse-onload-on-datasystem-设计总览.md)保留原始设计取舍。当前接口与分支状态以 R8 正文和配套版本说明为准。
 
 已实现的框架入口、SDK 与算子构建方式，以及两台 URMA 主机加一张 4090D 的合成 KV 功能和性能测试，见[阶段一实现与双机验收](hisparse-阶段一开发与双机测试.md)。
 

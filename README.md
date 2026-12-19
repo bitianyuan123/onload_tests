@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**R8 设计与实现**　[需求、架构与接口](docs/hisparse-r8-design.html) · [多步 decode](docs/hisparse-r8-design.html#walk) · [增量写回与发布](docs/hisparse-r8-design.html#write) · [页块、布局与地址演算](docs/hisparse-r8-layout-atlas.html) · [CPU 读写示例](docs/hisparse-r8-design.html#example)
+
 **R8 当前版本**　[上游可行性、架构与开发机实测](docs/compat/residency-r8-design.md) · [现场 agent 任务与版本](docs/compat/residency-r8-field.md) · [框架插件配置](docs/compat/r8-framework-upstream.md) · [vLLM 移植](docs/compat/r8-vllm-port.md) · [DataSystem 多节点读取](docs/compat/r8-datasystem-native.md) · [Mooncake 快照](docs/compat/r8-mooncake.md) · [逐轮记录](docs/compat/r8-local-results.jsonl)
 
 整页前缀缓存优先使用框架原版工厂。逐层稀疏换入使用对应的 worker 分支。R8 的时延来自 CPU 回环及合成缺行，GPU、NPU、双机 URMA 和模型性能按现场手册单独验收。

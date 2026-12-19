@@ -1,0 +1,865 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KV 页块与内存布局图册 · HiSparse R8</title>
+<style>:root{--ink:#142b42;--mute:#536a7d;--line:#d4e0e7;--teal:#007465;--blue:#225995;--orange:#9b4c17;--paper:#fff;--bg:#f6f8fa;--mono:"SFMono-Regular","Liberation Mono","DejaVu Sans Mono",monospace;--font:Inter,"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+*{box-sizing:border-box}html{scroll-padding-top:78px}body{margin:0;color:var(--ink);font:16px/1.76 var(--font);background:var(--paper);overflow-wrap:anywhere}
+a{color:var(--teal);text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1px}a:hover{color:#123c72}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #d88632;outline-offset:3px}
+.top{border-bottom:1px solid var(--line);position:sticky;top:0;z-index:12;background:#fffffffa}.bar{max-width:1480px;margin:auto;padding:0 4%;height:60px;display:flex;align-items:center;gap:18px}
+.brand{display:flex;align-items:center;gap:12px;margin-right:auto;font-weight:800;letter-spacing:.01em;white-space:nowrap}.brand svg{width:31px;height:30px}.bar a,.bar button{font-size:14px;text-decoration:none;font-weight:600;color:#274860}.bar a:hover,.bar .selected{color:var(--teal)}.bar button{padding:4px 12px;background:white;border:1px solid var(--line);border-radius:5px}#menu{display:none}.brand span{font:600 12px var(--mono);color:#00705e;border:1px solid #b9d9d3;border-radius:4px;padding:3px 6px}
+#progress{height:2px;background:var(--teal);width:0;position:absolute;bottom:-1px}
+.shell{max-width:1480px;margin:auto;padding:0 4%;display:grid;grid-template-columns:244px minmax(0,1fr);column-gap:4.4%;align-items:start}
+nav{position:sticky;top:67px;max-height:calc(100vh - 78px);overflow:auto;scrollbar-width:thin;padding:28px 17px 32px 0;font-size:14px;line-height:1.6}nav a{display:block;text-decoration:none;color:#3c5467;padding:6px 9px;border-left:2px solid #dce5eb}nav a.on{color:var(--teal);background:#eef8f5;border-color:var(--teal);font-weight:bold}nav small,.eyebrow,.kicker{font-size:12px;letter-spacing:.12em;color:var(--mute);font-weight:700;display:block}nav small{margin:18px 0 8px 8px}nav small:first-child{margin-top:0}nav .sub{font-size:13px;padding:4px 6px 4px 20px}
+main{min-width:0;max-width:1060px;padding-bottom:70px}header{padding:46px 0 26px;border-bottom:2px solid var(--ink)}.eyebrow,.kicker{color:var(--teal)}h1,h2,h3,h4{line-height:1.4;letter-spacing:-.018em;text-wrap:pretty}h1{font-size:clamp(28px,3.1vw,45px);margin:10px 0 12px;font-weight:800}header p,.lead{font-size:17px;max-width:56em;color:#39526a}header p{margin:10px 0 15px}.links{font-size:14px;display:flex;gap:9px 22px;flex-wrap:wrap}.links a{font-weight:600}
+section{padding:32px 0 28px;border-bottom:1px solid #b9ccd6}section>h2{font-size:27px;margin:5px 0 16px}h3{font-size:21px;margin:31px 0 12px}h4{font-size:17px;margin:21px 0 7px}p,ul,ol{margin:10px 0 16px}li+li{margin-top:5px}ul,ol{padding-left:1.35em}strong,b{font-weight:700}
+code,kbd{font:.91em/1.6 var(--mono);color:#1a5073;background:#edf3f7;border-radius:3px;padding:1px 4px;white-space:normal;overflow-wrap:anywhere}pre{margin:16px 0 20px;white-space:pre-wrap;background:#10283d;color:#e7f4ff;font:14px/1.68 var(--mono);border-radius:7px;padding:16px 20px;tab-size:4}pre code{font:inherit;color:inherit;background:none;padding:0;white-space:pre-wrap}aside,.note{display:block;background:#eaf7f3;border-left:3px solid #078370;border-radius:0 6px 6px 0;padding:13px 17px;margin:18px 0;color:#184943}aside p:last-child{margin-bottom:0}aside code{background:#ffffffa3}.warn{background:#fff6e8;border-color:#c87a2e;color:#7e431d}
+table{width:100%;border-collapse:collapse;font-size:14.5px;line-height:1.65;text-align:left;margin:16px 0 22px}td,th{vertical-align:top;padding:11px 13px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{background:#edf3f6;color:#294759;font-weight:700}td:first-child{color:#213f58;font-weight:600;min-width:82px}td code,th code{font-size:13.4px}tr:nth-child(even) td{background:#fafcfd}tr:hover td{background:#f0f8f7}td ul,td p{margin:0}td code{background:none;padding:0 1px}caption{text-align:left;font-weight:700;color:var(--blue);padding:6px}
+figure{border:1px solid var(--line);margin:18px 0 21px;border-radius:8px;overflow:hidden;background:white;break-inside:avoid}.fhead{display:flex;align-items:center;padding:13px 17px 3px;gap:10px;font-size:15px;font-weight:700}.fhead b{font:600 12px var(--mono);color:#006e5d}.fhead a{margin-left:auto;font-size:13px;font-weight:500;text-decoration:none}.draw{overflow-x:auto;padding:8px 12px 12px}.draw svg{width:100%;height:auto;display:block;min-width:735px}.draw text{font-family:var(--font);fill:#173348}.draw .mono{font-family:var(--mono)}.draw .minor{fill:var(--mute)}figcaption{background:var(--bg);padding:11px 17px;font-size:14px;line-height:1.7;color:#435e70}figcaption code{font-size:13px}
+.flow{display:flex;align-items:center;gap:6px 9px;flex-wrap:wrap;margin:12px 0;padding:8px 0;font-size:14px}.flow span{background:#f0f5f9;border:1px solid #d5e3eb;border-radius:5px;flex:0 1 auto;padding:6px 11px}.flow i{font-style:normal;color:#367768}figure>.flow{padding:6px 16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.grid>div{padding:14px 17px;background:#f6f9fb;border:1px solid #e1e8ed;border-radius:7px}.grid p,.grid h4{margin:4px 0}.formula{font:15px/1.8 var(--mono);padding:12px 16px;border-left:3px solid #4f819f;background:#f3f7fa;white-space:pre-wrap}.knobs{display:flex;flex-wrap:wrap;gap:13px;margin-bottom:12px}.knobs label{display:grid;font-size:13px;font-weight:600;color:var(--mute)}.knobs input,.knobs select,.knobs button{height:36px;align-self:end;border:1px solid #a9becb;background:white;padding:4px 8px;border-radius:4px;color:var(--ink);font-size:15px}.knobs input{width:103px}output{display:block;font-size:15px}footer{font-size:14px;color:var(--mute);margin-top:30px}details{margin:14px 0}summary{font-weight:600;cursor:pointer}section>:last-child{margin-bottom:0}
+@media(max-width:1090px){.shell{grid-template-columns:200px minmax(0,1fr);column-gap:3%}.bar,.shell{padding-left:3%;padding-right:3%}.draw svg{min-width:680px}nav{font-size:13px}}
+@media(max-width:900px){.shell{display:block;padding:0 5%}nav{display:none;top:60px;background:white;padding:15px 20px 25px;position:fixed;left:0;width:min(360px,95%);z-index:11;box-shadow:2px 10px 20px #19344d23}nav.open{display:block}#menu{display:block}.bar{gap:13px}header{padding:28px 0 21px}section{padding:23px 0}section>h2{font-size:23px}.tablewrap{overflow-x:auto}.tablewrap table{min-width:620px}.grid{grid-template-columns:1fr}.draw svg{min-width:700px}}
+@media(max-width:560px){body{font-size:15px}.bar{height:54px;gap:10px}.brand{gap:6px;font-size:15px}.brand svg{width:24px}.brand span,.bar .selected,#print{display:none}.bar a,.bar button{font-size:13px}h3{font-size:19px}.links{gap:6px 14px}header p,.lead{font-size:15.5px}figcaption{font-size:13px}.draw{padding:4px 6px}.fhead{padding:10px 12px}.fhead a{white-space:nowrap}}
+@media print{@page{size:A4;margin:13mm 12mm}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-size:10pt;line-height:1.58}.top,nav,.fhead a,.knobs button,.links{display:none!important}.shell,main{display:block;padding:0;margin:0;max-width:none}.grid{grid-template-columns:1fr 1fr}header{padding:0 0 10pt}section{padding:12pt 0}section>h2{font-size:17pt}h3{font-size:13pt;margin:14pt 0 6pt}h1{font-size:24pt}h1,h2,h3,h4,.kicker,.fhead{break-after:avoid}pre,.formula,aside,figure,tr,.grid,.flow{break-inside:avoid}table{font-size:9pt;line-height:1.45;margin:6pt 0 10pt}td,th{padding:5pt;min-width:0!important}td code,th code,figcaption,figcaption code,pre,.formula,.flow,.fhead{font-size:8.8pt}.draw svg{min-width:0;max-height:214mm}figcaption{padding:5pt 9pt}.draw{overflow:visible}a{text-decoration:none}p{orphans:3;widows:3}}
+@media screen{.tablewrap{overflow-x:auto}.tablewrap:focus-visible{outline:2px solid #64aca8}.draw{overscroll-behavior-inline:contain}h3[id],figure[id]{scroll-margin-top:8px}}
+@media print{
+ @page{@bottom-left{content:"HiSparse   /   R8";font:8pt sans-serif;color:#52697a}@bottom-right{content:counter(page) "   /   " counter(pages);font:8pt sans-serif;color:#52697a}}
+ body{font-size:10pt}td,th{overflow-wrap:anywhere}.tablewrap{overflow:visible}.tablewrap table{min-width:0}main{padding-bottom:0}.draw svg{min-width:0}.atlas section{break-inside:avoid}.atlas #calc{break-inside:avoid}.atlas .knobs{display:none}.atlas #calc-out{font-size:10pt}#cpu-example{font-size:8.3pt;line-height:1.46}.design #example{break-before:page}#fig-7 .draw svg{max-height:211mm}#fig-9 .draw svg{max-height:188mm}figure pre{margin:0}
+}
+
+@media print{footer{display:none}.atlas #calc{margin-top:4mm}.design #example{padding-bottom:0}}
+</style></head>
+<body id="top" class="atlas">
+<div class="top">
+<div class="bar"><button id="menu" aria-expanded="false">目录</button>
+<div class="brand">
+<svg viewBox="0 0 32 32" aria-hidden="true">
+<path fill="#1c4c73" d="M1 8L16 1L31 8L16 15Z"/>
+<path fill="#008777" d="M1 13L16 20L31 13V18L16 25L1 18Z"/>
+<path fill="#73b7b3" d="M1 21L16 28L31 21V25L16 32L1 25Z"/>
+</svg>HiSparse <span>R8</span></div><a class="" href="hisparse-r8-design.html">设计正文</a><a class="selected" href="#top">页块图册</a><button id="print">打印</button></div>
+<div id="progress"></div></div>
+<div class="shell">
+<nav aria-label="章节目录"><small>页表与所有权</small><a href="#page" class="">页、块与对象</a><a href="#crud" class="">页块的创建、读取、替换与回收</a><a href="#cow" class="">vLLM 共享与写时复制</a><a href="#sg-table" class="">SGLang 三张映射表</a><small>字节地址</small><a href="#source" class="">源地址与读租约</a><a href="#dest" class="">GPU 目的地址与 attention 下标</a><a href="#stride" class="">层间交错与热块步长</a><small>对象布局与精准读取</small><a href="#compact" class="">单对象的多区间读取</a><a href="#c4" class="">C4 分段页与填充字节</a><a href="#planes" class="">线性行与 MHA 双平面</a><a href="#ops" class="">双向算子的行对与字节段</a><a href="#install" class="">追加一行与页表可见性</a><small>跨请求复用与搬移</small><a href="#intersection" class="">跨层前缀的连续交集</a><a href="#shared" class="">同一对象在两个请求间共享读取</a><a href="#sge" class="">源段聚合与目的区间保护</a><small>交互演算</small><a href="#calc" class="">更换行号与步长</a>
+</nav>
+<main>
+<header>
+<div class="eyebrow">工程图册　/　2026.12.19</div>
+<h1>KV 页块与内存布局图册</h1>
+<p>沿一条 KV 行追踪源块、对象、紧凑缓冲和 GPU 热槽。图中地址均为字节偏移，区间左闭右开。默认样例取 p = 100，B = 64，j = 71。</p>
+<div class="links"><a href="#source">源地址</a><a href="#dest">GPU 地址</a><a href="#compact">多区间</a><a href="#c4">C4</a><a href="#install">写回可见性</a><a href="#calc">交互计算</a></div>
+</header>
+<section id="page">
+<div class="kicker">图 1　/　KV CACHE</div>
+<h2>页、块与对象</h2>
+<figure id="fig-K1">
+<div class="fhead"><b>K1</b>同一逻辑范围的三种身份<a href="#fig-K1" aria-label="跳到图 K1">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 307" role="img" aria-label="同一逻辑范围的三种身份" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K1" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="15.0" y="10" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">请求内逻辑页</text>
+<text x="159.33333333333334" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">p = 64 … 127</text>
+<path d="M307.6666666666667 44.0 L331.6666666666667 44.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K1)"/>
+<rect x="335.6666666666667" y="10" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.0" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">框架源块</text>
+<text x="480.0" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">block_id = 89</text>
+<path d="M628.3333333333334 44.0 L652.3333333333334 44.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K1)"/>
+<rect x="656.3333333333334" y="10" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="800.6666666666667" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">本层页表</text>
+<text x="800.6666666666667" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">pages[89]</text>
+<path d="M796 79 V107 H480 V125" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K1)"/>
+<rect x="321" y="128" width="318" height="64" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="155.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">Page</text>
+<text x="480.0" y="178.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">valid · ref · users</text>
+<rect x="16" y="128" width="247" height="64" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="139.5" y="155.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">前缀清单</text>
+<text x="139.5" y="178.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">key → {role: ref}</text>
+<rect x="698" y="128" width="246" height="64" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="821.0" y="155.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">本地私有尾页</text>
+<text x="821.0" y="178.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">PrivateTail</text>
+<path d="M140 192 V259 H323" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K1)"/>
+<path d="M480 193 V224" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K1)"/>
+<path d="M640 160 L693 160" stroke="#375468" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-K1)"/>
+<rect x="326" y="226" width="308" height="66" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="254.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">不可变分片</text>
+<text x="480.0" y="277.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">ObjectRef · size · digest</text>
+<path d="M636 259 L695 259" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K1)"/>
+<rect x="698" y="226" width="246" height="66" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="821.0" y="254.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">存储对象</text>
+<text x="821.0" y="277.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">layer 7 · KV</text>
+</svg></div>
+<figcaption>蓝色表示框架或存储的编号空间，青色表示页描述与引用，紫色表示跨请求共享入口。橙色尾页与不可变对象是两种备选来源。一个清单可引用多层、多个角色或多个子块。图中只画一项。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>名词</th><th>索引</th><th>实际含义</th></tr>
+</thead>
+<tbody>
+<tr><td>逻辑页</td><td>请求、层、页序号</td><td>请求内一段连续 KV 行。示例为压缩比 1、每页 64 行。</td></tr>
+<tr><td>block</td><td>框架分配的块号</td><td>源块对应历史数据，热块对应 HBM 目的槽，两者编号互不推导。</td></tr>
+<tr><td>Page</td><td>vLLM 每层 pages[b]</td><td>记录 valid 位图、ref、transfer、users 及 owner 或 binding。SGLang 用 state.pages[layer,page]。</td></tr>
+<tr><td>object</td><td>租户、命名空间、不可变键</td><td>一次存储提交的字节序列。共享可见性取决于清单完整性，不要求每次整对象读取。</td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="crud">
+<div class="kicker">图 2　/　KV CACHE</div>
+<h2>页块的创建、读取、替换与回收</h2>
+<figure id="fig-K2">
+<div class="fhead"><b>K2</b>vLLM 普通私有对象路径<a href="#fig-K2" aria-label="跳到图 K2">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 318" role="img" aria-label="vLLM 普通私有对象路径" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K2" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="15" y="46" text-anchor="start" font-size="16" font-weight="650" class="mono" style="fill:#18354b">Create</text>
+<rect x="115.0" y="10" width="255.33333333333334" height="56" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="242.66666666666669" y="44.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#375468">空槽</text>
+<path d="M374.33333333333337 38.0 L398.33333333333337 38.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K2)"/>
+<rect x="402.33333333333337" y="10" width="255.33333333333334" height="56" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="530.0" y="44.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">commit(A)</text>
+<path d="M661.6666666666667 38.0 L685.6666666666667 38.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K2)"/>
+<rect x="689.6666666666667" y="10" width="255.33333333333334" height="56" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="817.3333333333334" y="44.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">89 → A</text>
+<text x="15" y="124" text-anchor="start" font-size="16" font-weight="650" class="mono" style="fill:#18354b">Read</text>
+<rect x="115.0" y="88" width="255.33333333333334" height="56" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="242.66666666666669" y="122.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#375468">89 → A</text>
+<path d="M374.33333333333337 116.0 L398.33333333333337 116.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K2)"/>
+<rect x="402.33333333333337" y="88" width="255.33333333333334" height="56" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="530.0" y="122.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">acquire_read(A)</text>
+<path d="M661.6666666666667 116.0 L685.6666666666667 116.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K2)"/>
+<rect x="689.6666666666667" y="88" width="255.33333333333334" height="56" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="817.3333333333334" y="122.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">lease.view</text>
+<text x="15" y="202" text-anchor="start" font-size="16" font-weight="650" class="mono" style="fill:#18354b">Update</text>
+<rect x="115.0" y="166" width="255.33333333333334" height="56" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="242.66666666666669" y="200.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#375468">89 → A</text>
+<path d="M374.33333333333337 194.0 L398.33333333333337 194.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K2)"/>
+<rect x="402.33333333333337" y="166" width="255.33333333333334" height="56" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="530.0" y="200.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">CoW · commit(B)</text>
+<path d="M661.6666666666667 194.0 L685.6666666666667 194.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K2)"/>
+<rect x="689.6666666666667" y="166" width="255.33333333333334" height="56" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="817.3333333333334" y="200.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">89 → B</text>
+<text x="15" y="280" text-anchor="start" font-size="16" font-weight="650" class="mono" style="fill:#18354b">Delete</text>
+<rect x="115.0" y="244" width="255.33333333333334" height="56" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="242.66666666666669" y="278.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#375468">89 → B</text>
+<path d="M374.33333333333337 272.0 L398.33333333333337 272.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K2)"/>
+<rect x="402.33333333333337" y="244" width="255.33333333333334" height="56" rx="8" fill="#ffefed" stroke="#d89a93" stroke-width="1.35"/>
+<text x="530.0" y="278.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99382d">release(89)</text>
+<path d="M661.6666666666667 272.0 L685.6666666666667 272.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K2)"/>
+<rect x="689.6666666666667" y="244" width="255.33333333333334" height="56" rx="8" fill="#ffefed" stroke="#d89a93" stroke-width="1.35"/>
+<text x="817.3333333333334" y="278.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99382d">users − 1</text>
+</svg></div>
+<figcaption>写窗口完成并确认提交后才替换源表。Read 结束释放物理读租约。Delete 先撤销本地映射，最后一个用户退出时才关闭 owner 或释放共享绑定。公开清单和存储对象另有生命周期。</figcaption>
+</figure>
+</section>
+<section id="cow">
+<div class="kicker">图 3　/　KV CACHE</div>
+<h2>vLLM 共享与写时复制</h2>
+<figure id="fig-K3">
+<div class="fhead"><b>K3</b>clone([(89, 93)]) 与后续镜像<a href="#fig-K3" aria-label="跳到图 K3">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 348" role="img" aria-label="clone([(89, 93)]) 与后续镜像" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K3" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="12" y="9" width="220" height="57" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="122.0" y="32.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">块 89</text>
+<text x="122.0" y="55.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">原请求</text>
+<rect x="12" y="95" width="220" height="57" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="122.0" y="118.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">块 93</text>
+<text x="122.0" y="141.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">克隆请求</text>
+<rect x="357" y="46" width="244" height="67" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="479.0" y="74.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">Page A</text>
+<text x="479.0" y="97.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">users = 2</text>
+<path d="M233 37 H295 V67 H353" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K3)"/>
+<path d="M233 123 H295 V94 H353" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K3)"/>
+<path d="M605 79 L690 79" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K3)"/>
+<rect x="693" y="45" width="250" height="68" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="818.0" y="74.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">共享只读数据</text>
+<text x="818.0" y="97.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">A.ref</text>
+<path d="M12 170 L944 170" stroke="#375468" stroke-width="1.8" fill="none" stroke-dasharray="5 5"/>
+<text x="480" y="199" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">块 93 写入新行，先准备独立版本，再替换引用</text>
+<rect x="15.0" y="216" width="288.6666666666667" height="51" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="247.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">块 89</text>
+<path d="M307.6666666666667 241.5 L331.6666666666667 241.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K3)"/>
+<rect x="335.6666666666667" y="216" width="288.6666666666667" height="51" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="247.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">Page A · users = 1</text>
+<path d="M628.3333333333334 241.5 L652.3333333333334 241.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K3)"/>
+<rect x="656.3333333333334" y="216" width="288.6666666666667" height="51" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="800.6666666666667" y="247.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">A.ref</text>
+<rect x="15.0" y="281" width="288.6666666666667" height="51" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="312.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">块 93</text>
+<path d="M307.6666666666667 306.5 L331.6666666666667 306.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K3)"/>
+<rect x="335.6666666666667" y="281" width="288.6666666666667" height="51" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="480.0" y="312.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">Page B · users = 1</text>
+<path d="M628.3333333333334 306.5 L652.3333333333334 306.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K3)"/>
+<rect x="656.3333333333334" y="281" width="288.6666666666667" height="51" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="800.6666666666667" y="312.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">B.ref</text>
+</svg></div>
+<figcaption>SourceLayer.clone 先捕获源页并临时加引用，避免成组复制覆盖源。只有独占且写入位不相交的 PrivateTail 才能复用原存储。普通 ObjectRef 永不原地改写。</figcaption>
+</figure>
+<div class="flow"><span>ref_cnt 归零且无块哈希或重新分配</span><i>→</i><span>released_sources</span><i>→</i><span>SourceLayer.release</span><i>→</i><span>Page.users == 0</span><i>→</i><span>retired</span><i>→</i><span>owner.close / binding.drop</span></div>
+<p>框架块引用、页对象的本地引用、清单依赖的逻辑引用、在途读取的物理租约分别计数。缓存块刚释放但仍有哈希时可能继续留在块池。</p>
+</section>
+<section id="sg-table">
+<div class="kicker">图 4　/　KV CACHE</div>
+<h2>SGLang 三张映射表</h2>
+<figure id="fig-K4">
+<div class="fhead"><b>K4</b>外部 Coordinator 接管后的一个请求<a href="#fig-K4" aria-label="跳到图 K4">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 367" role="img" aria-label="外部 Coordinator 接管后的一个请求" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K4" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="15.0" y="11" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="40.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">请求位置 p</text>
+<text x="159.33333333333334" y="63.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">slot = 3 · p = 100</text>
+<path d="M307.6666666666667 45.0 L331.6666666666667 45.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K4)"/>
+<rect x="335.6666666666667" y="11" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="40.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">req_to_token</text>
+<text x="480.0" y="63.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">[3, 100] → logical</text>
+<path d="M628.3333333333334 45.0 L652.3333333333334 45.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K4)"/>
+<rect x="656.3333333333334" y="11" width="288.6666666666667" height="68" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="800.6666666666667" y="40.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">逻辑池行</text>
+<text x="800.6666666666667" y="63.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">索引与分配器使用</text>
+<rect x="15.0" y="100" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="129.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">外部历史行</text>
+<text x="159.33333333333334" y="152.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">slot = 3 · p = 100</text>
+<path d="M307.6666666666667 134.0 L331.6666666666667 134.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K4)"/>
+<rect x="335.6666666666667" y="100" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="129.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">req_to_host_pool</text>
+<text x="480.0" y="152.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">[3, 100] → 100</text>
+<path d="M628.3333333333334 134.0 L652.3333333333334 134.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K4)"/>
+<rect x="656.3333333333334" y="100" width="288.6666666666667" height="68" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="800.6666666666667" y="129.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">state.pages[L, 1]</text>
+<text x="800.6666666666667" y="152.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">off = 36 · ref</text>
+<rect x="15.0" y="189" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="218.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">选中的热槽 j</text>
+<text x="159.33333333333334" y="241.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">slot = 3 · j = 7</text>
+<path d="M307.6666666666667 223.0 L331.6666666666667 223.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K4)"/>
+<rect x="335.6666666666667" y="189" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="218.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">req_to_device_buffer</text>
+<text x="480.0" y="241.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">[3, 7] → 2631</text>
+<path d="M628.3333333333334 223.0 L652.3333333333334 223.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K4)"/>
+<rect x="656.3333333333334" y="189" width="288.6666666666667" height="68" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="800.6666666666667" y="218.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">kv_layers[L]</text>
+<text x="800.6666666666667" y="241.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">dst_row = 2631</text>
+<rect x="15.0" y="282" width="288.6666666666667" height="68" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="159.33333333333334" y="311.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">plan</text>
+<text x="159.33333333333334" y="334.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">(3, 100, 2631)</text>
+<path d="M307.6666666666667 316.0 L331.6666666666667 316.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K4)"/>
+<rect x="335.6666666666667" y="282" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.0" y="311.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">divmod(100, 64)</text>
+<text x="480.0" y="334.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">(page, off) = (1, 36)</text>
+<path d="M628.3333333333334 316.0 L652.3333333333334 316.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K4)"/>
+<rect x="656.3333333333334" y="282" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="800.6666666666667" y="311.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">pairs</text>
+<text x="800.6666666666667" y="334.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[(36, 2631)]</text>
+</svg></div>
+<figcaption>示例为外部 DSA，页长 64。req_to_host_pool 在接管后保存请求内行号，P/D 入口暂存阶段可保存真实主机池槽号。req_to_token 的池行不能当外部对象地址。最后一行把真实 miss 装配为本层读计划。</figcaption>
+</figure>
+</section>
+<section id="source">
+<div class="kicker">图 5　/　KV CACHE</div>
+<h2>源地址与读租约</h2>
+<figure id="fig-K5">
+<div class="fhead"><b>K5</b>vLLM · 一页一个线性分片<a href="#fig-K5" aria-label="跳到图 K5">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 297" role="img" aria-label="vLLM · 一页一个线性分片" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K5" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="15.0" y="10" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">p = 100</text>
+<text x="159.33333333333334" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">B = 64</text>
+<path d="M307.6666666666667 44.0 L331.6666666666667 44.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K5)"/>
+<rect x="335.6666666666667" y="10" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.0" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">page = 1 · off = 36</text>
+<text x="480.0" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">divmod(p, B)</text>
+<path d="M628.3333333333334 44.0 L652.3333333333334 44.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K5)"/>
+<rect x="656.3333333333334" y="10" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="800.6666666666667" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">源块 b = 89</text>
+<text x="800.6666666666667" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">host_block_table[1]</text>
+<path d="M796 78 V95 H166 V111" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K5)"/>
+<rect x="15.0" y="114" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="143.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">g = 5,732</text>
+<text x="159.33333333333334" y="166.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">b × B + off</text>
+<path d="M307.6666666666667 148.0 L331.6666666666667 148.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K5)"/>
+<rect x="335.6666666666667" y="114" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="143.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">pages[89].ref</text>
+<text x="480.0" y="166.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">valid[36] = 1</text>
+<path d="M628.3333333333334 148.0 L652.3333333333334 148.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K5)"/>
+<rect x="656.3333333333334" y="114" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="800.6666666666667" y="143.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">ReadLease.view</text>
+<text x="800.6666666666667" y="166.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">base = S</text>
+<path d="M798 182 L798 215" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K5)"/>
+<rect x="16" y="216" width="928" height="65" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="243.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">src_addr = S + 36 × 1,152 = S + 41,472</text>
+<text x="480.0" y="266.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">[41,472, 42,624) · 1,152 B</text>
+</svg></div>
+<figcaption>示例假定 p 已是存储行坐标。源块编号 b 先用于查页表。取得单页 view 后只用页内 off 定位，不能再叠加 b × page_bytes。若使用压缩 KV，先由模型映射到存储行。</figcaption>
+</figure>
+</section>
+<section id="dest">
+<div class="kicker">图 6　/　KV CACHE</div>
+<h2>GPU 目的地址与 attention 下标</h2>
+<figure id="fig-K6">
+<div class="fhead"><b>K6</b>同一热槽的两个下标空间<a href="#fig-K6" aria-label="跳到图 K6">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 311" role="img" aria-label="同一热槽的两个下标空间" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K6" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="15.0" y="10" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">请求热槽 j = 71</text>
+<text x="159.33333333333334" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">H = 64</text>
+<path d="M307.6666666666667 44.0 L331.6666666666667 44.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K6)"/>
+<rect x="335.6666666666667" y="10" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.0" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">相对热块 1 · 槽 7</text>
+<text x="480.0" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">divmod(j, H)</text>
+<path d="M628.3333333333334 44.0 L652.3333333333334 44.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K6)"/>
+<rect x="656.3333333333334" y="10" width="288.6666666666667" height="68" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="800.6666666666667" y="39.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">物理热块 blk = 41</text>
+<text x="800.6666666666667" y="62.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">hot_block_table[1]</text>
+<path d="M795 79 V99 H480 V117" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K6)"/>
+<rect x="244" y="119" width="472" height="60" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="480.0" y="144.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">d = 41 × 64 + 7 = 2,631</text>
+<text x="480.0" y="167.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">compact row id</text>
+<path d="M480 179 V196 H241 V217" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K6)"/>
+<path d="M480 179 V196 H720 V217" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K6)"/>
+<rect x="15" y="220" width="451" height="75" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="240.5" y="252.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">dst_addr = D + 12,099,456 B</text>
+<text x="240.5" y="275.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">D + 41 × 294,912 + 7 × 1,152</text>
+<rect x="494" y="220" width="451" height="75" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="719.5" y="252.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">attn_idx = 10,503</text>
+<text x="719.5" y="275.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">41 × 256 + 7</text>
+</svg></div>
+<figcaption>每热块 64 行，行宽 1,152 B，实际块步长 294,912 B，attention 按 256 行进位。d 用于搬移，attn_idx 用于此处的 attention 视图。两者只有在块间无额外间隔时才相等。</figcaption>
+</figure>
+<div class="formula">D + attn_idx × 1,152 = D + 10,503 × 1,152 = D + 12,099,456</div>
+</section>
+<section id="stride">
+<div class="kicker">图 7　/　KV CACHE</div>
+<h2>层间交错与热块步长</h2>
+<figure id="fig-K7">
+<div class="fhead"><b>K7</b>选取层 1 的张量视图<a href="#fig-K7" aria-label="跳到图 K7">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 263" role="img" aria-label="选取层 1 的张量视图" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K7" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="239" y="32" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">热块 41</text>
+<rect x="15" y="51" width="110" height="79" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="70" y="83" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">层 0</text>
+<text x="70" y="108" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">64 行</text>
+<rect x="127" y="51" width="110" height="79" rx="3" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="182" y="83" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">层 1</text>
+<text x="182" y="108" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">64 行</text>
+<rect x="239" y="51" width="110" height="79" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="294" y="83" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">层 2</text>
+<text x="294" y="108" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">64 行</text>
+<rect x="351" y="51" width="110" height="79" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="406" y="83" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">层 3</text>
+<text x="406" y="108" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">64 行</text>
+<text x="713" y="32" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">热块 42</text>
+<rect x="489" y="51" width="110" height="79" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="544" y="83" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">层 0</text>
+<text x="544" y="108" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">64 行</text>
+<rect x="601" y="51" width="110" height="79" rx="3" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="656" y="83" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">层 1</text>
+<text x="656" y="108" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">64 行</text>
+<rect x="713" y="51" width="110" height="79" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="768" y="83" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">层 2</text>
+<text x="768" y="108" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">64 行</text>
+<rect x="825" y="51" width="110" height="79" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="880" y="83" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">层 3</text>
+<text x="880" y="108" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">64 行</text>
+<path d="M181 145 L655 145" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K7)"/>
+<text x="417" y="172" text-anchor="middle" font-size="16" font-weight="650" class="mono" style="fill:#18354b">stride(0) × element_size = 294,912 B</text>
+<path d="M181 136 L181 152" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M655 136 L655 152" stroke="#375468" stroke-width="1.8" fill="none"/>
+<rect x="16" y="193" width="928" height="55" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="226.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">单层有效热块 = 64 × 1,152 = 73,728 B　·　4 层交错</text>
+</svg></div>
+<figcaption>每列代表同一热块中的一层。张量视图的首地址已包含层偏移，下一物理热块仍须跨越全部层。SourceLayer._raw 保留原始视图起点和物理跨度，_tensor_layout 使用真实 stride(0)。</figcaption>
+</figure>
+</section>
+<section id="compact">
+<div class="kicker">图 8　/　KV CACHE</div>
+<h2>单对象的多区间读取</h2>
+<figure id="fig-K8">
+<div class="fhead"><b>K8</b>三个源区间映射到一个紧凑缓冲<a href="#fig-K8" aria-label="跳到图 K8">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 319" role="img" aria-label="三个源区间映射到一个紧凑缓冲" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K8" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="20" y="30" text-anchor="start" font-size="17" font-weight="650" class="" style="fill:#18354b">完整对象 · 73,728 B</text>
+<rect x="18" y="49" width="64" height="55" rx="1" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="50.0" y="83" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">0</text>
+<rect x="82" y="49" width="94" height="55" rx="1" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="129.0" y="83" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">1</text>
+<rect x="176" y="49" width="230" height="55" rx="1" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="291.0" y="83" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">2 … 35</text>
+<rect x="406" y="49" width="144" height="55" rx="1" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="478.0" y="83" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">36</text>
+<rect x="550" y="49" width="225" height="55" rx="1" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="662.5" y="83" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">37 … 62</text>
+<rect x="775" y="49" width="165" height="55" rx="1" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="857.5" y="83" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">63</text>
+<text x="129" y="133" text-anchor="middle" font-size="15" font-weight="650" class="mono" style="fill:#18354b">+1,152</text>
+<path d="M129 146 L268 202" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K8)"/>
+<rect x="165" y="206" width="206" height="65" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="268.0" y="233.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">行 1</text>
+<text x="268.0" y="256.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">+0</text>
+<text x="478" y="133" text-anchor="middle" font-size="15" font-weight="650" class="mono" style="fill:#18354b">+41,472</text>
+<path d="M478 146 L479 202" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K8)"/>
+<rect x="376" y="206" width="206" height="65" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="479.0" y="233.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">行 36</text>
+<text x="479.0" y="256.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">+1,152</text>
+<text x="857" y="133" text-anchor="middle" font-size="15" font-weight="650" class="mono" style="fill:#18354b">+72,576</text>
+<path d="M857 146 L690 202" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K8)"/>
+<rect x="587" y="206" width="206" height="65" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="690.0" y="233.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">行 63</text>
+<text x="690.0" y="256.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">+2,304</text>
+<text x="480" y="301" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#18354b">紧凑缓冲 · 3,456 B</text>
+</svg></div>
+<figcaption>整页视图基址 S 与紧凑视图基址 T 互不相同。上图省略行间比例，行宽和校验块均取 1,152 B。读逻辑位置不变，改变的是物化后的源地址。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>页内行</th><th>请求的对象区间 [lo, hi)</th><th>紧凑区间 [lo, hi)</th><th>实际读指针</th></tr>
+</thead>
+<tbody>
+<tr><td>1</td><td>[1,152, 2,304)</td><td>[0, 1,152)</td><td>T + 0</td></tr>
+<tr><td>36</td><td>[41,472, 42,624)</td><td>[1,152, 2,304)</td><td>T + 1,152</td></tr>
+<tr><td>63</td><td>[72,576, 73,728)</td><td>[2,304, 3,456)</td><td>T + 2,304</td></tr>
+</tbody>
+</table></div>
+<div class="formula">offset_in_view = packed_start[i] + (object_offset − range_start[i])
+row 36 · S + 41,472  →  T + 1,152  →  D + 12,099,456</div>
+<p>区间读可能向两端扩到校验块边界。重排或合并后按返回映射定位，跨区间的段需按边界处理。相同的源区间可以有多个目的地址。精读的物化量取实际区间并集，不能用选中行数直接代替。</p>
+</section>
+<section id="c4">
+<div class="kicker">图 9　/　KV CACHE</div>
+<h2>C4 分段页与填充字节</h2>
+<figure id="fig-K9">
+<div class="fhead"><b>K9</b>测试夹具中的 37,440 B 页<a href="#fig-K9" aria-label="跳到图 K9">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 354" role="img" aria-label="测试夹具中的 37,440 B 页" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K9" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="16" y="28" width="512" height="78" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="272.0" y="62.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">value · 64 × 576</text>
+<text x="272.0" y="85.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[0, 36,864)</text>
+<rect x="532" y="28" width="268" height="78" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="666.0" y="62.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">scale · 64 × 8</text>
+<text x="666.0" y="85.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[36,864, 37,376)</text>
+<rect x="804" y="28" width="140" height="78" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="874.0" y="62.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">pad · 64</text>
+<text x="874.0" y="85.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">[37,376, …)</text>
+<path d="M275 107 L275 153" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K9)"/>
+<path d="M663 107 L663 153" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K9)"/>
+<rect x="75" y="156" width="400" height="65" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="275.0" y="183.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">value[36]</text>
+<text x="275.0" y="206.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[20,736, 21,312)</text>
+<rect x="496" y="156" width="334" height="65" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="663.0" y="183.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">scale[36]</text>
+<text x="663.0" y="206.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[37,152, 37,160)</text>
+<path d="M275 222 V246 H410 V271" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K9)"/>
+<path d="M663 222 V246 H550 V271" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-K9)"/>
+<rect x="239" y="274" width="482" height="62" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="480.0" y="300.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">一行 584 B</text>
+<text x="480.0" y="323.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">576 + 8 · padding excluded</text>
+</svg></div>
+<figcaption>分区宽度只示意逻辑边界。C4 表示模型侧的压缩倍率，此图给出一个已确定存储行的布局样例。模型、编码和页长决定实际布局。此处最后 64 B 是填充区，算子不把它当 KV 行复制。</figcaption>
+</figure>
+<pre>RowLayout(64, 37440, (
+    Segment(offset=0,     stride=576, length=576),
+    Segment(offset=36864, stride=8,   length=8),
+))</pre>
+<p>行 63 的 scale 是 [37,368, 37,376)。下一页行 0 的 value 从 37,440 开始。整对象摘要覆盖对象的实际字节，包括填充。16 行同时取 value 和 scale 为 9,344 B，仅取 576 B 线性行的另一个工作负载才是 9,216 B。</p>
+</section>
+<section id="planes">
+<div class="kicker">图 10　/　KV CACHE</div>
+<h2>线性行与 MHA 双平面</h2>
+<figure id="fig-K10">
+<div class="fhead"><b>K10</b>同一行号在两类布局中的地址<a href="#fig-K10" aria-label="跳到图 K10">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 363" role="img" aria-label="同一行号在两类布局中的地址" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K10" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="17" y="27" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">线性 · 576 个 BF16 元素 / 行</text>
+<rect x="16" y="40" width="367" height="55" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="199.5" y="73.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">0 … 35</text>
+<rect x="387" y="40" width="214" height="55" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="494.0" y="73.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">36</text>
+<rect x="605" y="40" width="339" height="55" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="774.5" y="73.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">37 … 63</text>
+<text x="494" y="122" text-anchor="middle" font-size="16" font-weight="650" class="mono" style="fill:#18354b">[41,472, 42,624)</text>
+<text x="17" y="168" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">MHA · 8 个 KV 头 × 128 个 BF16 元素 / 平面 / 行</text>
+<rect x="17" y="186" width="454" height="65" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="244.0" y="213.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">K · 131,072 B</text>
+<text x="244.0" y="236.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[0, 131,072)</text>
+<path d="M244 252 L244 284" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K10)"/>
+<rect x="17" y="287" width="454" height="60" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="244.0" y="312.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">K[36]</text>
+<text x="244.0" y="335.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[73,728, 75,776)</text>
+<rect x="486" y="186" width="454" height="65" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="713.0" y="213.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">V · 131,072 B</text>
+<text x="713.0" y="236.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[131,072, 262,144)</text>
+<path d="M713 252 L713 284" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K10)"/>
+<rect x="486" y="287" width="454" height="60" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="713.0" y="312.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">V[36]</text>
+<text x="713.0" y="335.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[204,800, 206,848)</text>
+</svg></div>
+<figcaption>上半图每行 1,152 B。下半图每平面 2,048 B/行，图示为一页一个双平面对象。若 K、V 分为两个对象，各自从本对象偏移 0 起算，绑定两个 role。</figcaption>
+</figure>
+<div class="formula">one object · RowLayout(64, 262144, (
+    Segment(0,      2048, 2048),
+    Segment(131072, 2048, 2048)))
+two objects · K, V → 各用 RowLayout.linear(64, 2048)</div>
+<p>布局能描述字节分段，不代表每个框架已经支持该模型。源和目的的模型摘要、TP 分片、层、压缩、角色、编码和行语义须匹配。对齐段边界只重排字节，不做量化转换。</p>
+</section>
+<section id="ops">
+<div class="kicker">图 11　/　KV CACHE</div>
+<h2>双向算子的行对与字节段</h2>
+<figure id="fig-K11">
+<div class="fhead"><b>K11</b>同一 1,152 B 行在三个地址空间的表示<a href="#fig-K11" aria-label="跳到图 K11">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 281" role="img" aria-label="同一 1,152 B 行在三个地址空间的表示" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K11" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="15" y="28" text-anchor="start" font-size="17" font-weight="650" class="" style="fill:#18354b">gather_rows　换入</text>
+<rect x="15.0" y="44" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="73.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">S + 41,472</text>
+<text x="159.33333333333334" y="96.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">src_offset</text>
+<path d="M307.6666666666667 78.0 L331.6666666666667 78.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K11)"/>
+<rect x="335.6666666666667" y="44" width="288.6666666666667" height="68" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="480.0" y="73.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">(36, 2631)</text>
+<text x="480.0" y="96.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">src_row → dst_row</text>
+<path d="M628.3333333333334 78.0 L652.3333333333334 78.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K11)"/>
+<rect x="656.3333333333334" y="44" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="800.6666666666667" y="73.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">D + 12,099,456</text>
+<text x="800.6666666666667" y="96.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">dst_offset</text>
+<text x="15" y="174" text-anchor="start" font-size="17" font-weight="650" class="" style="fill:#18354b">write_blocks　写回</text>
+<rect x="15.0" y="190" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="219.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">D + 12,099,456</text>
+<text x="159.33333333333334" y="242.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">src_offset</text>
+<path d="M307.6666666666667 224.0 L331.6666666666667 224.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K11)"/>
+<rect x="335.6666666666667" y="190" width="288.6666666666667" height="68" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="480.0" y="219.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">(2631, 36)</text>
+<text x="480.0" y="242.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">src_row → dst_row</text>
+<path d="M628.3333333333334 224.0 L652.3333333333334 224.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K11)"/>
+<rect x="656.3333333333334" y="190" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="800.6666666666667" y="219.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">W + 41,472</text>
+<text x="800.6666666666667" y="242.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">dst_offset</text>
+</svg></div>
+<figcaption>S 为读租约的单页起点，D 为设备层视图起点，W 为本次可写窗口起点。写回示意假设模型新行恰好位于 d=2631。实际写回从新增 KV 的调度位置取源，不反转上次的 miss 计划。</figcaption>
+</figure>
+<div class="formula">addr(layout, base, r, k)
+  = base + (r // page_rows) × page_bytes
+         + segment[k].offset + (r % page_rows) × segment[k].stride
+span[k] = (src_byte_offset, dst_byte_offset, segment[k].length)</div>
+</section>
+<section id="install">
+<div class="kicker">图 12　/　KV CACHE</div>
+<h2>追加一行与页表可见性</h2>
+<figure id="fig-K12">
+<div class="fhead"><b>K12</b>普通对象路线 · p = 100，页内行 36<a href="#fig-K12" aria-label="跳到图 K12">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 397" role="img" aria-label="普通对象路线 · p = 100，页内行 36" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K12" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="15.0" y="9" width="288.6666666666667" height="57" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="159.33333333333334" y="43.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">写前</text>
+<path d="M307.6666666666667 37.5 L331.6666666666667 37.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="335.6666666666667" y="9" width="288.6666666666667" height="57" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="480.0" y="43.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">A · valid[0 … 35]</text>
+<path d="M628.3333333333334 37.5 L652.3333333333334 37.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="656.3333333333334" y="9" width="288.6666666666667" height="57" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="800.6666666666667" y="43.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">未选中行保留</text>
+<rect x="15.0" y="88" width="288.6666666666667" height="57" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="122.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">begin_write</text>
+<path d="M307.6666666666667 116.5 L331.6666666666667 116.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="335.6666666666667" y="88" width="288.6666666666667" height="57" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.0" y="122.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">W · base = copy(A)</text>
+<path d="M628.3333333333334 116.5 L652.3333333333334 116.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="656.3333333333334" y="88" width="288.6666666666667" height="57" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="800.6666666666667" y="122.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">页表仍指向 A</text>
+<rect x="15.0" y="167" width="288.6666666666667" height="57" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="201.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">wait 完成</text>
+<path d="M307.6666666666667 195.5 L331.6666666666667 195.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="335.6666666666667" y="167" width="288.6666666666667" height="57" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.0" y="201.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">W[36] 已写</text>
+<path d="M628.3333333333334 195.5 L652.3333333333334 195.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="656.3333333333334" y="167" width="288.6666666666667" height="57" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="800.6666666666667" y="201.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">页表仍指向 A</text>
+<rect x="15.0" y="246" width="288.6666666666667" height="57" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="159.33333333333334" y="280.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">commit 返回</text>
+<path d="M307.6666666666667 274.5 L331.6666666666667 274.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="335.6666666666667" y="246" width="288.6666666666667" height="57" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="480.0" y="280.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">B · ObjectRef</text>
+<path d="M628.3333333333334 274.5 L652.3333333333334 274.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="656.3333333333334" y="246" width="288.6666666666667" height="57" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="800.6666666666667" y="280.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">页表仍指向 A</text>
+<rect x="15.0" y="325" width="288.6666666666667" height="57" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="159.33333333333334" y="359.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">安装新页</text>
+<path d="M307.6666666666667 353.5 L331.6666666666667 353.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="335.6666666666667" y="325" width="288.6666666666667" height="57" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="359.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">B · valid[0 … 36]</text>
+<path d="M628.3333333333334 353.5 L652.3333333333334 353.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K12)"/>
+<rect x="656.3333333333334" y="325" width="288.6666666666667" height="57" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="800.6666666666667" y="359.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">旧 A 转入回收</text>
+</svg></div>
+<figcaption>示例为连续有效前缀，且没有启用私有尾页。valid 实际是位图。提交成功不自动发布前缀。完整页还需所有必要分片就绪并发布清单。失败后禁止把半成品交给 attention。</figcaption>
+</figure>
+<div class="formula">written = 1 &lt;&lt; 36
+before  = 0x0000000fffffffff
+after   = before | written = 0x0000001fffffffff</div>
+</section>
+<section id="intersection">
+<div class="kicker">图 13　/　KV CACHE</div>
+<h2>跨层前缀的连续交集</h2>
+<figure id="fig-K13">
+<div class="fhead"><b>K13</b>四层、三页中只有一个键缺失<a href="#fig-K13" aria-label="跳到图 K13">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 378" role="img" aria-label="四层、三页中只有一个键缺失" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K13" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="14" y="32" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">候选页</text>
+<text x="292" y="32" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">前缀页 0</text>
+<text x="545" y="32" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">前缀页 1</text>
+<text x="798" y="32" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">前缀页 2</text>
+<text x="16" y="78" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">层 0</text>
+<rect x="180" y="48" width="224" height="44" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="292.0" y="76.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#00695b">KV + index</text>
+<rect x="433" y="48" width="224" height="44" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="545.0" y="76.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">KV + index</text>
+<rect x="686" y="48" width="224" height="44" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="798.0" y="76.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">KV + index</text>
+<text x="16" y="136" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">层 1</text>
+<rect x="180" y="106" width="224" height="44" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="292.0" y="134.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#00695b">KV + index</text>
+<rect x="433" y="106" width="224" height="44" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="545.0" y="134.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">KV + index</text>
+<rect x="686" y="106" width="224" height="44" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="798.0" y="134.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">KV + index</text>
+<text x="16" y="194" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">层 2</text>
+<rect x="180" y="164" width="224" height="44" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="292.0" y="192.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#00695b">KV + index</text>
+<rect x="433" y="164" width="224" height="44" rx="8" fill="#ffefed" stroke="#d89a93" stroke-width="1.35"/>
+<text x="545.0" y="192.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#99382d">缺失</text>
+<rect x="686" y="164" width="224" height="44" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="798.0" y="192.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">KV + index</text>
+<text x="16" y="252" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">层 3</text>
+<rect x="180" y="222" width="224" height="44" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="292.0" y="250.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#00695b">KV + index</text>
+<rect x="433" y="222" width="224" height="44" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="545.0" y="250.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">KV + index</text>
+<rect x="686" y="222" width="224" height="44" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="798.0" y="250.0" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">KV + index</text>
+<path d="M292 270 L292 307" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K13)"/>
+<rect x="180" y="311" width="224" height="50" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="292.0" y="342.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">保留引用</text>
+<path d="M545 270 L545 307" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K13)"/>
+<rect x="433" y="311" width="224" height="50" rx="8" fill="#ffefed" stroke="#d89a93" stroke-width="1.35"/>
+<text x="545.0" y="342.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99382d">截断</text>
+<path d="M798 270 L798 307" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K13)"/>
+<rect x="686" y="311" width="224" height="50" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="798.0" y="342.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#375468">不跳过空洞</text>
+</svg></div>
+<figcaption>每格代表该层的一页清单。即使 12 个键命中 11 个，也只能复用第 0 页。图中角色为示意。真实分片集合由 PageSchema 或框架适配器确定。</figcaption>
+</figure>
+<div class="flow"><span>累计前缀</span><i>→</i><span>按层构造键</span><i>→</i><span>一次 resolve_snapshot</span><i>→</i><span>首个空洞前截断</span><i>→</i><span>retain_group</span><i>→</i><span>各层绑定</span></div>
+<p>这是公共 admit_layers 的范围。分布式运行还需调度端对齐各 rank 的有效前缀。未被选中的命中项不能用来跳过中间页。</p>
+</section>
+<section id="shared">
+<div class="kicker">图 14　/　KV CACHE</div>
+<h2>同一对象在两个请求间共享读取</h2>
+<figure id="fig-K14">
+<div class="fhead"><b>K14</b>选择 6 行，源端只有 4 行不同<a href="#fig-K14" aria-label="跳到图 K14">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 387" role="img" aria-label="选择 6 行，源端只有 4 行不同" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K14" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="15" y="49" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">消费者 A</text>
+<rect x="173" y="11" width="89" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="217.5" y="46.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">0</text>
+<rect x="269" y="11" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="313.5" y="46.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">1</text>
+<rect x="365" y="11" width="89" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="409.5" y="46.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">2</text>
+<rect x="461" y="11" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="505.5" y="46.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">3</text>
+<rect x="557" y="11" width="89" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="601.5" y="46.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">4</text>
+<rect x="653" y="11" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="697.5" y="46.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">5</text>
+<rect x="749" y="11" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="793.5" y="46.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">6</text>
+<rect x="845" y="11" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="889.5" y="46.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">7</text>
+<text x="15" y="139" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">消费者 B</text>
+<rect x="173" y="101" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="217.5" y="136.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">0</text>
+<rect x="269" y="101" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="313.5" y="136.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">1</text>
+<rect x="365" y="101" width="89" height="58" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="409.5" y="136.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">2</text>
+<rect x="461" y="101" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="505.5" y="136.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">3</text>
+<rect x="557" y="101" width="89" height="58" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="601.5" y="136.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">4</text>
+<rect x="653" y="101" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="697.5" y="136.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">5</text>
+<rect x="749" y="101" width="89" height="58" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="793.5" y="136.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">6</text>
+<rect x="845" y="101" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="889.5" y="136.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">7</text>
+<text x="15" y="229" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">源区间并集</text>
+<rect x="173" y="191" width="89" height="58" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="217.5" y="226.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">0</text>
+<rect x="269" y="191" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="313.5" y="226.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">1</text>
+<rect x="365" y="191" width="89" height="58" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="409.5" y="226.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">2</text>
+<rect x="461" y="191" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="505.5" y="226.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">3</text>
+<rect x="557" y="191" width="89" height="58" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="601.5" y="226.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">4</text>
+<rect x="653" y="191" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="697.5" y="226.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">5</text>
+<rect x="749" y="191" width="89" height="58" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="793.5" y="226.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">6</text>
+<rect x="845" y="191" width="89" height="58" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="889.5" y="226.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">7</text>
+<text x="15" y="351" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">物化 2,304 B</text>
+<path d="M217 250 L307 313" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K14)"/>
+<rect x="229" y="316" width="156" height="55" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="307.0" y="349.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">行 0</text>
+<path d="M409 250 L479 313" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K14)"/>
+<rect x="401" y="316" width="156" height="55" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="479.0" y="349.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">行 2</text>
+<path d="M601 250 L651 313" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K14)"/>
+<rect x="573" y="316" width="156" height="55" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="651.0" y="349.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">行 4</text>
+<path d="M793 250 L823 313" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K14)"/>
+<rect x="745" y="316" width="156" height="55" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="823.0" y="349.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">行 6</text>
+</svg></div>
+<figcaption>每行 576 B。两组都要行 2、4。授权、版本和窗口相容时，只物化并集的 2,304 B，给六个目标交付 3,456 B。图中 1、3、5、7 未选中，假设校验边界恰好为行。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>消费计划</th><th>紧凑视图的相对偏移 / B</th><th>目的槽</th></tr>
+</thead>
+<tbody>
+<tr><td>A · [0,2,4]</td><td>0, 576, 1152</td><td>A 自己的三个槽</td></tr>
+<tr><td>B · [2,4,6]</td><td>576, 1152, 1728</td><td>B 自己的三个槽</td></tr>
+</tbody>
+</table></div>
+<p>R8 仅在同一个允许共享的批次中合并这些计划。跨进程持有同一 ObjectRef 不会自动合并两次网络请求。</p>
+</section>
+<section id="sge">
+<div class="kicker">图 15　/　KV CACHE</div>
+<h2>源段聚合与目的区间保护</h2>
+<figure id="fig-K15">
+<div class="fhead"><b>K15</b>一次链式提交中有两个 WR<a href="#fig-K15" aria-label="跳到图 K15">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 386" role="img" aria-label="一次链式提交中有两个 WR" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-K15" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="15" y="29" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">B · 源注册区</text>
+<rect x="15" y="43" width="95" height="53" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="62.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#285882">0</text>
+<rect x="119" y="43" width="95" height="53" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="166.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">576</text>
+<rect x="223" y="43" width="95" height="53" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="270.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">1152</text>
+<rect x="327" y="43" width="95" height="53" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="374.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#285882">1728</text>
+<rect x="431" y="43" width="95" height="53" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="478.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">2304</text>
+<rect x="535" y="43" width="95" height="53" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="582.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">2880</text>
+<rect x="639" y="43" width="95" height="53" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="686.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">3456</text>
+<rect x="743" y="43" width="95" height="53" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="790.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#375468">4032</text>
+<rect x="847" y="43" width="95" height="53" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="894.5" y="75.5" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#99501a">4608</text>
+<path d="M62 97 L219 152" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K15)"/>
+<path d="M374 97 L357 152" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K15)"/>
+<path d="M895 97 L773 152" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K15)"/>
+<rect x="126" y="155" width="325" height="60" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="288.5" y="180.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">WR 1 · 两个源 SGE</text>
+<text x="288.5" y="203.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">576 + 576 B</text>
+<rect x="649" y="155" width="264" height="60" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="781.0" y="180.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">WR 2 · 一个源 SGE</text>
+<text x="781.0" y="203.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">576 B</text>
+<path d="M228 216 L162 269" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K15)"/>
+<path d="M348 216 L380 269" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K15)"/>
+<path d="M781 216 L781 269" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-K15)"/>
+<rect x="44" y="272" width="236" height="59" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="162.0" y="307.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">[0, 576)</text>
+<rect x="284" y="272" width="193" height="59" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="380.5" y="307.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">[576, 1152)</text>
+<rect x="481" y="272" width="176" height="59" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="569.0" y="307.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">保留空隙</text>
+<rect x="661" y="272" width="255" height="59" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="788.5" y="307.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">[1728, 2304)</text>
+<text x="15" y="367" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">A · 目的注册区，按字节偏移</text>
+</svg></div>
+<figcaption>假设一个注册区、同一连接，单 WR 允许至少两个源 SGE，且未超过设备的字节限制。源端 0、1,728 和 4,608 均表示字节起点，每段 576 B。目的区间 [1,152, 1,728) 有洞，不能用一次连续写覆盖。</figcaption>
+</figure>
+<div class="flow"><span>3 个源 SGE</span><i>→</i><span>2 个 WR</span><i>→</i><span>可链式提交</span><i>→</i><span>核对 2 个完成</span><i>→</i><span>设备可见性确认</span></div>
+<p>SGE 是分散聚集条目，WR 是提交给设备的工作请求，CQE 是完成队列条目。批量轮询降低调用次数，当前实现仍逐 WR 检查完成。</p>
+</section>
+<section id="calc">
+<div class="kicker">计算器　/　LINEAR</div>
+<h2>更换行号与步长</h2>
+<p>源和目的的块长均为 64 行。修改 p 或 j 后，请将 b 和 blk 改成相应块表的查询结果。这里假设整页源视图连续，层间交错只发生在目的热块，D 已包含层内起点。</p>
+<form class="knobs" id="address" autocomplete="off"><label>源行 p<input name="p" type="number" step="1" min="0" max="10000000" value="100" required></label><label>源块 b<input name="b" type="number" step="1" min="0" max="10000000" value="89" required></label><label>热槽 j<input name="j" type="number" step="1" min="0" max="10000000" value="71" required></label><label>热块 blk<input name="blk" type="number" step="1" min="0" max="10000000" value="41" required></label><label>行宽 / B<select name="w"><option>1152</option><option>576</option><option>2048</option></select></label><label>交错层数<select name="l"><option>4</option><option>1</option><option>2</option><option>8</option></select></label><button type="reset">恢复样例</button>
+</form>
+<output class="formula" id="calc-out" aria-live="polite">page = 1 · off = 36 · g = 5732
+src_addr = S + 41472
+hot = 1 · slot = 7 · d = 2631
+dst_addr = D + 12099456 · attn_idx = 10503</output>
+<p>输入限定为非负整数，不模拟实际分配器。C4 与 MHA 分段寻址请按图 K9、K10 对每个段单独计算。<a href="hisparse-r8-design.html#walk">返回多步 decode</a></p>
+</section>
+<footer>HiSparse on DataSystem　·　R8　　<a href="#top">返回目录</a>　　<a href="hisparse-r8-design.html">设计正文</a>
+</footer>
+</main></div>
+<script>const q=s=>document.querySelector(s)
+const chapterLinks=Array.from(document.querySelectorAll('nav a')).map(a=>[a,document.getElementById(a.hash.slice(1))]).filter(x=>x[1])
+function updateBar(){
+ const h=document.documentElement.scrollHeight-innerHeight
+ q('#progress').style.width=Math.max(0,Math.min(100,scrollY*100/Math.max(1,h)))+'%'
+ let now=chapterLinks[0]?.[0],pos=-1e7
+ for(const [a,el] of chapterLinks){const y=el.getBoundingClientRect().top;if(y<115&&y>=pos){now=a;pos=y}}
+ if(now&&!now.classList.contains('on')){
+  document.querySelectorAll('nav a.on').forEach(a=>a.classList.remove('on'));now.classList.add('on')
+  const nav=q('nav')
+  if(innerWidth>900&&(now.offsetTop<nav.scrollTop||now.offsetTop>nav.scrollTop+nav.clientHeight-35)){nav.scrollTop=Math.max(0,now.offsetTop-100)}
+ }
+}
+q('#menu').onclick=()=>q('#menu').setAttribute('aria-expanded',String(q('nav').classList.toggle('open')))
+function hide(){q('nav').classList.remove('open');q('#menu').setAttribute('aria-expanded','false')}
+q('nav').onclick=hide
+addEventListener('keydown',e=>{if(e.key==='Escape')hide()})
+q('#print').onclick=()=>window.print()
+addEventListener('scroll',updateBar,{passive:true});addEventListener('resize',updateBar);updateBar()
+
+
+const form=q('#address')
+function calculate(){
+ const out=q('#calc-out')
+ if(!form.checkValidity()){out.textContent='请填写 0 至 10000000 的整数。';return}
+ const {p,b,j,blk,w,l}=Object.fromEntries([...new FormData(form)].map(([k,v])=>[k,Number(v)]))
+ const off=p%64,slot=j%64
+ out.textContent=`page = ${Math.floor(p/64)} · off = ${off} · g = ${b*64+off}
+src_addr = S + ${off*w} B
+hot = ${Math.floor(j/64)} · slot = ${slot} · d = ${blk*64+slot}
+block_stride = ${l*64*w} B
+dst_addr = D + ${(blk*64*l+slot)*w} B · attn_idx = ${blk*64*l+slot}`
+}
+form.addEventListener('submit',e=>e.preventDefault())
+form.addEventListener('input',calculate)
+form.addEventListener('reset',()=>setTimeout(calculate,0))
+calculate()
+</script></body></html>

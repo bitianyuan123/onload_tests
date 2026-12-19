@@ -1,0 +1,1756 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HiSparse 按需换入与增量写回 · HiSparse R8</title>
+<style>:root{--ink:#142b42;--mute:#536a7d;--line:#d4e0e7;--teal:#007465;--blue:#225995;--orange:#9b4c17;--paper:#fff;--bg:#f6f8fa;--mono:"SFMono-Regular","Liberation Mono","DejaVu Sans Mono",monospace;--font:Inter,"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+*{box-sizing:border-box}html{scroll-padding-top:78px}body{margin:0;color:var(--ink);font:16px/1.76 var(--font);background:var(--paper);overflow-wrap:anywhere}
+a{color:var(--teal);text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1px}a:hover{color:#123c72}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #d88632;outline-offset:3px}
+.top{border-bottom:1px solid var(--line);position:sticky;top:0;z-index:12;background:#fffffffa}.bar{max-width:1480px;margin:auto;padding:0 4%;height:60px;display:flex;align-items:center;gap:18px}
+.brand{display:flex;align-items:center;gap:12px;margin-right:auto;font-weight:800;letter-spacing:.01em;white-space:nowrap}.brand svg{width:31px;height:30px}.bar a,.bar button{font-size:14px;text-decoration:none;font-weight:600;color:#274860}.bar a:hover,.bar .selected{color:var(--teal)}.bar button{padding:4px 12px;background:white;border:1px solid var(--line);border-radius:5px}#menu{display:none}.brand span{font:600 12px var(--mono);color:#00705e;border:1px solid #b9d9d3;border-radius:4px;padding:3px 6px}
+#progress{height:2px;background:var(--teal);width:0;position:absolute;bottom:-1px}
+.shell{max-width:1480px;margin:auto;padding:0 4%;display:grid;grid-template-columns:244px minmax(0,1fr);column-gap:4.4%;align-items:start}
+nav{position:sticky;top:67px;max-height:calc(100vh - 78px);overflow:auto;scrollbar-width:thin;padding:28px 17px 32px 0;font-size:14px;line-height:1.6}nav a{display:block;text-decoration:none;color:#3c5467;padding:6px 9px;border-left:2px solid #dce5eb}nav a.on{color:var(--teal);background:#eef8f5;border-color:var(--teal);font-weight:bold}nav small,.eyebrow,.kicker{font-size:12px;letter-spacing:.12em;color:var(--mute);font-weight:700;display:block}nav small{margin:18px 0 8px 8px}nav small:first-child{margin-top:0}nav .sub{font-size:13px;padding:4px 6px 4px 20px}
+main{min-width:0;max-width:1060px;padding-bottom:70px}header{padding:46px 0 26px;border-bottom:2px solid var(--ink)}.eyebrow,.kicker{color:var(--teal)}h1,h2,h3,h4{line-height:1.4;letter-spacing:-.018em;text-wrap:pretty}h1{font-size:clamp(28px,3.1vw,45px);margin:10px 0 12px;font-weight:800}header p,.lead{font-size:17px;max-width:56em;color:#39526a}header p{margin:10px 0 15px}.links{font-size:14px;display:flex;gap:9px 22px;flex-wrap:wrap}.links a{font-weight:600}
+section{padding:32px 0 28px;border-bottom:1px solid #b9ccd6}section>h2{font-size:27px;margin:5px 0 16px}h3{font-size:21px;margin:31px 0 12px}h4{font-size:17px;margin:21px 0 7px}p,ul,ol{margin:10px 0 16px}li+li{margin-top:5px}ul,ol{padding-left:1.35em}strong,b{font-weight:700}
+code,kbd{font:.91em/1.6 var(--mono);color:#1a5073;background:#edf3f7;border-radius:3px;padding:1px 4px;white-space:normal;overflow-wrap:anywhere}pre{margin:16px 0 20px;white-space:pre-wrap;background:#10283d;color:#e7f4ff;font:14px/1.68 var(--mono);border-radius:7px;padding:16px 20px;tab-size:4}pre code{font:inherit;color:inherit;background:none;padding:0;white-space:pre-wrap}aside,.note{display:block;background:#eaf7f3;border-left:3px solid #078370;border-radius:0 6px 6px 0;padding:13px 17px;margin:18px 0;color:#184943}aside p:last-child{margin-bottom:0}aside code{background:#ffffffa3}.warn{background:#fff6e8;border-color:#c87a2e;color:#7e431d}
+table{width:100%;border-collapse:collapse;font-size:14.5px;line-height:1.65;text-align:left;margin:16px 0 22px}td,th{vertical-align:top;padding:11px 13px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{background:#edf3f6;color:#294759;font-weight:700}td:first-child{color:#213f58;font-weight:600;min-width:82px}td code,th code{font-size:13.4px}tr:nth-child(even) td{background:#fafcfd}tr:hover td{background:#f0f8f7}td ul,td p{margin:0}td code{background:none;padding:0 1px}caption{text-align:left;font-weight:700;color:var(--blue);padding:6px}
+figure{border:1px solid var(--line);margin:18px 0 21px;border-radius:8px;overflow:hidden;background:white;break-inside:avoid}.fhead{display:flex;align-items:center;padding:13px 17px 3px;gap:10px;font-size:15px;font-weight:700}.fhead b{font:600 12px var(--mono);color:#006e5d}.fhead a{margin-left:auto;font-size:13px;font-weight:500;text-decoration:none}.draw{overflow-x:auto;padding:8px 12px 12px}.draw svg{width:100%;height:auto;display:block;min-width:735px}.draw text{font-family:var(--font);fill:#173348}.draw .mono{font-family:var(--mono)}.draw .minor{fill:var(--mute)}figcaption{background:var(--bg);padding:11px 17px;font-size:14px;line-height:1.7;color:#435e70}figcaption code{font-size:13px}
+.flow{display:flex;align-items:center;gap:6px 9px;flex-wrap:wrap;margin:12px 0;padding:8px 0;font-size:14px}.flow span{background:#f0f5f9;border:1px solid #d5e3eb;border-radius:5px;flex:0 1 auto;padding:6px 11px}.flow i{font-style:normal;color:#367768}figure>.flow{padding:6px 16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.grid>div{padding:14px 17px;background:#f6f9fb;border:1px solid #e1e8ed;border-radius:7px}.grid p,.grid h4{margin:4px 0}.formula{font:15px/1.8 var(--mono);padding:12px 16px;border-left:3px solid #4f819f;background:#f3f7fa;white-space:pre-wrap}.knobs{display:flex;flex-wrap:wrap;gap:13px;margin-bottom:12px}.knobs label{display:grid;font-size:13px;font-weight:600;color:var(--mute)}.knobs input,.knobs select,.knobs button{height:36px;align-self:end;border:1px solid #a9becb;background:white;padding:4px 8px;border-radius:4px;color:var(--ink);font-size:15px}.knobs input{width:103px}output{display:block;font-size:15px}footer{font-size:14px;color:var(--mute);margin-top:30px}details{margin:14px 0}summary{font-weight:600;cursor:pointer}section>:last-child{margin-bottom:0}
+@media(max-width:1090px){.shell{grid-template-columns:200px minmax(0,1fr);column-gap:3%}.bar,.shell{padding-left:3%;padding-right:3%}.draw svg{min-width:680px}nav{font-size:13px}}
+@media(max-width:900px){.shell{display:block;padding:0 5%}nav{display:none;top:60px;background:white;padding:15px 20px 25px;position:fixed;left:0;width:min(360px,95%);z-index:11;box-shadow:2px 10px 20px #19344d23}nav.open{display:block}#menu{display:block}.bar{gap:13px}header{padding:28px 0 21px}section{padding:23px 0}section>h2{font-size:23px}.tablewrap{overflow-x:auto}.tablewrap table{min-width:620px}.grid{grid-template-columns:1fr}.draw svg{min-width:700px}}
+@media(max-width:560px){body{font-size:15px}.bar{height:54px;gap:10px}.brand{gap:6px;font-size:15px}.brand svg{width:24px}.brand span,.bar .selected,#print{display:none}.bar a,.bar button{font-size:13px}h3{font-size:19px}.links{gap:6px 14px}header p,.lead{font-size:15.5px}figcaption{font-size:13px}.draw{padding:4px 6px}.fhead{padding:10px 12px}.fhead a{white-space:nowrap}}
+@media print{@page{size:A4;margin:13mm 12mm}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-size:10pt;line-height:1.58}.top,nav,.fhead a,.knobs button,.links{display:none!important}.shell,main{display:block;padding:0;margin:0;max-width:none}.grid{grid-template-columns:1fr 1fr}header{padding:0 0 10pt}section{padding:12pt 0}section>h2{font-size:17pt}h3{font-size:13pt;margin:14pt 0 6pt}h1{font-size:24pt}h1,h2,h3,h4,.kicker,.fhead{break-after:avoid}pre,.formula,aside,figure,tr,.grid,.flow{break-inside:avoid}table{font-size:9pt;line-height:1.45;margin:6pt 0 10pt}td,th{padding:5pt;min-width:0!important}td code,th code,figcaption,figcaption code,pre,.formula,.flow,.fhead{font-size:8.8pt}.draw svg{min-width:0;max-height:214mm}figcaption{padding:5pt 9pt}.draw{overflow:visible}a{text-decoration:none}p{orphans:3;widows:3}}
+@media screen{.tablewrap{overflow-x:auto}.tablewrap:focus-visible{outline:2px solid #64aca8}.draw{overscroll-behavior-inline:contain}h3[id],figure[id]{scroll-margin-top:8px}}
+@media print{
+ @page{@bottom-left{content:"HiSparse   /   R8";font:8pt sans-serif;color:#52697a}@bottom-right{content:counter(page) "   /   " counter(pages);font:8pt sans-serif;color:#52697a}}
+ body{font-size:10pt}td,th{overflow-wrap:anywhere}.tablewrap{overflow:visible}.tablewrap table{min-width:0}main{padding-bottom:0}.draw svg{min-width:0}.atlas section{break-inside:avoid}.atlas #calc{break-inside:avoid}.atlas .knobs{display:none}.atlas #calc-out{font-size:10pt}#cpu-example{font-size:8.3pt;line-height:1.46}.design #example{break-before:page}#fig-7 .draw svg{max-height:211mm}#fig-9 .draw svg{max-height:188mm}figure pre{margin:0}
+}
+
+@media print{footer{display:none}.atlas #calc{margin-top:4mm}.design #example{padding-bottom:0}}
+</style></head>
+<body id="top" class="design">
+<div class="top">
+<div class="bar"><button id="menu" aria-expanded="false">目录</button>
+<div class="brand">
+<svg viewBox="0 0 32 32" aria-hidden="true">
+<path fill="#1c4c73" d="M1 8L16 1L31 8L16 15Z"/>
+<path fill="#008777" d="M1 13L16 20L31 13V18L16 25L1 18Z"/>
+<path fill="#73b7b3" d="M1 21L16 28L31 21V25L16 32L1 25Z"/>
+</svg>HiSparse <span>R8</span></div><a class="selected" href="#top">设计正文</a><a class="" href="hisparse-r8-layout-atlas.html">页块图册</a><button id="print">打印</button></div>
+<div id="progress"></div></div>
+<div class="shell">
+<nav aria-label="章节目录"><small>需求分析</small><a href="#goal" class="">目标与容量约束</a><a href="#scenarios" class="">用例与边界</a><small>实现思路</small><a href="#architecture" class="">分层职责与数据路径</a><small>实现设计</small><a href="#types" class="">类型和生命周期</a><a href="#fields" class="">字段如何传递</a><a href="#config" class="">会话、路由与接入配置</a><small>详细设计 · 请求与数据流</small><a href="#walk" class="">一次准入与多步 decode</a><a href="#fig-7" class="sub">请求时序</a><a href="#timing" class="sub">框架写回时点</a><a href="#write" class="">写回与页表更新</a><a href="#fig-8" class="sub">写回数据流</a><a href="#fig-9" class="sub">提交与发布时序</a><small>详细设计 · 框架与算子</small><a href="#frameworks" class="">框架接入与页表更新</a><a href="#vllm" class="sub">vLLM</a><a href="#sglang" class="sub">SGLang</a><a href="#ascend" class="sub">vLLM-Ascend</a><a href="#plugins" class="sub">整页插件</a><a href="#operators" class="">算子与计划压缩</a><a href="#policy" class="">整页、精读与同源共享</a><small>详细设计 · 存储与传输</small><a href="#datasystem" class="">DataSystem 页协议</a><a href="#ds-identity" class="sub">对象和清单</a><a href="#ds-admission" class="sub">解析与一致性</a><a href="#ds-read" class="sub">租约与预取</a><a href="#ds-sparse" class="sub">多区间校验</a><a href="#ds-worker" class="sub">原生 worker 路径</a><a href="#ds-write" class="sub">提交与发布</a><a href="#ds-recovery" class="sub">持久性与回收</a><a href="#transport" class="">主机缓存与传输</a><a href="#tx-routing" class="sub">路由条件</a><a href="#tx-cache" class="sub">热度与缓存</a><a href="#tx-staged" class="sub">staged 路径</a><a href="#tx-dualreg" class="sub">主机双注册</a><a href="#tx-rh2d" class="sub">RH2D 路径</a><a href="#tx-owner" class="sub">owner gather</a><a href="#tx-urma" class="sub">SGE、WR 与 CQE</a><a href="#tx-complete" class="sub">完成与可见性</a><a href="#mooncake" class="sub">Mooncake</a><small>故障与验收</small><a href="#safety" class="">故障与完成条件</a><a href="#evidence" class="">版本、证据和验收</a><a href="#example" class="">可运行的 CPU 示例</a>
+</nav>
+<main>
+<header>
+<div class="eyebrow">需求分析　/　架构与详细设计　/　2026.12.19</div>
+<h1>HiSparse 按需换入与增量写回</h1>
+<p>以 DataSystem 为主线，从一次请求追踪前缀、页表、传输和完成条件。对照 vLLM、SGLang、Ascend 与 Mooncake 的实际入口，标明代码边界和仍需现场确认的能力。</p>
+<div class="links"><a href="#walk">多步 decode</a><a href="#write">新行写回</a><a href="#fields">字段级 IPO</a><a href="hisparse-r8-layout-atlas.html">独立图册</a><a href="#evidence">验收依据</a><a href="#example">CPU 示例</a></div>
+</header>
+<section id="goal">
+<div class="kicker">需求分析　01</div>
+<h2>让活跃 KV 超过单机内存上限</h2>
+<figure id="fig-1">
+<div class="fhead"><b>1</b>全景视图 · 一份历史 KV 的三处驻留<a href="#fig-1" aria-label="跳到图 1">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 422" role="img" aria-label="全景视图 · 一份历史 KV 的三处驻留" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-1" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="15.0" y="12" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">请求 1 … N</text>
+<text x="159.33333333333334" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">prompt · decode</text>
+<path d="M307.6666666666667 46.0 L331.6666666666667 46.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<rect x="335.6666666666667" y="12" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.0" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">框架调度器</text>
+<text x="480.0" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">准入 · 分配 · 回收</text>
+<path d="M628.3333333333334 46.0 L652.3333333333334 46.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<rect x="656.3333333333334" y="12" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="800.6666666666667" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">执行器</text>
+<text x="800.6666666666667" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">top-k · attention</text>
+<path d="M478 80 L478 125" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<text x="489" y="110" text-anchor="start" font-size="14" font-weight="400" class="" style="fill:#18354b">页键 / 角色</text>
+<path d="M795 80 L795 125" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<text x="806" y="110" text-anchor="start" font-size="14" font-weight="400" class="" style="fill:#18354b">缺行 / 新行</text>
+<rect x="15" y="129" width="263" height="72" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="146.5" y="160.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">公共页契约</text>
+<text x="146.5" y="183.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">PageSchema · RowLayout</text>
+<path d="M281 165 L333 165" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<rect x="336" y="129" width="286" height="72" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="479.0" y="160.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">页与引用</text>
+<text x="479.0" y="183.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">LogicalRef · ObjectRef</text>
+<path d="M625 165 L662 165" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<rect x="665" y="129" width="280" height="72" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="805.0" y="160.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">传输编排</text>
+<text x="805.0" y="183.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">PageTransfer</text>
+<path d="M479 202 L479 252" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<path d="M794 202 L794 252" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<rect x="16" y="256" width="262" height="65" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="147.0" y="283.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">远端 B · DRAM</text>
+<text x="147.0" y="306.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">DataSystem / Mooncake</text>
+<rect x="337" y="256" width="285" height="65" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="479.5" y="283.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">本机 A · DRAM</text>
+<text x="479.5" y="306.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">窗口 · 有界缓存</text>
+<rect x="665" y="256" width="280" height="65" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="805.0" y="283.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">设备 · HBM</text>
+<text x="805.0" y="306.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">热槽 · 新行</text>
+<path d="M279 276 L333 276" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<path d="M623 276 L661 276" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<path d="M664 303 L625 303" stroke="#00695b" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<path d="M337 303 L282 303" stroke="#00695b" stroke-width="1.8" fill="none" marker-end="url(#arr-1)"/>
+<path d="M146 322 V373 H805 V325" fill="none" stroke="#614d8e" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-1)"/>
+<text x="474" y="363" text-anchor="middle" font-size="16" font-weight="650" class="mono" style="fill:#614d8e">RH2D · B → HBM</text>
+<text x="480" y="409" text-anchor="middle" font-size="15" font-weight="400" class="" style="fill:#18354b">深色向右为 staged 换入，绿色向左为写回</text>
+</svg></div>
+<figcaption>框架持有请求与槽位身份。存储保存可验证的对象版本。跨主机读可以经过本机 DRAM，也可以把有效段直写 HBM。图中上、下层的竖线表示调用依赖，底部横线表示数据流。</figcaption>
+</figure>
+<p>以 96 层、每层 131,072 个存储行、每行 1,152 B 为例，单请求历史 KV 为 <strong>13.5 GiB</strong>，8 个无共享请求合计 108 GiB。示例不计索引、填充、压缩、TP 切分和前缀去重。若本机预算只有 32 GiB，即使全部提供给历史 KV，也只能同时常驻两个这样的请求。</p>
+<div class="formula">历史字节 = Σ请求、层、角色 (完整页数 × 对象大小 + 尾页占用) − 共享节省
+本机峰值 = 框架入口池 + 在途读写窗口 + 主机缓存 + 私有尾页
+         + 独立 pinned 暂存 + 元数据和运行时开销</div>
+<p>预算按实际底层分配去重，双注册的同一槽只计一份。远端池的价值取决于多容纳的请求能否抵消每步外部读取与写回的开销。应在相同输入、到达过程与内存上限下对比完成请求数、排队、尾延迟和峰值占用。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>需求</th><th>实现约束</th><th>可判定的验收条件</th></tr>
+</thead>
+<tbody>
+<tr><td>容量与并发</td><td>设备仅保留热槽和当前计算数据。本地按窗口、预取、缓存和私有尾页分别限额。</td><td>增加历史长度后，记录独立分配和实测 RSS、locked bytes、HBM 高水位。单独报告元数据随页数增长和溢出后的背压。</td></tr>
+<tr><td>共享与隔离</td><td>仅复用同租户、兼容模型、相同前缀的连续完整页。私有写使用新版本或独占尾页。</td><td>并发读者不见半页，首个空洞处截断。修改一个分支不改变另一分支读出的字节。</td></tr>
+<tr><td>逐层正确性</td><td>先判驻留，保留命中槽，只补真实 miss。本层完成或建立消费者依赖后才能读。</td><td>与全量参考逐行比较 KV、scale、下标和未选中保护区。注入损坏、取消及迟到写，失败步禁止 attention。</td></tr>
+<tr><td>时延与可移植性</td><td>分离准入、持续 decode、收尾。公共语义不携带进程地址，硬件路径按能力启用。</td><td>同计划比较输出和物化量，按层汇总关键路径。声明 required 的冷读必须拿到直写证据，缺能力时明确失败。</td></tr>
+</tbody>
+</table></div>
+<h3>阅读约定</h3>
+<p>本文用 <strong>onload</strong> 表示将历史 KV 补到本层可消费的设备位置，用<strong>写回</strong>表示为已生成的 KV 建立历史副本。<code>miss</code> 是有效选择中缺少的行。<code>owner</code> 负责提供对象数据，<code>manifest</code> 是可共享页的分片清单。<code>CoW</code> 指写时复制。表格中的 IPO 按输入、处理、输出组织。</p>
+</section>
+<section id="scenarios">
+<div class="kicker">需求分析　02</div>
+<h2>用例与运行场景</h2>
+<figure id="fig-2">
+<div class="fhead"><b>2</b>用例图 · 参与者及其责任<a href="#fig-2" aria-label="跳到图 2">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 369" role="img" aria-label="用例图 · 参与者及其责任" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-2" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="168" y="9" width="623" height="348" rx="11" fill="#ffffff" stroke="#c1d0d9" stroke-width="1.35"/>
+<text x="184" y="36" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">HiSparse 页服务</text><circle cx="74" cy="119" r="10" fill="#f2f6fa" stroke="#32536e" stroke-width="2"/>
+<path d="M74 129 L74 158" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M55 141 L93 141" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M74 158 L58 178" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M74 158 L90 178" stroke="#375468" stroke-width="1.8" fill="none"/>
+<text x="74" y="203" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#18354b">调度器</text><circle cx="890" cy="119" r="10" fill="#f2f6fa" stroke="#32536e" stroke-width="2"/>
+<path d="M890 129 L890 158" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M871 141 L909 141" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M890 158 L874 178" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M890 158 L906 178" stroke="#375468" stroke-width="1.8" fill="none"/>
+<text x="890" y="203" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#18354b">执行器</text>
+<path d="M99 142 L212 85" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M862 142 L748 85" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M99 142 L212 185" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M862 142 L748 185" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M99 142 L212 285" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M862 142 L748 285" stroke="#375468" stroke-width="1.8" fill="none"/>
+<path d="M330 118 V149" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-2)"/>
+<path d="M512 185 L452 185" stroke="#375468" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-2)"/>
+<path d="M630 252 V221" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-2)"/><ellipse cx="330" cy="85" rx="118" ry="32" stroke="#90aed5" fill="#ebf3ff" stroke-width="1.5"/>
+<text x="330" y="90" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">复用完整前缀</text><ellipse cx="630" cy="85" rx="118" ry="32" stroke="#7cbcaf" fill="#e3f6f0" stroke-width="1.5"/>
+<text x="630" y="90" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">写回已接受行</text><ellipse cx="330" cy="185" rx="118" ry="32" stroke="#90aed5" fill="#ebf3ff" stroke-width="1.5"/>
+<text x="330" y="190" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">持有有效引用</text><ellipse cx="630" cy="185" rx="118" ry="32" stroke="#7cbcaf" fill="#e3f6f0" stroke-width="1.5"/>
+<text x="630" y="190" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">补齐设备缺行</text><ellipse cx="330" cy="285" rx="118" ry="32" stroke="#90aed5" fill="#ebf3ff" stroke-width="1.5"/>
+<text x="330" y="290" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">释放请求与块</text><ellipse cx="630" cy="285" rx="118" ry="32" stroke="#7cbcaf" fill="#e3f6f0" stroke-width="1.5"/>
+<text x="630" y="290" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#18354b">校验后消费</text>
+</svg></div>
+<figcaption>实线连接参与者和所需能力。虚线指向依赖的用例。写回可以与本层其他工作重叠，消费设备行必须遵守完成顺序。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>场景</th><th>进入条件</th><th>执行动作</th><th>退出条件</th></tr>
+</thead>
+<tbody>
+<tr><td>冷 prefill</td><td>无可复用的完整页</td><td>计算提示词，记录各层新行，按页封存 KV 和所需索引。</td><td>私有页可读。允许复用时另行发布完整清单。</td></tr>
+<tr><td>跨请求前缀</td><td>两个请求拥有相同的累计前缀</td><td>取所需层、角色的连续交集，保留逻辑引用。恢复索引或完整页，剩余部分继续计算。</td><td>调度器承认的有效长度不超过已验证前缀。共享部分只读。</td></tr>
+<tr><td>持续 decode</td><td>历史大于 HBM 工作集</td><td>每步每层产生选择结果，命中直接消费，缺失从主机槽或远端取数。写入本步接受的新行。</td><td>目标字节可读，失败时对应身份无效。</td></tr>
+<tr><td>分支、撤销与请求退出</td><td>源块复制、尾块修改、请求完成或中止</td><td>写时复制，排空提交和在途写，按映射、引用、所有权分别释放。</td><td>无有效引用的私有数据可回收，公共对象受共享协议保护。</td></tr>
+<tr><td>P/D 分离</td><td>prefill 和 decode 使用不同进程</td><td>传递清单和受保护的对象身份，接收者核对模型和页集合后接管。</td><td>交接确认前源端保留，未确认的状态按协议重试。</td></tr>
+</tbody>
+</table></div>
+<aside>整页前缀插件可以减少重复 prefill。要解除活跃 decode 对全量本机镜像的依赖，还需要 worker 交出本层缺行和安全可写的目的槽。验收时应分别记录这两种能力。</aside>
+</section>
+<section id="architecture">
+<div class="kicker">实现思路　03</div>
+<h2>分层职责与数据路径</h2>
+<figure id="fig-3">
+<div class="fhead"><b>3</b>架构视图 · 按职责划分接口<a href="#fig-3" aria-label="跳到图 3">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 490" role="img" aria-label="架构视图 · 按职责划分接口" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-3" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="14" y="44" text-anchor="start" font-size="15" font-weight="650" class="" style="fill:#18354b">推理框架</text>
+<rect x="151" y="9" width="254" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="278.0" y="44.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">vLLM</text>
+<rect x="419" y="9" width="254" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="546.0" y="44.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">SGLang</text>
+<rect x="687" y="9" width="254" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="814.0" y="44.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">vLLM-Ascend</text>
+<path d="M278 69 L278 99" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<path d="M546 69 L546 99" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<path d="M814 69 L814 99" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<text x="14" y="138" text-anchor="start" font-size="15" font-weight="650" class="" style="fill:#18354b">驻留与页表</text>
+<rect x="151" y="103" width="254" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="278.0" y="138.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">源块 / 请求行</text>
+<rect x="419" y="103" width="254" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="546.0" y="138.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">热槽 / 有效位</text>
+<rect x="687" y="103" width="254" height="58" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="814.0" y="138.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">前缀身份 / CoW</text>
+<path d="M278 163 L278 193" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<path d="M546 163 L546 193" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<path d="M814 163 L814 193" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<text x="14" y="232" text-anchor="start" font-size="15" font-weight="650" class="" style="fill:#18354b">缓存管理 L3</text>
+<rect x="151" y="197" width="254" height="58" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="278.0" y="232.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">admit_layers</text>
+<rect x="419" y="197" width="254" height="58" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="546.0" y="232.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">PageTransfer</text>
+<rect x="687" y="197" width="254" height="58" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="814.0" y="232.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">HostCache</text>
+<path d="M278 257 L278 287" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<path d="M546 257 L546 287" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<path d="M814 257 L814 287" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<text x="14" y="326" text-anchor="start" font-size="15" font-weight="650" class="" style="fill:#18354b">传输抽象 L4</text>
+<rect x="151" y="291" width="254" height="58" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="278.0" y="326.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#614d8e">区间与租约</text>
+<rect x="419" y="291" width="254" height="58" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="546.0" y="326.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#614d8e">行搬移算子</text>
+<rect x="687" y="291" width="254" height="58" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="814.0" y="326.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#614d8e">URMA / RH2D</text>
+<path d="M278 351 L278 381" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<path d="M546 351 L546 381" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<path d="M814 351 L814 381" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-3)"/>
+<text x="14" y="420" text-anchor="start" font-size="15" font-weight="650" class="" style="fill:#18354b">对象存储 L5</text>
+<rect x="151" y="385" width="254" height="58" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="278.0" y="420.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">manifest</text>
+<rect x="419" y="385" width="254" height="58" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="546.0" y="420.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">不可变对象</text>
+<rect x="687" y="385" width="254" height="58" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="814.0" y="420.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">DataSystem / Mooncake</text>
+<text x="480" y="475" text-anchor="middle" font-size="15" font-weight="400" class="" style="fill:#18354b">调用向下传递约束，结果沿原调用返回</text>
+</svg></div>
+<figcaption>同一行列出这一层的主要能力。纵向表示层次依赖，不限定框架与后端的配对关系。存储客户端也会调用自身的原生传输，不要求所有请求都经过外接 provider。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>模块与责任人</th><th>接收</th><th>处理与所有权</th><th>交付给下游</th></tr>
+</thead>
+<tbody>
+<tr><td>框架适配器</td><td>累计 token、块表、top-k、流、请求释放事件</td><td>判定可复用长度和本层缺行，分配目标热槽，记录代次和有效身份。</td><td>准入键、按层行对、已接受写入行、回收通知。</td></tr>
+<tr><td>公共页协议</td><td>模型与 TP 身份、分片布局、前缀列表</td><td>对齐分段边界，绑定完整角色，持有请求期引用。</td><td>每层的对象版本及源、目的布局。</td></tr>
+<tr><td>L3 · 页传输编排</td><td>不可变引用、设备缓冲、行对</td><td>拆分尾页、主机命中和冷页，压缩区间，安排批读、写回和等待。</td><td>读租约或设备传输请求、写租约和完成结果。</td></tr>
+<tr><td>L4 · 算子和 provider</td><td>字节段、注册范围、流、截止时间</td><td>校验边界、执行拷贝或直写，跟踪完成和设备可见性。</td><td>允许消费、已排空失败、仍可能在途三种结果。</td></tr>
+<tr><td>L5 · Store 与 worker</td><td>键、版本、发布条件、持久化策略</td><td>保存数据、提交凭据、清单与引用。位置缓存失效时重查。</td><td>ObjectRef、读视图、清单快照及回收结果。</td></tr>
+</tbody>
+</table></div>
+<h3>三层数据的保留和迁移</h3>
+<figure id="fig-4">
+<div class="fhead"><b>4</b>场景视图 · 一批选择可以同时走多条路径<a href="#fig-4" aria-label="跳到图 4">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 359" role="img" aria-label="场景视图 · 一批选择可以同时走多条路径" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-4" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="15" y="15" width="238" height="62" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="134.0" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">本层选择</text>
+<text x="134.0" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">top-k</text>
+<path d="M255 46 L308 46" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-4)"/>
+<rect x="311" y="15" width="275" height="62" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="448.5" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">HBM 驻留判断</text>
+<text x="448.5" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">identity · slot</text>
+<path d="M590 46 L686 46" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-4)"/>
+<text x="637" y="35" text-anchor="middle" font-size="14" font-weight="650" class="" style="fill:#18354b">命中</text>
+<rect x="689" y="15" width="254" height="62" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="816.0" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">attention</text>
+<text x="816.0" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">attn_idx</text>
+<path d="M448 79 V126" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-4)"/>
+<text x="458" y="107" text-anchor="start" font-size="14" font-weight="650" class="mono" style="fill:#18354b">miss</text>
+<rect x="310" y="130" width="276" height="65" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="448.0" y="157.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">本机数据</text>
+<text x="448.0" y="180.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">尾页 / 缓存槽</text>
+<path d="M590 162 L686 162" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-4)"/>
+<text x="637" y="151" text-anchor="middle" font-size="14" font-weight="650" class="" style="fill:#18354b">命中</text>
+<rect x="689" y="130" width="254" height="65" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="816.0" y="157.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">按行 H2D</text>
+<text x="816.0" y="180.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">gather · wait</text>
+<path d="M816 129 L816 81" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-4)"/>
+<path d="M447 196 V236" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-4)"/>
+<text x="459" y="220" text-anchor="start" font-size="14" font-weight="650" class="mono" style="fill:#18354b">miss</text>
+<rect x="311" y="240" width="275" height="68" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="448.5" y="269.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">外部对象</text>
+<text x="448.5" y="292.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">ref → ranges</text>
+<path d="M588 274 H816 V199" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-4)"/>
+<text x="702" y="262" text-anchor="middle" font-size="15" font-weight="650" class="mono" style="fill:#18354b">staged</text>
+<path d="M310 275 H134 V344 H953 V44 H947" fill="none" stroke="#614d8e" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-4)"/>
+<text x="543" y="334" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#614d8e">required · 直写 + 可见性确认</text>
+</svg></div>
+<figcaption>图中以非空分组表示实际工作。命中行与缺行在 attention 前汇合。直写只填设备目标。有界主机缓存的准入、淘汰和额外预取与 HBM 的命中判断分别管理。</figcaption>
+</figure>
+<div class="grid">
+<div>
+<h4>热度从哪里来</h4>
+<p>框架最先知道 top-k 和 HBM 命中。当前公共缓存可观察送达它的缺行、对象复用和预取命中。HBM 已命中的行往往根本不进入公共层。</p></div>
+<div>
+<h4>迁移和发布的粒度</h4>
+<p>热槽按行替换，主机缓存按对象保留，区间按校验块取数。共享前缀按完整清单可见。独立逐层读不允许把缺少其他必要层的前缀交给调度器。</p></div></div>
+<aside>完整热度闭环仍需框架提供按层聚合的选择次数、HBM 命中、复用距离和淘汰反馈。建议按周期合并后再上报，避免每行增加一次跨进程操作。当前不能据此声称存储端掌握了全部 token 的热度。</aside>
+</section>
+<section id="types">
+<div class="kicker">实现设计　04</div>
+<h2>公共类型与接口生命周期</h2>
+<figure id="fig-5">
+<div class="fhead"><b>5</b>UML 类图 · 页描述、持有关系和传输<a href="#fig-5" aria-label="跳到图 5">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 541" role="img" aria-label="UML 类图 · 页描述、持有关系和传输" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-5" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="12" y="10" width="260" height="143" rx="7" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="142.0" y="35" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">PageSchema</text>
+<path d="M12 46 L272 46" stroke="#614d8e" stroke-width="1.2" fill="none"/>
+<text x="24" y="67" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">model_digest, layer</text>
+<text x="24" y="91" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">tp_rank, tp_size</text>
+<text x="24" y="115" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">compression, shards</text>
+<text x="24" y="139" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">page_key(prefix)</text>
+<rect x="352" y="10" width="260" height="119" rx="7" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="482.0" y="35" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">ShardLayout</text>
+<path d="M352 46 L612 46" stroke="#614d8e" stroke-width="1.2" fill="none"/>
+<text x="364" y="67" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">role, encoding</text>
+<text x="364" y="91" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">row_shape</text>
+<text x="364" y="115" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">layout: RowLayout</text>
+<rect x="690" y="10" width="258" height="119" rx="7" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="819.0" y="35" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">RowLayout</text>
+<path d="M690 46 L948 46" stroke="#614d8e" stroke-width="1.2" fill="none"/>
+<text x="702" y="67" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">page_rows, page_bytes</text>
+<text x="702" y="91" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">segments: Segment[]</text>
+<text x="702" y="115" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">linear(rows, width)</text>
+<path d="M273 73 L348 73" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-5)"/>
+<text x="310" y="59" text-anchor="middle" font-size="14" font-weight="650" class="mono" style="fill:#18354b">1..*</text>
+<path d="M613 73 L686 73" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-5)"/>
+<text x="649" y="59" text-anchor="middle" font-size="14" font-weight="650" class="mono" style="fill:#18354b">1</text>
+<rect x="12" y="223" width="260" height="119" rx="7" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="142.0" y="248" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">AdmittedPrefix</text>
+<path d="M12 259 L272 259" stroke="#00695b" stroke-width="1.2" fill="none"/>
+<text x="24" y="280" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">_pages, capabilities</text>
+<text x="24" y="304" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">reference(page, role)</text>
+<text x="24" y="328" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">gather(misses, dst)</text>
+<rect x="352" y="223" width="260" height="119" rx="7" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="482.0" y="248" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">ObjectRef</text>
+<path d="M352 259 L612 259" stroke="#00695b" stroke-width="1.2" fill="none"/>
+<text x="364" y="280" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">key, op_id, durable</text>
+<text x="364" y="304" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">size, digest</text>
+<text x="364" y="328" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">chunk_bytes, …</text>
+<rect x="690" y="223" width="258" height="119" rx="7" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="819.0" y="248" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">PageTransfer</text>
+<path d="M690 259 L948 259" stroke="#00695b" stroke-width="1.2" fill="none"/>
+<text x="702" y="280" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">store, host_cache</text>
+<text x="702" y="304" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">gather_batch(items)</text>
+<text x="702" y="328" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">write(op_id, …)</text>
+<path d="M140 155 V219" fill="none" stroke="#614d8e" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-5)"/>
+<text x="153" y="191" text-anchor="start" font-size="14" font-weight="400" class="" style="fill:#18354b">绑定清单</text>
+<path d="M273 279 L348 279" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-5)"/>
+<text x="310" y="265" text-anchor="middle" font-size="14" font-weight="650" class="mono" style="fill:#18354b">0..*</text>
+<path d="M272 325 H313 V385 H822 V347" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-5)"/>
+<text x="567" y="377" text-anchor="middle" font-size="14" font-weight="650" class="" style="fill:#18354b">调用</text>
+<rect x="12" y="428" width="260" height="95" rx="7" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="142.0" y="453" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">SourceLayer</text>
+<path d="M12 464 L272 464" stroke="#285882" stroke-width="1.2" fill="none"/>
+<text x="24" y="485" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">pages[block_id]</text>
+<text x="24" y="509" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">mirror() · release()</text>
+<rect x="352" y="428" width="260" height="95" rx="7" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="482.0" y="453" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">Page</text>
+<path d="M352 464 L612 464" stroke="#285882" stroke-width="1.2" fill="none"/>
+<text x="364" y="485" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">ref, valid, users</text>
+<text x="364" y="509" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">owner?, binding?</text>
+<rect x="690" y="428" width="258" height="95" rx="7" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="819.0" y="453" text-anchor="middle" font-size="17" font-weight="650" class="mono" style="fill:#18354b">ReadLease</text>
+<path d="M690 464 L948 464" stroke="#99501a" stroke-width="1.2" fill="none"/>
+<text x="702" y="485" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">view</text>
+<text x="702" y="509" text-anchor="start" font-size="14" font-weight="400" class="mono" style="fill:#18354b">release()</text>
+<path d="M273 484 L348 484" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-5)"/>
+<text x="310" y="470" text-anchor="middle" font-size="14" font-weight="650" class="mono" style="fill:#18354b">0..*</text>
+<path d="M482 427 V347" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-5)"/>
+<text x="492" y="414" text-anchor="start" font-size="14" font-weight="650" class="mono" style="fill:#18354b">0..1</text>
+<path d="M911 343 V424" fill="none" stroke="#99501a" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-5)"/>
+<text x="898" y="407" text-anchor="end" font-size="14" font-weight="400" class="" style="fill:#18354b">按需持有</text>
+</svg></div>
+<figcaption>实线表示关联，虚线表示依赖。Page 还可以指向 PrivateTail。SourceLayer、Page 属于 vLLM，AdmittedPrefix 是公共准入对象，二者可分别调用传输层。图中省略部分参数与私有成员。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>类型或方法</th><th>输入字段</th><th>组件内处理</th><th>结果和使用期</th></tr>
+</thead>
+<tbody>
+<tr><td>PageSchema.page_key(prefix)</td><td>model_digest、tp_rank/size、layer、compression、shards 和累计前缀</td><td>先固定存储布局指纹，再生成页键。page_tokens = page_rows × compression。</td><td>以 hp1. 开头的页键。不能由单个 token ID 或池中块号替代。</td></tr>
+<tr><td>bind_manifests(destination, manifests)</td><td>目标布局、每页 role → ObjectRef</td><td>比对语义，拆齐分段边界，逐页核对角色和字节数。</td><td>每页的 refs 与 role → (src_layout, dst_layout)。两端可用不同物理步长。</td></tr>
+<tr><td>admit_layers(transfer, layers, prefixes, *, device, group_refs=True, warm_ranges=False, …)</td><td>有序累计前缀与每层的 (storage,destination)</td><td>协商能力，构造层 × 页键表，批查并在首个缺页处截断，持有引用。可选准备 staged 区间位置。</td><td>上下文内的 layer → AdmittedPrefix。退出先关闭绑定，后释放逻辑引用。admit_prefix 是单层入口。</td></tr>
+<tr><td>AdmittedPrefix.reference(page, role)</td><td>已准入页面序号和角色</td><td>检查会话存活、页范围，索引已绑定角色。</td><td>ObjectRef。只有身份、版本和校验信息，没有可长期解引用的读指针。</td></tr>
+<tr><td>AdmittedPrefix.gather(misses, destinations, *, stream, request_id)</td><td>MissingRows(page, role, pairs) 以及按角色索引的目标缓冲</td><td>先按页和角色合并，验证设备、源界和所有目标物理区间。成功才提交 gather_batch。</td><td>返回 None。正常返回才允许消费。传输失败使本层准入对象失效。准备阶段的非法参数在传输前拒绝。</td></tr>
+<tr><td>LogicalRef / Page.users / ReadLease</td><td>共享清单、进程内块别名、单次物理取数</td><td>分别管理对象依赖、本地页图和在途指针。</td><td>请求期或共享期持有逻辑引用。users 归零后回收本地资源。物理视图在 DMA 排空后释放。</td></tr>
+</tbody>
+</table></div>
+<p><a href="hisparse-r8-layout-atlas.html#intersection">图 K13 · 为什么 12 个页键中命中 11 个，只能准入一页</a></p>
+<p>源码　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/portable.py">portable.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/layout.py">layout.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/session.py">session.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/prefix_snapshot.py">prefix_snapshot.py</a></p>
+</section>
+<section id="fields">
+<div class="kicker">实现设计　05</div>
+<h2>跨组件的字段级 IPO</h2>
+<figure id="fig-6">
+<div class="fhead"><b>6</b>字段流 · 以单层单角色为例<a href="#fig-6" aria-label="跳到图 6">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 377" role="img" aria-label="字段流 · 以单层单角色为例" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-6" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="13" y="47" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">调度准入</text>
+<rect x="119.0" y="6" width="255.33333333333334" height="71" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="246.66666666666669" y="36.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#614d8e">prefix + schema</text>
+<text x="246.66666666666669" y="59.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">page_key</text>
+<path d="M378.33333333333337 41.5 L400.33333333333337 41.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-6)"/>
+<rect x="404.33333333333337" y="6" width="255.33333333333334" height="71" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="532.0" y="36.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">resolve_snapshot</text>
+<text x="532.0" y="59.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">role → ref</text>
+<path d="M663.6666666666667 41.5 L685.6666666666667 41.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-6)"/>
+<rect x="689.6666666666667" y="6" width="255.33333333333334" height="71" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="817.3333333333334" y="36.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">retain + bind</text>
+<text x="817.3333333333334" y="59.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">pages[L, page]</text>
+<path d="M817 78 V89 H246 V100" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-6)"/>
+<text x="13" y="144" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">设备选择</text>
+<rect x="119.0" y="103" width="255.33333333333334" height="71" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="246.66666666666669" y="133.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">top-k + identity</text>
+<text x="246.66666666666669" y="156.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">p, j</text>
+<path d="M378.33333333333337 138.5 L400.33333333333337 138.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-6)"/>
+<rect x="404.33333333333337" y="103" width="255.33333333333334" height="71" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="532.0" y="133.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">源表 / 热块表</text>
+<text x="532.0" y="156.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">page, off, d</text>
+<path d="M663.6666666666667 138.5 L685.6666666666667 138.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-6)"/>
+<rect x="689.6666666666667" y="103" width="255.33333333333334" height="71" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="817.3333333333334" y="133.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">真实缺行</text>
+<text x="817.3333333333334" y="156.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">pairs = [(off, d)]</text>
+<path d="M817 175 V186 H246 V197" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-6)"/>
+<text x="13" y="241" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">读取装配</text>
+<rect x="119.0" y="200" width="255.33333333333334" height="71" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="246.66666666666669" y="230.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">ref + layouts</text>
+<text x="246.66666666666669" y="253.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">src, dst</text>
+<path d="M378.33333333333337 235.5 L400.33333333333337 235.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-6)"/>
+<rect x="404.33333333333337" y="200" width="255.33333333333334" height="71" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="532.0" y="230.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#614d8e">compile_spans</text>
+<text x="532.0" y="253.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">(s, t, n)</text>
+<path d="M663.6666666666667 235.5 L685.6666666666667 235.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-6)"/>
+<rect x="689.6666666666667" y="200" width="255.33333333333334" height="71" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="817.3333333333334" y="230.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">lease / direct</text>
+<text x="817.3333333333334" y="253.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">view / device</text>
+<path d="M817 272 V283 H246 V294" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-6)"/>
+<text x="13" y="338" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">本层消费</text>
+<rect x="119.0" y="297" width="255.33333333333334" height="71" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="246.66666666666669" y="327.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">传输完成</text>
+<text x="246.66666666666669" y="350.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">stream / wait</text>
+<path d="M378.33333333333337 332.5 L400.33333333333337 332.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-6)"/>
+<rect x="404.33333333333337" y="297" width="255.33333333333334" height="71" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="532.0" y="327.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">目标可读</text>
+<text x="532.0" y="350.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">dst[d]</text>
+<path d="M663.6666666666667 332.5 L685.6666666666667 332.5" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-6)"/>
+<rect x="689.6666666666667" y="297" width="255.33333333333334" height="71" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="817.3333333333334" y="327.5" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">attention</text>
+<text x="817.3333333333334" y="350.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">attn_idx</text>
+</svg></div>
+<figcaption>各行从左向右读。虚线表示后续阶段使用上一步结果，调度准入只在绑定生命周期开始时发生。真实缺行计划还取决于本步的选择与热槽状态。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>生产者与输出字段</th><th>消费者与输入字段</th><th>装配、检查与实例</th></tr>
+</thead>
+<tbody>
+<tr><td>调度器 · 前缀标识、兼容身份</td><td>PageSchema.page_key(prefix) 或框架自己的前缀键构造器</td><td>累计到当前页末的 token 和盐决定语义。层或角色编码因适配器而异。不能跨键格式直接复用。</td></tr>
+<tr><td>resolve_snapshot(keys)[key]</td><td>retain_group(keys) → held[key]</td><td>页键定位 manifest。role 决定取哪个 ObjectRef，清单不携带 GPU 地址。需使用仍被持有的版本。</td></tr>
+<tr><td>框架 · 选择位置 p、槽 j</td><td>源块表、热块表或 SGLang 请求表</td><td>p=100 → 页 1、off=36。vLLM b=89 → g=5,732。j=71 → blk=41、slot=7 → d=2,631。</td></tr>
+<tr><td>绑定的 page、role、pairs</td><td>MissingRows(1, role, [(36,2631)])</td><td>公共路径 page 是绑定内页序号。vLLM 从 pages[89] 得到 ref，SGLang 按请求槽、层、页取 ref，不把 89 当作公共序号。</td></tr>
+<tr><td>refs[role]、layouts[role]、destinations[role]</td><td>PageTransfer.gather_batch(items, *, stream, request_id)</td><td>每项为 (ref, dst_tensor, src_layout, dst_layout, pairs)。request_id 可用于分流，不能替代版本或鉴权。</td></tr>
+<tr><td>compile_spans → (src_off,dst_off,n)</td><td>对象区间计划或行搬移算子</td><td>整页源偏移 41,472，目的偏移 12,099,456，长度 1,152 B。精读以后按区间映射改写源偏移，目的偏移不变。</td></tr>
+<tr><td>ReadLease.view 或设备写回执</td><td>gather_rows 或设备可见性确认</td><td>从紧凑视图 T 读取 +1,152 的样例见图 K8。直写完成需确认目标范围和设备可见性。</td></tr>
+<tr><td>设备目标行 d、消费者流依赖</td><td>attention 的 attn_idx</td><td>交错四层时 attn_idx=10,503。传输层只决定何时可用，attention 索引由框架按张量视图计算。</td></tr>
+<tr><td>已接受行位置、目标 block/page 与 off</td><td>镜像行对 → write_blocks → 页版本</td><td>新行的源位置由本步写入路径给出，不复用上一步 top-k。op_id 贯穿提交和结果确认。</td></tr>
+</tbody>
+</table></div>
+<p><a href="hisparse-r8-layout-atlas.html#source">图册 K5–K8 · 地址推导和区间重映射</a>　·　<a href="hisparse-r8-layout-atlas.html#calc">交互演算</a></p>
+<h3>只需逐层提交变化的缺行</h3>
+<pre>with admit_layers(tx, schemas, prefixes, device="cuda") as layers:
+    for step in steps:
+        for layer, scope in layers.items():
+            misses, targets, indices = framework.plan(step, layer)
+            scope.gather(misses, targets, stream=stream, request_id=req_id)
+            framework.attend(layer, indices, stream)
+            framework.record_accepted_rows(step, layer)</pre>
+<p>示例展示公共 API 的消费约束。<code>framework.*</code> 是伪代码。这里仅消费已准入的共享前缀，未示出私有尾页、首个空洞后的计算、恢复索引和失败撤销。现有框架分支可直接从本地页表构造传输项。</p>
+</section>
+<section id="config">
+<div class="kicker">实现设计　06</div>
+<h2>会话、路由与接入配置</h2>
+<p><code>open_store(config, *, require_prefix_candidate=False, host_only=False)</code> 创建存储会话。调度端可以只读目录，worker 单独创建数据会话和 <code>PageTransfer(store)</code>。以下地址仅用于说明两个端点的关系。</p>
+<pre>store = {
+    "backend": "datasystem", "namespace": "experiment-r8",
+    "local": {"host": "127.0.0.1", "port": 31501},
+    "owner": {"host": "127.0.0.1", "port": 31502},
+    "window_bytes": 67108864, "rh2d_mode": "staged"
+}
+
+# vLLM · HiSparseConnector
+kv_connector_extra_config["hisparse_source_store"] = store
+
+# SGLang · HiSparse coordinator
+sparse_extra_config["datasystem"] = {
+    **store, "compatibility_id": model_layout_id,
+    "ingress_tokens": pool.page_size
+}</pre>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>配置位置</th><th>传入字段</th><th>实际作用和边界</th></tr>
+</thead>
+<tbody>
+<tr><td>DataSystem 连接</td><td>local、owner、client_options 或 client_options_file</td><td>共同选项再由端点配置覆盖。owner 缺省等同 local。reader 和 writer 必须使用同一认证租户。两台主机须换成真实服务端点。</td></tr>
+<tr><td>SDK 版本选择</td><td>KV 客户端的 DataPlacementPolicy 能力</td><td>旧版显式指定两个 worker 并关闭跨节点重连。具备策略时 reader 允许本地缓存，writer 关闭本地缓存并指定 REQUIRED_SAME_NODE。以实际落点校验。</td></tr>
+<tr><td>框架入口</td><td>vLLM 的 kv_transfer_config 或 SGLang 的 hisparse_cfg</td><td>前者为单独 HiSparseConnector。后者先消费 compatibility_id 和按页对齐的 ingress_tokens，再打开 store。不能把整页插件配置混用到逐层 worker。</td></tr>
+<tr><td>窗口和路由</td><td>window_bytes、rh2d_mode、rh2d_provider、host_cache</td><td>窗口要容纳最大对象并覆盖在途峰值。host_only 不导出设备目的。required 冷页需实际 provider 和设备能力，只有字符串无法开启。</td></tr>
+<tr><td>可移植接口</td><td>negotiate(tx, device, require_packed=…, require_direct=…, require_durable=…)</td><td>返回 ReadCapabilities，包括 route、intervals、placement、host_fill、window_bytes 和 owner_batch_limit。严格直写排除混合命中。协商后仍按对象和目的检查。</td></tr>
+<tr><td>Mooncake</td><td>backend="mooncake"、namespace、window_bytes、mooncake</td><td>连接参数放在 mooncake 子对象内。使用已支持的协议和注册方式。不能把 DataSystem 的 worker 地址原样传入。</td></tr>
+<tr><td>第三方 Store</td><td>backend="plugin"、store_plugin、store_options</td><td>仅加载已安装的 hisparse_onload.stores.v1 工厂。StoreRequest v1 携带 namespace、window_bytes、durable、route、host_only、require_prefix_candidate、profile、options。校验返回对象与声明一致。</td></tr>
+</tbody>
+</table></div>
+<aside>配置按进程生效。先固定仓库版本、布局和命名空间，再初始化 Store 和 PageTransfer。分块摘要在写入时产生。更换摘要粒度后须用新对象验证，不能靠读取进程的开关补齐历史索引。</aside>
+<p>源码　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/bridge.py">bridge.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/store_plugins.py">store_plugins.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/providers.py">providers.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/session.py">session.py</a></p>
+<p><a href="https://github.com/bitianyuan123/onload_tests/blob/136f007421768e76cd0f8dc872ce80ce4b4ffdbe/docs/compat/r8-framework-upstream.md">整页插件与 Mooncake 的完整配置</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/136f007421768e76cd0f8dc872ce80ce4b4ffdbe/docs/compat/residency-r8-field.md">现场分支、部署与验收顺序</a></p>
+<h3>开关之间的依赖</h3>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>验收目标</th><th>构造顺序</th><th>必要的运行证据</th></tr>
+</thead>
+<tbody>
+<tr><td>整页 staged 基线</td><td>固定布局和对象版本。rh2d_mode=staged，HISPARSE_READ_POLICY=page，先关闭应用缓存。</td><td>记录首次冷读、再次读、实际副本落点和逐项摘要。</td></tr>
+<tr><td>可校验的精读</td><td>写端设置分块粒度，再创建对象。读端选择 sparse 或 auto，启用匹配的 packed 原生实现。</td><td>看实际 chunk_bytes、返回 ranges、原生调用数、物化量和交付量。逐对象确认是否走整页。</td></tr>
+<tr><td>主机缓存</td><td>先确认预算，再比较 host_cache.fill_path=copy 和 dualreg。单独核对准入阈值与预取。</td><td>对照同一行计划，记录缓存命中、整页填充、CPU 整理和 H2D 字节。</td></tr>
+<tr><td>纯设备直写</td><td>rh2d_mode=required，提供匹配的注册和传输实现。禁用混合主机命中。</td><td>确认设备目标导出、传输完成、设备可见性、保护区和无 host fallback。不可用时停止该项。</td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="walk">
+<div class="kicker">详细设计　07</div>
+<h2>从 prefill 到连续多步 decode</h2>
+<aside><strong>按请求、步、层、缺行组分别计数。</strong> 稳定绑定通常只在准入时解析共享清单。每步仍需判断驻留。预取可为零次，实际读可以分批，也可能为零。写回处理已接受的新 KV，按页和层组装，执行时机由框架决定。</aside>
+<h3>目录解析、驻留解析与取数分开计数</h3>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>事件</th><th>触发条件</th><th>多步 decode 中如何计数</th></tr>
+</thead>
+<tbody>
+<tr><td>目录 resolve</td><td>公共准入有候选前缀时对所需本地层调用 resolve_snapshot。</td><td>同一绑定内稳定前缀无需每步重查。无候选可为 0。框架独立调度查询、worker 复核、发布竞争、重新准入都有额外次数。批查内部也可能分多次 RPC。</td></tr>
+<tr><td>驻留 resolve</td><td>本步拿到 top-k，或索引组首次决定本步计划。</td><td>组长判断本层或共享组的 HBM 命中。跟随层可沿用行计划，每层仍有自己的数据和目标。这个 resolve 不查前缀目录。</td></tr>
+<tr><td>预取 prefetch</td><td>存在可信下一组信息、预算和可用缓存。</td><td>可完全关闭。SDK 整页 Future 和 PageTransfer 主机缓存预取是不同入口。未命中预测时走本步真实取数，不能延后一轮。</td></tr>
+<tr><td>取数与搬移</td><td>实际 miss 且需要外部数据。</td><td>整页用 acquire_read(s)，区间用 acquire_sparse_reads 等。主机命中、尾页和直写路径可绕开部分调用。gather_rows 次数与读次数不必相同。</td></tr>
+<tr><td>新行写入</td><td>该层产生被框架接受的 KV。</td><td>逻辑上每个新增行都要有正确的历史来源。可批量镜像、跳过已备份行、在下一步准备时写或暂缓封存。一个 write_blocks 可处理多行、多段。</td></tr>
+</tbody>
+</table></div>
+<figure id="fig-7">
+<div class="fhead"><b>7</b>时序图 · 一次准入与多步 decode<a href="#fig-7" aria-label="跳到图 7">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 1148" role="img" aria-label="时序图 · 一次准入与多步 decode" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-7" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<path d="M110.5 50 L110.5 1139" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="23.0" y="7" width="175.0" height="44" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="110.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">调度 / 请求</text>
+<path d="M295.5 50 L295.5 1139" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="208.0" y="7" width="175.0" height="44" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="295.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">层执行器</text>
+<path d="M480.5 50 L480.5 1139" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="393.0" y="7" width="175.0" height="44" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">页表 / L3</text>
+<path d="M665.5 50 L665.5 1139" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="578.0" y="7" width="175.0" height="44" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="665.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">传输与存储</text>
+<path d="M850.5 50 L850.5 1139" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="763.0" y="7" width="175.0" height="44" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="850.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#614d8e">设备</text>
+<rect x="14" y="68" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="89" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">准入 · 累计前缀，绑定完整交集</text>
+<path d="M110.5 134 L480.5 134" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="216.48000000000002" y="110" width="158.04" height="21" rx="4" fill="white"/>
+<text x="295.5" y="126" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">prefixes, schemas</text>
+<path d="M480.5 179 L665.5 179" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="498.04" y="155" width="149.92" height="21" rx="4" fill="white"/>
+<text x="573.0" y="171" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">resolve_snapshot</text>
+<path d="M665.5 224 L480.5 224" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-7)"/>
+<rect x="526.46" y="200" width="93.08" height="21" rx="4" fill="white"/>
+<text x="573.0" y="216" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">manifests</text>
+<path d="M480.5 269 L665.5 269" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="514.28" y="245" width="117.43999999999998" height="21" rx="4" fill="white"/>
+<text x="573.0" y="261" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">retain_group</text>
+<path d="M480.5 314 L110.5 314" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-7)"/>
+<rect x="204.3" y="290" width="182.4" height="21" rx="4" fill="white"/>
+<text x="295.5" y="306" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">prefix_len, bindings</text>
+<path d="M110.5 359 L295.5 359" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="124.82" y="335" width="156.36" height="21" rx="4" fill="white"/>
+<text x="203.0" y="351" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">恢复前缀 / 补算后缀</text>
+<rect x="14" y="381" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="402" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">第 t 步 · 遍历需要访问历史的各层</text>
+<path d="M295.5 447 L850.5 447" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="499.58" y="423" width="146.84" height="21" rx="4" fill="white"/>
+<text x="573.0" y="439" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">top-k → 驻留判断</text>
+<path d="M850.5 492 L295.5 492" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-7)"/>
+<rect x="485.86" y="468" width="174.28" height="21" rx="4" fill="white"/>
+<text x="573.0" y="484" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">miss pairs, indices</text>
+<path d="M295.5 537 L480.5 537" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="350.0" y="513" width="76" height="21" rx="4" fill="white"/>
+<text x="388.0" y="529" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">本层缺行</text>
+<path d="M480.5 582 L665.5 582" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="521.0" y="558" width="104" height="21" rx="4" fill="white"/>
+<text x="573.0" y="574" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">取区间或整页</text>
+<path d="M665.5 627 L850.5 627" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="707.4" y="603" width="101.2" height="21" rx="4" fill="white"/>
+<text x="758.0" y="619" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">H2D / RH2D</text>
+<path d="M850.5 672 L295.5 672" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-7)"/>
+<rect x="514.0" y="648" width="118" height="21" rx="4" fill="white"/>
+<text x="573.0" y="664" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">完成依赖已满足</text>
+<path d="M295.5 717 L850.5 717" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="526.46" y="693" width="93.08" height="21" rx="4" fill="white"/>
+<text x="573.0" y="709" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">attention</text>
+<path d="M295.5 762 L480.5 762" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="322.0" y="738" width="132" height="21" rx="4" fill="white"/>
+<text x="388.0" y="754" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">记录已接受的新行</text>
+<rect x="14" y="784" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="805" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">第 t + 1 步 · 示例层全部命中</text>
+<path d="M295.5 850 L850.5 850" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="499.58" y="826" width="146.84" height="21" rx="4" fill="white"/>
+<text x="573.0" y="842" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">top-k → 驻留判断</text>
+<path d="M850.5 895 L295.5 895" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-7)"/>
+<rect x="527.58" y="871" width="90.83999999999999" height="21" rx="4" fill="white"/>
+<text x="573.0" y="887" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">miss = ∅</text>
+<path d="M295.5 940 L850.5 940" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="526.46" y="916" width="93.08" height="21" rx="4" fill="white"/>
+<text x="573.0" y="932" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">attention</text>
+<path d="M295.5 985 L480.5 985" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="308.0" y="961" width="160" height="21" rx="4" fill="white"/>
+<text x="388.0" y="977" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">记录新行，必要时封页</text>
+<rect x="14" y="1007" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="1028" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">请求结束或被撤销</text>
+<path d="M110.5 1073 L480.5 1073" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="208.5" y="1049" width="174" height="21" rx="4" fill="white"/>
+<text x="295.5" y="1065" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">撤销映射，排空在途任务</text>
+<path d="M480.5 1118 L665.5 1118" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7)"/>
+<rect x="500.0" y="1094" width="146" height="21" rx="4" fill="white"/>
+<text x="573.0" y="1110" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">释放引用和私有对象</text>
+</svg></div>
+<figcaption>实线表示调用或数据提交，虚线表示返回。图示一次冷缺行和一次全热命中，部分前缀还需补算后缀。写入的实际时点见图 9 和框架章节。</figcaption>
+</figure>
+<div class="formula">M(t,l) = 有效选择中未驻留 HBM 的行对
+R(t,l) = M(t,l) 中还需外部取数的行对
+当 M = ∅ 时跳过换入。R = ∅ 时仍可能需要从主机热槽复制。
+总选中字节 = Σ步骤、层、行对、有效段 length
+后端物化字节 = Σ各次实际读取区间的字节数，重复和对齐开销按实计入</div>
+<h3>三步跨页演算</h3>
+<p>假设每页 64 行，压缩比 1，已经有 64 行共享前缀，后续 prefill 又产生 62 行私有数据。以一层为例，页 0 已满，页 1 的有效行是 0 到 61。表中记录新行进入历史页表后的逻辑状态，不要求框架在本次 forward 内立即写完。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>步</th><th>本层选择和驻留</th><th>本步换入</th><th>新增 KV 的去向</th><th>公共清单</th></tr>
+</thead>
+<tbody>
+<tr><td>t</td><td>位置 100 缺失，位置 125 已命中。</td><td>仅取页 1、行 36，写入 d=2631，确认后消费。</td><td>位置 126 → 页 1、行 62。有效行数 63。</td><td>页 0 保持不变。</td></tr>
+<tr><td>t+1</td><td>再次选 100，热槽未被替换。其余也命中。</td><td>本层缺行数 0。可直接使用上次结果。</td><td>位置 127 → 页 1、行 63。页满，可封存。</td><td>含私有 decode 行的满页不会自动发布。</td></tr>
+<tr><td>t+2</td><td>位置 5 在 HBM 中已被淘汰。</td><td>使用准入时的页 0 引用读行 5。若主机热槽命中则无远端读。</td><td>位置 128 → 页 2、行 0。新尾页有效位为 1。</td><td>仍只复用已发布的前缀。</td></tr>
+</tbody>
+</table></div>
+<aside>同一输入位置的 KV 写入设备可能早于本层 attention，尤其在融合算子中。图 7 的“记录新行”指建立历史副本的逻辑责任。vLLM 在回调中按实际新增行镜像，SGLang 常在下一步准备阶段备份上一行。请求结束后无需为不会再被使用的行虚构一次备份。</aside>
+<h3 id="timing">两种框架的写回时点</h3>
+<figure id="fig-7b">
+<div class="fhead"><b>7b</b>时间对齐 · 纯 decode 的上一步 KV<a href="#fig-7b" aria-label="跳到图 7b">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 204" role="img" aria-label="时间对齐 · 纯 decode 的上一步 KV" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-7b" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<text x="14" y="53" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">vLLM</text>
+<rect x="118.0" y="14" width="253.0" height="72" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="244.5" y="45.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">forward t</text>
+<text x="244.5" y="68.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">KV[t] 写入设备</text>
+<path d="M375.0 50.0 L401.0 50.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7b)"/>
+<rect x="405.0" y="14" width="253.0" height="72" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="531.5" y="45.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">finish_forward</text>
+<text x="531.5" y="68.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">镜像已接受行</text>
+<path d="M662.0 50.0 L688.0 50.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7b)"/>
+<rect x="692.0" y="14" width="253.0" height="72" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="818.5" y="45.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">forward t + 1</text>
+<text x="818.5" y="68.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">新行可查</text>
+<text x="14" y="156" text-anchor="start" font-size="16" font-weight="650" class="" style="fill:#18354b">SGLang</text>
+<rect x="118.0" y="117" width="253.0" height="72" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="244.5" y="148.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">forward t</text>
+<text x="244.5" y="171.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">KV[t] 写入设备</text>
+<path d="M375.0 153.0 L401.0 153.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7b)"/>
+<rect x="405.0" y="117" width="253.0" height="72" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="531.5" y="148.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">下一步准备</text>
+<text x="531.5" y="171.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">备份 seq_len − 2</text>
+<path d="M662.0 153.0 L688.0 153.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-7b)"/>
+<rect x="692.0" y="117" width="253.0" height="72" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="818.5" y="148.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">forward t + 1</text>
+<text x="818.5" y="171.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">选择与换入</text>
+</svg></div>
+<figcaption>图中取启用历史镜像、需要备份且无草稿 token 的情形。prefill 回调、首次跳过和已备份行见框架章节。对齐 profiler 时应把备份成本关联到产生数据的步和实际执行的步。</figcaption>
+</figure>
+</section>
+<section id="write">
+<div class="kicker">详细设计　08</div>
+<h2>新行写回、版本提交与共享发布</h2>
+<figure id="fig-8">
+<div class="fhead"><b>8</b>写回流程 · 目标是历史页的位置<a href="#fig-8" aria-label="跳到图 8">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 521" role="img" aria-label="写回流程 · 目标是历史页的位置" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-8" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="14" y="12" width="220" height="62" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="124.0" y="38.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">已接受的新 KV</text>
+<text x="124.0" y="61.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">device[src_row]</text>
+<path d="M235 44 L268 44" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-8)"/>
+<rect x="271" y="12" width="202" height="62" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="372.0" y="38.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">目标行分组</text>
+<text x="372.0" y="61.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">block → off</text>
+<path d="M475 44 L508 44" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-8)"/>
+<rect x="511" y="12" width="188" height="62" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="605.0" y="38.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">有效位合并</text>
+<text x="605.0" y="61.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">valid | written</text>
+<path d="M702 44 L733 44" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-8)"/>
+<rect x="736" y="12" width="208" height="62" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="840.0" y="38.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">选择写入路径</text>
+<text x="840.0" y="61.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">tail / object</text>
+<path d="M840 75 V110 H241 V140" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-8)"/>
+<path d="M840 75 V110 H714 V140" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-8)"/>
+<text x="256" y="135" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">普通对象</text>
+<text x="729" y="135" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">私有尾页</text>
+<rect x="25" y="143" width="433" height="63" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="241.5" y="169.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">begin_write → W</text>
+<text x="241.5" y="192.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">CoW: W[:] = base[:]</text>
+<rect x="503" y="143" width="437" height="63" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="721.5" y="169.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">复用或分配尾页 T</text>
+<text x="721.5" y="192.5" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">exclusive · disjoint</text>
+<path d="M241 207 L241 236" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-8)"/>
+<path d="M721 207 L721 236" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-8)"/>
+<rect x="25" y="240" width="433" height="60" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="241.5" y="265.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">write_blocks → wait</text>
+<text x="241.5" y="288.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">W[off] ← device[src_row]</text>
+<rect x="503" y="240" width="437" height="60" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="721.5" y="265.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">write_blocks → wait</text>
+<text x="721.5" y="288.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">T[off] ← device[src_row]</text>
+<path d="M241 301 L241 329" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-8)"/>
+<path d="M721 301 L721 329" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-8)"/>
+<rect x="25" y="332" width="433" height="64" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="241.5" y="359.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">commit → ObjectRef</text>
+<text x="241.5" y="382.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">op_id · key · digest</text>
+<rect x="503" y="332" width="437" height="64" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="721.5" y="359.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">PrivateTail</text>
+<text x="721.5" y="382.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">mask · data</text>
+<path d="M241 397 V416 H401 V445" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-8)"/>
+<path d="M721 397 V416 H565 V445" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-8)"/>
+<rect x="221" y="448" width="522" height="58" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="482.0" y="472.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">安装新版本，退役旧引用</text>
+<text x="482.0" y="495.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">Page / state.pages</text>
+</svg></div>
+<figcaption>写入位置来自追加计划。旧页只在局部更新时作为基底。独占尾页的未写区域可原地追加，普通对象采用不可变新版本。两条路线均须先完成设备读。</figcaption>
+</figure>
+<figure id="fig-9">
+<div class="fhead"><b>9</b>时序图 · 普通对象的提交和单独发布<a href="#fig-9" aria-label="跳到图 9">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 943" role="img" aria-label="时序图 · 普通对象的提交和单独发布" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-9" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<path d="M110.5 50 L110.5 934" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="23.0" y="7" width="175.0" height="44" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="110.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">框架</text>
+<path d="M295.5 50 L295.5 934" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="208.0" y="7" width="175.0" height="44" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="295.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">PageTransfer</text>
+<path d="M480.5 50 L480.5 934" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="393.0" y="7" width="175.0" height="44" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">算子 / 设备</text>
+<path d="M665.5 50 L665.5 934" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="578.0" y="7" width="175.0" height="44" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="665.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">Store SDK</text>
+<path d="M850.5 50 L850.5 934" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="763.0" y="7" width="175.0" height="44" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="850.5" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">存储服务</text>
+<rect x="14" y="68" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="89" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">普通写入 · 可选读取旧页并保留未修改行</text>
+<path d="M110.5 134 L295.5 134" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-9)"/>
+<rect x="115.86" y="110" width="174.28" height="21" rx="4" fill="white"/>
+<text x="203.0" y="126" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">op_id, pairs, base?</text>
+<path d="M295.5 179 L665.5 179" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-9)"/>
+<rect x="373.06" y="155" width="214.87999999999997" height="21" rx="4" fill="white"/>
+<text x="480.5" y="171" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">begin_write(op_id, size)</text>
+<path d="M665.5 224 L295.5 224" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-9)"/>
+<rect x="409.6" y="200" width="141.79999999999998" height="21" rx="4" fill="white"/>
+<text x="480.5" y="216" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">WriteLease.view</text>
+<path d="M295.5 269 L480.5 269" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-9)"/>
+<rect x="329.28000000000003" y="245" width="117.43999999999998" height="21" rx="4" fill="white"/>
+<text x="388.0" y="261" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">write_blocks</text>
+<path d="M480.5 314 L295.5 314" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-9)"/>
+<rect x="337.4" y="290" width="101.2" height="21" rx="4" fill="white"/>
+<text x="388.0" y="306" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">Completion</text>
+<path d="M295.5 359 L480.5 359" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-9)"/>
+<rect x="353.64" y="335" width="68.72" height="21" rx="4" fill="white"/>
+<text x="388.0" y="351" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">wait()</text>
+<path d="M480.5 404 L295.5 404" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-9)"/>
+<rect x="350.0" y="380" width="76" height="21" rx="4" fill="white"/>
+<text x="388.0" y="396" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">字节就绪</text>
+<rect x="14" y="426" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="447" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">按版本提交 · 响应不确定时查询同一 op_id</text>
+<path d="M295.5 492 L665.5 492" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-9)"/>
+<rect x="417.72" y="468" width="125.55999999999999" height="21" rx="4" fill="white"/>
+<text x="480.5" y="484" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">commit(lease)</text>
+<path d="M665.5 537 L850.5 537" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-9)"/>
+<rect x="681.64" y="513" width="152.72" height="21" rx="4" fill="white"/>
+<text x="758.0" y="529" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">意图 / 数据 / 凭据</text>
+<path d="M850.5 582 L665.5 582" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-9)"/>
+<rect x="720.0" y="558" width="76" height="21" rx="4" fill="white"/>
+<text x="758.0" y="574" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">提交结果</text>
+<path d="M665.5 627 L295.5 627" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-9)"/>
+<rect x="433.96" y="603" width="93.08" height="21" rx="4" fill="white"/>
+<text x="480.5" y="619" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">ObjectRef</text>
+<path d="M295.5 672 L110.5 672" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-9)"/>
+<rect x="151.0" y="648" width="104" height="21" rx="4" fill="white"/>
+<text x="203.0" y="664" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">收齐本组结果</text>
+<path d="M110.5 717 h54 v18 h-54" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-9)"/>
+<text x="119.5" y="710" text-anchor="start" font-size="14" font-weight="400" class="" style="fill:#18354b">替换页表，退役旧页</text>
+<rect x="14" y="757" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="778" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">可选共享 · 校验所有必要角色，竞争公共键</text>
+<path d="M110.5 823 L665.5 823" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-9)"/>
+<rect x="293.86" y="799" width="188.28" height="21" rx="4" fill="white"/>
+<text x="388.0" y="815" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">candidate.publish(…)</text>
+<path d="M665.5 868 L850.5 868" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-9)"/>
+<rect x="692.28" y="844" width="131.44" height="21" rx="4" fill="white"/>
+<text x="758.0" y="860" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">manifest · NX</text>
+<path d="M850.5 913 L110.5 913" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-9)"/>
+<rect x="428.5" y="889" width="104" height="21" rx="4" fill="white"/>
+<text x="480.5" y="905" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">核对获胜版本</text>
+</svg></div>
+<figcaption>可选执行器接管等待和同步提交。框架安装页前收齐结果。发布阶段画的是完整的公共候选，私有对象若需共享还可能先复制并重新提交。</figcaption>
+</figure>
+<h3>元数据在什么时候改变</h3>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>调用点</th><th>输入和本地处理</th><th>存储侧状态</th><th>框架可见性</th></tr>
+</thead>
+<tbody>
+<tr><td>设备产生 KV</td><td>框架记录已接受行、源张量、流和逻辑目标。按页形成 pairs。</td><td>无新版本。</td><td>新行在设备，历史页仍为旧映射。</td></tr>
+<tr><td>begin_write(op_id,size)</td><td>同步校验参数，预留本地窗口并返回可写视图。CoW 时保留旧页未改的字节。</td><td>此调用本身不向远端写 KV。</td><td>valid 与原页表不变。</td></tr>
+<tr><td>write_blocks → Completion</td><td>按字节段提交设备到主机的写入。CPU 可同步完成。普通 CUDA 暂存可能还需等待后散写。</td><td>写入 SDK 持有的本机窗口，或写入独立的尾页。</td><td>仅完成提交不能引用新数据。</td></tr>
+<tr><td>Completion.wait()</td><td>确认设备操作完成并执行收尾。失败且可能仍在写时隔离缓冲。</td><td>窗口内字节就绪，普通路径尚未封存。</td><td>仍不能对外发布。</td></tr>
+<tr><td>commit 或 query_commit</td><td>正常提交返回版本。响应不确定时，按 op_id 查回并比对大小和内容摘要。</td><td>提交不可变对象并保留可确认的结果。发生异常时已有对象可能存在。</td><td>得到 ObjectRef 后才有普通新版本。SDK 不直接改框架页表。</td></tr>
+<tr><td>框架收齐结果</td><td>vLLM _write 安装 Page 并更新 valid。SGLang _write_rows 安装 state.pages 并推进 length，由调用处更新 req_to_host_pool。</td><td>旧对象回收独立于安装。</td><td>新请求内映射可供随后步骤读取。多页安装不承诺分布式事务。</td></tr>
+<tr><td>候选发布</td><td>检查共享资格、全层 KV、索引及角色，必要时从私有对象复制。</td><td>manifest 条件写入成功后，其他会话才可解析。并发赢家需重新验证。</td><td>当前请求可继续使用私有页。共享仅覆盖完整且兼容的前缀。</td></tr>
+</tbody>
+</table></div>
+<h3>写回执行器与失败恢复</h3>
+<pre>PageTransfer.write(op_id, src_tensor, src_layout, dst_layout, pairs, size,
+    *, stream=None, base_ref=None, base_store=None, executor=None,
+    tail_valid=None, tail_exclusive=False, defer_seal=False)
+    → ObjectRef | PrivateTail | Future[以上结果]</pre>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>机制</th><th>启用条件</th><th>处理和限制</th></tr>
+</thead>
+<tbody>
+<tr><td>写入流水线</td><td>HISPARSE_WRITE_PIPELINE = 0 / 1 / 2 / 4</td><td>默认 0。调用线程在正确的设备流上提交，执行器等待并提交对象。限制未收齐的工作数和窗口。一个组的版本确认后才安装。</td></tr>
+<tr><td>私有尾页</td><td>HISPARSE_PRIVATE_TAIL_BYTES &gt; 0</td><td>默认关闭。仅符合访问条件的易失私有数据。预算按完整页预留。复用要求独占且写位无交集，其他情况复制或返回普通路径。auto 不启用，required 不能随意回读已有远端基底。</td></tr>
+<tr><td>异步封页</td><td>HISPARSE_ASYNC_SEAL_DEPTH &gt; 0</td><td>独占未满尾页追加至满且允许延后封存时，先安装完整尾页，再异步提交。前台 poll 安装 ObjectRef，发布、回收等边界需要排空。required 另需 HISPARSE_DIRECT_ASYNC_SEAL=1。</td></tr>
+<tr><td>借用封存缓冲</td><td>HISPARSE_SEAL_BORROW=1 且 SDK 支持</td><td>begin_sealed_write 借用已封存数据，避免额外整页拷贝。普通路径重新预留窗口复制。禁止借用期间改写。</td></tr>
+<tr><td>响应丢失与撤销</td><td>commit_confirmed 捕获提交阶段 OSError / RuntimeError</td><td>query_commit 只确认同一 op_id、size 和 SHA-256 的结果。abort 释放本机租约，不撤销已提交对象。无法排空时保存目的区间、写租约和错误状态。</td></tr>
+</tbody>
+</table></div>
+<p>源码　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/bridge.py">bridge.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/ops.py">ops.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/private_tail.py">private_tail.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/write_pipeline.py">write_pipeline.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/async_seal.py">async_seal.py</a></p>
+</section>
+<section id="frameworks">
+<div class="kicker">详细设计　09</div>
+<h2>框架接入与页表更新</h2>
+<p>框架决定哪些行已驻留、写到哪个槽、哪些 token 已接受。存储端只处理已指定的对象或区间。判断一条路径能否支撑长上下文持续 decode，要看它能否在本层 top-k 产生后取得真实缺行，并在 attention 读取目标槽前确认完成。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>接入入口</th><th>框架交付的最小单位</th><th>谁完成 HBM 填充</th><th>本机容量约束</th></tr>
+</thead>
+<tbody>
+<tr><td>vLLM HiSparse 分支</td><td>源块内行、热槽、可选稳定请求槽</td><td>外部 SourceLayer 与共享 PageTransfer</td><td>逻辑 Host 块保留，外部源按页持有引用。读写窗口、热缓存和私有尾页分别计费。</td></tr>
+<tr><td>SGLang HiSparse 分支</td><td>请求槽、序列内行、设备行</td><td>DataSystemCoordinator 按层执行缺行计划</td><td>单独限制 P/D 收件缓冲。常规跨请求预填充恢复仍需要设备空间。</td></tr>
+<tr><td>vLLM-Ascend 显式绑定</td><td>原生 resolver 选出的 Host 行与 NPU 槽</td><td>映射 Host 窗口和 AIV 算子</td><td>有界的是新增窗口。原生完整 Host 镜像仍存在。</td></tr>
+<tr><td>公开整页插件</td><td>完整 CPU chunk 或 HiCache 页</td><td>框架原有的 CPU 到设备路径</td><td>插件控制读写窗口，框架继续分配 CPU 主池。无法从整页回调还原真实缺行。</td></tr>
+</tbody>
+</table></div>
+
+<h3 id="vllm">vLLM 的调度、镜像和逐层换入</h3>
+<p>依据 <a href="https://github.com/bitianyuan123/vllm/blob/61f82a792bb21af7b25db19c86c6a5368440c650/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py">61f82a79 的 HiSparseConnector</a>。配置 <code>kv_connector_extra_config.hisparse_source_store</code> 后，调度器以 <code>host_only=True</code> 建立目录会话，worker 独立建立数据会话。当前限制为单 rank、eager、MLA、无投机、单独使用 HiSparseConnector。外部前缀缓存要求 <code>eager_host_mirror=True</code>，防止只剩一个 token 的预填充块漏写。</p>
+<h4>调度器给出页身份，worker 才能确定字节来自哪里</h4>
+<figure>
+<div class="flow"><span>已计算 token 与 prompt</span><i>→</i><span>累计前缀键</span><i>→</i><span>连续且角色齐全的页</span><i>→</i><span>分配 source 和 index 块号</span><i>→</i><span>worker 核验并绑定</span></div>
+<figcaption>前缀导入。调度消息携带逻辑身份及目的块号，跨进程不传物理地址或活动租约。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>调用者和入口</th><th>输入字段</th><th>内部装配</th><th>交给下游的字段</th></tr>
+</thead>
+<tbody>
+<tr><td>KV 管理器绑定 <code>bind_kv_cache_manager</code></td><td>Host 组、indexer 组的 block_size、layer_names、模型与布局</td><td><code>PrefixLayout.rows = lcm(source_rows, index_rows)</code>。按角色、层名和组内子块号构造必需分片集。启用 <code>prompt_prefix_only</code>，接入 Host 块池的回收集合。</td><td><code>layout.shards</code>、两组 ID、每个对齐单元的源块数和索引块数</td></tr>
+<tr><td>调度器 <code>get_num_new_matched_tokens → PrefixScheduler.match</code></td><td>prompt token、cache_salt、已计算数 computed、可命中长度上限</td><td>模型修订、量化、dtype、缓存布局和分片身份参与摘要。只对完整单元累计 token。computed 必须对齐，从其后的候选键批量 resolve，遇缺页或角色不全即停。</td><td><code>(新增 token 数, 是否异步导入)</code> 和 <code>matches[req_id]=(start,stop)</code>。不支持的 LoRA、嵌入输入、可续传请求等不导入。</td></tr>
+<tr><td>分配后 <code>update_state_after_alloc → allocate</code></td><td><code>blocks.get_block_ids()</code>、num_external_tokens、匹配区间</td><td>复核长度。按单元在两个组中切片，块号必须大于零。已在本机的早期前缀也带上，标记 <code>verify_only</code>。</td><td><code>PrefixPage(key,source_blocks,index_blocks,request_id,position,verify_only)</code> 序列</td></tr>
+<tr><td><code>build_connector_meta</code></td><td>请求起点、计划 token 数、新块、CoW、驻留变化、结束请求</td><td><code>commands</code> 只为本次跨越完整 prompt 单元边界的请求安排发布。<code>build_row_mirrors</code> 生成候选行段。回收集合取出后清空。</td><td><code>prefix_loads</code>、<code>prefix_saves</code>、<code>row_mirrors</code>、<code>host_cow_copies</code>、<code>released_sources</code>、<code>residency_updates</code></td></tr>
+<tr><td>worker <code>start_load_kv → start_step → PrefixWorker.load</code></td><td>上一步待处理传输、本轮释放与复制列表、各请求 PrefixPage 序列</td><td>完成上一步遗留提交，释放旧映射，再处理 CoW。逐请求检查位置从零连续，<code>PrefixLookup.retain</code> 持有全部依赖。先验证已有历史，再用 <code>gather_batch</code> 恢复新 indexer 块，最后绑定各层 source。</td><td><code>SourceLayer.pages[block]</code>、<code>verified_pages[req_id]</code>。<code>get_transfer_results</code> 返回 finished_recving、failed_recving，调度侧调用 <code>finish_host_import</code>，失败请求禁用本次外部重试。</td></tr>
+</tbody>
+</table></div>
+<aside><strong>目录查询次数。</strong> <a href="https://github.com/bitianyuan123/vllm/blob/61f82a792bb21af7b25db19c86c6a5368440c650/vllm/v1/hisparse/external_prefix.py">PrefixScheduler 与 PrefixWorker</a> 分属两个进程。匹配、导入及发布验证可各自查目录，调度重试也可能再次查询。稳定 decode 按已绑定的 <code>Page.ref</code> 取数，同一请求每层无需重算前缀键。物理读仍可能访问 worker 和 owner。</aside>
+<h4>Host 块复用与写时复制</h4>
+<p><a href="https://github.com/bitianyuan123/vllm/blob/61f82a792bb21af7b25db19c86c6a5368440c650/vllm/v1/hisparse/block_pool.py">SharedEventQueueBlockPool</a> 的块号只在所属池内有意义。设备块 7 和 Host 块 7 不能因为编号相同而一起释放。每层的 <a href="https://github.com/bitianyuan123/vllm/blob/61f82a792bb21af7b25db19c86c6a5368440c650/vllm/v1/hisparse/external_source.py">SourceLayer</a> 分别维护一张块号到 Page 的映射。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>事件</th><th>修改与顺序</th><th>持有关系和可见性</th></tr>
+</thead>
+<tbody>
+<tr><td>创建或重用块</td><td><code>get_new_blocks</code> 将新分配 ID 加入 released_sources。<code>free_blocks</code> 还会登记属于本池、非空块、引用归零且无前缀哈希的块。</td><td>worker 在新一轮绑定前逐层 <code>release(id)</code>，移除旧映射。哈希仍在的空闲前缀可以继续复用，等块重新分配时再清理。</td></tr>
+<tr><td>读取或克隆</td><td><code>_copy_host_blocks</code> 等待前一轮写事件，<code>clone([(src,dst)])</code> 先快照并临时持有全部源，再替换目标，最后释放临时持有。</td><td>两个块号可指向同一 Page。<code>Page.users</code> 计本层映射及克隆期间的临时持有，框架 <code>block.ref_cnt</code> 另行维护。</td></tr>
+<tr><td>追加或覆盖</td><td><code>_write</code> 以页内行位图更新 <code>valid</code>。仅独占 PrivateTail 且新增位与已有位无交集时可原地追加。共享页或覆盖已有行时构造新版本，局部写保留旧页未改的行。</td><td>一组写返回后才安装新映射，再退役旧页。允许延后封存时表中可先是完整 PrivateTail，完成回调才换成 ObjectRef。共享前必须排空相应任务。</td></tr>
+<tr><td>解除最后一个引用</td><td><code>_retire</code> 递减 users，归零进入 retired。<code>retry_releases</code> 对私有页清理缓存并关闭 owner，对共享页调用 <code>binding.drop()</code>。</td><td>多个分片可以共同持有一个 PrefixBinding。其最后一个 reader 释放 LogicalRef。单次物理读的 ReadLease 在字节消费完成后即可释放。</td></tr>
+</tbody>
+</table></div>
+<h4>触发行镜像和整页发布的实际调用点</h4>
+<ol>
+<li>MLA 写完设备 KV 后调用 <code>HiSparseCacheHandle.finish_kv_update()</code>。非纯 decode、非整图捕获且非 microbatch 的有效层可经回调进入 <code>_enqueue_layer_mirror</code>，在设备组边界提交就绪层。纯 decode 和微批的待处理行由 <code>finish_forward → _finish_mirror_phase → _enqueue_host_mirror</code> 统一处理，受 <code>host_mirror_required</code> 控制。</li>
+<li><a href="https://github.com/bitianyuan123/vllm/blob/61f82a792bb21af7b25db19c86c6a5368440c650/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py">worker</a> 等待槽映射就绪，按实际写入筛选行段。<code>_enqueue_row_dma</code> 将 <code>(source_starts[device_group_index],destination_start,num_rows)</code> 交给 <code>SourceLayer.mirror</code>。目的行经 <code>divmod(dst+i,page_rows)</code> 变为源块号和页内行。不同源写同一目的行会报错。单块调用 <code>writer.write</code>，多个独立块经 <code>write_entries</code>。整块迁移另走 <code>_transfer_external_pages</code>，按块号乘 kernel_block_size 组装连续行。</li>
+<li><code>finish_forward → PrefixWorker.flush</code> 读取 <code>prefix_saves</code>。已有页核对所有层及 indexer 的长度和摘要。新页经 <code>share</code> 将完整私有源复制到公共对象，indexer 独立写入后调用 <code>candidate.publish</code>。只绑定内容相同的胜出版本。发生分歧时停止沿该历史发布，保留请求私有版本。普通 decode 行不追加到公共 prompt manifest。</li>
+</ol>
+<h4>一次真实缺行从选择到消费</h4>
+<figure>
+<div class="flow"><span>逻辑 top-k 与请求批次行</span><i>→</i><span>驻留解析和目标槽分配</span><i>→</i><span>压缩真实 miss</span><i>→</i><span>本层页表与分组读</span><i>→</i><span>等待本层就绪事件</span><i>→</i><span>attention</span></div>
+<figcaption>命中的行只产生 attention 索引。缺行才携带搬移源和写入目标。</figcaption>
+</figure>
+<pre><code>输入    logical_topk_indices、req_id_per_token、host_block_table、num_valid_rows
+组长    hisparse_resolve_residency → physical_topk_indices、valid_topk_counts（可选）
+                                 → swap_host_physical_rows、swap_device_physical_rows、swap_counts
+筛选    column &lt; swap_counts[row] 且 src ≥ 0 且 dst ≥ 0
+路由    stable_slot = request_state_indices[request_offset + req_id_per_token[row]]
+查页    block, off = divmod(src, page_rows)
+        page = SourceLayer.pages[block]
+组装    reader = 私有尾页或 page.transfer
+        item = (page.ref, raw_hot, source_layout, hot_layout, [(off, dst), ...])
+提交    gather_scoped([(reader, request_id, item), ...]) → _mark_staged(copy_stream)
+消费    wait_for_staged_swap() → physical_topk_indices → attention</code></pre>
+<p><a href="https://github.com/bitianyuan123/vllm/blob/61f82a792bb21af7b25db19c86c6a5368440c650/vllm/v1/hisparse/runtime.py">HiSparseRuntime</a> 由 MLA 索引组 <code>convert_logical_to_physical_topk</code> 进入。启用请求亲和时才附带 stable_slot，并转换为字符串作为传输请求标识。按微批和共享行区间复用压缩计划，组内跟随层各自查自己的页。预填充分支 <code>gather_mask</code> 按 miss_mask 选择并排除空块。decode 的 <code>compact_pairs</code> 按 counts 选取，<code>gather</code> 严格检查 valid、目标范围与冲突。这里的压缩在 Python 中导出行对，包含设备到主机同步。</p>
+<aside><strong>失败保护。</strong> 可确认传输已结束的换入异常会在 <code>_swap_rows</code> 中把整组 <code>device_global_indices</code> 置为 −1，抛出错误并阻止消费。若发生 DrainError，TransferGuard 记录故障，持有未排空资源并要求 worker 重启。当前实现没有独立调用名为 <code>rollback_remote_identity</code> 的 CUDA 算子。</aside>
+
+<h3 id="sglang">SGLang 的逻辑行、设备槽和逐步写回</h3>
+<p>依据 <a href="https://github.com/bitianyuan123/sglang/blob/c50af1a2085ee5ed27703c6443196105215b6588/python/sglang/srt/managers/hisparse_datasystem.py">c50af1a2 的 DataSystemCoordinator</a>。ModelRunner 读到 <code>hisparse_cfg.sparse_extra_config["datasystem"]</code> 才替换默认 coordinator。要求关闭 CUDA Graph、CUDA DSA、连续 MLA 行、<code>index_kpool=1</code> 且无草稿 token。共享前缀需显式 compatibility_id 和 TP=PP=1。配置 HiCache 整页插件不会触发此替换。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>索引表</th><th>写入或变化时刻</th><th>下一次如何读取</th></tr>
+</thead>
+<tbody>
+<tr><td><code>req_to_token[slot,p]</code></td><td>预填充分配和恢复、decode 新行分配时填入全局逻辑位置。slot 为 <code>req.kv.req_pool_idx</code>。</td><td>用于索引页定位。访问设备 KV 时还需经 <code>translate_loc_from_full_to_hisparse_device</code> 转为物理行。</td></tr>
+<tr><td><code>req_to_host_pool[slot,p]</code></td><td>P/D 收件期可以是真实 Host 入口槽。准入完成后 <code>_set_logical_rows</code> 写入序列内行号 p。以后每次上一行写回成功才追加该位置。</td><td>原生规划器将值导出到 miss_src。按 <code>divmod(p,page_size)</code> 查 <code>state.pages[layer,page]</code>，不能用 p 直接访问入口缓冲。</td></tr>
+<tr><td><code>req_to_device_buffer[slot,j]</code></td><td>请求获得设备缓冲时建立，容量增长时更新。最新 token 使用保留槽，<code>map_last_loc_to_buffer</code> 更新新逻辑行到该槽的映射。</td><td>给出实际设备行。逐层规划器读取 <code>req_device_buffer_token_locs</code> 并用 <code>req_device_buffer_tokens</code> 比较身份，LRU 选择替换槽。槽地址与内容身份分别维护。</td></tr>
+</tbody>
+</table></div>
+<h4>从预填充恢复到 decode 准入</h4>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>触发点</th><th>输入与处理</th><th>输出及失败边界</th></tr>
+</thead>
+<tbody>
+<tr><td><code>ScheduleBatch.prepare_for_extend</code>，在生成 extend 输入前</td><td><code>restore_prefill_prefixes → _restore_one</code> 从原有对齐前缀后查找。按剩余容量、可命中上限和至少保留一个待计算 token 限制长度。<code>_retain_prefix</code> 遇角色不完整或无法持有即止。有本地历史时还要验证字节。</td><td><code>_restore_pages</code> 分配逻辑行，经 <code>gather_batch</code> 恢复 indexer 和 KV 到设备。更新 prefix_len、匹配数、storage_hit_length。<code>alloc_for_extend</code> 消费新位置，正常分配失败会释放新行并退回计数。</td></tr>
+<tr><td>预填充结果处理器，进入 decode</td><td>先执行 checkpoint，再 <code>admit_request_into_staging</code>。等待生产流，取 req_to_token，翻译设备行。<code>_admit</code> 创建私有请求，将完整 prompt 页和尾页送入 <code>_write_rows</code>。</td><td><code>requests[slot]</code> 持有页表、length、owner 和公共引用。逻辑行表设置后将开始与完成事件放入 ack_staging_queue。正常结束且不进 decode 的预填充请求在释放前另走 <code>publish_finished_prefill</code>。</td></tr>
+<tr><td>完整 prompt 页的共享条件</td><td>键包含兼容标识、salt、额外键、dtype、页尺寸、层和索引描述及累计 token。整页从行零写满时组合 <code>kv{layer}</code> 与 <code>index{layer}</code>。indexer 逻辑页必须连续且对齐。</td><td>全部角色成功后才发布。已存在页必须逐项核对大小和摘要，若不匹配，活跃请求从该处改走私有写。多模态、LoRA、会话及不满足键条件的请求跳过公共复用。</td></tr>
+<tr><td>P/D 分离时的另一种准入</td><td><code>prepare_pd_receive</code> 尝试持有公共前缀，计算按页对齐的剩余入口容量。<code>admit_request_direct</code> 将后缀从 Host 入口写入私有页，已持有前缀只恢复 indexer 并绑定 KV 引用。</td><td>短请求预载完成并排空后归还入口槽，再写逻辑行号。另可显式启用凭据保护的快照交接，校验长度、公共键和私有分片。该路径会把私有 KV 复制到接收端请求所有的对象。</td></tr>
+</tbody>
+</table></div>
+<h4>先备份上一行，再为本步选择热槽</h4>
+<figure>
+<div class="flow"><span>prepare_for_decode</span><i>→</i><span>备份上一 token 的各层行</span><i>→</i><span>映射本步保留槽</span><i>→</i><span>DSA 逐层选择 top-k</span><i>→</i><span>补齐缺行才返回索引</span></div>
+<figcaption>SGLang 将上一步产生的 KV 在下一步准备阶段备份。每一步的写回时机与 vLLM 不同。</figcaption>
+</figure>
+<pre><code>map_last_loc_to_buffer(seq_lens, out_cache_loc, req_pool_indices, ...)
+    首次备份标记或 state.length == seq_len - 1 时跳过
+    p = seq_len - 2
+    src = req_to_device_buffer[slot, min(p, device_buffer_size)]
+    _write_rows(state, start=p, rows=[src], tensors=kv_layers, decode=True)
+    req_to_host_pool[slot,p] = p
+    更新新 token 的 full_to_hisparse_device_index_mapping
+
+swap_in_selected_pages(req_pool_indices, compressed_seq_lens, top_k_result, layer_id)
+    原生规划器 record_plan=True、skip_io=True → 设备槽表与 miss_src、miss_dst、miss_count
+    仅保留 column &lt; miss_count 的 (slot, source, target)
+    page, off = divmod(source, page_size)
+    transfer, ref = requests[slot].pages[layer,page]
+    gather_scoped → 完成本层及共享索引组指定层 → 返回 top_k_device_locs_buffer</code></pre>
+<p><code>_write_rows</code> 要求 start 等于 state.length，按页拆分并组装 <code>(src,offset)</code>。私有写交给 <code>write_layers</code>，允许使用 PrivateTail。整次成功后更新 <code>state.pages</code> 和 <code>state.length</code>，随后登记延迟封存回调、退役旧版本。<code>req_to_host_pool</code> 由调用者更新。请求结束时 <code>release_request</code> 归还框架资源，排空封存、关闭私有 owner、释放公共持有。最后一个无需继续 decode 的 token 没有必然发生的下一步备份。</p>
+<p><a href="https://github.com/bitianyuan123/sglang/blob/c50af1a2085ee5ed27703c6443196105215b6588/python/sglang/srt/layers/attention/dsa_backend.py">DSA attention 后端</a> 调用 <code>swap_in_selected_pages</code>。组长使用原生驻留判定并导出计划，<code>_apply_plan</code> 先验证 <code>source &lt; state.length</code>，按请求槽和页分组，再把 <code>(ref,kv_layers[layer],row_layout,row_layout,pairs)</code> 与 request_id 交给共享读接口。跟随层只在组长完成并登记 <code>_ready_shared_layers</code> 后复用目标索引。</p>
+<aside><strong>故障范围。</strong> 普通换入失败会按请求槽和失败源行清除组长层中对应的驻留身份，并抛错阻止 attention。CUDA 计划导出或传输无法确认排空时，<code>requires_healthy_device</code> 记录设备故障并拒绝后续请求。计划导出仍有 <code>.tolist()</code> 同步，同进程 CUDA 组合、真实多步尾延迟与 P/D 现场时序仍需验证。</aside>
+
+<h3 id="ascend">vLLM-Ascend 的显式外部页绑定</h3>
+<p><a href="https://github.com/bitianyuan123/vllm-ascend/blob/c59a2b2590dd02b49de6bdf03a149875d8fd31a1/vllm_ascend/hisparse/external_pages.py">c59a2b2 的 worker 接口</a> 由掌握 Host 块身份与生命周期的集成方调用。普通启动不会自动发布、准入或回收外部页。限 eager、目标层、私有 Host 池、同步恢复和 staged。每个 <a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/ascend.py">AscendPageSource</a> 只接受一个打包分片。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>接口与调用者</th><th>参数及处理</th><th>输出或所有权</th></tr>
+</thead>
+<tbody>
+<tr><td>镜像完成后调用 <code>publish_external_page</code></td><td>layer_name、source、block、prefix、valid_rows、expected_schema。检查无未提交工作且块非零，等待 DMA 流，取 <code>host_cache.narrow</code> 对应的完整物理页。</td><td>按 schema 生成键，转换布局并发布当前层角色，返回 page_key。持有原镜像到方法返回。</td></tr>
+<tr><td>批次外层 <code>admit_ascend_layers</code> 与 <code>bind_external_pages</code></td><td>给定多层 source、Host 块到累计前缀的映射和显式 local_blocks。共享一次存储会话，检查全部层的角色与布局，持有依赖。绑定前重置热槽身份。</td><td>得到有作用期的块到 ObjectRef 或本地标记的映射。拒绝未登记块和活动块冲突重绑，作用域退出时解除绑定与持有。</td></tr>
+<tr><td>原生 <code>HiSparseNPUOps._gather</code></td><td>原生 resolver 已决定缺行与目标。source、destination、counts 或 mask、可选 state 一次拷到 CPU，过滤无效行并检查重复目的槽。按 <code>divmod(src,page_rows)</code> 查块，不再除压缩率。</td><td>本地行用 index_copy_，外部行分组用 gather_batch，合并到有限映射窗口。每批提交 AIV compact gather 并同步流，确认后才能复用窗口。</td></tr>
+<tr><td>需要回填 attention 索引时</td><td><code>idx = (dst // block_size) × attention_stride + dst % block_size</code>，有效目标包括原本命中的槽。</td><td>所有批次完成后才写 attention。失败时将可用的输出索引置 −1，锁定故障源。解绑时排空映射并重置热槽。</td></tr>
+</tbody>
+</table></div>
+<p>该路径保留原生全量 Host 行号、镜像及 CoW。当前可复用的部分是页契约、缺行处理和已校验的分批读取。解除完整 Host 镜像仍需要调度端提供稳定页身份与代次，并重定向行写和 CoW。映射窗口的 AIV 读取不能证明远端直接写入 NPU HBM。</p>
+
+<h3 id="plugins">公开工厂支持的整页接入</h3>
+<p>不修改框架时，vLLM 可通过 <code>OffloadingConnector → TieringOffloadingSpec → SecondaryTierFactory</code> 加载外部类。SGLang 可通过 <code>StorageBackendFactory.create_backend("dynamic", ...)</code> 加载 HiCacheStorage 子类。两条入口只接受主机 staged 配置，对设备直读或附加热缓存配置显式报错。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>外置实现</th><th>上游输入与处理</th><th>返回语义</th></tr>
+</thead>
+<tbody>
+<tr><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/framework_vllm.py">HiSparseTier</a></td><td><code>lookup(OffloadKey,ReqContext)</code> 保留原始键末尾的组号。异步查找先返回 RETRY，调度步末 flush。载入前在管理器锁内调用一次 materialize。后台单线程按 <code>chunk_id × row_stride</code> 读写固定的 CPU 主池。</td><td>无可用槽时按框架协议返回无操作成功。队列超限报告失败。<code>get_finished_jobs</code> 仅返回已完成任务，部分载入报告 successful_keys，失败键转 MISS。drain 后才允许复用主池。</td></tr>
+<tr><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/framework_sglang.py">HiSparseStorage</a></td><td>以 <code>interface_v1=1</code> 接收 keys 和 host_indices。按 <code>l3_page_span</code> 校验长度、对齐、页内连续性与重复目标。v2 还携带池名、尾窗或全页策略，合并同池工作并复用一个平坦临时页。</td><td>批量读写返回逐项结果。KV 首缺即止，附属池按 ALL_PAGES 或 TRAILING_PAGES 求合法终点集合供跨 rank 求交。例如第 3 页缺失而尾窗为 2，五页中可恢复 1、2、5 页。未支持 unified、拆头或 BLOCK_GROUPS。</td></tr>
+<tr><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/framework_pages.py">HostPages</a></td><td>兼容标识、框架布局域和原始键决定地址。按完整 <code>data</code> 角色查找。读按地址去重，每批不超过 128 个唯一对象且不超过窗口字节限额。写先核对已有摘要，未命中调用 put_batch 和逐页发布。</td><td>查找与搬移独立，读前再次 resolve。缺对象按二分隔离，同一对象可以散射到多个槽。无论消费成功或异常都归还 ReadLease。清理框架缓存不会自动删除共享对象。</td></tr>
+</tbody>
+</table></div>
+<aside><strong>部署选择。</strong> 只需跨请求恢复完整前缀时，优先使用公开工厂。要验证活跃 decode 的冷行直读、按层缓存和设备完成语义，选择对应 HiSparse 分支。两种入口的键域不同，迁移前需重新预热。比较性能时分别记录整页恢复和逐层换入，不能将整页命中率直接换算成 TPOT。</aside>
+</section>
+<section id="operators">
+<div class="kicker">详细设计　10</div>
+<h2>从缺行计划到字节搬移</h2>
+<figure id="fig-10">
+<div class="fhead"><b>10</b>算子数据流 · 压缩计划不改变目标身份<a href="#fig-10" aria-label="跳到图 10">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 471" role="img" aria-label="算子数据流 · 压缩计划不改变目标身份" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-10" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="14" y="12" width="248" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="138.0" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">规划结果</text>
+<text x="138.0" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">src · dst · mask</text>
+<path d="M264 46 L317 46" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-10)"/>
+<rect x="320" y="12" width="304" height="68" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="472.0" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">过滤无效项</text>
+<text x="472.0" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">compact_by_mask</text>
+<path d="M627 46 L686 46" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-10)"/>
+<rect x="689" y="12" width="255" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="816.5" y="41.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">行对 P</text>
+<text x="816.5" y="64.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">[src_row, dst_row]</text>
+<path d="M817 81 V107 H473 V133" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-10)"/>
+<rect x="316" y="136" width="314" height="61" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="473.0" y="161.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">可选的来源分组</text>
+<text x="473.0" y="184.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">compact_by_reach</text>
+<path d="M316 165 H143 V228" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-10)"/>
+<path d="M631 165 H813 V228" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-10)"/>
+<rect x="14" y="231" width="259" height="61" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="143.5" y="256.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">本地组</text>
+<text x="143.5" y="279.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">P[0], P[3]</text>
+<rect x="684" y="231" width="261" height="61" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="814.5" y="256.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">远端组</text>
+<text x="814.5" y="279.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">P[1], P[2]</text>
+<path d="M143 293 V325 H313" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-10)"/>
+<path d="M813 293 V325 H635" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-10)"/>
+<rect x="316" y="298" width="316" height="59" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="474.0" y="322.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">按组生成字节段</text>
+<text x="474.0" y="345.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">compile_spans</text>
+<path d="M474 358 L474 392" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-10)"/>
+<rect x="175" y="395" width="598" height="60" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="474.0" y="420.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">按原目的偏移写入，不重新排列 attention 下标</text>
+<text x="474.0" y="443.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">(src_offset, dst_offset, length)</text>
+</svg></div>
+<figcaption>这是公共工具的等价分解。框架可直接交付有效行对。可达性分组保留原计划位置，远端源还需要查对象和区间映射。</figcaption>
+</figure>
+<pre>src  = [[2, -1, 1], [5, 2, -99]]
+dst  = [[4, -1, 2], [8, 6,  -1]]
+mask = dst &gt;= 0
+P    = [(2,4), (1,2), (5,8), (2,6)]
+local = [True, False, False, True]
+local_idx  = [0,3]   local_pairs  = [(2,4), (2,6)]
+remote_idx = [1,2]   remote_pairs = [(1,2), (5,8)]</pre>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>API 与作用</th><th>Input</th><th>Process</th><th>Output 与边界</th></tr>
+</thead>
+<tbody>
+<tr><td>compact_by_mask</td><td>同形的 src、dst、布尔 mask</td><td>按同一位置筛选两端，校验选中行。图中负数是未选中的哨兵。</td><td>紧凑 N×2 行对。mask 由调用者决定。</td></tr>
+<tr><td>compact_by_reach</td><td>行对 P，逐项布尔 local</td><td>按来源分两组，保留在 P 中的索引。</td><td>两组 (indices,pairs)。本地可达不等于已在 HBM 命中。</td></tr>
+<tr><td>compile_spans</td><td>源、目的 RowLayout，pairs，两个缓冲区字节数</td><td>检查源、目的段长度一致，计算页、页内行、段偏移，验证实际边界。有条件时对至多 4 个行对走短计划。</td><td>N×段数 个三元组 (源偏移,目的偏移,长度)。不同的分段方式须先通过布局绑定对齐。</td></tr>
+<tr><td>merge_adjacent_spans</td><td>按计划顺序的三元组</td><td>仅当源尾和目的尾都紧接下一段时合并。</td><td>拷贝段数减少。不能借此把未请求的间隙写到设备。</td></tr>
+<tr><td>gather_rows</td><td>src_buffer、dst_tensor、两端布局、pairs、stream、mapped</td><td>从主机视图按段取数据。CPU 直接复制，CUDA 按映射能力或 pinned 暂存路径分批执行。</td><td>Completion。源读租约和目的张量必须保留到最后一次访问结束。</td></tr>
+<tr><td>gather_cached_batch</td><td>一组已固定的槽、目标、布局和行对</td><td>检查可用的 CUDA 目标和消费流，提交批量 H2D。</td><td>完成前不允许缓存淘汰或复用槽。单项可走 gather_cached_rows。</td></tr>
+<tr><td>write_blocks</td><td>src_tensor、dst_buffer、两端布局、pairs、stream、mapped</td><td>按目标页内行写有效段。D2H 暂存路线在完成后散写，映射路线可直接写主机地址。</td><td>Completion，不包含提交凭据。不会更新页表或发布清单。</td></tr>
+<tr><td>Completion.wait</td><td>已提交操作持有的 event、buffers、finalize、release</td><td>等待事件，执行收尾并释放预算。CPU 同步路径可以没有事件。</td><td>成功后可消费。无法确认设备结束时抛 DrainError，保留仍在使用的缓冲。</td></tr>
+</tbody>
+</table></div>
+<h3>从早期名称到当前实现</h3>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>早期设计术语</th><th>当前源码入口</th><th>实现范围</th></tr>
+</thead>
+<tbody>
+<tr><td>GatherRows / WriteBlocks</td><td>ops.gather_rows / ops.write_blocks</td><td>公共字节搬移接口。原生库可按能力调用 hisparse_copy_device 等函数。required 冷读可直接把段交给 provider。</td></tr>
+<tr><td>compact_plan&lt;ByMask&gt; / &lt;ByReach&gt;</td><td>layout.compact_by_mask / compact_by_reach</td><td>有独立参考实现和测试。vLLM 使用 compact_pairs、gather_mask 等分支，SGLang 使用 plan_only 结果。不能统计为每层固定执行的两个内核。</td></tr>
+<tr><td>resolve + reach（V0、G2b）</td><td>框架驻留决策 + 页表绑定 + 缓存分类</td><td>V0 提议在 vLLM 检查常驻与热身份后按源块查可达性。G2b 提议在 SGLang 命中判定后、驱逐配对前按主机行查来源。二者都需保留原选择位置和计划代次。当前没有跨框架统一的融合内核。</td></tr>
+<tr><td>rollback_remote_identity</td><td>框架各自的失效处理</td><td>vLLM 可恢复失败撤销相关组身份，SGLang 按请求和源行清理。对未排空 DMA 还要隔离目标，清掉身份不足以允许复用。</td></tr>
+</tbody>
+</table></div>
+<p>源码　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/layout.py">layout.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/ops.py">ops.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/bridge.py">bridge.py</a></p>
+<p><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/onload_tests/test_operators.py">行对、分段和保护区测试</a>　·　<a href="hisparse-r8-layout-atlas.html#ops">图 K11 · 两个方向的地址公式</a></p>
+</section>
+<section id="policy">
+<div class="kicker">详细设计　11</div>
+<h2>整页、精读与同源共享</h2>
+<figure id="fig-11">
+<div class="fhead"><b>11</b>staged 的读取粒度决策<a href="#fig-11" aria-label="跳到图 11">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 395" role="img" aria-label="staged 的读取粒度决策" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-11" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="15.0" y="11" width="288.6666666666667" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="159.33333333333334" y="40.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">缺行段</text>
+<text x="159.33333333333334" y="63.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">src_offset · n</text>
+<path d="M307.6666666666667 45.0 L331.6666666666667 45.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-11)"/>
+<rect x="335.6666666666667" y="11" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="480.0" y="40.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">按校验块扩展</text>
+<text x="480.0" y="63.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">floor / ceil</text>
+<path d="M628.3333333333334 45.0 L652.3333333333334 45.0" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-11)"/>
+<rect x="656.3333333333334" y="11" width="288.6666666666667" height="68" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="800.6666666666667" y="40.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">合并相交段</text>
+<text x="800.6666666666667" y="63.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">gap · max_ranges</text>
+<path d="M795 81 V102 H478 V126" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-11)"/>
+<rect x="292" y="129" width="372" height="65" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="478.0" y="156.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#614d8e">区间成本与对象大小比较</text>
+<text x="478.0" y="179.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">cost / ref.size</text>
+<path d="M292 161 H146 V229" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-11)"/>
+<path d="M665 161 H817 V229" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-11)"/>
+<rect x="15" y="232" width="268" height="64" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="149.0" y="259.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">整对象</text>
+<text x="149.0" y="282.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">S + src_offset</text>
+<rect x="679" y="232" width="266" height="64" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="812.0" y="259.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">紧凑区间</text>
+<text x="812.0" y="282.0" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">T + remapped_offset</text>
+<text x="145" y="215" text-anchor="middle" font-size="14" font-weight="650" class="" style="fill:#18354b">整页更合适</text>
+<text x="819" y="215" text-anchor="middle" font-size="14" font-weight="650" class="" style="fill:#18354b">区间更合适</text>
+<path d="M146 297 V348 H306" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-11)"/>
+<path d="M813 297 V348 H653" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-11)"/>
+<rect x="310" y="315" width="340" height="68" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="480.0" y="344.0" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">校验后按原目标复制</text>
+<text x="480.0" y="367.0" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#18354b">dst_offset · n</text>
+</svg></div>
+<figcaption>无可验证的区间粒度、明确整页读取或需要整页准入时，直接读整对象。图示为具有分块校验能力时的动态选择。RH2D 的 owner 直写按另外的授权与设备段计划执行。</figcaption>
+</figure>
+<div class="formula">lo = floor(start / chunk) × chunk
+hi = min(size, ceil((start + length) / chunk) × chunk)
+cost = total + fixed_cost_bytes + (count − 1) × marginal
+marginal = packed ? sge_cost_bytes : range_cost_bytes</div>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>决策</th><th>输入与处理</th><th>输出</th></tr>
+</thead>
+<tbody>
+<tr><td>写时分块</td><td>HISPARSE_SPARSE_CHUNK_BYTES 默认 0。写入时按选定大小生成校验信息，读旧对象要看其自身描述。</td><td>ObjectRef.chunk_bytes 和 chunk_digests。摘要大小随分块数增长，不能忽略目录成本。</td></tr>
+<tr><td>读时规划</td><td>HISPARSE_READ_POLICY 取 page / sparse / auto，亦可取 0 / 1 / 2。默认 page。auto 合并阈值至少为 marginal，超出区间数上限时保留最大的间隙。</td><td>缺省最多 8 段。auto 下 cost 超过页大小的 65% 时用整页。非 packed 的额外暂存另受页大小和窗口约束。</td></tr>
+<tr><td>按键重排</td><td>HISPARSE_PACKED_INTERVALS 控制原生多区间能力。HISPARSE_PACKED_REORDER 默认 1，在适用批次中减少重复键导致的拆批。</td><td>发送顺序可变，逐项返回次序及原目标保持不变。重排本身不保证少读字节。</td></tr>
+<tr><td>同源共享</td><td>HISPARSE_SHARE_RANGES=1 且可用 packed。仅考虑同一授权作用域内相等的不可变 ref，区间并集不额外跨空隙，受代价、数量和预算约束。</td><td>一份物化可供不同目标使用。不能凭对象名跨授权合批。</td></tr>
+<tr><td>区间映射</td><td>RangeMap.offset(source_offset,size) 从已校验的物化范围定位。</td><td>返回紧凑视图偏移。源行号与物理读缓冲位置解耦，越界或缺段不能静默填零。</td></tr>
+</tbody>
+</table></div>
+<aside>读放大应区分三种量。① 所有目的槽得到的有效字节。② 去重后的源字节。③ SDK 实际物化字节。用③除以②衡量取数放大。用③除以①衡量共享效果，后者可以小于 1。另记线上传输和校验字节，不从物化量推断总线带宽。</aside>
+<p><a href="hisparse-r8-layout-atlas.html#shared">图 K14 · 六个目的槽共享四个源行</a>　·　<a href="hisparse-r8-layout-atlas.html#sge">图 K15 · 三个 SGE 组装为两个 WR</a></p>
+<p>源码　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/sparse_reads.py">sparse_reads.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/packed_reads.py">packed_reads.py</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/page_store.py">page_store.py</a></p>
+</section>
+<section id="datasystem">
+<div class="kicker">详细设计　12</div>
+<h2>DataSystem 页协议与存储服务</h2>
+<p>计算节点 A 的 reader 负责查清单、增减引用和取数。writer 显式连接选定的存储节点 B，提交不可变对象。两者使用同一认证租户。一个会话只配置一个写入目标，读批次可以含多个存储节点上的对象。一次准入解析出逻辑页及其各角色的对象身份。每步每层先在框架中判断驻留，只有缺失数据才进入读路径。</p>
+<aside>三个独立的判断决定一次请求能否消费数据。清单给出该读哪个版本，逻辑引用约束对象生存期，物理租约保护本次读取的缓冲区。只有完成字节校验且目标对消费流可见，才能更新驻留状态。任何本地元数据命中都不能替代后两项。</aside>
+
+<h3 id="ds-identity">对象身份、清单与读者持有的数据</h3>
+<p>命名空间应覆盖模型、量化和布局、TP 分片、索引器版本与允许共享的范围。用 <code>H(x)</code> 表示对 UTF-8 标识符求 SHA-256 的十六进制结果。公共作用域为 <code>hs1.H(namespace).m</code> 或 <code>hs1.H(namespace).p</code>，分别表示纯内存和写穿持久层。租户隔离由已认证的 DataSystem 会话保证。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>生产者与结构</th><th>输出字段</th><th>消费过程与有效期</th></tr>
+</thead>
+<tbody>
+<tr><td><code>_payload_ref(op_id, data)</code><br><code>ObjectRef</code></td><td><code>key, size, digest, durable, op_id</code>，可选 <code>chunk_bytes, chunk_digests</code></td><td><code>size</code> 为载荷字节数，<code>digest</code> 为整对象 SHA-256。普通键后缀为 <code>data.H(op_id).size.digest</code>。同一内容在不同操作下可以有不同键。引用不含 worker 地址、物理地址、访问权限或活跃租约。</td></tr>
+<tr><td>分块对象 <code>data2</code></td><td>键后缀为 <code>data2.H(op_id).size.binding</code>。<code>_binding</code> 由长度、整对象摘要、实际块宽和二进制摘要表计算，不单独序列化。</td><td>每块 32 B，按源顺序拼接，JSON 使用 Base64。<code>from_dict</code> 校验表长并重建绑定，<code>_check_ref</code> 重算作用域内的预期键。更改块宽或摘要表会改变键。</td></tr>
+<tr><td>对象提交记录</td><td><code>{type: "object", ref: ObjectRef.to_dict()}</code></td><td><code>intent.H(op_id)</code> 记录预期内容，普通模式的 <code>receipt.H(op_id)</code> 记录确认结果。重试沿用原操作标识、字节和写入配置。</td></tr>
+<tr><td>共享页清单</td><td><code>manifest.H(page_key)</code> → <code>{type: "manifest", page: page_key, shards: {role: ref_dict}}</code></td><td><code>role</code> 由适配器定义，可区分层、分片或平面。<code>_manifest_refs</code> 逐项还原 <code>ObjectRef</code>。清单完整发布后，读者可以只读取当前层需要的角色。</td></tr>
+<tr><td>准入快照 <code>_ResolvedPages</code></td><td><code>_pages[page_key]</code> 为只读 <code>role → ObjectRef</code> 或 <code>None</code>，另存本地 <code>_epoch</code>，启用活跃表时有 <code>_revision, _sizes</code>。</td><td>只保存本次准入观测到的映射，尚未增引。没有跨页事务快照保证。最长连续前缀由框架依据页序和所需角色决定，遇缺页不得跨过空洞。</td></tr>
+<tr><td><code>LogicalRef</code></td><td><code>_client, _shards, _keys, _drop_manifest, _lock</code>，对外按 <code>held[role]</code> 取引用。</td><td>持有去重后的数据键引用。<code>release()</code> 先解除活跃清单占用，再经 <code>decrease_refs</code> 归还。部分失败保留待释放键并抛出 <code>IncompleteRelease</code>，调用者保留句柄重试。</td></tr>
+<tr><td><code>ReadLease</code></td><td>只读 <code>view</code>、本地释放回调和锁。只有 <code>acquire_sparse_reads</code> 额外填充 <code>ranges</code>。</td><td>每个调用者独立释放。最后一次 CPU 或设备访问排空后才能归还。<code>release()</code> 释放该视图，最后一个订阅者退出才归还底层窗口。框架中的 <code>Page.users</code> 另行管理页别名。</td></tr>
+</tbody>
+</table></div>
+
+<h3 id="ds-admission">准入解析、逻辑引用与目录一致性</h3>
+<div class="flow"><span>有序 page_keys</span><i>→</i><span>去重并构造 manifest 键</span><i>→</i><span>目录探测与读取命中记录</span><i>→</i><span>核对 page 和各角色引用</span><i>→</i><span>持有实际采用的页</span></div>
+<ol>
+<li><code>resolve(page_keys)</code> 按输入顺序返回列表，保留重复项。<code>_resolve_unique</code> 去重，<code>_read_records</code> 每批最多 1000 个键。先 <code>_present</code>，再 <code>get(hits)</code> 读 JSON。确定缺失返回 <code>None</code>。应答不完整、存在性探测后对象消失、页名不符、摘要绑定错误均中止，不能当作普通缺页。</li>
+<li><code>resolve_snapshot(page_keys)</code> 复用同一解析器。<code>snapshot.retain(key)</code> 对数据键去重并调用 <code>increase_refs</code>，再检查数据键和清单键仍存在。部分增引失败须先归还成功项。直接调用 <code>store.retain(key)</code> 会重新解析该页，随后只复查分片存在性。对稳定前缀，后续 decode 直接使用已持有的映射。新准入、快照失效或显式再次 retain 仍可能重新查目录。</li>
+<li>多页共享同一释放时刻时，用 <code>with snapshot.retain_group(keys) as pages</code>。它跨页去重依赖，每组至多 10000 个数据键，分批增引，再分批校验依赖和全部清单。返回只读页映射，退出时统一释放。若页将独立淘汰，应分别持有 <code>LogicalRef</code>。此接口可供适配器选择，现有调用点不会自动改为整组持有。</li>
+<li><code>HISPARSE_LIVE_MANIFEST_BYTES</code> 默认为 0。开启后，只有成功持有的正命中可进入同一进程、同一公共 store 的活跃表。按清单序列化值长度计费，预算不足不影响当前持有，最后一个读者退出即移除。命中可省去读取清单内容，仍需增引与存在性检查。版本变化时重新解析并比较，离线清理递增本地 epoch。不同进程和凭据不能共用该表。</li>
+</ol>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>接口边界</th><th>B089</th><th>本次主线版本</th></tr>
+</thead>
+<tbody>
+<tr><td>目录是否存在</td><td>内存和持久对象均由 <code>query_object_sizes</code> 判断大小是否大于零。<code>QuerySizeReqPb.require_complete = 6</code> 经本地或远程客户端透传，worker 的 <code>ConfirmKeys</code> 要求每键有明确结论。路由失败后只有后备元数据确实命中才可补证。</td><td>内存对象走 <code>exist</code>，持久对象走 <code>query_object_sizes</code>。后者在客户端用 <code>QuerySize(..., true)</code> 核对返回状态和条数，未使用 B089 的同名线协议字段。</td></tr>
+<tr><td>只查目录和读取局部字节</td><td colspan="2"><code>QueryMetaReqPb.skip_add_location = 7</code> 由涉及该查询的 worker 设置并在重定向时保留，避免把请求方提前登记为完整副本。部分读取不能据此得到本地完整页。该字段作用于底层 QueryMeta，不能把整次 <code>resolve</code> 视作一次仅查目录的 RPC，读取清单本身还要 Get。老 master 可能忽略新增字段。</td></tr>
+<tr><td>固定写入端与本地读路由</td><td>显式指定两个端点，禁用 <code>enable_cross_node_connection</code>。写端经 <code>PutToWorker</code> 指向指定地址。</td><td>reader 开启 <code>enable_local_cache</code>，writer 关闭它并选择 <code>REQUIRED_SAME_NODE</code>。原生写端经过 <code>BuildSetRouteContext</code>，多区间读取要求本地 worker 路由。</td></tr>
+</tbody>
+</table></div>
+<p><code>locations(refs)</code> 每 64 个对象查询一次 <code>get_object_locations</code>，返回有序的 <code>(size, worker_ids)</code>。这是放置核对和特定恢复流程的接口。正常 decode 不必逐 token 调用。</p>
+
+<h3 id="ds-read">整对象读取、预取与窗口释放</h3>
+<div class="flow"><span>ObjectRef 或精确读计划</span><i>→</i><span>复用在途项或预留窗口</span><i>→</i><span>加载并校验</span><i>→</i><span>唤醒各自的读者</span><i>→</i><span>设备读取排空</span><i>→</i><span>最后一次释放</span></div>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>入口与输入</th><th>内部处理</th><th>输出与失败边界</th></tr>
+</thead>
+<tbody>
+<tr><td><code>_ReadPool.reserve(refs)</code></td><td>按完整引用或完全相同的 <code>_SparsePlan</code> 查 <code>_pending</code>。只为新增项一次预留总字节数，重复项各增 <code>_Fetch.users</code>。<code>_Fetch</code> 还保存 <code>ready, buffer, view</code>。</td><td>返回按输入排列的 <code>entries</code> 和需要加载的 <code>fresh</code>。容量不足抛 <code>ReadWindowFull</code>。窗口是 SDK 计费上限，未覆盖全部 worker SHM、RPC 暂存或驱动注册开销。</td></tr>
+<tr><td><code>prefetch(ref, executor=...)</code></td><td><code>subscribe</code> 同步检查和预留。首位订阅者向调用方线程池提交 <code>_load_read</code>，显式传 <code>None</code> 则当前线程执行。后续读者订阅同一 <code>ready</code>。<code>get_read_only_buffers([key])</code> 后由 <code>_verified_buffer</code> 验长度及整对象 SHA-256。</td><td>返回 <code>Future[ReadLease]</code>。取消其中一个订阅不撤销其他读者的读取。回调处理完成或取消后才减计数。预取可选，当前入口读取整对象。</td></tr>
+<tr><td><code>acquire_read(ref)</code></td><td>先校验引用，再同步加载或等待在途读取，成功后为当前读者切一个只读视图。</td><td>返回一份租约。失败解除该读者持有。常规预取与整对象按需读可共用在途项，稀疏计划与整对象的键不同。</td></tr>
+<tr><td><code>acquire_reads(refs)</code><br><code>acquire_reads_with_stats</code></td><td><code>_fetch_batch</code> 每次最多按 <code>_NATIVE_GET_LIMIT = 10000</code> 个新增项调用加载器。<code>_load_read_batch</code> 校验数量，逐项检查非空、长度和摘要。共享结果分别完成各项的 <code>ready</code>。</td><td>按原序返回独立租约。任一项失败时，本调用已取得和未交付的引用全部归还，其他订阅者不受牵连。统计只归因本调用新增的原生读，不能据此推断 RPC 总数。</td></tr>
+<tr><td><code>acquire_scoped_reads([(store, ref), ...])</code></td><td>仅合并同一 staged reader、读池与窗口的公共及私有整对象读。逐作用域校验引用，为每个私有操作保留活跃计数。</td><td>各租约在原作用域释放。跨认证会话或不同读池不得合批。</td></tr>
+</tbody>
+</table></div>
+
+<h3 id="ds-sparse">多区间的装配、校验与还原</h3>
+<p><code>acquire_sparse_reads([(ref, [(offset, length), ...]), ...])</code> 接收对象内的字节范围。上游仍用原页布局计算偏移。这里按校验块产生紧凑视图，页身份和共享粒度不变。</p>
+<ol>
+<li><code>_requested_intervals</code> 拒绝空集、负偏移、零长和越界，将请求排序并合并重叠或相邻区间。<code>_read_plan</code> 按引用中的块宽向外对齐，尾块截至对象末端，再取并集。整对象请求、无索引、不支持区间读或对齐后覆盖全页时走整对象读取。仅在对齐后确实缩小时创建 <code>_SparsePlan(ref, ranges, size)</code>。</li>
+<li><code>_load_sparse_batch</code> 将整页与区间分开。关闭 packed 时，<code>KVClient.read_intervals</code> 将同一键的不同区间分轮读取，多段拼接还需临时窗口并逐段复制。开启 <code>HISPARSE_PACKED_INTERVALS=1</code> 后，全部键各只有一段仍走 <code>ReadIntervals</code>，一批中有重复键才调用 <code>ReadPackedIntervals</code>。此时仅支持内存型 <code>data2</code>。</li>
+<li><code>_packed_batches</code> 以完整计划为单位切批，每键最多 256 段，每个多段批次最多 10000 段、64 MiB。同键不同计划不能在一次原生批次内重复出现。单个多段计划超限报错。<code>HISPARSE_PACKED_REORDER=1</code> 默认启用。原切分超过两批时，<code>_packed_rounds</code> 尝试按同键出现次序交错排列，仅当批次数严格减少才采用，返回前按原计划位置还原。</li>
+<li>底层 <code>_read_packed_intervals</code> 按键分组，对每键按原偏移排序，拒绝未经归并的重叠段。结果每键一个紧凑缓冲区，<code>_IntervalSlice</code> 按输入位置恢复段视图。<code>compact_view</code> 仅接受同一底层缓冲、从零连续且覆盖完整分组的切片。缺帧、短读、版本错误、逐块摘要不符均失败，不自动转旧接口重读。</li>
+</ol>
+<figure>
+<pre>原页有 16 行，每行和校验块均为 576 B。选中第 0、2、4 行。
+调用输入      [(0,576), (1152,576), (2304,576)]
+lease.ranges  [(0,576), (1152,576), (2304,576)]   原对象坐标
+lease.view    [行 0][行 2][行 4]                   长度 1728 B
+紧凑起点         0    576   1152                     相对 view 的字节偏移
+原偏移 x 落在第 k 段时，紧凑偏移 = 前 k 段长度总和 + x − ranges[k][0]</pre>
+<figcaption>段下标从零开始。<code>ranges</code> 的每项实际是 <code>(offset, length)</code> 二元组。只有整页回退时才可直接将原页偏移加到视图基址。跨段的读取应拆开，禁止越过未取回的间隙。</figcaption>
+</figure>
+<p>写入时 <code>HISPARSE_SPARSE_CHUNK_BYTES</code> 默认 0。启用后按该初始宽度的二次幂倍数调整，每对象最多 4096 块。<code>HISPARSE_CHUNK_INDEX_MAX_BPS</code> 限制单份 Base64 表相对载荷的万分比，0 表示不限比例。若不足以容纳两个摘要，沿用整对象格式。比较时同时报告 <code>sparse_selected_bytes</code>、<code>materialized_bytes</code>、<code>sparse_copy_bytes</code>、<code>native_calls</code> 和 <code>write_record_bytes</code>。重复订阅和冷热状态会改变这些量的统计范围。</p>
+
+<h3 id="ds-worker">从原生 Get 到存储节点的传输和恢复</h3>
+<div class="flow"><span>本地 KVClient</span><i>→</i><span>A 验证并查本机完整副本</span><i>→</i><span>位置提示或批量 QueryMeta</span><i>→</i><span>按 owner 提交</span><i>→</i><span>B 固定源并传输</span><i>→</i><span>A 验证 v1 应答并按序交付</span></div>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>边界</th><th>上游字段与内部处理</th><th>下游结果</th></tr>
+</thead>
+<tbody>
+<tr><td>client → A</td><td><code>ObjectClientImpl::ReadPackedIntervals</code> 组装 <code>object_keys</code>，每键的 <code>read_interval_counts</code> 以及展平的 <code>read_offset_list, read_size_list</code>。<code>sub_timeout=0</code>，不查 L2。<code>GetPacked</code> 在认证后补租户前缀并校验预算、键格式、区间顺序与边界。</td><td>每键生成 <code>Group{first, count, bytes, objectSize}</code>，分别是区间起点、数量、紧凑长度和原对象长度。</td></tr>
+<tr><td>A 本地路由</td><td><code>LoadPacked</code> 优先固定本机完整副本。其余查询 <code>IntervalOwnerHints</code>，冷键按目录分区批查。结果含 <code>meta.object_key, version, data_size, primary_address, address</code>。只接受匹配的、不可追加的内存对象。</td><td>按存储地址分组并保存原键索引。<code>--hisparse_owner_hint_entries=0</code> 默认关闭。启用后最多 2²⁰ 槽，每条记录最多 1024 B，默认固定有效期 10 秒，上限 60 秒。成功读取后才记住合格主副本的元数据。</td></tr>
+<tr><td>A → 每个 B</td><td><code>FetchPacked</code> 发送 <code>BatchGetObjectRemoteReqPb</code>。逐键带 <code>object_key, version, data_size</code>，段表带 <code>read_interval_counts, interval_offsets, interval_sizes</code>。兼容保护字段 <code>read_offset=data_size</code> 让旧端拒绝从末尾开始的非空读，真实偏移在段表中。</td><td>TCP 返回紧凑 payload。URMA 由 A 按该组总字节数分配临时 SHM，首项携带 <code>urma_info</code>，各段连续写入，不含原对象头。</td></tr>
+<tr><td>B 端 <code>ReadPackedSources</code></td><td>先固定整组源，核对创建版本、已发布状态、SHM 完整性、对象长度和实际分配。TCP 逐段复制。URMA 将源段、地址、原偏移、长度和元数据头长组装成 <code>LocalSgeInfo</code>，每轮最多 256 项，按底层限制拆 WR 并等待完成。</td><td>返回 <code>read_interval_version=1</code>，每键携带 <code>create_time, data_size, data_source</code>。A 核对版本、数量、紧凑长度和载荷来源，再按原键顺序生成 <code>payload_info.object_index, data_size, part_index</code>。</td></tr>
+</tbody>
+</table></div>
+<h4>并行度与故障边界</h4>
+<ul>
+<li>一个 owner 直接调用。多个 owner 可由 A 的 <code>--packed_read_parallelism</code> 控制并行，默认 1，0 或 1 串行，上限 8。<code>packed::FetchOwners</code> 每轮由当前线程执行一组，其余非阻塞提交至独立的 BatchRemoteGet 线程池。池满则当前线程承接。B089 还需启用 <code>--enable_worker_worker_batch_get=true</code> 才有此池。入队时间计入超时，所有已接收任务必须退出后才能返回。该参数不增加单个 B 的物理端口数。</li>
+<li><code>K_URMA_NEED_CONNECT</code> 表示需建立连接。仅当第一次调用经 <code>TryReconnectRemoteWorker</code> 明确返回 <code>K_TRY_AGAIN</code> 时再尝试一次。若命中过位置提示，且 B 以 v1 明确回复 <code>K_WORKER_PULL_OBJECT_NOT_FOUND</code>，按旧记录身份失效提示，只对未成功的组绕过提示再查一次。已取得的兄弟组保留，整批通过后才对外可见。</li>
+<li>未确认传输结束时，A 隔离已暴露的目的区，B 保留可能仍被访问的源，相关 packed DMA 路径停止复用。线程退出或 RPC 超时都不能证明设备排空。不要重写同一目的区。按现场流程确认排空后恢复进程。</li>
+<li>此处原生 packed Get 的目的地为主存。<code>acquire_device_read(ref)</code> 另向 provider 传 <code>key, size, digest</code> 取得源租约。设备写入、目的区授权和 <code>wait_visible()</code> 由该接口负责。<code>sparse_copy_bytes=0</code> 仅表明 SDK 无拼接复制，不能据此认定 GPU 直写或整条链路零复制。</li>
+</ul>
+
+<h3 id="ds-write">同步提交、共享发布与恢复</h3>
+<div class="flow"><span>预留本机窗口</span><i>→</i><span>完成设备写入</span><i>→</i><span>确认 intent</span><i>→</i><span>不可变数据写入</span><i>→</i><span>确认对象</span><i>→</i><span>完整共享页另行发布</span></div>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>入口与输入</th><th>处理与 RPC 边界</th><th>输出和恢复</th></tr>
+</thead>
+<tbody>
+<tr><td><code>begin_write(op_id, size)</code></td><td>同步本地调用。验证标识、预留窗口、建立 <code>WriteLease(store, op_id, size, view)</code>，初态 <code>open</code>。此时没有远端写入。调用方提交 <code>write_blocks</code> 后须等待完成再提交。</td><td>普通路径分配可写 <code>bytearray</code>。非持久私有页可用 <code>begin_sealed_write</code> 借用已排空的只读连续字节视图。所有别名必须冻结到租约结束。</td></tr>
+<tr><td><code>commit(write)</code></td><td>同步计算摘要和对象键。普通单对象路径依次执行 intent 的固定节点 NX 写入与读回比对、数据 NX 写入、receipt 的 NX 写入与读回比对。这里有多次 KV 调用，每次内部还可能拆分 RPC。数据阶段不额外整页读回。</td><td>成功后缓存 <code>ObjectRef</code>、释放本地窗口并进入 <code>committed</code>。同一租约再次提交直接返回原引用。异常时保持 <code>open</code>，未对账之前不得把新引用装入可见页表。</td></tr>
+<tr><td><code>query_commit(op_id)</code><br><code>abort(write)</code></td><td>查询同步读取确认记录，返回对象引用、清单角色映射或 <code>None</code>。中止为同步本地操作，只将仍开放的租约转为 <code>aborted</code> 并归还窗口。调用前需排空所有访问。</td><td><code>None</code> 仅表示当前没有可见确认。同一标识、同一字节可重试。<code>abort</code> 不撤销已经到达远端的写入，也不删除 intent。已成功的租约仍返回其确认结果。</td></tr>
+<tr><td><code>put_batch(items, executor=...)</code></td><td>按窗口和每组最多 256 项分批，重复 <code>op_id</code> 先结束前组。intent、数据、receipt 依序推进。每阶段可通过调用者线程池并行，进入下阶段前等所有任务退出。<code>HISPARSE_NATIVE_NX_BATCH=1</code> 且绑定支持时，pybind 一次释放 GIL 并逐键执行固定节点 NX。</td><td>API 同步返回有序引用。原生批量入口减少 Python 边界开销，内部仍逐项提交，无跨键原子性。部分失败须按对象对账和重放，不能仅凭 Python 调用次数推断网络往返。</td></tr>
+<tr><td><code>publish_manifest(page_key, shards, op_id, required_roles)</code></td><td>同步检查角色集合、作用域、各分片收据和实际存在性，写发布意图。<code>_select_manifest</code> 以全部数据键为 <code>dependencies</code> 条件写入清单并读回胜者。逐角色比对长度和摘要，再保存发布收据。</td><td>返回实际获选的角色映射。清单 NX 成功是可见性边界，收据可能稍后才能查到。不同内容占用同一名字报 <code>CommitConflict</code>。分片写入本身不会发布共享页。</td></tr>
+</tbody>
+</table></div>
+<h4>并发生产者与私有请求</h4>
+<p><code>prefix_candidate(page_key, roles, attempt_id)</code> 为每个生产者建立独立暂存身份。首次 <code>shard_id(role)</code> 注册候选标记。<code>candidate.publish</code> 先准备完整提案并竞争清单，再为实际胜者补齐意图和收据。调用方使用返回的胜者映射并检查 <code>matches</code>。若响应丢失，<code>close()</code> 先用原提案确认胜者，再仅删除未获选的暂存分片。未完成清理会抛 <code>IncompletePublication</code>，需保留候选并重试。</p>
+<p><code>private_request()</code> 给 decode 新增数据独立作用域，复用父会话的窗口和读池，禁止公开发布。<code>HISPARSE_PRIVATE_DATA_RECEIPT=1</code> 只影响新建的非持久私有请求。该格式保留 intent，省去单独 receipt。<code>query_commit</code> 读取写端意图，核对目录长度、有效位置和配置的固定 owner。它不重新读取整页，也不替代消费时的内容校验。</p>
+
+<h3 id="ds-recovery">交接、持久性与回收顺序</h3>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>场景</th><th>生效条件与有序操作</th><th>禁止提前执行的操作</th></tr>
+</thead>
+<tbody>
+<tr><td>Prefill 与 decode 分进程</td><td><code>seal_handoff(ticket, shards, metadata)</code> 排除活跃访问、确认对象、冻结源，写入源记录、摘要和含依赖的 offer。接收端 <code>claim_handoff</code> 校验后竞争 gate，<code>_SnapshotReader</code> 只允许所列引用。接收端排空后写 <code>ack()</code> 或 <code>abort()</code>，发送端也可在未被领取前竞争取消。</td><td>只有取得终态并确认源无活跃读者后，才以 <code>finish_handoff</code> 清理所属快照、记录退休状态。这里的接管快照与公共页准入快照用途不同。</td></tr>
+<tr><td>私有页回收</td><td><code>discard(ref)</code> 复核原意图和引用。<code>close(batch_size=1..500)</code> 分组先删数据和可选收据，最后删 intent。失败可按未完成清单重试。</td><td>有活跃操作或已封存等待交接时必须停止回收。释放单个 <code>ReadLease</code> 不等于删除对象。</td></tr>
+<tr><td>共享命名空间清理</td><td>停写、排空各进程读写和设备任务，释放逻辑引用。凭完整操作清单调用 <code>purge_offline(op_ids)</code>，先清 manifest，再清 object，各组最后清 intent。候选可按 <code>page_key, attempt_id, roles</code> 或持久保留的本地候选日志进行离线对账。</td><td>普通释放不会触发命名空间扫描。不得把不完整的操作清单当作全量回收依据，也不能用本地 epoch 代替分布式停写协调。</td></tr>
+<tr><td>主机故障与持久部署</td><td>默认 <code>NONE_L2_CACHE</code>。需要跨重启保存时，<code>durable=True</code> 使不可变写采用 <code>WRITE_THROUGH_L2_CACHE</code>。还需可恢复的共享 L2、各节点持久元数据卷、同步元数据写和匹配的集群拓扑。恢复后重新确认目录、清单及依赖。</td><td>保留 L2 载荷文件不能重建完整目录与引用。持久模式不允许显式启用 packed Get。纯内存验证不能作为持久恢复验收。</td></tr>
+</tbody>
+</table></div>
+
+<h3 id="ds-source">源码核对入口</h3>
+<ul>
+<li><a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/17619dc46dab5cbacba4949ad549d70225311b49/python/yr/datasystem/hisparse.py#L72-L275">主线 python/yr/datasystem/hisparse.py</a> 的 <code>ObjectRef</code>、<code>_packed_rounds</code> 和 <code>_compact_read</code> 定义引用与紧凑读取。该文件还实现 <a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/17619dc46dab5cbacba4949ad549d70225311b49/python/yr/datasystem/hisparse.py#L869-L1010">LogicalRef 与准入快照</a>、<a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/17619dc46dab5cbacba4949ad549d70225311b49/python/yr/datasystem/hisparse.py#L1411-L1709">提交及发布</a>。</li>
+<li><code>python/yr/datasystem/kv_client.py</code> 的 <code>read_intervals</code> 和 <code>_read_packed_intervals</code> 对接 <code>src/datasystem/pybind_api/pybind_register_kv.cpp</code>。其中 <a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/17619dc46dab5cbacba4949ad549d70225311b49/src/datasystem/pybind_api/pybind_register_kv.cpp#L44-L80">SetImmutableBatch</a> 展示原生批写的实际循环。</li>
+<li><a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/17619dc46dab5cbacba4949ad549d70225311b49/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L340-L619">src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp</a> 中的 <code>GetPacked</code>、<code>LoadPacked</code> 和 <code>FetchPacked</code> 负责 A 端。B 端见 <a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/17619dc46dab5cbacba4949ad549d70225311b49/src/datasystem/worker/object_cache/worker_worker_oc_service_impl.cpp#L1447-L1573">src/datasystem/worker/object_cache/worker_worker_oc_service_impl.cpp</a> 的 <code>ReadPackedSources</code>。</li>
+<li>两版兼容性可比对 <a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/237c4e4f1326d73244fd0c43fdfb779ce9b5e6da/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L1994-L2018">B089 worker 的 ConfirmKeys</a> 和 <a href="https://github.com/bitianyuan123/yuanrong-datasystem/blob/17619dc46dab5cbacba4949ad549d70225311b49/src/datasystem/client/object_cache/object_client_impl.cpp#L4622-L4655">主线 src/datasystem/client/object_cache/object_client_impl.cpp 的 QuerySize</a>。部署时保持每套 worker、master、原生客户端和 Python 绑定匹配。</li>
+</ul>
+</section>
+<section id="transport">
+<div class="kicker">详细设计　13</div>
+<h2>主机缓存、设备传输与完成</h2>
+<p>A 是运行推理的主机，B 是提供源对象的主机。下文以对象在 B 为例。实际落点必须从副本、传输和设备证据判断。一个逻辑页可含多个角色对象。主机缓存按不可变对象准入，算子只把本层缺失的行段写入目标槽。</p>
+
+<h3 id="tx-routing">读路径由哪些配置决定</h3>
+<div class="flow"><span>open_store 绑定客户端与传输实现</span><i>→</i><span>PageTransfer 选择读策略</span><i>→</i><span>negotiate 校验请求要求</span><i>→</i><span>gather_batch 按实际缺行执行</span></div>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>配置与调用点</th><th>处理与输出</th><th>失效边界</th></tr>
+</thead>
+<tbody>
+<tr><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/bridge.py">bridge.open_store</a><br><code>backend, local, owner, namespace, window_bytes</code></td><td>默认 DataSystem。读客户端连接 local，写客户端连接 owner，未配 owner 时沿用 local。支持放置策略的 SDK 为写侧选择 REQUIRED_SAME_NODE，旧 SDK 要求显式端点并关闭跨节点连接。<code>host_only=True</code> 构建主机侧会话。</td><td>读写客户端是会话资源。每次 acquire 可能访问 worker，但不会逐行重建客户端。<code>window_bytes</code> 限制同时占用的读写窗口，独立于常驻热缓存。</td></tr>
+<tr><td><code>rh2d_mode=staged</code>，默认</td><td>CPU 与 GPU 共用源页租约。CPU 直接按区间复制，GPU 经主机缓冲或已映射主机视图取数。可叠加 A 端热缓存。</td><td>读取远端对象时可能命中 DataSystem 自身的本机副本。它与应用的 <code>HostPageCache</code> 分开计数。</td></tr>
+<tr><td><code>rh2d_mode=auto</code></td><td>DataSystem 单对象路径在 CUDA 目标、设备读取能力或提交前准备不支持时，允许转回 staged。</td><td>不与主机热缓存组合。提交后异常、权限错误、短传、超时都不能靠降级重放。</td></tr>
+<tr><td><code>rh2d_mode=required</code></td><td>冷数据必须走已验证设备 provider。目标是同一 CUDA 设备上的连续物理张量，使用对应的消费流，要求 eager 执行。<code>negotiate(..., require_direct=True)</code> 还排除混合命中。</td><td>只有显式设置 <code>host_cache.allow_required_hits=true</code> 才允许 A 端主机命中。该组合必须独立报告。CPU 和 NPU 不能借此声明 CUDA 直写。</td></tr>
+<tr><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/providers.py">providers.open_multirail_provider</a><br><code>rh2d_provider=multirail</code></td><td><code>rh2d_multirail.transport</code> 指向已安装的 <code>hisparse_onload.rail_transports</code> 入口。选 registered 时，<code>transport_options.owner_endpoint</code> 和 <code>destination_exporter</code> 分别提供认证连接与分配区导出。</td><td>站点提供授权、可信连接、内存注册、可见性与撤销。仓库中的调度器和 URMA WRITE 封装不能单独提供这些能力。启动阶段拒绝缺少、重名或不匹配的入口。</td></tr>
+</tbody>
+</table></div>
+<p><code>rh2d_mode</code> 选择数据路径。<code>HISPARSE_READ_POLICY=page|sparse|auto</code> 选择源对象的物化范围，默认 page。两者独立。staged 在 A 的 PageTransfer 中选择范围，批量 RH2D 由 B 的 OwnerGatherService 选择。单对象 RH2D 仍可能先在 B 验证整页，再只发送选中行。</p>
+
+<h3 id="tx-cache">三级驻留和热度反馈</h3>
+<figure>
+<div class="flow"><span>框架查询设备槽</span><i>→</i><span>HBM 命中直接使用</span></div>
+<div class="flow"><span>仅 HBM 缺行</span><i>→</i><span>A 端不可变对象命中</span><i>→</i><span>pinned 槽按段 H2D</span></div>
+<div class="flow"><span>两级均缺失</span><i>→</i><span>staged 读取，或 B 端 WRITE</span><i>→</i><span>确认本步全部目标可见</span><i>→</i><span>attention</span></div>
+<figcaption>设备命中不会进入主机缓存统计。分母分别是框架选择的行数、送到传输层的对象查找次数和选中行的总字节数。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>接口和输入</th><th>内部操作</th><th>输出和生命周期</th></tr>
+</thead>
+<tbody>
+<tr><td><code>PageTransfer._observe_cache(ref)</code></td><td>先取得 <code>store.acquire_cached_read_guard(ref)</code>。再用会话身份、<code>ref.key, size, digest</code> 和 <code>cached_read_version(ref)</code> 定位同一不可变版本。</td><td>命中返回含 guard 与槽租约的读对象。未命中释放 guard，返回本次是否应准入。私有页失效后不可复用旧槽。</td></tr>
+<tr><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/host_cache.py">HostPageCache.observe</a><br><code>scope, ref, threshold</code></td><td>仅对实际 miss 递增准入计数。默认 <code>admission_hits=2</code>，<code>history_entries=4096</code>。启用 <code>reuse_window_bytes</code> 后，按两次访问间累计对象需求字节淘汰过时观察，要求阈值至少 2。</td><td>热度来自需求和已知后续组。没有逐 token 的全局热度排行榜，也没有把 HBM 全部命中事件同步给分布式目录。B 的源缓存另计。</td></tr>
+<tr><td><code>_reserve → _finish → _hold</code></td><td>在 <code>capacity_bytes</code> 内找连续空洞。需要时按 LRU 回收无人使用的驻留对象。加载中或有未释放读者的槽不能复用。完成时复核版本与退役状态。</td><td>加载成功后才可读。空间不足旁路本次准入。<code>acquire_pending</code> 可等待同一在途填充。<code>retire_ref</code> 拒绝新填充并排空，随后才删除外部对象。</td></tr>
+<tr><td><code>prefetch(refs)</code> 与 <code>prefetch_next_group(ref)</code></td><td>使用调用方已知的后续页，预留槽后才排队。默认 <code>prefetch_workers=1, max_pending=1</code>。在途提示字节不超过窗口一半，启用复用窗口还需近期需求。</td><td>返回接受的提示数，可能为零。预取不发布页，不保证使用时仍命中。冷读不能依赖提示成功。与 SDK 返回读租约 Future 的预取接口分开。</td></tr>
+</tbody>
+</table></div>
+<aside>混合 required 的本次冷读仍写入 HBM。准入对象另发一次主机预取，可能在已有热页可复制时提前，也可能在冷组完成后。该预取会增加链路和主机内存开销。不能把一次 RH2D 的完成计为同时填好两级缓存。</aside>
+
+<h3 id="tx-staged">CPU 与 GPU 的分段装配和重叠执行</h3>
+<p><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/bridge.py">PageTransfer.gather_batch</a> 接收有序的 <code>(ref, dst_tensor, src_layout, dst_layout, pairs)</code> 列表，另带 <code>stream, request_id</code>。<code>pairs</code> 保存源行到目标行的对应关系。<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/layout.py">compile_spans</a> 用两端物理布局和缓冲边界生成 <code>(src_offset, dst_offset, length)</code> 字节三元组。空计划不搬运，目标写入顺序不能因优化改变。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>输入和调用点</th><th>装配与传输</th><th>输出与释放</th></tr>
+</thead>
+<tbody>
+<tr><td>整对象冷读<br><code>_gather_chunk</code></td><td>按窗口分组。单对象调用 <code>acquire_read</code>，批量默认 <code>acquire_reads</code>。窗口预留不足时可二分批次。共享同一读会话的整页读可选择 <code>HISPARSE_SCOPED_READS=1</code>，各私有作用域单独持有。</td><td>按输入顺序交付只读租约。默认 copy 路径仅对准入对象从租约再复制整页到 A 端热缓存。该复制可在已提交的 H2D 期间进行。</td></tr>
+<tr><td>精准冷读<br><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/sparse_reads.py">acquire_staged</a></td><td>把源区间按分块摘要边界对齐。<code>choose_ranges</code> 比较段数、等价提交成本、覆盖比例和拼接空间。无分块索引或需整页准入时选择整页。<code>acquire_sparse_reads</code> 返回已校验的紧凑视图与原页区间。</td><td><code>RangeMap.offset</code> 把原页字节坐标改写为紧凑视图坐标。逻辑页号、源行号和目的槽不变。不能用原页偏移直接索引紧凑缓冲。</td></tr>
+<tr><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/ops.py">gather_rows</a><br><code>lease.view, dst, layouts, pairs, stream</code></td><td>CPU 校验源目标不重叠后同步复制。GPU 默认把选中段打包到 pinned 暂存区，连续目标直接 H2D，离散目标可经设备临时区散写。<code>HISPARSE_MAP_HOST=1</code> 请求映射主机视图，受原生库、注册和配额约束。</td><td>返回 <code>Completion</code>，记录实际路径和复制量。GPU 分波提交，前波排空后复用配额。最后 <code>done.wait()</code> 确认事件，随后释放源。映射模式仍访问主机内存。</td></tr>
+<tr><td>缓存命中<br><code>gather_cached_rows / gather_cached_batch</code></td><td>从已固定槽直接按合并后的连续段异步 H2D。启用 <code>HISPARSE_CACHE_BATCH=1</code> 可将连续命中项放在同一流，批内先校验再提交。</td><td>一组共享一个事件。多个离散段仍可能产生多次 copy。事件完成前保留槽读者、guard 和流。</td></tr>
+</tbody>
+</table></div>
+<h4>选择预取或命中与冷读重叠</h4>
+<p>默认 <code>host_cache.group_lookahead=true</code> 使用当前已知组安排提示。设置为 false 并启用 <code>HISPARSE_CACHE_OVERLAP=1</code> 才进入 <a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/cache_overlap.py">gather_mixed</a>。先按真实地址检查目标区间，设备不一致、区间交叠、空计划或超过 4096 段时保持原执行顺序。</p>
+<pre><code>hot, cold, admissions = classify_once(items)
+ticket = submit_cached_batch(hot, stream)     # 可异步提交的 CUDA 命中
+try:
+    fetch_and_copy(cold, admissions, stream)  # 等待元数据或传输时，热页可先搬移
+finally:
+    wait_hot_and_release_if_confirmed(ticket)
+allow_attention_only_after_both_succeed()</code></pre>
+<p>可重叠的是热页 H2D 与冷页准备、取数等工作。同一 CUDA 流内的拷贝仍有顺序。用 <code>cache_cold_service_ns</code>、<code>cache_hot_wait_ns</code> 和整组墙钟判断收益，不把相交的阶段相加。</p>
+
+<h3 id="tx-dualreg">同一主机槽完成 URMA 写入和 CUDA 读取</h3>
+<p>在 <code>staged</code> 下设置 <code>host_cache.fill_path=dualreg</code>。DataSystem 需要实现 <code>register_host_cache</code> 的客户端或显式多轨 provider。当前两个分支的普通 KVClient 均不能凭借原有远端 GET 自动获得此接口。使用 registered 传输时须另外部署两端绑定。</p>
+<div class="flow"><span>A 预留主机槽</span><i>→</i><span>B 固定并校验源</span><i>→</i><span>URMA WRITE 整对象</span><i>→</i><span>A 确认 CPU 可见并验摘要</span><i>→</i><span>选中段 H2D</span></div>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>调用方与字段</th><th>接收方处理</th><th>输出及边界</th></tr>
+</thead>
+<tbody>
+<tr><td><code>HostPageCache(capacity_bytes, register_with=store)</code></td><td>分配 CUDA pinned CPU 字节张量，按系统页大小对齐注册区，逻辑容量不随对齐扩大。<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/urma_host_cache.py">NativeHostCacheExporter.register_host_slab</a> 按 URMA context 建立持久注册，共用同一 context 的连接复用该注册。</td><td><code>store.register_host_cache(slab)</code> 返回会话内注册句柄。记录实际分配、注册容量与段数。整区注册不代表对端可以随意写整区。</td></tr>
+<tr><td><code>start_fill / fill_for_read → read_into_host_cache(ref, registration, offset)</code></td><td>检查注册归属，取得读保护，拒绝重叠的在途区间，按 <code>ref.size</code> 预留窗口。<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/host_cache_transport.py">RegisteredHostCache.fill</a> 只导出该槽，B 经 <code>claim_host_slot</code> 校验一次性授权和连接集合。</td><td>调用参数缩为 <code>key, size, digest, offset</code>。B 仅能写授权范围。A 的同一片 pinned 内存同时作为接收目的和后续 H2D 的源。</td></tr>
+<tr><td><code>rh2d_multirail.owner_fill=true</code></td><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/owner_fill.py">fill_from_owner</a> 将 <code>version, call, grant, key, size, digest, rails, max_wr_bytes, queue_depth</code> 交给 <code>OwnerFillService.fill_host_slot</code>。B 校验预算，独占涉及的队列直至排空。</td><td>每次填充一次前向调用，仍需反向认领授权。若关闭此项，A 通过单对象租约驱动提交和回收。两条路径均验证字节数和可见性。</td></tr>
+<tr><td><code>_RegisteredHostCache._fill → HostPageCache._finish</code></td><td>B 确认传输后，A 的 <code>sync_for_cpu</code> 处理主机可见性。只有已验证 DMA 一致性的映射可以使用 <code>coherent_host_visibility</code>。A 再核对长度和整页 SHA-256，检查版本后发布。</td><td>省去已准入页从临时读缓冲复制到 A 缓存槽的整页 CPU copy。整页传输、摘要遍历、后续选中段 H2D 仍存在。未准入或无槽的需求可走普通 staged 读取。</td></tr>
+</tbody>
+</table></div>
+<p>默认 <code>fill_workers=1, fill_cq_mode=serial</code>。并发原地填充要求 <code>per_group</code> 或 <code>exclusive</code>，分别由站点保证每组独占 CQ 或从提交到排空独占使用。配置值本身不会创建队列。多项准入时 <code>start_fill</code> 提交有界任务，<code>take_fill</code> 接管首个读租约。该队列另限窗口一半，和预取共同受窗口总额约束。需求优先于预取。</p>
+
+<h3 id="tx-rh2d">设备目标直写的两种编排</h3>
+<p><code>_plan_rh2d</code> 把目的张量绑定为连续字节视图，合并两端连续的段，冻结计划。只将选中段写入 A 端设备目标。B 端取数、校验、必要的物化与注册仍要单独核算。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>入口</th><th>执行顺序</th><th>可并行范围</th></tr>
+</thead>
+<tbody>
+<tr><td>单对象<br><code>device_gather_limit=0</code></td><td><code>acquire_device_read(ref)</code> 取得经授权的源租约。<code>prepare_plan(destination, spans, stream)</code> 选择连接并绑定源和目标。<code>submit_gather</code> 返回完成对象。<code>_finish_rh2d</code> 等待可见字节数与计划相等，再交付结果。</td><td>默认逐对象完成。每个对象可独立跨连接分片。租约、目标视图和流保留至完成与释放得到确认。</td></tr>
+<tr><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/direct_pipeline.py">DirectPipeline</a><br><code>HISPARSE_DIRECT_DEPTH=2|4|8</code></td><td>仅用于无主机热缓存的 required 单对象路径，默认深度 1。需先验证独立导出和 CQ 隔离，再设 <code>HISPARSE_DIRECT_CONCURRENT=1</code>。按总字节、在途数和物理目标区间一起预留。</td><td>有非空请求标识时先提交同一目标、同一流的无冲突计划，再逐个等待。目标变化、区间重叠、地址无法确认或超预算就分组。失败仍排空已提交项。</td></tr>
+<tr><td>批量 owner gather<br><code>device_gather_limit=1…64</code></td><td>要求 required、配套 SDK 和站点 <code>export_device_batch / gather_device_batch</code>。<code>gather_plans</code> 优先于 DirectPipeline，按同一作用域、张量、流、不相交目标和窗口分组。</td><td>同一调用合并对象查询、导出及控制往返。B 的同一服务持锁执行该批，每个对象依次绑定、提交、排空、释放。对象内部可跨连接并发，不等于跨对象并发。</td></tr>
+</tbody>
+</table></div>
+
+<h3 id="tx-owner">批量 owner gather 的授权、数据和回执</h3>
+<figure>
+<div class="flow"><span>A 校验目标并导出 grant</span><i>→</i><span>B 认领并核对源权限</span><i>→</i><span>B 分组读和验摘要</span><i>→</i><span>绑定与 WRITE</span><i>→</i><span>A 校验回执和设备可见性</span></div>
+<figcaption><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/owner_gather.py">owner_gather.py</a> 中 DeviceGatherClient 与 OwnerGatherService 对同一组输入分别规划。授权、数据长度和目的区间都需要核对。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>上游输出字段</th><th>下游如何使用</th><th>必须成立的条件</th></tr>
+</thead>
+<tbody>
+<tr><td><code>(ref, spans)[]</code>、<code>destination, stream</code></td><td>SDK 逐项取得读保护，校验源和目的边界，生成 <code>(key, size, digest, spans)[]</code>。客户端按各对象选中字节和请求标识追加 <code>rails</code>。</td><td>目标区间不重叠。批次总段数不超过 4096。A 以原始对象大小之和受 <code>window_bytes</code> 约束，B 另核 <code>max_source_bytes</code>。</td></tr>
+<tr><td><code>version=1, call, grant, destination_bytes, entries</code></td><td>A 导出存活分配对应的授权描述符。B 重新计算每个对象的 WR、连接、目标区间和预期字节，再按 <code>call_id, rails, destination_bytes, regions</code> 认领授权。</td><td>唯一调用号关联请求和回执。批内 WR 总数上限 65536。授权只在受信任会话内解析，不能接收客户端任意地址或反序列化本地句柄。</td></tr>
+<tr><td><code>owner_scopes, (key, size, digest)[]</code></td><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/registered_transport.py">DataSystemPoolEndpoint.acquire_verified_sources</a> 先解析全批。可逐键 <code>resolve_object</code>，或由 B 用 <a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/owner_metadata.py">OwnerMetadata.install / append</a> 维护本地授权表，再按 grant 携带的本地作用域批查。</td><td>后者仅用于授权批量路径。校验会话内令牌身份、代次、版本和 <code>is_live</code>。取数后与绑定前再次检查。<code>discard / revoke</code> 先撤权再等持有者释放，超时仍保持撤权。</td></tr>
+<tr><td>经授权的 <code>(store, ref)</code> 与原始源区间</td><td>B 可设 <code>source_cache_bytes</code> 缓存已校验整页，默认关闭。冷对象按 Store 分组，按 B 的 <code>ReadPolicy</code> 批量整读或区间读。对紧凑租约用 <code>_verified_mapping</code> 验证覆盖，<code>_compact_writes</code> 仅改源 SGE 偏移。</td><td>保留 WR 边界、连接、SGE 数及目标。源缓存命中仍需授权。本地授权命中只免外部解析，不免实际读、固定或校验。<code>owner_policy_mismatches</code> 记录配置不一致。</td></tr>
+<tr><td><code>call, objects, reads, rails, zeros, segments_ns</code> 等</td><td>A 的 <code>_receipt</code> 校验对象数、来源统计、每条连接的 WR、SGE、提交与完成字节、错误数和完成批数。再调用 <code>target.wait_visible</code>，确认 <code>target.release</code>。</td><td>仅在全部成功后返回目标可见字节总数。<code>segments_ns</code> 依次记录 B 的检查、认领、取数、绑定、传输和释放。B 侧耗时已包含在 A 的 RPC 墙钟中。</td></tr>
+</tbody>
+</table></div>
+
+<h3 id="tx-urma">多连接调度、SGE 合并和 CQ 批量处理</h3>
+<p><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/multirail.py">MultiRailProvider</a> 的 <code>rails</code> 是有独立名字和能力描述的连接。单元素保持单路。多连接能对应多设备、多个端口或同一 bonding 设备上的不同队列。只有逐物理口计数增量、拓扑和单路故障切换实验能证明多口同时承载流量。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>阶段</th><th>输入到输出</th><th>默认值与约束</th></tr>
+</thead>
+<tbody>
+<tr><td>对象选路<br><code>_routes</code></td><td>按本次 WRITE 的字节数选路。小对象有请求标识时稳定散列到一条连接，否则轮转。达到阈值时按字节均分到所选连接，余数优先分给前几条。</td><td><code>stripe_threshold_bytes=65536</code>。计入设备目标的是选中段字节，主机填槽是对象全长。多连接要求各连接声明 <code>independent_byte_writes</code>。</td></tr>
+<tr><td>拼装 WR<br><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/rail_plan.py">plan_writes</a></td><td>按目的偏移排序，拒绝越界及目标重叠，合并源和目标均连续的段。分片后将同一源注册区内的多个离散 SGE 合成一次连续目标 WRITE。输出 <code>WriteRequest(rail, dst_offset, src_sges, nbytes)</code>。</td><td>默认 <code>max_wr_bytes=262144, max_src_sge=8</code>，取配置和所选连接能力的较小值。目标有洞、超过字节或 SGE 上限时另起 WR。不会把洞内数据写入 GPU。</td></tr>
+<tr><td>提交和限流<br><code>_Gather._submit</code></td><td>每条连接独立保留 WR 额度，分配唯一 <code>wr_id</code>，记录已接受的 WR。<code>batch_control=true</code> 在接口可用时合并提交和最终完成控制调用。<code>grouped_post=true</code> 可使同连接的 WR 相邻。</td><td>默认 <code>queue_depth=8</code>，按各连接能力截断。<code>require_queue_depth=true</code> 在无法满足时拒绝运行。额度仅在确认未接受或收到相应完成时归还。</td></tr>
+<tr><td>原生链式提交<br><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/native/urma_writes.c">hso_urma_post_chain</a></td><td>校验发送端、目标端、段及权限，把同一 Jetty 的 WR 串联，调用一次 <code>urma_post_jetty_send_wr</code>。<code>bad_wr</code> 能唯一指向失败项时只接受其前缀。</td><td>B 端 <code>open_registered_pool_endpoint(post_chain=1)</code> 默认逐条。链上限 32 个 WR、总计 256 个源 SGE。一次函数调用可能降低 doorbell 开销，物理 doorbell 数需要单独观测。</td></tr>
+<tr><td>收割完成<br><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/urma_owner.py">OwnerWriteGroup.wait_completions</a></td><td>每个 WR 都打开完成通知。按 CQ 批量收割，非默认配置可由 <code>hso_urma_poll_many</code> 一次扫描多个独占队列。空轮询达到上限后调用 <code>wait_activity</code>，唤醒后再轮询。</td><td>B 端 <code>cq_batch=16</code>，范围 1…64。<code>spin_polls=0</code>，额外空扫描最多 64 次。等待机制应采用电平触发或先布防再复查。当前合并轮询和通知处理，仍逐条核验 CQE。</td></tr>
+</tbody>
+</table></div>
+<figure>
+<pre><code>源段 (起点, 长度)          目标区间            一条连接且 max_src_sge ≥ 2
+(0, 576), (1728, 576)     [0, 1152)           WR 1  两个源 SGE，一个目标 SGE
+(4608, 576)               [1728, 2304)        WR 2  目标中间有洞，必须另发
+总写入 1728 B             [1152, 1728)        保持原值</code></pre>
+<figcaption>示例假设未触及单 WR 字节上限。链式提交可把这两个 WR 放入一次队列提交，仍需验证两个完成。</figcaption>
+</figure>
+
+<h3 id="tx-complete">完成不等于设备可读</h3>
+<div class="flow"><span>授权存活</span><i>→</i><span>提交已确认</span><i>→</i><span>所有已接受 WR 排空</span><i>→</i><span>B 端传输栅栏</span><i>→</i><span>A 端消费可见</span><i>→</i><span>撤销并释放</span></div>
+<p>图示为可交付结果的必要条件。两端按各自角色释放资源。B 完成传输栅栏后可撤销相应源绑定，A 的目标授权必须保留到本端可见性得到确认。<code>wait_visible</code> 由站点实现对应的 CUDA 消费流或 CPU 一致性操作。单凭发送 CQE、RPC 成功或主机端计时不能确认 GPU 数据可用。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>事件</th><th>状态转换</th><th>可执行的动作</th></tr>
+</thead>
+<tbody>
+<tr><td>乱序完成</td><td>先核对发送记录和本地 Jetty，再凭 <code>wr_id</code> 定位在途 WR，核对连接、状态与长度，移出 pending 并归还额度。</td><td>仅在每个已接受 WR 都完成、总字节相符且无错误时成功。重复 ID、未知 ID 或轨道不符均不得抵扣其他 WR。</td></tr>
+<tr><td>成功 CQE 报告长度为零</td><td>默认按短传失败。只有已验证站点语义并显式启用 <code>posted_length_on_zero</code> 时，允许用对应已提交长度补记。</td><td>单列零长度次数，保留设备端数据校验。该选项不能修复错误状态，也不能补齐丢失的 CQE。</td></tr>
+<tr><td>确认拒绝、短传或错误 CQE</td><td>停止提交后续 WR，排空已接受部分。有写入时仍须完成可见性检查。底层在确认排空后可抛 <code>DrainedWriteError</code>。</td><td>本步失败，禁止 attention。确认排空后才可回收相关租约。批量 owner 调用若没有有效完整回执，A 仍按未知处理。</td></tr>
+<tr><td>超时、部分提交不明、回执丢失、可见性或释放未确认</td><td>记录 <code>DrainError</code> 或 SDK 对应错误，保留可能被 DMA 访问的源、目标、注册句柄、流和区间。批量会话、并发流水或主机注册区按各自故障标志停用。</td><td>不得回放、不许改走 staged 覆盖同一目标、不得把目标槽交给其他请求。站点需先隔离故障进程和队列并确认排空，才可恢复。<code>completion_timeout_s=30</code> 是默认等待预算，无法代替底层 RPC 自身的超时和撤销机制。</td></tr>
+</tbody>
+</table></div>
+<p>设置 <code>profile=true</code> 或 <code>HISPARSE_PROFILE=1</code> 后收集命中、字节、WR 和 CQ 数据。另开 <code>time_control_calls=true</code> 细分连接调用。对照 <code>posted_sges / posted_wrs</code>、<code>posted_wrs / post_calls</code>、<code>completion_events / completion_batches</code> 与空轮询、唤醒次数，分别验证 SGE 聚合、链式提交和 CQ 批处理。后两项需要 B 配置 <code>OwnerQueueStats</code>。在 ARM 机器上配对测试绑核、NUMA 和有限自旋，记录 CPU 时间与 p99，避免把轮询线程占满一核当作免费提速。</p>
+
+<h3 id="mooncake">Mooncake 的原生能力和外接传输</h3>
+<p><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/mooncake.py">open_mooncake_store</a> 由 <code>backend=mooncake</code> 选择。使用包内页协议，直接把 <code>mooncake</code> 配置传给原生 <code>MooncakeDistributedStore.setup</code>。生产与消费客户端由 Mooncake 目录定位副本。支持易失的 staged 和 required，拒绝 DataSystem 的固定 owner 选项、worker 提升及 durable 请求。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>能力及参数</th><th>处理和结果</th><th>边界</th></tr>
+</thead>
+<tbody>
+<tr><td>原生区间读<br><code>mooncake_options.ranges=auto|required|off</code></td><td>默认 auto。有 <code>get_into_ranges</code> 和 BufferPool 时启用。<code>read_intervals</code> 按键分组，源偏移和长度按对象组织，目标偏移保留调用方原顺序。原生返回长度嵌套表须与计划相同，页协议继续逐块验证。</td><td>ranges 的 required 只要求原生区间能力。仍需写入时建立分块摘要并选择区间策略。与要求 GPU 直写的 <code>rh2d_mode=required</code> 独立。</td></tr>
+<tr><td>原生位置快照<br><code>snapshot_keys=0</code>，<code>snapshot_cover_factor=1</code></td><td>默认关闭。正预算按组内键次数计费，含在途准备。<code>admit_layers(..., warm_ranges=True)</code> 对 staged 各层去重后调用 <code>prepare_read_ranges(refs)</code>。按需读也能创建快照。同组冷查共享 Future，锁外执行原生准备。</td><td>只预热元数据。预算不足可返回 0。倍率大于 1 才允许较大键组覆盖本次子集。<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/mooncake_snapshots.py">SnapshotCache</a> 最多检查八个候选组。只传输选中键和区间，原生续租仍可能刷新整组。纯 RH2D 应在实际取数的 B 端配置。</td></tr>
+<tr><td>A 端主机槽<br><code>host_cache.fill_path=mooncake</code></td><td><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/hisparse_onload/mooncake_transport.py">MooncakeHostProvider</a> 对同一 CUDA pinned 分配调用原生 <code>register_buffer</code>，用 <code>get_into_ranges</code> 或快照读取完整对象到槽偏移。完成后执行相同的整页校验。</td><td>仅 staged，不能同时配置显式 provider。另一选择 <code>fill_path=dualreg</code> 要求 multirail。实际是否使用 URMA 取决于原生构建、选用的协议和运行证据。</td></tr>
+<tr><td>B 端已注册读池<br><code>register_mooncake_source_pool(capacity_bytes, register_pool)</code></td><td>在窗口内长期持有一块 BufferPool 租约，一次注册。每次原生读取写入空闲片段，再通过 <code>bind_slice</code> 约束可用源区间。最后一个导出视图消失后才回收。</td><td>节省重复注册。仍有原生读取和校验，不导出副本裸地址。required 另需 verified provider、设备授权及消费可见性。</td></tr>
+<tr><td>贡献原生存储段<br><code>mount_mooncake_storage(capacity_bytes)</code></td><td>要求 <code>global_segment_size=0</code>、支持 <code>mount_segment(buffer_ptr=...)</code> 的绑定及 ub、rdma 或 tcp 协议。分配 16 MiB 对齐且为其整数倍的 pinned 存储段。离线排空后按 segment IDs 卸载。</td><td>存储段、B 的已验证读池和 A 的热缓存分别管理。注册存储段不会自动获得原生副本的可撤销读取授权，也不能证明全程零复制。</td></tr>
+<tr><td>回收与关闭</td><td>写入使用 <code>with_hard_pin=True</code>。每个客户端保护活动键、注册和设备租约。清理前使相关快照失效，<code>batch_remove(force=False)</code> 在读租约存活时有界退避，<code>remove_timeout_ms</code> 默认 15000。</td><td>hard pin 不提供掉电持久性。跨客户端回收需外部协调。关闭时先排空全部使用者，撤销注册，销毁位置快照，再关闭原生客户端。</td></tr>
+</tbody>
+</table></div>
+<p><a href="https://github.com/bitianyuan123/onload_tests/blob/136f007421768e76cd0f8dc872ce80ce4b4ffdbe/docs/compat/r8-mooncake.md">Mooncake 源码依据与双客户端实验</a> 记录了覆盖快照在轮换键组下的收益和固定键组下的退化。0.3.14 CPU/TCP 实验不能替代 UB 或 GPU 验收。所核对主线的原生 GatherRead 限制为经典 RDMA 与 CPU 存储段，不能据此宣称已支持本项目的 URMA 设备直写。</p>
+</section>
+<section id="safety">
+<div class="kicker">详细设计　14</div>
+<h2>传输状态机与异常退出</h2>
+<figure id="fig-12">
+<div class="fhead"><b>12</b>状态机 · 设备目的区间的复用条件<a href="#fig-12" aria-label="跳到图 12">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 299" role="img" aria-label="状态机 · 设备目的区间的复用条件" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-12" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<rect x="17" y="12" width="191" height="61" rx="8" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="112.5" y="37.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#375468">可分配</text>
+<text x="112.5" y="60.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">free</text>
+<rect x="266" y="12" width="190" height="61" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="361.0" y="37.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#285882">预留目的</text>
+<text x="361.0" y="60.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">reserved</text>
+<rect x="511" y="12" width="190" height="61" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="606.0" y="37.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99501a">传输在途</text>
+<text x="606.0" y="60.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">in flight</text>
+<rect x="757" y="12" width="186" height="61" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="850.0" y="37.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#00695b">可消费</text>
+<text x="850.0" y="60.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">visible</text>
+<path d="M209 43 L263 43" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-12)"/>
+<path d="M458 43 L508 43" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-12)"/>
+<path d="M703 43 L754 43" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-12)"/>
+<text x="730" y="34" text-anchor="middle" font-size="13" font-weight="650" class="" style="fill:#18354b">确认</text>
+<path d="M850 74 V125 H113 V76" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-12)"/>
+<text x="480" y="114" text-anchor="middle" font-size="15" font-weight="650" class="" style="fill:#18354b">最后一个使用者退出，撤销身份</text>
+<path d="M605 74 V176 H247 V213" fill="none" stroke="#99382d" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-12)"/>
+<path d="M605 176 H717 V213" fill="none" stroke="#99382d" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-12)"/>
+<text x="260" y="201" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">已确认排空</text>
+<text x="730" y="201" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">仍可能写入</text>
+<rect x="61" y="217" width="372" height="65" rx="8" fill="#ffefed" stroke="#d89a93" stroke-width="1.35"/>
+<text x="247.0" y="244.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99382d">撤销身份，禁止消费</text>
+<text x="247.0" y="267.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">drained error</text>
+<rect x="523" y="217" width="384" height="65" rx="8" fill="#ffefed" stroke="#d89a93" stroke-width="1.35"/>
+<text x="715.0" y="244.5" text-anchor="middle" font-size="17" font-weight="650" class="" style="fill:#99382d">隔离槽、授权与缓冲</text>
+<text x="715.0" y="267.5" text-anchor="middle" font-size="14" font-weight="400" class="mono" style="fill:#18354b">DrainError</text>
+<path d="M524 251 H438" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" stroke-dasharray="5 5" marker-end="url(#arr-12)"/>
+<text x="480" y="240" text-anchor="middle" font-size="13" font-weight="650" class="" style="fill:#18354b">排空后</text>
+<path d="M61 251 H8 V45 H14" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-12)"/>
+</svg></div>
+<figcaption>状态名用于说明约束。不同 provider 对是否能排空、能否再次查询有不同约定。若无法证明旧写入已停止，隔离不能靠超时自动解除。框架可要求重启受影响的 worker。</figcaption>
+</figure>
+<figure id="fig-13">
+<div class="fhead"><b>13</b>时序图 · 同一步的 staged 与 required 对照<a href="#fig-13" aria-label="跳到图 13">定位图</a></div>
+<div class="draw">
+<svg viewBox="0 0 960 855" role="img" aria-label="时序图 · 同一步的 staged 与 required 对照" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="arr-13" viewBox="0 0 9 8" refX="8" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+<path d="M0 0L9 4L0 8Z" fill="#375468"/></marker></defs>
+<path d="M133.625 50 L133.625 846" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="23.0" y="7" width="221.25" height="44" rx="8" fill="#ebf3ff" stroke="#90aed5" stroke-width="1.35"/>
+<text x="133.625" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#285882">本层执行器</text>
+<path d="M364.875 50 L364.875 846" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="254.25" y="7" width="221.25" height="44" rx="8" fill="#e3f6f0" stroke="#7cbcaf" stroke-width="1.35"/>
+<text x="364.875" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#00695b">A · 编排</text>
+<path d="M596.125 50 L596.125 846" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="485.5" y="7" width="221.25" height="44" rx="8" fill="#fff1e0" stroke="#d6a977" stroke-width="1.35"/>
+<text x="596.125" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#99501a">B · owner</text>
+<path d="M827.375 50 L827.375 846" stroke="#375468" stroke-width="1.2" fill="none" stroke-dasharray="5 5"/>
+<rect x="716.75" y="7" width="221.25" height="44" rx="8" fill="#f3efff" stroke="#b9abd9" stroke-width="1.35"/>
+<text x="827.375" y="35.0" text-anchor="middle" font-size="16" font-weight="650" class="" style="fill:#614d8e">设备与流</text>
+<rect x="14" y="68" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="89" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">staged · HBM 和应用缓存均未命中</text>
+<path d="M133.625 134 L364.875 134" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-13)"/>
+<rect x="178.35000000000002" y="110" width="141.79999999999998" height="21" rx="4" fill="white"/>
+<text x="249.25" y="126" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">ref, pairs, dst</text>
+<path d="M364.875 179 L596.125 179" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-13)"/>
+<rect x="421.5" y="155" width="118" height="21" rx="4" fill="white"/>
+<text x="480.5" y="171" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">读取对象或区间</text>
+<path d="M596.125 224 L364.875 224" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-13)"/>
+<rect x="442.5" y="200" width="76" height="21" rx="4" fill="white"/>
+<text x="480.5" y="216" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">返回数据</text>
+<path d="M364.875 269 h54 v18 h-54" fill="none" stroke="#375468" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr-13)"/>
+<text x="373.875" y="262" text-anchor="start" font-size="14" font-weight="400" class="" style="fill:#18354b">校验并映射段</text>
+<path d="M364.875 332 L827.375 332" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-13)"/>
+<rect x="517.105" y="308" width="158.04" height="21" rx="4" fill="white"/>
+<text x="596.125" y="324" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">H2D / gather_rows</text>
+<path d="M827.375 377 L364.875 377" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-13)"/>
+<rect x="558.125" y="353" width="76" height="21" rx="4" fill="white"/>
+<text x="596.125" y="369" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">事件完成</text>
+<path d="M364.875 422 L133.625 422" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-13)"/>
+<rect x="211.25" y="398" width="76" height="21" rx="4" fill="white"/>
+<text x="249.25" y="414" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">允许消费</text>
+<rect x="14" y="444" width="932" height="30" rx="3" fill="#f3f6f9" stroke="#bbcbd6" stroke-width="1.35"/>
+<text x="28" y="465" text-anchor="start" font-size="14" font-weight="650" class="" style="fill:#18354b">required · 纯设备冷读</text>
+<path d="M133.625 510 L364.875 510" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-13)"/>
+<rect x="197.25" y="486" width="104" height="21" rx="4" fill="white"/>
+<text x="249.25" y="502" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">同一缺行计划</text>
+<path d="M364.875 555 L827.375 555" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-13)"/>
+<rect x="523.125" y="531" width="146" height="21" rx="4" fill="white"/>
+<text x="596.125" y="547" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">预留并导出目标范围</text>
+<path d="M364.875 600 L596.125 600" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-13)"/>
+<rect x="416.32" y="576" width="128.36" height="21" rx="4" fill="white"/>
+<text x="480.5" y="592" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">授权 + 读取计划</text>
+<path d="M596.125 645 L827.375 645" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-13)"/>
+<rect x="661.15" y="621" width="101.2" height="21" rx="4" fill="white"/>
+<text x="711.75" y="637" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">URMA WRITE</text>
+<path d="M596.125 690 L364.875 690" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-13)"/>
+<rect x="414.5" y="666" width="132" height="21" rx="4" fill="white"/>
+<text x="480.5" y="682" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">已排空的传输回执</text>
+<path d="M364.875 735 L827.375 735" stroke="#375468" stroke-width="1.8" fill="none" marker-end="url(#arr-13)"/>
+<rect x="537.125" y="711" width="118" height="21" rx="4" fill="white"/>
+<text x="596.125" y="727" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#193c56">确认设备可见性</text>
+<path d="M827.375 780 L364.875 780" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-13)"/>
+<rect x="572.125" y="756" width="48" height="21" rx="4" fill="white"/>
+<text x="596.125" y="772" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">可见</text>
+<path d="M364.875 825 L133.625 825" stroke="#00695b" stroke-width="1.8" fill="none" stroke-dasharray="5 5" marker-end="url(#arr-13)"/>
+<rect x="211.25" y="801" width="76" height="21" rx="4" fill="white"/>
+<text x="249.25" y="817" text-anchor="middle" font-size="14" font-weight="400" class="" style="fill:#00695b">允许消费</text>
+</svg></div>
+<figcaption>上、下为两次独立执行。两者可使用同一个逻辑行计划。普通 staged 图示整页或紧凑读，双注册变体在 B 端直接填 A 的缓存槽。下方图示外接 owner 直写，授权和可见性确认缺一不可。</figcaption>
+</figure>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>故障注入</th><th>必须保留的事实</th><th>验收断言</th></tr>
+</thead>
+<tbody>
+<tr><td>页不存在或角色缺失</td><td>所有必要层和角色的公共连续长度。</td><td>准入停在首个空洞。已承诺的前缀若在 worker 复核时失效，中止或受控重算。</td></tr>
+<tr><td>校验失败或区间短读</td><td>对象版本、区间、已成功取得的各租约。</td><td>不交付错误字节，释放可安全释放的项。不能用空洞填零继续推理。</td></tr>
+<tr><td>重复目的槽或流不匹配</td><td>物理区间、设备和请求身份。</td><td>在支持该检查的入口拒绝冲突。不同来源共享目标时，调用方也须保证排他。</td></tr>
+<tr><td>一条连接失败，其他乱序完成</td><td>所有已接受 WR、完成码、目标范围与在途状态。</td><td>不把部分结果作为成功。未排空时停止复用。完成后核对保护区和旧轮次迟到写。</td></tr>
+<tr><td>提交响应丢失或发布竞争</td><td>op_id、摘要、清单获胜者和候选资源。</td><td>查证一致才安装或绑定，分歧保留私有结果，不能覆盖其他请求的赢家。</td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="evidence">
+<div class="kicker">验证与追溯　15</div>
+<h2>实现状态与现场验收</h2>
+<p>本页记录 R8 开发基线与既有证据。没有把并行进行中的现场验收计为通过。先核对进程实际导入的包和 native 库，再用同一模型布局和同一缺行序列验收各路径。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>组件</th><th>固定代码版本</th><th>实际边界</th></tr>
+</thead>
+<tbody>
+<tr><td>公共包</td><td>onload_tests · 0eed89d4</td><td>页契约、成组准入、区间与共享读、缓存、算子和传输适配。文档提交不改代码。</td></tr>
+<tr><td>DataSystem</td><td>B089 · 237c4e4f<br>主线 · 17619dc4</td><td>分别配套 SDK、原生 worker 和集群。包内页协议与主线同源，B089 的 _present 存在性检查适配旧版。</td></tr>
+<tr><td>vLLM / SGLang</td><td>61f82a79 / c50af1a2</td><td>worker 与 coordinator 使用各自 fork。公开工厂的整页插件另行验收。</td></tr>
+<tr><td>vLLM-Ascend</td><td>c59a2b25</td><td>有显式跨层绑定与 NPU 侧的适配入口。仍需调度端块生命周期和 NPU 验证。</td></tr>
+<tr><td>Mooncake</td><td>0.3.14 · 参考 5370adc8</td><td>真实 CPU/TCP master 有验证。直写和外接注册池还需要匹配的现场传输能力。</td></tr>
+</tbody>
+</table></div>
+<h3>数据与证据边界</h3>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>状态</th><th>已知证据</th><th>不能由此推出</th></tr>
+</thead>
+<tbody>
+<tr><td>已实现 · 开发机验证</td><td>B089 和主线分别运行公共测试。每版 733 项，717 通过，16 跳过。4 项需 Mooncake master，另行执行。12 项需 CUDA。</td><td>全部硬件路径通过，或真实模型已经验证。</td></tr>
+<tr><td>已实现 · 准入验证</td><td>四层共 12 个候选键，第三层第二页缺失。虽命中 11 键，各层只绑定第一页。一次 resolve、一次 8 键存续检查、三步 12 次数据读。</td><td>所有框架每个请求在网络上都只有一次目录 RPC。</td></tr>
+<tr><td>历史样本 · 前缀与分批</td><td>旧基线验证过 512 token 连续前缀、16 个远端分片。另一个三冷步样例逐对象、逐平面、整步 GET 为 24 / 6 / 3，各物化 884,736 B、交付 27,648 B。</td><td>减少请求数必然减少字节数，或这些数据来自 R8。</td></tr>
+<tr><td>历史样本 · 旧双机对照</td><td>旧双机 64 行/页、双平面、top-8，单轮 16 样本。首次远端搬运的单并发 p50 四页 26.96 → 10.39 ms，八页 51.77 → 13.10 ms，约 2.59× / 3.95×。四页并发 2 的单次选中 9,216 B、物化 294,912 B，有效比例 1/32。</td><td>R8 的 p99 加速或任意页长下的性能承诺。</td></tr>
+<tr><td>部分实现 · 待现场确认</td><td>SGLang 同进程 CUDA 组合、双注册、UB 多物理口归因、required 端到端直写及设备可见性。</td><td>逻辑连接数等于独立物理端口数，或 CPU mock 证明 GPU 可见。</td></tr>
+<tr><td>未提供通用实现</td><td>跨框架统一驻留融合内核、完整设备热度回传、任意 TP/PP 与模型的自动接入。</td><td>PageSchema 可表达某种布局就意味着框架支持该模型。</td></tr>
+</tbody>
+</table></div>
+<h3>可复算的 R8 合成读对照</h3>
+<p>双 worker、x86 CPU/TCP 回环，预热 8 步、计 128 步。每步 4 个对象，每对象两个消费者各读 3 行，重叠 2 行，每行 576 B。六种运行顺序，表内为各轮指标的中位数。三个方案的逻辑输出均为 1,769,472 B。</p>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>策略</th><th>原生调用 / 键次</th><th>物化 B</th><th>步 p50 / p99 · ms</th><th>调用线程 CPU p50 · ms</th></tr>
+</thead>
+<tbody>
+<tr><td>原序</td><td>640 / 1,024</td><td>1,769,472</td><td>13.537 / 17.764</td><td>3.320</td></tr>
+<tr><td>重排</td><td>256 / 1,024</td><td>1,769,472</td><td>6.265 / 9.948</td><td>2.091</td></tr>
+<tr><td>重排与共享</td><td>128 / 512</td><td>1,179,648</td><td>3.602 / 7.865</td><td>1.518</td></tr>
+</tbody>
+</table></div>
+<div class="formula">输出 = 128 × 4 × (3 + 3) × 576 = 1,769,472 B
+共享 = 128 × 4 × (3 + 3 − 2) × 576 = 1,179,648 B</div>
+<p>重排主要改变调用次数。同源共享进一步减少 1/3 的物化量。这是一个授权批次内的合成负载，无法代替真实并发请求。无共享、低重复度、密集访问和短计划都需反向验证。</p>
+<h3>现场如何对照本设计</h3>
+<div class="tablewrap" tabindex="0">
+<table>
+<thead>
+<tr><th>阶段</th><th>固定条件</th><th>记录和判定</th></tr>
+</thead>
+<tbody>
+<tr><td>完整性</td><td>同一 trace、布局、随机种子与保护字节。覆盖命中、重复源、跨层空洞、跨页、失败和取消。</td><td>对照全量参考的实际输出、页表、提交版本、租约、窗口峰值及最终释放。</td></tr>
+<tr><td>路径归因</td><td>分别运行 HBM 全驻留、框架本地 pinned、Store 本地、Store 远端 staged 和 required。混合命中单列。</td><td>核对本地副本、owner 位置、H2D、直写回执与可见性。只有受控同配置可做速度对照。</td></tr>
+<tr><td>持续 decode</td><td>固定热点分布、并发和步数，改变 miss 数、页长、行宽和布局。</td><td>拆分驻留、计划、元数据、取数、校验、提交、等待、写回。重叠阶段按关键路径计，不叠加各阶段 p99。</td></tr>
+<tr><td>生命周期</td><td>相同到达负载和 DRAM 上限，对比小批本机与高并发远端。</td><td>单列历史生成和发布、准入、首步、稳态、封页与回收。真实模型才报告用户可见 TTFT、TPOT 和吞吐。</td></tr>
+</tbody>
+</table></div>
+<p>核对记录　<a href="https://github.com/bitianyuan123/onload_tests/blob/136f007421768e76cd0f8dc872ce80ce4b4ffdbe/docs/compat/residency-r8-design.md">版本和验证方法</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/136f007421768e76cd0f8dc872ce80ce4b4ffdbe/docs/compat/r8-local-results.jsonl">35 条分组记录</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/136f007421768e76cd0f8dc872ce80ce4b4ffdbe/docs/compat/r8-owner-results.jsonl">12 轮多 owner 记录</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/136f007421768e76cd0f8dc872ce80ce4b4ffdbe/docs/compat/rh2d-field-analysis-20261215.md">旧双机样本</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/136f007421768e76cd0f8dc872ce80ce4b4ffdbe/docs/compat/residency-r8-field.md">现场验收手册</a></p>
+</section>
+<section id="example">
+<div class="kicker">附录　16</div>
+<h2>可运行的 CPU 读写示例</h2>
+<p>可在共享仓库根目录的 Python 环境中直接执行下列代码，依赖 NumPy。示例使用进程内 KV 替身和公共页协议。它以固定字节模拟一层 KV，先发布一页，再由另一个请求作用域复用该页。三步分别取行 36、复用热槽、取行 5，新增行只写入私有作用域。</p>
+<pre id="cpu-example"><code>from hisparse_onload import (
+    MissingRows, PageSchema, PageTransfer, RowLayout, ShardLayout, admit_prefix,
+)
+from hisparse_onload.testing import fixture_store
+
+store = fixture_store(1 &lt;&lt; 20)
+tx = PageTransfer(store)
+rows = RowLayout.linear(64, 1152)
+shard = ShardLayout(&quot;kv&quot;, &quot;bfloat16-le&quot;, (576,), rows)
+schema = PageSchema(&quot;a&quot; * 64, 0, 1, 7, 1, (shard,))
+key = schema.page_key(&quot;prefix-64&quot;)
+prompt = b&quot;&quot;.join(bytes([i]) * 1152 for i in range(64))
+pairs = [(i, i) for i in range(64)]
+ref = tx.write(&quot;prefill&quot;, prompt, rows, rows, pairs, len(prompt))
+store.publish_manifest(key, {&quot;kv&quot;: ref}, op_id=&quot;publish&quot;, required_roles={&quot;kv&quot;})
+
+scope = store.private_request()
+writer = tx.for_store(scope.store)
+try:
+    with admit_prefix(tx, schema, schema, [&quot;prefix-64&quot;], device=&quot;cpu&quot;) as held:
+        assert len(held) == 1
+        hot = bytearray(3 * 1152)
+        base = None
+        for step, row in enumerate([36, None, 5]):
+            miss = [] if row is None else [MissingRows(0, &quot;kv&quot;, [(row, 1)])]
+            held.gather(miss, {&quot;kv&quot;: hot})
+            expected = (36, 36, 5)[step]
+            assert hot[1152:2304] == bytes([expected]) * 1152
+            assert not any(hot[:1152]) and not any(hot[2304:])
+            base = writer.write(f&quot;decode-{step}&quot;, bytes([70 + step]) * 1152,
+                                rows, rows, [(0, step)], rows.page_bytes,
+                                base_ref=base)
+        with scope.store.acquire_read(base) as read:
+            assert [read.view[i * 1152] for i in range(3)] == [70, 71, 72]
+        assert held.reference(0, &quot;kv&quot;) == ref
+finally:
+    scope.close()
+assert store.window_used == 0
+</code></pre>
+<aside>成功运行时所有断言通过且无输出。相同示例已在包内协议、B089 和主线的 Python 页模块上分别执行，另对每个版本运行了 14 项 session 与 portable 单测。这里固定使用单层、普通写回和默认 staged，不包含真实网络、设备或 attention 计算。</aside>
+<p><a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/onload_tests/test_session.py">会话级测试</a>　·　<a href="https://github.com/bitianyuan123/onload_tests/blob/0eed89d4fd9f120d4493beeac864157a2a20681a/onload_tests/test_portable.py">布局兼容性测试</a>　·　<a href="hisparse-r8-layout-atlas.html#compact">多区间地址算例</a></p>
+</section>
+<footer>HiSparse on DataSystem　·　R8　　<a href="#top">返回目录</a>　　<a href="hisparse-r8-layout-atlas.html">页块与内存布局图册</a>
+</footer>
+</main></div>
+<script>const q=s=>document.querySelector(s)
+const chapterLinks=Array.from(document.querySelectorAll('nav a')).map(a=>[a,document.getElementById(a.hash.slice(1))]).filter(x=>x[1])
+function updateBar(){
+ const h=document.documentElement.scrollHeight-innerHeight
+ q('#progress').style.width=Math.max(0,Math.min(100,scrollY*100/Math.max(1,h)))+'%'
+ let now=chapterLinks[0]?.[0],pos=-1e7
+ for(const [a,el] of chapterLinks){const y=el.getBoundingClientRect().top;if(y<115&&y>=pos){now=a;pos=y}}
+ if(now&&!now.classList.contains('on')){
+  document.querySelectorAll('nav a.on').forEach(a=>a.classList.remove('on'));now.classList.add('on')
+  const nav=q('nav')
+  if(innerWidth>900&&(now.offsetTop<nav.scrollTop||now.offsetTop>nav.scrollTop+nav.clientHeight-35)){nav.scrollTop=Math.max(0,now.offsetTop-100)}
+ }
+}
+q('#menu').onclick=()=>q('#menu').setAttribute('aria-expanded',String(q('nav').classList.toggle('open')))
+function hide(){q('nav').classList.remove('open');q('#menu').setAttribute('aria-expanded','false')}
+q('nav').onclick=hide
+addEventListener('keydown',e=>{if(e.key==='Escape')hide()})
+q('#print').onclick=()=>window.print()
+addEventListener('scroll',updateBar,{passive:true});addEventListener('resize',updateBar);updateBar()
+
+</script></body></html>

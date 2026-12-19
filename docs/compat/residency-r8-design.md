@@ -1,5 +1,7 @@
 # R8　前缀复用与逐层稀疏换入的上游接入设计
 
+完整设计见[需求、架构与实现细节](../hisparse-r8-design.html)和[页块、地址与布局图册](../hisparse-r8-layout-atlas.html)。本文保留上游评估、版本差异、开发机实验与复现命令。
+
 2026-12-19 · [现场执行](residency-r8-field.md) · [框架接口与配置](r8-framework-upstream.md) · [DataSystem 原生实现](r8-datasystem-native.md) · [Mooncake 快照与传输](r8-mooncake.md) · [基线协议](residency-r7-design.md)
 
 ## 1　需求和判断
