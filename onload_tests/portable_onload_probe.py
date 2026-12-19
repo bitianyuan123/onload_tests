@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import asdict
 from hashlib import sha256
+from math import gcd
 import json
 from pathlib import Path
 import sys
@@ -128,6 +129,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
             writer.publish_manifest(schema.page_key(prefix), {"kv": ref}, op_id=pub, required_roles={"kv"})
             refs.append(ref)
         publication = perf_counter_ns() - start
+        writes = {k: v for k, v in writer.profile_snapshot().items() if k.startswith("write_")}
         handles = [prefix for prefix in prefixes for _ in range(fanout)]
         before = _counters(tx)
         start = perf_counter_ns()
@@ -174,6 +176,25 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 or route.get("read_rh2d_fallback_pages") or route.get("read_rh2d_pages", 0) !=
                 (read_pages if mode == "required" else 0)):
             raise RuntimeError("incomplete transfer accounting or route fallback")
+        # Each consumer shifts the stride-two selection by one row of the same cycle.
+        unique_rows = min(page_rows // gcd(page_rows, 2), ranges + fanout - 1)
+        unique = steps * objects * unique_rows * row_bytes
+        if mode == "staged":
+            materialized = evidence["sdk"].get("materialized_bytes", 0)
+            raw = route.get("read_sparse_raw_cold_bytes")
+            planned = route.get("read_sparse_planned_bytes")
+        elif route.get("read_owner_batches"):
+            def owner_count(key):
+                values = [r[key] for r in evidence["rails"].values() if key in r]
+                return sum(values) if values else None
+            materialized = owner_count("owner_materialized_bytes")
+            raw = owner_count("owner_raw_cold_bytes")
+            planned = owner_count("owner_planned_bytes")
+        else:
+            raw = planned = materialized = None
+        if tx.read_policy.mode == "exact" and getattr(reader, "integrity_mode", None) == "standard":
+            if not raw or planned != raw or materialized is None or materialized > planned:
+                raise RuntimeError("missing or inconsistent exact source accounting")
         unchanged = tx.stats()
         admission.gather([], {"kv": dst})
         fence()
@@ -206,7 +227,10 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
     return dict(status="verified", namespace=namespace, cleanup="purged", capabilities=asdict(caps),
                 trace=dict(steps=steps, warmup=warmup, seed=seed, objects=objects, published=count, ranges=ranges, fanout=fanout,
                            row_bytes=row_bytes, page_rows=page_rows, pattern=pattern, cold_groups=cold_groups),
-                publication_ns=publication, admission_ns=admit_ns, admission=admission_delta,
+                publication_ns=publication, publication=writes, admission_ns=admit_ns, admission=admission_delta,
+                unique_source_bytes=unique, cold_group_bytes=raw, planned_source_bytes=planned,
+                measured_source_bytes=materialized,
+                source_amplification=None if materialized is None else materialized / unique,
                 release_ns=release_ns, purge_ns=purge_ns,
                 group_refs=group_refs, prepared_range_keys=admission.prepared_keys,
                 selected_bytes=selected, output_sha256=digest.hexdigest(), steps=timing, evidence=evidence,

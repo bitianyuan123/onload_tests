@@ -297,7 +297,7 @@ class RangeDecisions(unittest.TestCase):
         env = dict(HISPARSE_SPARSE_CHUNK_BYTES=256, HISPARSE_READ_POLICY=2)
         p = matched.plan(shared_policy=dict(env=env))
         self.assertEqual(p["policies"]["staged"]["env"]["HISPARSE_READ_POLICY"], 2)
-        for name, invalid in (("SPARSE_CHUNK_BYTES", 1 << 63), ("SPARSE_CHUNK_BYTES", 4096), ("READ_POLICY", 3),
+        for name, invalid in (("SPARSE_CHUNK_BYTES", 1 << 63), ("SPARSE_CHUNK_BYTES", 4096), ("READ_POLICY", 4),
                               ("CHUNK_INDEX_MAX_BPS", 10001), ("READ_MAX_PERCENT", 101), ("READ_MAX_RANGES", 0), ("SCOPED_READS", 1)):
             with self.assertRaises(ValueError):
                 matched.plan(shared_policy=dict(env={**env, "HISPARSE_" + name: invalid}))

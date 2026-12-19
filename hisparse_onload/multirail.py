@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import os
 from collections import Counter, deque
 from dataclasses import dataclass
 from inspect import getattr_static
@@ -56,7 +57,19 @@ class MultiRailProvider:
     def __init__(self, transport, rails, *, stripe_threshold_bytes, max_wr_bytes,
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
                  require_queue_depth=False, batch_control=True, time_control_calls=False, owner_fill=False,
-                 grouped_post=False, device_gather_limit=0):
+                 grouped_post=False, device_gather_limit=0, integrity_mode=None, integrity_sample_bps=None,
+                 read_policy=None):
+        if integrity_mode is None:
+            integrity_mode = os.getenv("HISPARSE_INTEGRITY_MODE", "strict")
+        integrity_mode = {"0": "strict", "1": "standard", "2": "sample"}.get(integrity_mode, integrity_mode)
+        if integrity_mode not in ("strict", "standard", "sample"):
+            raise ValueError("invalid owner integrity mode")
+        if integrity_sample_bps is None:
+            integrity_sample_bps = int(os.getenv("HISPARSE_INTEGRITY_SAMPLE_BPS", "100"))
+        if type(integrity_sample_bps) is not int or not 1 <= integrity_sample_bps <= 10000:
+            raise ValueError("integrity_sample_bps must be in [1, 10000]")
+        self.integrity_mode = integrity_mode
+        self.integrity_sample_bps = integrity_sample_bps
         if isinstance(rails, str):
             raise ValueError("rails must be a sequence of distinct connection names")
         self.rails = tuple(rails)
@@ -107,7 +120,11 @@ class MultiRailProvider:
         if device_gather_limit:
             from .owner_gather import DeviceGatherClient
 
-            self._batch_client = DeviceGatherClient(self)
+            self._batch_client = DeviceGatherClient(self, read_policy)
+
+    @property
+    def device_read_policy(self):
+        return self._batch_client.policy.signature() if self._batch_client is not None else None
 
     def gather_verified_device_batch(self, items, destination, *, stream):
         if self._batch_client is None:

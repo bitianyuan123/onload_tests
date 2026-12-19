@@ -83,7 +83,11 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
             "External prefix caching requires a DataSystem SDK with "
             "HiSparseStore.prefix_candidate. Upgrade the SDK to use prefix sharing."
         )
-    options = {}
+    integrity = {k: config[k] for k in ("integrity_mode", "integrity_sample_bps") if k in config}
+    if (integrity or os.getenv("HISPARSE_INTEGRITY_MODE", "strict") not in ("strict", "0")) and not callable(
+            getattr(HiSparseStore, "requires_full_verification", None)):
+        raise RuntimeError("upgrade the DataSystem SDK to configure integrity")
+    options = dict(integrity)
     if "packed_intervals" in config:
         options["packed_intervals"] = config["packed_intervals"]
     if "expected_owner_id" in config:
@@ -165,7 +169,7 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     if provider == "multirail" and (fill_path == "dualreg" or mode != "staged"):
         key = "host_cache_provider" if fill_path == "dualreg" else "device_read_provider"
         options[key] = open_multirail_provider(
-            config.get("rh2d_multirail"), reader, writer, profile=profile
+            config.get("rh2d_multirail"), reader, writer, profile=profile, **integrity
         )
     elif mode != "staged" and provider is not None:
         options["device_read_provider"] = resolve_device_read_provider(
@@ -242,7 +246,6 @@ class PageTransfer:
         self.host_cache = host_cache
         self.admission_hits = admission_hits
         self.allow_required_hits = allow_required_hits
-        self.group_lookahead = host_cache is not None and group_lookahead
         if host_cache is not None:
             _validate_cache(store, self.rh2d_mode, admission_hits, allow_required_hits, group_lookahead,
                             getattr(host_cache, "reuse_window_bytes", 0))
@@ -258,6 +261,7 @@ class PageTransfer:
         self.read_policy = ReadPolicy.from_env() if read_policy is None else read_policy
         if not isinstance(self.read_policy, ReadPolicy):
             raise TypeError("expected ReadPolicy")
+        self.group_lookahead = host_cache is not None and group_lookahead and self.read_policy.mode != "exact"
         self.range_history = RangeHistory.from_env(self.read_policy, self.rh2d_mode, host_cache)
         self.sparse_staged = self.rh2d_mode == "staged" and self.read_policy.mode != "page"
         self.observe_cache = os.getenv("HISPARSE_CACHE_OBSERVE", "1") != "0" and type(host_cache) is HostPageCache
@@ -277,6 +281,12 @@ class PageTransfer:
         self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
         self.direct_pipeline = None
         self.device_gather_limit = self._device_limit(store)
+        if self.read_policy.mode == "exact":
+            if self.rh2d_mode == "auto":
+                raise ValueError("exact reads require an explicit staged or required route")
+            if self.rh2d_mode == "required" and (not self.device_gather_limit or
+                    getattr(store, "device_read_policy", None) != self.read_policy.signature()):
+                raise ValueError("exact RH2D requires a matching device gather policy")
         if self.rh2d_mode == "required" and host_cache is None:
             from .direct_pipeline import configured_pipeline
 
@@ -307,6 +317,9 @@ class PageTransfer:
         transfer.sparse_staged = mode == "staged" and transfer.read_policy.mode != "page"
         if self.device_gather_limit and self._device_limit(store) != self.device_gather_limit:
             raise ValueError("device gather capability changed across scopes")
+        if (self.device_gather_limit and self.read_policy.mode == "exact"
+                and getattr(store, "device_read_policy", None) != self.read_policy.signature()):
+            raise ValueError("device gather policy changed across scopes")
         if self.scoped_reads:
             transfer.scoped_reads = self.store.shares_read_session(store) is True
         return transfer
@@ -408,7 +421,7 @@ class PageTransfer:
 
     def prefetch(self, refs):
         """Offer causal future page hints. Demand does not depend on a hint succeeding."""
-        if self.host_cache is None:
+        if self.host_cache is None or self.read_policy.mode == "exact":
             return 0
         submitted = 0
         for ref in refs:
@@ -436,6 +449,8 @@ class PageTransfer:
             self.host_cache.discard_scope(self.store)
 
     def _observe_cache(self, ref):
+        if self.read_policy.mode == "exact":
+            return self._cached_read(ref), False
         if not self.observe_cache:
             loan = self._cached_read(ref)
             return loan, loan is None and self.host_cache.should_admit(self.store, ref, self.admission_hits)
@@ -674,6 +689,13 @@ class PageTransfer:
                 self.gather(*item, stream=stream, request_id=request_id)
             return
 
+        if self.read_policy.mode == "exact":
+            # Reserve the actual union in the SDK. Whole-page estimates fragment sparse batches.
+            from itertools import islice
+            source = iter(items)
+            while batch := list(islice(source, 10000)):
+                self._gather_selected(batch, stream, ())
+            return
         for chunk in self._window_chunks(items, self.store.window_bytes):
             self._gather_chunk(chunk, stream, request_id)
 

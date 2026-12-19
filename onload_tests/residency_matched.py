@@ -83,11 +83,15 @@ def _assess(p, result, group, cv_limit):
                     reasons.add("no_verified_sparse_read")
                 if env.get("HISPARSE_PACKED_INTERVALS"):
                     field = "owner_sparse_contiguous_bytes" if arm == "required" else "sparse_contiguous_bytes"
-                    if not row.get(field) or row.get(prefix + "pack_bytes"):
+                    split = row.get("owner_sparse_split_bytes" if arm == "required" else "sparse_split_bytes", 0)
+                    if not (row.get(field) or split) or row.get(prefix + "pack_bytes", 0) != split:
                         reasons.add("no_verified_packed_read")
                 if env.get("HISPARSE_READ_PROMOTE_RANGES") and not row.get("read_sparse_promoted_pages"):
                     reasons.add("no_worker_promotion")
-                if row.get(prefix + "fallback_pages") or row.get("owner_unmeasured_groups"):
+                sampled = row.get("owner_sampled_pages" if arm == "required" else "read_sparse_sampled_pages", 0)
+                if sampled:
+                    reasons.add("sampled_full_reads")
+                if row.get(prefix + "fallback_pages", 0) != sampled or row.get("owner_unmeasured_groups"):
                     reasons.add("unmeasured_or_fallback_read")
             if row["samples"] < MIN_SAMPLES:
                 reasons.add("insufficient_steady_layers")

@@ -112,7 +112,7 @@ class DeviceGatherTests(unittest.TestCase):
         return self.refs[index], self.dst if dest is None else dest, self.rows, self.rows, [
             (r, slot + r) for r in range(nrows)]
 
-    def enable_sparse(self, policy="auto", *, source_cache_bytes=0, budget=2048):
+    def enable_sparse(self, policy="auto", *, source_cache_bytes=0, budget=2048, chunk=256):
         self.intervals = []
 
         def read_intervals(triples):
@@ -121,7 +121,7 @@ class DeviceGatherTests(unittest.TestCase):
 
         self.kv.supports_read_intervals = lambda: True
         self.kv.read_intervals = read_intervals
-        self.owner = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True, sparse_chunk_bytes=256)
+        self.owner = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True, sparse_chunk_bytes=chunk)
         self.provider.max_wr_bytes = 32
         self.service = OwnerGatherService(self.endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=32,
                                           max_src_sge=4, queue_depth=2, max_source_bytes=budget,
@@ -203,6 +203,247 @@ class DeviceGatherTests(unittest.TestCase):
         data = dict(device_gather_limit=4, rail_profile=self.provider.stats(), transfer=self.tx.stats())
         with self.assertRaisesRegex(ValueError, "owner read policy"):
             metrics(data, {})
+
+    def exact(self, mode="standard", *, window=2048, packed=False, **options):
+        self.enterContext(patch.dict(os.environ, HISPARSE_READ_POLICY="exact", HISPARSE_INTEGRITY_MODE=mode,
+                                     HISPARSE_INTEGRITY_SAMPLE_BPS="10000"))
+        ref = self.enable_sparse(None, chunk=256 if mode == "strict" else 0, **options)
+        self.provider = self.make_provider()
+        self.provider.max_wr_bytes = 32
+        self.consumer = self.sdk.HiSparseStore(self.kv, window, namespace="owner", profile=True,
+                                                rh2d_mode="required", device_read_provider=self.provider)
+        self.tx = PageTransfer(self.consumer, profile=True)
+        if packed:
+            self.kv.packed_intervals = True
+            read = self.kv.read_intervals
+
+            class Result(list):
+                def compact_view(self, start, count):
+                    return b"".join(bytes(buf.immutable_data()) for buf in self[start:start + count])
+
+            self.kv.read_intervals = lambda requests: Result(read(requests))
+        return ref
+
+    def test_exact_union_and_fanout_use_one_packed_plan_without_page_budget(self):
+        ref = self.exact(packed=True, window=48, budget=48, source_cache_bytes=1024)
+        self.assertIsNone(self.service._cache)
+        for _ in range(2):
+            self.tx.gather_batch([self.sparse_item(ref, [(0, 0), (32, 1)]),
+                                  self.sparse_item(ref, [(32, 2), (48, 3)])])
+            self.assertEqual(bytes(self.dst[:64]), self.payload[:16]+self.payload[512:528]*2+self.payload[768:784])
+            self.assertEqual(self.owner.window_used, 0)
+        self.assertEqual(self.intervals, [(ref.key, 0, 16), (ref.key, 512, 16), (ref.key, 768, 16)] * 2)
+        self.assertEqual(self.log.count("bind"), 2)
+        self.assertEqual(self.log.count("unbind"), 2)
+        for metric, value in dict(owner_raw_cold_bytes=96, owner_exact_bytes=96, owner_verified_bytes=0,
+                                  owner_planned_bytes=96, owner_materialized_bytes=96, owner_copy_bytes=0,
+                                  owner_unmeasured_integrity_groups=0, device_gather_calls=2,
+                                  owner_sparse_contiguous_bytes=96, completed_bytes=128).items():
+            self.assertEqual(self.total(metric), value, metric)
+        self.service.close()
+
+    def test_exact_fanout_checks_every_grant_before_single_bind(self):
+        ref = self.exact(packed=True)
+        table = OwnerMetadata()
+        self.owner_scopes = (table.install("s", 1, self.owner, [ref], is_live=lambda _: True),)
+        endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=table, bind_registered_group=self.bind)
+        self.service = OwnerGatherService(endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=32,
+                                          max_src_sge=4, queue_depth=2, max_source_bytes=32)
+        acquire = endpoint.acquire_verified_sources
+
+        def expire_second(*args, **kwargs):
+            sources, stats = acquire(*args, **kwargs)
+            def expired():
+                raise PermissionError("revoked after acquiring source")
+            sources[1]._permit.check = expired
+            return sources, stats
+
+        with patch.object(endpoint, "acquire_verified_sources", expire_second), self.assertRaises(DrainError):
+            self.tx.gather_batch([self.sparse_item(ref, [(0, 0)]), self.sparse_item(ref, [(8, 1)])])
+        self.assertNotIn("bind", self.log)
+        self.assertEqual(self.intervals, [(ref.key, 0, 16), (ref.key, 128, 16)])
+        self.assertEqual(self.owner.window_used, 0)
+        self.assertIn("revoke", self.log)
+        table.close()
+        self.service.close()
+
+    def test_exact_fanout_cq_failure_retains_union_and_both_consumers(self):
+        ref = self.exact(packed=True, budget=32)
+        self.fail_cq = True
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.sparse_item(ref, [(0, 0)]), self.sparse_item(ref, [(8, 1)])])
+        self.assertEqual(self.log.count("bind"), 1)
+        self.assertEqual(self.owner.window_used, 32)
+        self.assertNotIn("unbind", self.log)
+        self.assertNotIn("revoke", self.log)
+        self.assertNotIn("visible", self.log)
+        self.assertTrue(self.targets)
+
+    def test_exact_many_segments_split_packed_sdk_but_preserve_owner_wr_plan(self):
+        ref = self.exact(budget=514)
+        batches = []
+
+        class Result(list):
+            native_calls = 1
+
+            def compact_view(self, start, count):
+                return b"".join(bytes(buf.immutable_data()) for buf in self[start:start + count])
+
+        class Client(NativeKVFixture):
+            packed_intervals = True
+
+            def supports_read_intervals(self):
+                return True
+
+            def supports_exact_packed_intervals(self):
+                return True
+
+            def set_packed_intervals(self, enabled):
+                self.packed_intervals = enabled
+
+            def read_intervals(self, requests):
+                batches.append(len(requests))
+                return Result(Buffer(self.objects[k][o:o+n]) for k, o, n in requests)
+
+        reader = Client()
+        reader.objects = self.kv.objects
+        self.owner = self.sdk.HiSparseStore(reader, 514, namespace="owner", profile=True)
+        layout = RowLayout.linear(1024, 1)
+        dst = torch.full((264,), 255, dtype=torch.uint8)
+        self.tx.gather(ref, dst, layout, layout, [(i*2, i) for i in range(257)])
+        self.assertEqual(bytes(dst[:257]), self.payload[:514:2])
+        self.assertTrue((dst[257:] == 255).all())
+        self.assertEqual(batches, [256, 1])
+        self.assertEqual(self.total("owner_exact_bytes"), 257)
+        self.assertEqual(self.total("owner_native_calls"), 2)
+        self.assertEqual(self.total("owner_sparse_pack_bytes"), 257)
+        self.assertEqual(self.total("owner_sparse_split_plans"), 1)
+        self.assertEqual(self.total("owner_sparse_split_bytes"), 257)
+        self.assertEqual(self.total("owner_sparse_contiguous_bytes"), 0)
+        self.assertEqual(self.owner.window_used, 0)
+
+    def test_exact_version_requires_policy_and_sample_rate_before_claim(self):
+        self.exact("sample")
+        contract = self.service._contract
+        for key, val in (("version", 1), ("integrity", ["sample", 1]), ("integrity", ["sample", 10000.]),
+                         ("read_policy", ["auto"]), ("integrity", ["standard"])):
+            with self.subTest(key=key, val=val), self.assertRaisesRegex(ValueError, "incompatible owner"):
+                self.service.gather_device_batch(dict(contract, **{key:val}))
+        self.assertFalse(self.log)
+
+    def test_exact_rounds_charge_scratch_before_any_read_or_bind(self):
+        ref = self.exact(budget=63)
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(0, 0), (32, 1)]))
+        self.assertFalse(self.intervals)
+        self.assertFalse(self.groups)
+        self.assertEqual(self.owner.window_used, 0)
+        self.assertIn("revoke", self.log)
+        self.service.close()
+
+    def test_exact_sampled_object_checked_whole_without_admission(self):
+        ref = self.exact("sample", source_cache_bytes=1024)
+        self.tx.gather(*self.sparse_item(ref, [(5, 0)]))
+        self.assertEqual(self.total("owner_raw_cold_bytes"), 16)
+        self.assertEqual(self.total("owner_planned_bytes"), 1024)
+        self.assertEqual(self.total("owner_sampled_pages"), 1)
+        self.assertEqual(self.total("owner_verified_bytes"), 1024)
+        self.assertEqual(self.total("owner_exact_bytes"), 0)
+        self.assertFalse(self.intervals)
+        self.assertEqual(bytes(self.dst[:16]), self.payload[80:96])
+        self.service.close()
+
+    def test_exact_indexed_strict_aligns_only_verified_blocks(self):
+        ref = self.exact("strict", budget=1024)
+        self.tx.gather(*self.sparse_item(ref, [(1, 0), (35, 1)]))
+        self.assertEqual(self.intervals, [(ref.key, 0, 256), (ref.key, 512, 256)])
+        self.assertEqual(self.total("owner_raw_cold_bytes"), 32)
+        self.assertEqual(self.total("owner_planned_bytes"), 512)
+        self.assertEqual(self.total("owner_verified_bytes"), 512)
+        self.assertEqual(self.total("owner_exact_bytes"), 0)
+        self.assertEqual(bytes(self.dst[:32]), self.payload[16:32] + self.payload[560:576])
+
+    def test_exact_missing_intervals_cannot_silently_read_whole_page(self):
+        ref = self.exact()
+        self.kv.supports_read_intervals = lambda: False
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(1, 0)]))
+        self.assertNotIn("bind", self.log)
+        self.assertFalse(self.owner.profile_snapshot().get("materializations"))
+
+    def test_exact_legacy_no_table_never_downgrades(self):
+        self.exact()
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 0))
+        self.assertNotIn("bind", self.log)
+        self.assertFalse(self.owner.profile_snapshot().get("materializations"))
+
+    def test_exact_mismatched_service_refuses_before_claim(self):
+        old = self.service
+        ref = self.exact()
+        self.service = old
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(4, 0)]))
+        self.assertEqual(self.log, ["export", "rpc"])
+        self.assertFalse(self.intervals)
+
+    def test_exact_mismatched_owner_sdk_refuses_before_source_access(self):
+        ref = self.exact()
+        self.owner = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", integrity_mode="strict")
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(8, 0)]))
+        self.assertNotIn("bind", self.log)
+        self.assertFalse(self.intervals)
+
+    def test_exact_nonconforming_receipt_prevents_consumption(self):
+        ref = self.exact()
+        self.response_hook = lambda receipt: dict(receipt, integrity=["sample", 10000])
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(4, 0)]))
+        self.assertNotIn("visible", self.log)
+        self.assertTrue(self.targets)
+
+    def test_exact_detects_invalid_byte_accounting(self):
+        ref = self.exact()
+        def bad(receipt):
+            receipt["accounting"]["owner_raw_cold_bytes"] += 1
+            return receipt
+        self.response_hook = bad
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(4, 0)]))
+        self.assertNotIn("visible", self.log)
+
+    def test_explicit_provider_policy_and_integrity_without_environment(self):
+        provider = MultiRailProvider(self.transport, tuple(self.limits), stripe_threshold_bytes=8,
+                                     max_wr_bytes=4, max_src_sge=4, queue_depth=2,
+                                     device_gather_limit=4, read_policy=ReadPolicy("exact"),
+                                     integrity_mode="sample", integrity_sample_bps=82)
+        self.assertEqual(provider.device_read_policy, ReadPolicy("exact").signature())
+        self.assertEqual(provider._batch_client._contract["integrity"], ["sample", 82])
+
+    def test_legacy_receipt_cannot_claim_new_integrity_semantics(self):
+        self.response_hook = lambda receipt: dict(receipt, integrity=["standard"])
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 0))
+        self.assertNotIn("visible", self.log)
+
+    def test_legacy_receipt_without_optional_accounting(self):
+        def legacy(receipt):
+            del receipt["accounting"], receipt["integrity"]
+            return receipt
+        self.response_hook = legacy
+        self.tx.gather(*self.item(0, 0))
+        self.assertEqual(self.total("owner_unmeasured_integrity_groups"), 1)
+        self.assertEqual(self.dst[:4].tolist(), [0, 1, 2, 3])
+
+    def test_exact_ambiguous_completion_retains_only_compact_source(self):
+        ref = self.exact(budget=16)
+        self.fail_cq = True
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(1, 0)]))
+        self.assertEqual(self.owner.window_used, 16)
+        self.assertNotIn("visible", self.log)
+        self.assertTrue(self.targets)
 
     def test_compact_owner_rebases_per_rail_without_repacking_sges(self):
         with patch.dict(os.environ, HISPARSE_READ_POLICY="2"):

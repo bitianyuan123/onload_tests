@@ -5,16 +5,16 @@ def _names(prefix, names):
     return tuple(prefix + name for name in names.split())
 
 
-SPARSE_TUNING = _names("HISPARSE_", """SPARSE_CHUNK_BYTES CHUNK_INDEX_MAX_BPS PACKED_INTERVALS PACKED_REORDER SHARE_RANGES READ_POLICY READ_MAX_RANGES READ_MAX_PERCENT
+SPARSE_TUNING = _names("HISPARSE_", """INTEGRITY_MODE INTEGRITY_SAMPLE_BPS SPARSE_CHUNK_BYTES CHUNK_INDEX_MAX_BPS PACKED_INTERVALS PACKED_REORDER SHARE_RANGES READ_POLICY READ_MAX_RANGES READ_MAX_PERCENT
 READ_RANGE_COST_BYTES READ_SGE_COST_BYTES READ_MERGE_GAP_BYTES READ_FIXED_COST_BYTES READ_PROMOTE_RANGES
 READ_PROMOTE_BUDGET_BYTES READ_TRACK_PAGES""")
 _SPARSE_FIELDS = "policy_pages auto_pages capable_pages fallback_pages pages ranges bytes saved_bytes pack_bytes"
-SPARSE = _names("read_sparse_", _SPARSE_FIELDS + " admit_pages logical_bytes plan_ns promoted_pages promoted_bytes")
+SPARSE = _names("read_sparse_", _SPARSE_FIELDS + " admit_pages raw_cold_bytes planned_bytes sampled_pages logical_bytes plan_ns promoted_pages promoted_bytes")
 SPARSE_SDK = _names("sparse_", """pages ranges selected_bytes fallback_pages unindexed_pages backend_missing_pages
-aligned_full_pages contiguous_bytes copy_bytes copy_ns""")
+aligned_full_pages contiguous_bytes copy_bytes copy_ns split_plans split_bytes sampled_pages""")
 TUNING = SPARSE_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
-WRITE = _names("write_", """indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
+WRITE = _names("write_", """confirm_bytes confirm_calls confirm_ns indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
 metadata_prepare_ns queue_ns task_ns native_batch_calls native_fallback_groups
 data_receipts failed_groups intent_set_ns intent_set_calls intent_set_keys data_set_ns data_set_calls data_set_keys
 receipt_set_ns receipt_set_calls receipt_set_keys intent_verify_ns intent_verify_calls receipt_verify_ns receipt_verify_calls""")
@@ -27,6 +27,8 @@ hot_wait_ns cold_service_ns hot_deferred_groups""")
 GATHER = _names("owner_sparse_", _SPARSE_FIELDS) + tuple("""device_gather_calls device_gather_objects owner_read_groups owner_logical_bytes
 owner_cached_pages owner_cached_bytes owner_copy_bytes owner_sparse_contiguous_bytes
 owner_policy_mismatches owner_resolve_ns owner_resolve_keys owner_local_metadata_hits owner_resolve_calls
+owner_raw_cold_bytes owner_planned_bytes owner_verified_bytes owner_exact_bytes owner_unmeasured_integrity_groups
+owner_sparse_split_plans owner_sparse_split_bytes owner_sampled_pages
 owner_native_calls owner_native_keys owner_materialized_bytes owner_native_ns owner_checksum_ns owner_unmeasured_groups
 device_export_ns device_rpc_ns owner_check_ns owner_claim_ns owner_acquire_ns owner_bind_ns
 owner_transfer_ns owner_release_ns owner_zero_length_cqes post_batch_calls""".split())
@@ -80,6 +82,7 @@ def metrics(data, env):
                 and 0 <= owner["owner_read_groups"] <= pages - owner["owner_cached_pages"]):
             raise ValueError("device gather activation or accounting mismatch")
     result = {k: sdk.get(k, 0) for k in (*WRITE, *RESOLVE, *SPARSE_SDK, "materialized_bytes", "write_metadata_ns", "write_owner_ns", "write_checksum_ns",
+              "read_verified_bytes", "read_exact_bytes",
               "read_native_calls", "read_native_keys", "read_native_ns", "read_checksum_ns")}
     result.update({k: tx.get(k, 0) for k in (*PACK, *CACHE, *SEAL, *SPARSE,
                    "read_pack_batches", "read_pack_fallback_batches", "read_pack_scatter_batches",
@@ -108,9 +111,20 @@ def metrics(data, env):
             or (limit and mode and eligible != pages - owner["owner_cached_pages"])):
         raise ValueError("sparse read policy or coverage accounting mismatch")
     packed = owner["owner_sparse_contiguous_bytes"] if limit else result["sparse_contiguous_bytes"]
+    split = result.get("owner_sparse_split_bytes" if limit else "sparse_split_bytes", 0)
     if env.get("HISPARSE_PACKED_INTERVALS") and ranges > sparse and (
-            result[prefix + "pack_bytes"] or not 0 < packed <= size):
+            result[prefix + "pack_bytes"] != split or not 0 < packed + split <= size):
         raise ValueError("multi-range compact delivery was not observed")
+    if mode == 3 or env.get("HISPARSE_INTEGRITY_MODE"):
+        raw = result.get("owner_raw_cold_bytes" if limit else "read_sparse_raw_cold_bytes", 0)
+        planned = result.get("owner_planned_bytes" if limit else "read_sparse_planned_bytes", 0)
+        if planned < raw or (mode == 3 and env.get("HISPARSE_INTEGRITY_MODE") == 1 and planned != raw):
+            raise ValueError("exact source coverage mismatch")
+        if limit and owner["owner_unmeasured_integrity_groups"]:
+            raise ValueError("unmeasured owner integrity coverage")
+        if mode == 3 and sparse and not raw:
+            raise ValueError("missing cold source byte coverage")
+        result["planned_read_amplification"] = planned / raw if raw else 0
     for key in WRITE:
         if "decode_" + key in data:
             result["decode_" + key] = data["decode_" + key]

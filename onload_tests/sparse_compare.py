@@ -1,4 +1,4 @@
-"""Compare three independently captured, indexed read policies under identical path controls."""
+"""Compare independently captured read policies under identical path controls."""
 
 import argparse
 import json
@@ -18,16 +18,20 @@ METRICS = ("onload_p99_ms", "steady_itl_p99_ms", "steady_batch_p99_ms", "tokens_
            "sparse_steady_pages", "read_native_calls", "read_native_keys", "read_native_ns",
            "read_checksum_ns", "materialized_bytes", "read_sparse_plan_ns", "read_sparse_pages",
            "read_sparse_ranges", "read_sparse_bytes", "read_sparse_saved_bytes", "read_sparse_pack_bytes",
-           "owner_resolve_ns", "owner_resolve_calls", "owner_resolve_keys", "owner_local_metadata_hits",
+           "read_sparse_raw_cold_bytes", "read_sparse_planned_bytes", "read_verified_bytes", "read_exact_bytes",
+           "write_confirm_bytes", "write_confirm_calls", "write_confirm_ns", "owner_raw_cold_bytes", "owner_planned_bytes",
+           "owner_exact_bytes", "owner_verified_bytes", "planned_read_amplification", "sparse_split_bytes",
+           "owner_sparse_split_bytes", "owner_resolve_ns", "owner_resolve_calls", "owner_resolve_keys", "owner_local_metadata_hits",
            "owner_native_calls", "owner_native_keys", "owner_native_ns", "owner_checksum_ns",
            "owner_materialized_bytes", "owner_sparse_pages", "owner_sparse_ranges", "owner_sparse_bytes",
            "owner_sparse_saved_bytes", "owner_sparse_pack_bytes", "owner_acquire_ns", "owner_transfer_ns")
 
 
-def compare(page, sparse, auto):
+def compare(page, sparse, auto, exact=None):
+    modes = MODES + (("exact",) if exact is not None else ())
+    memory = False
     seen, trials, controls, identities, reports, reasons = set(), set(), set(), {}, {}, set()
-    for code, directory in enumerate((page, sparse, auto)):
-        mode = MODES[code]
+    for code, (mode, directory) in enumerate(zip(modes, (page, sparse, auto, exact))):
         result = matrix.compare(directory)
         review = matched.review(directory, result=result)
         reasons.update(review["exclusions"])
@@ -38,6 +42,11 @@ def compare(page, sparse, auto):
         for policy in plan["policies"].values():
             env = policy["env"]
             require(env.pop("HISPARSE_READ_POLICY", 0) == code, "unexpected policy for input directory")
+            memory = env.get("HISPARSE_INTEGRITY_MODE", 0) == 1
+            if memory:
+                require(not env.get("HISPARSE_SPARSE_CHUNK_BYTES") and
+                        not env.get("HISPARSE_CHUNK_INDEX_MAX_BPS"), "unexpected memory index")
+                continue
             shard = plan["row_bytes"] + 64 if plan["workload"]["layout"] == "padded" else plan["row_bytes"]
             if plan["workload"]["layout"] == "split-kv":
                 shard //= 2
@@ -57,8 +66,17 @@ def compare(page, sparse, auto):
             if arm in matrix.ARMS[2:]:
                 require(proof.get("client_id"), "missing client identity")
                 summary = result["trials"][arm][0]
-                require(summary.get("write_indexed_objects") and summary.get("write_chunk_base64_bytes"),
-                        "no measured index in control or candidate")
+                for row in result["trials"][arm]:
+                    if memory:
+                        require(row.get("write_confirm_bytes") and not row.get("write_indexed_objects"),
+                                "no measured memory write confirmation")
+                        if mode == "exact":
+                            field = "owner_exact_bytes" if arm == "required" else "read_exact_bytes"
+                            require(row.get(field) and row.get("planned_read_amplification") == 1,
+                                    "missing exact byte evidence")
+                    else:
+                        require(row.get("write_indexed_objects") and row.get("write_chunk_base64_bytes"),
+                                "no measured index in control or candidate")
                 identity += (matched._write_signature(summary), summary["write_indexed_objects"],
                              summary["write_chunk_base64_bytes"], summary["write_indexed_bytes"])
                 if arm == "required":
@@ -71,11 +89,12 @@ def compare(page, sparse, auto):
                                    for a, metrics in result["medians"].items()})
     changes = {}
     for arm, baseline in reports["page"]["arms"].items():
-        for mode in ("sparse", "auto"):
+        for mode in modes[1:]:
             variant = reports[mode]["arms"][arm]
             changes[f"{arm}:{mode}"] = {k: 100 * (variant[k] / v - 1) for k, v in baseline.items()
                                         if k in variant and v}
-    return dict(status="EXPLORATORY_ONLY" if reasons else "INDEXED_POLICY_COMPARISON",
+    status = "MEMORY_POLICY_COMPARISON" if memory else "INDEXED_POLICY_COMPARISON"
+    return dict(status="EXPLORATORY_ONLY" if reasons else status,
                 exclusions=sorted(reasons), controls_id=controls.pop(), captures=len(seen),
                 reports=reports, median_change_pct_vs_page=changes)
 
@@ -84,6 +103,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in MODES:
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--exact", type=Path)
     args = parser.parse_args(argv)
     try:
         print(json.dumps(compare(**vars(args)), allow_nan=False))

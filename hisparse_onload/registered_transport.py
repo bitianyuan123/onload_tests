@@ -17,6 +17,42 @@ _OWNER_SPARSE = ("owner_sparse_policy_pages", "owner_sparse_auto_pages", "owner_
                  "owner_sparse_pages", "owner_sparse_ranges", "owner_sparse_bytes", "owner_sparse_saved_bytes",
                  "owner_sparse_fallback_pages", "owner_sparse_pack_bytes")
 
+_OWNER_BYTES = ("owner_raw_cold_bytes", "owner_planned_bytes", "owner_verified_bytes",
+                "owner_exact_bytes", "owner_unmeasured_integrity_groups", "owner_sparse_split_plans",
+                "owner_sparse_split_bytes", "owner_sampled_pages")
+
+
+def _integrity(provider):
+    mode = getattr(provider, "integrity_mode", "strict")
+    return [mode, provider.integrity_sample_bps] if mode == "sample" else [mode]
+
+
+def _cold_ranges(group, ranges):
+    from .sparse_reads import cold_union
+
+    by_key = {}
+    for index, ref in group:
+        by_key.setdefault(ref.key, []).extend(ranges[index] if ranges is not None else ((0, ref.size),))
+    total = 0
+    for key, parts in by_key.items():
+        by_key[key] = tuple(parts) if len(parts) == 1 else cold_union(parts)
+        total += sum(n for _, n in by_key[key])
+    return by_key, total
+
+
+def _plan_bytes(store, group, requests):
+    if requests is None:
+        return sum({ref.key: ref.size for _, ref in group}.values()), 0
+    charge = _optional_method(store, "sparse_read_scratch")
+    packed = getattr(store, "packed_intervals", False) is True
+    total = scratch = 0
+    for _, spans in dict.fromkeys((ref.key, spans) for ref, spans in requests):
+        size = sum(n for _, n in spans)
+        total += size
+        if len(spans) > 1:
+            scratch += charge(spans) if charge else (0 if packed else size)
+    return total, scratch
+
 
 def _confirm_release(release):
     if release() is not None:
@@ -59,13 +95,15 @@ class DataSystemPoolEndpoint:
         return _PinnedSource(self, store.acquire_read(ref))
 
     def acquire_verified_sources(self, identities, *, cache=None, admission_hits=2,
-                                 source_ranges=None, read_policy=None, max_source_bytes=None, owner_grant=None):
+                                 source_ranges=None, read_policy=None, max_source_bytes=None, owner_grant=None,
+                                 integrity=None):
         """Resolve all grants before accessing bytes. Cache hits still require an active scope."""
         groups, admissions = {}, set()
         hits = hit_bytes = fills = 0
         stats = dict(owner_native_calls=0, owner_native_keys=0, owner_materialized_bytes=0,
                      owner_native_ns=0, owner_checksum_ns=0, owner_unmeasured_groups=0)
-        stats.update(dict.fromkeys(_OWNER_SPARSE, 0))
+        stats.update(dict.fromkeys(_OWNER_SPARSE + _OWNER_BYTES, 0))
+        exact = read_policy is not None and read_policy.mode == "exact"
         with ExitStack() as cleanup:
             started = perf_counter_ns()
             permits = []
@@ -82,6 +120,8 @@ class DataSystemPoolEndpoint:
                     resolved.append((store, ref))
             stats.update(owner_resolve_ns=perf_counter_ns() - started, owner_resolve_keys=len(resolved),
                          owner_local_metadata_hits=len(permits), owner_resolve_calls=len(resolved) - len(permits))
+            if integrity is not None and any(_integrity(store) != integrity for store, _ in resolved):
+                raise ValueError("owner SDK integrity policy differs from the authenticated request")
             sources = [None] * len(resolved)
             for index, (store, ref) in enumerate(resolved):
                 if cache is not None and ref.size <= cache.capacity_bytes:
@@ -101,7 +141,7 @@ class DataSystemPoolEndpoint:
                         continue
                     if guard is not None:
                         guard.release()
-                    if admit:
+                    if admit and not exact:
                         admissions.add(index)
                 groups.setdefault(id(store), (store, []))[1].append((index, ref))
             cold_bytes = sum(ref.size for _, ref in resolved) - hit_bytes
@@ -110,11 +150,20 @@ class DataSystemPoolEndpoint:
             if source_ranges and read_policy is not None and read_policy.share_ranges:
                 extra_spans = max(0, _MAX_SPANS - sum(map(len, source_ranges))) // max(len(groups), 1)
             for store, group in groups.values():
+                union, raw = _cold_ranges(group, source_ranges)
+                stats["owner_raw_cold_bytes"] += raw
+                if getattr(store, "integrity_mode", "strict") == "sample":
+                    stats["owner_sampled_pages"] += sum(store.is_sampled(ref) for ref in {r.key: r for _, r in group}.values())
                 requests = None
                 if read_policy is not None and read_policy.mode != "page":
                     available = getattr(store, "window_bytes", cold_bytes) - getattr(store, "window_used", 0)
                     slack = min(extra_budget, available - cold_bytes)
-                    requests = _owner_requests(store, group, source_ranges, read_policy, admissions, slack, stats, extra_spans)
+                    requests = _owner_requests(store, group, source_ranges, read_policy, admissions, slack,
+                                               stats, extra_spans, union)
+                planned, scratch = _plan_bytes(store, group, requests)
+                stats["owner_planned_bytes"] += planned
+                if max_source_bytes is not None and stats["owner_planned_bytes"] + scratch > max_source_bytes:
+                    raise BufferError("owner source window exceeded")
                 if requests is not None:
                     leases, counts = store.acquire_sparse_reads(requests)
                 elif measured := _optional_method(store, "acquire_reads_with_stats"):
@@ -125,21 +174,35 @@ class DataSystemPoolEndpoint:
                     stats["owner_unmeasured_groups"] += 1
                 for lease in leases:
                     cleanup.callback(lease.release)
+                if counts is None or not {"verified_bytes", "exact_bytes"} <= counts.keys():
+                    stats["owner_unmeasured_integrity_groups"] += 1
+                else:
+                    stats["owner_verified_bytes"] += counts["verified_bytes"]
+                    stats["owner_exact_bytes"] += counts["exact_bytes"]
                 if counts is not None:
                     for key in ("native_calls", "native_keys", "materialized_bytes", "native_ns", "checksum_ns"):
                         stats["owner_" + key] += counts[key]
                     if requests is not None:
                         stats["owner_sparse_pack_bytes"] += counts["sparse_copy_bytes"]
+                        stats["owner_sparse_split_plans"] += counts.get("sparse_split_plans", 0)
+                        stats["owner_sparse_split_bytes"] += counts.get("sparse_split_bytes", 0)
                         stats["owner_sparse_contiguous_bytes"] = (stats.get("owner_sparse_contiguous_bytes", 0)
                                                                   + counts.get("sparse_contiguous_bytes", 0))
                 for pos, ((index, ref), lease) in enumerate(zip(group, leases, strict=True)):
                     cold_bytes -= ref.size
                     mapping = None
                     if requests is not None:
-                        mapping = _verified_mapping(lease, ref, requests[pos][1], source_ranges[index], stats)
+                        mapping = _verified_mapping(lease, ref, requests[pos][1], source_ranges[index], stats, exact)
                     if index in admissions and mapping is None and cache.admit(store, ref, lease.view):
                         fills += ref.size
-                    sources[index] = _PinnedSource(self, lease, mapping)
+                    source = _PinnedSource(self, lease, mapping)
+                    if exact and len(group) > 1:
+                        source.shared_plan = (id(store), ref)
+                    sources[index] = source
+            if ((exact or integrity and integrity != ["strict"]) and
+                    (stats["owner_unmeasured_integrity_groups"] or
+                     stats["owner_verified_bytes"] + stats["owner_exact_bytes"] != stats["owner_materialized_bytes"])):
+                raise ValueError("missing owner integrity accounting")
             if permits:
                 started = perf_counter_ns()
                 for source, permit in zip(sources, permits, strict=True):
@@ -151,28 +214,42 @@ class DataSystemPoolEndpoint:
                              owner_cached_bytes=hit_bytes, owner_copy_bytes=fills)
 
 
-def _owner_requests(store, group, ranges, policy, admissions, slack, stats, extra_spans=0):
+def _owner_requests(store, group, ranges, policy, admissions, slack, stats, extra_spans, union):
     from .sparse_reads import choose_ranges, share_ranges
 
     stats["owner_sparse_policy_pages"] += len(group)
     if policy.mode == "auto":
         stats["owner_sparse_auto_pages"] += len(group)
+    exact = policy.mode == "exact"
     granularity = _optional_method(store, "sparse_read_granularity")
     if granularity is None or _optional_method(store, "acquire_sparse_reads") is None:
+        if exact:
+            raise NotImplementedError("owner SDK cannot perform exact reads")
         stats["owner_sparse_fallback_pages"] += len(group)
         return None
     requests = []
     partial = False
+    shared = {}
     for index, ref in group:
         full = ((0, ref.size),)
         block = granularity(ref)
         if not block:
+            sample = _optional_method(store, "is_sampled") if exact else None
+            if exact and (sample is None or not sample(ref)):
+                raise NotImplementedError("exact reads require compatible owner objects and range support")
             stats["owner_sparse_fallback_pages"] += 1
             requests.append((ref, full))
             continue
         stats["owner_sparse_capable_pages"] += 1
-        selected = choose_ranges(store, ref, ranges[index], policy, admit=index in admissions, granularity=block)
-        if len(selected) > 1 and getattr(store, "packed_intervals", False) is not True:
+        if exact:
+            selected = shared.get(ref.key)
+            if selected is None:
+                selected = union[ref.key] if block == 1 else choose_ranges(
+                    store, ref, union[ref.key], policy, granularity=block)
+                shared[ref.key] = selected
+        else:
+            selected = choose_ranges(store, ref, ranges[index], policy, admit=index in admissions, granularity=block)
+        if not exact and len(selected) > 1 and getattr(store, "packed_intervals", False) is not True:
             extra = max(0, 2 * sum(n for _, n in selected) - ref.size)
             if extra > max(slack, 0):
                 stats["owner_sparse_fallback_pages"] += 1
@@ -181,18 +258,20 @@ def _owner_requests(store, group, ranges, policy, admissions, slack, stats, extr
                 slack -= extra
         partial |= selected != full
         requests.append((ref, selected))
-    if partial and policy.share_ranges:
+    if partial and policy.share_ranges and not exact:
         share_ranges(store, requests, policy, max_spans=extra_spans + sum(len(ranges[i]) for i, _ in group))
     return requests if partial else None
 
 
-def _verified_mapping(lease, ref, planned, requested, stats):
+def _verified_mapping(lease, ref, planned, requested, stats, exact):
     from .sparse_reads import RangeMap
 
     size = len(lease.view)
     actual = tuple(lease.ranges)
     mapping = RangeMap(actual, size, ref.size)
     if size == ref.size:
+        if exact and actual != planned:
+            raise ValueError("unexpected whole-page fallback on an exact owner read")
         stats["owner_sparse_fallback_pages"] += int(planned != ((0, ref.size),))
         return None
     if actual != planned:
@@ -222,10 +301,18 @@ class _PinnedSource:
         self._endpoint = endpoint
         self._read = read
         self.mapping = mapping
+        self.shared_plan = None
         self._permit = None
         self._lock = Lock()
         self._group = None
         self._uncertain = False
+
+    def check_permit(self):
+        if self._permit is not None:
+            try:
+                self._permit.check()
+            except Exception as exc:
+                raise BindRejected("owner grant invalid before binding") from exc
 
     def bind(self, export, *, rails):
         if not rails or len(set(rails)) != len(rails) or set(rails) - self._endpoint._limits.keys():
@@ -233,11 +320,7 @@ class _PinnedSource:
         with self._lock:
             if self._read is None or self._group is not None or self._uncertain:
                 raise DrainError("source lease is closed or already bound")
-            if self._permit is not None:
-                try:
-                    self._permit.check()
-                except Exception as exc:
-                    raise BindRejected("owner grant invalid before binding") from exc
+            self.check_permit()
             try:
                 backend = self._endpoint._bind(self._read.view, export, rails=rails)
             except NotImplementedError as exc:

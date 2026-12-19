@@ -175,6 +175,73 @@ class TestMooncakeTransport(MooncakeFixture):
         consumer.close()
         self.owner.close()
 
+    def _check_exact_owner(self, setup, *, corrupt_cq=False):
+        from .sparse_layouts import _example
+
+        self.enterContext(patch.dict(os.environ, HISPARSE_SPARSE_CHUNK_BYTES="0",
+                                     HISPARSE_INTEGRITY_MODE="standard", HISPARSE_READ_POLICY="exact"))
+        self.owner.close()
+        self.site.update(namespace="r9-mooncake-c4", integrity_mode="standard", mooncake=setup)
+        config = dict(self.config, namespace=self.site["namespace"], integrity_mode="standard")
+        self.owner = open_store(dict(config, mooncake=dict(setup, global_segment_size=16 << 20),
+                                     mooncake_options=dict(snapshot_keys=2, ranges="required")))
+        src, dst, (pairs,) = _example("c4-strided")
+        page = bytes((i + 17) % 251 for i in range(src.page_bytes))
+        self.refs = [self.owner.put("payload", page)]
+        self.owner.publish_manifest("prefix", {"kv": self.refs[0]}, op_id="manifest")
+        self.serve(batch=4)
+        consumer = open_store(dict(self.site, rh2d_mode="required"))
+        tx = PageTransfer(consumer, profile=True)
+        self.bad_cq = corrupt_cq
+        output = torch.full((dst.page_bytes,), 0xA5, dtype=torch.uint8)
+        expected = bytearray(output.numpy())
+        for row, slot in pairs:
+            expected[slot * 584:(slot + 1) * 584] = (
+                page[row * 576:(row + 1) * 576] + page[36864 + row * 8:36864 + (row + 1) * 8])
+        with consumer.resolve_snapshot(["prefix"]).retain("prefix") as held:
+            items = [(held["kv"], output, src, dst, pairs)]
+            if corrupt_cq:
+                with self.assertRaises(DrainError):
+                    tx.gather_batch(items)
+                self.assertEqual(self.sources.stats()["mooncake_source_active_bytes"], 9344)
+                self.assertTrue(self.issued)
+                with self.assertRaises(BufferError):
+                    self.owner.close()
+                return
+            for _ in range(2):
+                output.fill_(0xA5)
+                tx.gather_batch(items)
+                self.assertEqual(bytes(output.numpy()), expected)
+        stats = self.owner.profile_snapshot()
+        self.assertEqual(stats["mooncake_range_bytes"], 2 * 9344)
+        self.assertEqual(stats["mooncake_range_fragments"], 64)
+        self.assertEqual(stats["mooncake_source_active_bytes"], 0)
+        self.assertEqual(stats["mooncake_snapshot_reuses"], 1)
+        self.assertEqual(consumer.profile_snapshot().get("mooncake_range_bytes", 0), 0)
+        rails = consumer.device_read_stats().values()
+        self.assertEqual(sum(r.get("owner_exact_bytes", 0) for r in rails), 2 * 9344)
+        self.assertTrue(all(r["completed_wrs"] > 0 for r in rails))
+        self.assertFalse(self.issued)
+        self.service.close()
+        consumer.close()
+        self.owner.purge_offline(["payload", "manifest"])
+        self.owner.close()
+
+    def test_exact_owner_holds_selected_bytes_on_bad_cq(self):
+        self._check_exact_owner({}, corrupt_cq=True)
+
+    def test_exact_owner_with_smaller_registered_window_than_page(self):
+        self._check_exact_owner({})
+
+    @skipUnless(_MASTER, "set MOONCAKE_TEST_MASTER to run native TCP with simulated URMA and CUDA")
+    def test_real_exact_owner_with_simulated_rails(self):
+        self.enterContext(patch.dict(sys.modules, mooncake=_real_mooncake))
+        self.enterContext(patch.dict(os.environ, MC_STORE_MEMCPY="0"))
+        addr = self.enterContext(_master(Path(_MASTER)))
+        self._check_exact_owner(dict(local_hostname="127.0.0.1", metadata_server="P2PHANDSHAKE",
+                                     global_segment_size=0, local_buffer_size=4 << 20,
+                                     protocol="tcp", rdma_devices="", master_server_addr=addr))
+
     def test_required_bad_cq_quarantines_both_ends(self):
         self.serve(batch=4)
         consumer = open_store(dict(self.site, rh2d_mode="required"))

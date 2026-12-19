@@ -63,8 +63,14 @@ class MooncakeDeviceProvider:
         self._client, self._provider = client, provider
         self.supports_request_affinity = getattr(provider, "supports_request_affinity", False) is True
         self.device_gather_limit = getattr(provider, "device_gather_limit", 0)
+        self.integrity_mode = getattr(provider, "integrity_mode", "strict")
+        self.integrity_sample_bps = getattr(provider, "integrity_sample_bps", None)
         if self.device_gather_limit and not callable(getattr(provider, "gather_verified_device_batch", None)):
             raise TypeError("incomplete Mooncake device gather provider")
+
+    @property
+    def device_read_policy(self):
+        return getattr(self._provider, "device_read_policy", None)
 
     def stats(self):
         stats = getattr(self._provider, "stats", None)

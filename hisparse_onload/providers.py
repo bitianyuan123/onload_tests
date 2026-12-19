@@ -105,10 +105,12 @@ def multirail_settings(settings):
     return transport_name, tuple(rails), transport_settings, defaults | options
 
 
-def open_multirail_provider(settings, reader, owner, *, profile):
+def open_multirail_provider(settings, reader, owner, *, profile, integrity_mode=None, integrity_sample_bps=None,
+                            read_policy=None):
     from .multirail import MultiRailProvider
 
     transport_name, rails, transport_settings, provider_options = multirail_settings(settings)
     factory = _installed_factory("hisparse_onload.rail_transports", transport_name)
     transport = factory(reader=reader, owner=owner, rails=rails, **transport_settings)
-    return MultiRailProvider(transport, rails, profile=profile, **provider_options)
+    return MultiRailProvider(transport, rails, profile=profile, integrity_mode=integrity_mode,
+                             integrity_sample_bps=integrity_sample_bps, read_policy=read_policy, **provider_options)

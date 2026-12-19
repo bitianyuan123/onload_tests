@@ -58,19 +58,24 @@ class _RangeBuffers:
     def __init__(self, view, offsets, native_keys):
         self.native_keys = native_keys
         self._view = memoryview(view).cast("B").toreadonly()
+        if self._view.nbytes < offsets[-1]:
+            raise ValueError("Mooncake destination shorter than requested ranges")
         self._offsets = offsets
 
     def __len__(self):
-        return len(self._offsets)
+        return len(self._offsets) - 1
 
     def __getitem__(self, index):
-        start, end = self._offsets[index]
-        return _Buffer(self._view[start:end])
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
+            raise IndexError("invalid Mooncake interval index")
+        return _Buffer(self._view[self._offsets[index]:self._offsets[index + 1]])
 
     def compact_view(self, index, count):
         if index < 0 or count < 1 or index + count > len(self):
             raise IndexError("invalid Mooncake interval span")
-        return self._view[self._offsets[index][0]:self._offsets[index + count - 1][1]]
+        return self._view[self._offsets[index]:self._offsets[index + count]]
 
 
 def _ok(code, operation):
@@ -281,6 +286,10 @@ class MooncakeClient:
         if self._source_pool is not None and keys:
             # HiSparse._check_ref has already bound the payload size to the immutable key.
             return self.read_intervals([(key, 0, int(key.rsplit(".", 2)[-2])) for key in keys])
+        return self.get_commit_buffers(keys)
+
+    def get_commit_buffers(self, keys):
+        """Check the native NX result independently of registered decode slots."""
         with self._using(keys) as store:
             handles = _batch(store.batch_get_buffer(keys), len(keys))
             return [None if item is None else _Buffer(item) for item in handles]
@@ -346,9 +355,13 @@ class MooncakeClient:
             return len(keys) if handle is not None else 0
 
     def _transfer(self, store, keys, base, dsts, srcs, lengths, owner):
-        snapshot = self._snapshots.get(store, keys)
+        # Canonicalize snapshot identity only. Preserve destination order for native gather planning.
+        snapshot = None
+        if len(keys) <= self._snapshots.budget:
+            snapshot = self._snapshots.get(store, tuple(sorted(keys)) if len(keys) > 1 else keys)
         self._check()
         args = ([base], [list(keys)], [dsts], [srcs], [lengths])
+        submitted = time.perf_counter_ns() if self._profile is not None else 0
         try:
             if snapshot is None:
                 result = store.get_into_ranges(*args)
@@ -359,25 +372,31 @@ class MooncakeClient:
         except BaseException:
             self._isolate(owner)
             raise
+        return submitted
 
     def read_intervals(self, requests):
         if not requests or self._pool is None:
             raise ValueError("expected nonempty Mooncake ranged read with BufferPool")
+        start = time.perf_counter_ns() if self._profile is not None else 0
         groups = {}
-        offsets = []
+        offsets = [0]
         total = 0
         for key, src, size in requests:
             if (not isinstance(key, str) or not key or type(src) is not int or type(size) is not int
                     or src < 0 or size <= 0 or src + size >= 1 << 63 or total + size >= 1 << 63):
                 raise ValueError("invalid Mooncake byte interval")
-            dsts, srcs, lengths = groups.setdefault(key, ([], [], []))
+            group = groups.get(key)
+            if group is None:
+                groups[key] = group = ([], [], [])
+            dsts, srcs, lengths = group
             dsts.append(total)
             srcs.append(src)
             lengths.append(size)
-            offsets.append((total, total + size))
             total += size
-        keys = tuple(sorted(groups)) if len(groups) <= self._snapshots.budget else tuple(groups)
-        dsts, srcs, lengths = map(list, zip(*(groups[key] for key in keys)))
+            offsets.append(total)
+        keys = tuple(groups)
+        dsts, srcs, lengths = map(list, zip(*groups.values()))
+        planned = time.perf_counter_ns() if self._profile is not None else 0
         with self._using(keys) as store:
             if self._source_pool is None:
                 lease = self._pool.acquire(total, block=False)
@@ -385,12 +404,19 @@ class MooncakeClient:
                 lease = self._source_pool._acquire(total)
                 if lease.offset:
                     dsts = [[pos + lease.offset for pos in group] for group in dsts]
-            self._transfer(store, keys, lease.ptr, dsts, srcs, lengths, lease)
+            result = _RangeBuffers(lease.buffer, offsets, len(keys))
+            reserved = time.perf_counter_ns() if self._profile is not None else 0
+            submitted = self._transfer(store, keys, lease.ptr, dsts, srcs, lengths, lease)
             if self._profile is not None:
+                finished = time.perf_counter_ns()
                 with self._lock:
                     self._profile.update(mooncake_range_batches=1, mooncake_range_keys=len(keys),
-                                         mooncake_range_fragments=len(requests), mooncake_range_bytes=total)
-            return _RangeBuffers(lease.buffer, offsets, len(keys))
+                                         mooncake_range_fragments=len(requests), mooncake_range_bytes=total,
+                                         mooncake_range_plan_ns=planned - start,
+                                         mooncake_range_reserve_ns=reserved - planned,
+                                         mooncake_range_lookup_ns=submitted - reserved,
+                                         mooncake_range_submit_wait_ns=finished - submitted)
+            return result
 
 
 def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=False):
@@ -503,13 +529,15 @@ def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=Fal
                                 snapshot_keys=options.get("snapshot_keys", 0),
                                 snapshot_cover_factor=options.get("snapshot_cover_factor", 1),
                                 remove_timeout_ms=options.get("remove_timeout_ms", 15000))
-        kwargs = {}
+        integrity = {k: config[k] for k in ("integrity_mode", "integrity_sample_bps") if k in config}
+        kwargs = dict(integrity)
         if fill == "mooncake":
             from .mooncake_transport import MooncakeHostProvider
             kwargs["host_cache_provider"] = MooncakeHostProvider(client)
         elif provider == "multirail" and (mode == "required" or fill == "dualreg"):
             option = "host_cache_provider" if fill == "dualreg" else "device_read_provider"
-            kwargs[option] = open_multirail_provider(config.get("rh2d_multirail"), client, client, profile=profile)
+            kwargs[option] = open_multirail_provider(config.get("rh2d_multirail"), client, client, profile=profile,
+                                                    **integrity)
         elif mode == "required":
             kwargs["device_read_provider"] = resolve_device_read_provider(provider, client, client)
         if mode == "required":
@@ -517,6 +545,12 @@ def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=Fal
             kwargs["device_read_provider"] = MooncakeDeviceProvider(client, kwargs["device_read_provider"])
         store = MooncakeStore(client, config["window_bytes"], namespace=config["namespace"], profile=profile,
                               candidate_journal_dir=config.get("candidate_journal_dir"), rh2d_mode=mode, **kwargs)
+        if (os.getenv("HISPARSE_INTEGRITY_MODE", "strict") not in ("strict", "0")
+                and not hasattr(store, "integrity_mode")):
+            raise RuntimeError("upgrade the HiSparse protocol to negotiate read integrity")
+        if getattr(store, "integrity_mode", "strict") != "strict" and not callable(
+                getattr(native, "batch_get_buffer", None)):
+            raise RuntimeError("Mooncake commit verification requires batch_get_buffer")
         if mode == "required":
             limit = config.get("rh2d_multirail", {}).get("device_gather_limit", 0)
             if store.rh2d_mode != mode or (limit and (getattr(store, "device_gather_limit", 0) != limit

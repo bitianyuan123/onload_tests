@@ -92,7 +92,11 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         chunk = env.get("HISPARSE_SPARSE_CHUNK_BYTES", 0)
         policy = env.get("HISPARSE_READ_POLICY", 0)
         require(chunk < (1 << 63) and env.get("HISPARSE_CHUNK_INDEX_MAX_BPS", 0) <= 10000, "invalid sparse chunk")
-        require(policy in (0, 1, 2) and 1 <= env.get("HISPARSE_READ_MAX_RANGES", 8) <= 4096
+        integrity = env.get("HISPARSE_INTEGRITY_MODE", 0)
+        require(integrity in (0, 1, 2) and (not integrity or not (chunk or env.get("HISPARSE_CHUNK_INDEX_MAX_BPS")))
+                and 1 <= env.get("HISPARSE_INTEGRITY_SAMPLE_BPS", 100) <= 10000
+                and (integrity == 2 or "HISPARSE_INTEGRITY_SAMPLE_BPS" not in env), "invalid integrity policy")
+        require(policy in (0, 1, 2, 3) and 1 <= env.get("HISPARSE_READ_MAX_RANGES", 8) <= 4096
                 and 1 <= env.get("HISPARSE_READ_MAX_PERCENT", 65) <= 100
                 and max(env.get("HISPARSE_READ_RANGE_COST_BYTES", 0), env.get("HISPARSE_READ_SGE_COST_BYTES", 0), env.get("HISPARSE_READ_FIXED_COST_BYTES", 0),
                         env.get("HISPARSE_READ_MERGE_GAP_BYTES", 0)) <= (1 << 40), "invalid sparse policy")
@@ -101,13 +105,14 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
             require(packed and env["HISPARSE_PACKED_REORDER"] in (0, 1), "reordering requires packed reads")
         share = env.get("HISPARSE_SHARE_RANGES", 0)
         require(share in (0, 1) and (not share or packed), "sharing sparse ranges requires packed reads")
-        require(packed in (0, 1) and (not packed or (policy and env.get("HISPARSE_READ_MAX_RANGES", 8) <= 256)),
+        require(packed in (0, 1) and (not packed or policy == 3 or
+                ((policy or integrity) and env.get("HISPARSE_READ_MAX_RANGES", 8) <= 256)),
                 "packed intervals require a sparse policy with at most 256 ranges")
         if policy:
-            require(0 < chunk < page // (2 if args["layout"] == "split-kv" else 1)
+            require((integrity or 0 < chunk < page // (2 if args["layout"] == "split-kv" else 1))
                     and not env.get("HISPARSE_SCOPED_READS") and
                     (arm != "required" or env.get("HISPARSE_DIRECT_DEPTH", 1) == 1),
-                    "sparse reads need indexed objects, independent scopes and direct depth one")
+                    "sparse reads need indexed or data3 objects, independent scopes and direct depth one")
         if any(k in env for k in ("HISPARSE_READ_PROMOTE_RANGES", "HISPARSE_READ_PROMOTE_BUDGET_BYTES",
                                   "HISPARSE_READ_TRACK_PAGES")):
             require(arm == "staged" and policy == 2 and not opts["host_cache_bytes"]

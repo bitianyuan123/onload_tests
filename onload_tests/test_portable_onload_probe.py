@@ -37,6 +37,16 @@ class TestPortableProbe(MooncakeFixture):
         self.assertEqual(b["evidence"]["sdk"]["materialized_bytes"], b["selected_bytes"] * 3 // 4)
         self.assertGreater(b["evidence"]["sdk"]["read_joined_refs"], 0)
 
+    def test_exact_fanout_counts_physical_source_only_once(self):
+        with patch.dict(os.environ, HISPARSE_SPARSE_CHUNK_BYTES="0", HISPARSE_READ_POLICY="3",
+                        HISPARSE_INTEGRITY_MODE="1"):
+            result = probe.run(self.config, **dict(self.args, page_rows=17, fanout=2))
+        self.assertEqual(result["unique_source_bytes"] * 4, result["selected_bytes"] * 3)
+        self.assertEqual(result["source_amplification"], 1)
+        self.assertEqual(result["planned_source_bytes"], result["unique_source_bytes"])
+        self.assertEqual(result["measured_source_bytes"], result["unique_source_bytes"])
+        self.assertGreater(result["publication"]["write_confirm_bytes"], 0)
+
     def test_backends_use_identical_trace_and_separate_admissions(self):
         original = self.config.copy()
         mc = probe.run(self.config, **self.args)

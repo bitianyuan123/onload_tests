@@ -10,9 +10,11 @@ from .host_cache_transport import _HostWrites
 from .multirail import MultiRailProvider, _Gather, _optional_method
 from .ops import DrainError, _quarantined
 from .rail_plan import WriteRequest, plan_writes
-from .registered_transport import BindRejected, _MAX_SPANS, _OWNER_SPARSE, _confirm_release
+from .registered_transport import (
+    BindRejected, BindUnsupported, _MAX_SPANS, _OWNER_BYTES, _OWNER_SPARSE, _confirm_release, _integrity,
+)
 from .routing import current_request
-from .sparse_reads import ReadPolicy
+from .sparse_reads import ReadPolicy, choose_ranges, cold_union
 
 
 _MAX_WRITES = 65536
@@ -24,6 +26,25 @@ _READ = ("owner_read_groups", "owner_cached_pages", "owner_cached_bytes", "owner
          "owner_resolve_ns", "owner_resolve_keys", "owner_local_metadata_hits", "owner_resolve_calls",
          "owner_native_calls", "owner_native_keys", "owner_materialized_bytes",
          "owner_native_ns", "owner_checksum_ns", "owner_unmeasured_groups", *_OWNER_SPARSE)
+
+
+def _contract(provider, read_policy):
+    integrity = _integrity(provider)
+    if integrity == ["strict"] and read_policy[0] != "exact":
+        return {"version": 1}
+    return {"version": 2, "integrity": integrity, "read_policy": read_policy}
+
+
+def _matches(message, contract):
+    if contract.get("version") == 1 and message.get("integrity", ["strict"]) != ["strict"]:
+        return False
+    for key, value in contract.items():
+        incoming = message.get(key)
+        if type(value) is not type(incoming) or value != incoming:
+            return False
+        if isinstance(value, list) and any(type(a) is not type(b) for a, b in zip(incoming, value)):
+            return False
+    return True
 
 
 def _plan(provider, entries, bound, limit):
@@ -75,12 +96,27 @@ def _compact_writes(writes, mapping):
                               wr.nbytes) for wr in writes)
 
 
+def _write_groups(sources, plans, exact):
+    if not exact or len(sources) < 2:
+        for source, (names, writes) in zip(sources, plans, strict=True):
+            yield (source,), names, writes
+        return
+    # Only identical per-scope exact unions on the same rails may share a binding.
+    batches = {}
+    for source, (names, writes) in zip(sources, plans, strict=True):
+        key = (source.shared_plan or source, names)
+        peers, _, merged = batches.setdefault(key, ([], names, []))
+        peers.append(source)
+        merged.extend(writes)
+    yield from batches.values()
+
+
 class OwnerGatherService:
     """B owns the CQ through drain. Use one service per authenticated, exclusive queue set."""
 
     def __init__(self, endpoint, rails, *, claim, max_wr_bytes, max_src_sge, queue_depth,
                  max_source_bytes, timeout_s=30.0, batch_limit=64, source_cache_bytes=0, admission_hits=2,
-                 read_policy=None):
+                 read_policy=None, integrity_mode=None, integrity_sample_bps=None):
         if (type(max_source_bytes) is not int or max_source_bytes < 1 or not callable(claim)
                 or type(batch_limit) is not int or not 1 <= batch_limit <= 64):
             raise ValueError("invalid owner gather limits or grant verifier")
@@ -93,12 +129,15 @@ class OwnerGatherService:
             raise TypeError("expected owner ReadPolicy")
         self._scheduler = MultiRailProvider(endpoint, rails, stripe_threshold_bytes=1, max_wr_bytes=max_wr_bytes,
                                             max_src_sge=max_src_sge, queue_depth=queue_depth, profile=True,
-                                            completion_timeout_s=timeout_s, grouped_post=endpoint.post_chain > 1)
+                                            completion_timeout_s=timeout_s, grouped_post=endpoint.post_chain > 1,
+                                            integrity_mode=integrity_mode, integrity_sample_bps=integrity_sample_bps)
+        self._contract = _contract(self._scheduler, self._policy.signature())
         self._lock = Lock()
         self._failed = False
         if type(source_cache_bytes) is not int or source_cache_bytes < 0 or type(admission_hits) is not int or admission_hits < 1:
             raise ValueError("invalid owner cache capacity or threshold")
-        self._cache = HostPageCache(source_cache_bytes, pin_memory=False) if source_cache_bytes else None
+        self._cache = (HostPageCache(source_cache_bytes, pin_memory=False)
+                       if source_cache_bytes and self._policy.mode != "exact" else None)
         self._admission_hits = admission_hits
         self._closed = False
 
@@ -113,14 +152,15 @@ class OwnerGatherService:
     def gather_device_batch(self, request):
         started = perf_counter_ns()
         deadline = monotonic() + self._scheduler.timeout
-        if (not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != 1
-                or not isinstance(request.get("call"), str) or len(request["call"]) != 32
+        if not isinstance(request, dict) or not _matches(request, self._contract):
+            raise ValueError("incompatible owner protocol, integrity or read policy")
+        if (not isinstance(request.get("call"), str) or len(request["call"]) != 32
                 or not isinstance(request.get("grant"), str) or not request["grant"]):
             raise ValueError("invalid authenticated device grant")
         entries, bound = request["entries"], request["destination_bytes"]
         plans, regions, expected = _plan(self._scheduler, entries, bound, self._limit)
         identities = [(key, size, digest) for key, size, digest, _, _ in entries]
-        if sum(size for _, size, _ in identities) > self._budget:
+        if self._policy.mode != "exact" and sum(size for _, size, _ in identities) > self._budget:
             raise BufferError("owner source window exceeded")
         if not self._lock.acquire(timeout=max(0, deadline - monotonic())):
             raise TimeoutError("owner queue busy")
@@ -137,31 +177,33 @@ class OwnerGatherService:
         sources = []
         counts = _HostWrites(self._scheduler)
         bind_ns = transfer_ns = release_ns = zeros = 0
+        binding_started = False
         try:
             grant = self._claim(request["grant"], call_id=request["call"], rails=rails,
                                 destination_bytes=request["destination_bytes"], regions=regions)
             claimed = perf_counter_ns()
-            source_ranges = None
-            if self._policy.mode != "page":
-                source_ranges = [tuple((src, length) for src, _, length in spans)
-                                 for _, _, _, spans, _ in request["entries"]]
+            source_ranges = [tuple((src, length) for src, _, length in spans)
+                             for _, _, _, spans, _ in request["entries"]]
             sources, reads = self._endpoint.acquire_verified_sources(
                 identities, cache=self._cache, admission_hits=self._admission_hits,
                 source_ranges=source_ranges, read_policy=self._policy, max_source_bytes=self._budget,
-                owner_grant=grant)
+                owner_grant=grant, integrity=_integrity(self._scheduler))
             if reads["owner_sparse_pages"]:
                 plans = [(names, _compact_writes(writes, src.mapping) if src.mapping is not None else writes)
                          for src, (names, writes) in zip(sources, plans, strict=True)]
             acquired = perf_counter_ns()
-            for source, (names, writes) in zip(sources, plans, strict=True):
+            for peers, names, writes in _write_groups(sources, plans, self._policy.mode == "exact"):
                 if monotonic() >= deadline:
                     raise TimeoutError("owner deadline expired")
                 before = perf_counter_ns()
+                binding_started = True
+                source = peers[0]
                 try:
+                    for peer in peers[1:]:
+                        peer.check_permit()
                     group = source.bind(grant.descriptor, rails=names)
-                except BindRejected:
-                    for unbound in sources:
-                        unbound.release()
+                except (BindRejected, BindUnsupported):
+                    binding_started = False
                     raise
                 bound = perf_counter_ns()
                 done = _Gather(source, counts, group, writes, deadline=deadline)
@@ -172,7 +214,8 @@ class OwnerGatherService:
                 zeros += group.zero_length_cqes
                 group.release()
                 group = None
-                source.release()
+                for peer in peers:
+                    peer.release()
                 bind_ns += bound - before
                 transfer_ns += finished - bound
                 release_ns += perf_counter_ns() - finished
@@ -180,13 +223,26 @@ class OwnerGatherService:
             _confirm_release(grant.release)
             release_ns += perf_counter_ns() - before
         except BaseException:
+            if grant is not None and not binding_started:
+                try:
+                    for source in sources:
+                        source.release()
+                    _confirm_release(grant.release)
+                except BaseException:
+                    self._failed = True
+                    _quarantined.append((self, grant, group, sources))
+                    raise
+                raise
             # Never detach a mapping or release an object after an ambiguous partial batch.
             self._failed = True
             _quarantined.append((self, grant, group, sources))
             raise
         report = counts.stats()
         packed = reads.pop("owner_sparse_contiguous_bytes", 0)
-        return dict(version=1, call=request["call"], packed_bytes=packed, read_policy=self._policy.signature(), objects=len(sources), reads=reads, zeros=zeros,
+        accounting = {key: reads.pop(key) for key in _OWNER_BYTES}
+        return dict(version=self._contract["version"], call=request["call"], packed_bytes=packed,
+                    integrity=_integrity(self._scheduler), read_policy=self._policy.signature(),
+                    objects=len(sources), reads=reads, zeros=zeros, accounting=accounting,
                     rails={name: report[f"rail_{self._scheduler.rails.index(name)}"] for name in rails},
                     segments_ns=[checked - started, claimed - checked, acquired - claimed,
                                  bind_ns, transfer_ns, release_ns])
@@ -195,7 +251,7 @@ class OwnerGatherService:
 def _receipt(result, request, expected):
     n = len(request["entries"])
     logical = sum(e[1] for e in request["entries"])
-    if (not isinstance(result, dict) or type(result.get("version")) is not int or result["version"] != 1
+    if (not isinstance(result, dict) or type(result.get("version")) is not int or result["version"] != request["version"]
             or result.get("call") != request["call"] or type(result.get("objects")) is not int
             or result["objects"] != n or not isinstance(result.get("reads"), dict)
             or set(result["reads"]) != set(_READ)
@@ -215,6 +271,33 @@ def _receipt(result, request, expected):
     policy = reads["owner_sparse_policy_pages"]
     capable = reads["owner_sparse_capable_pages"]
     fallback = reads["owner_sparse_fallback_pages"]
+    contract = {"version": request["version"]}
+    if request["version"] == 2:
+        contract.update(read_policy=request["read_policy"], integrity=request["integrity"])
+    if not _matches(result, contract):
+        raise DrainError("owner integrity or read policy mismatch")
+    accounting = result.get("accounting")
+    if accounting is not None or request["version"] == 2:
+        if (not isinstance(accounting, dict) or accounting.keys() != set(_OWNER_BYTES)
+                or any(type(v) is not int or v < 0 for v in accounting.values())
+                or not (int(cold > 0) <= accounting["owner_raw_cold_bytes"] <= accounting["owner_planned_bytes"]
+                        <= logical - reads["owner_cached_bytes"])
+                or accounting["owner_raw_cold_bytes"] > sum(c["posted_bytes"] for c in expected.values())
+                or accounting["owner_verified_bytes"] + accounting["owner_exact_bytes"] > reads["owner_materialized_bytes"]
+                or accounting["owner_unmeasured_integrity_groups"] > reads["owner_read_groups"]
+                or accounting["owner_sparse_split_bytes"] > reads["owner_sparse_pack_bytes"]
+                or accounting["owner_sparse_split_plans"] > sparse
+                or bool(accounting["owner_sparse_split_plans"]) != bool(accounting["owner_sparse_split_bytes"])
+                or accounting["owner_sampled_pages"] > cold
+                or (accounting["owner_sampled_pages"] and result.get("integrity", ["strict"])[0] != "sample")
+                or (accounting["owner_exact_bytes"] and result.get("integrity", ["strict"])[0] == "strict")):
+            raise DrainError("invalid owner byte accounting")
+        if request["version"] == 2 and (accounting["owner_unmeasured_integrity_groups"] or
+                accounting["owner_verified_bytes"] + accounting["owner_exact_bytes"] != reads["owner_materialized_bytes"]):
+            raise DrainError("invalid owner byte accounting")
+    exact = request["version"] == 2 and request["read_policy"][0] == "exact"
+    if exact and (policy != cold or reads["owner_materialized_bytes"] > accounting["owner_planned_bytes"]):
+        raise DrainError("owner exact read exceeded the requested coverage")
     if (not int(cold > 0) <= reads["owner_read_groups"] <= cold
             or reads["owner_resolve_keys"] != n or reads["owner_resolve_calls"] not in (0, n)
             or reads["owner_resolve_calls"] + reads["owner_local_metadata_hits"] != n
@@ -222,7 +305,7 @@ def _receipt(result, request, expected):
             or reads["owner_unmeasured_groups"] > reads["owner_read_groups"]
             or policy not in (0, cold) or reads["owner_sparse_auto_pages"] not in (0, policy)
             or not sparse <= capable <= policy or not policy - capable <= fallback <= policy - sparse
-            or not sparse <= ranges <= _MAX_SPANS or (not sparse and ranges)
+            or not sparse <= ranges <= _MAX_SPANS * (n if exact else 1) or (not sparse and ranges)
             or saved < sparse or compact < ranges or (not sparse and (saved or compact))
             or type(result.get("packed_bytes", 0)) is not int or result.get("packed_bytes", 0) < 0
             or reads["owner_sparse_pack_bytes"] + result.get("packed_bytes", 0) > compact
@@ -242,9 +325,13 @@ def _receipt(result, request, expected):
 
 
 class DeviceGatherClient:
-    def __init__(self, provider):
+    def __init__(self, provider, read_policy=None):
         self._provider = provider
-        self._expected_policy = ReadPolicy.from_env().signature()
+        self.policy = ReadPolicy.from_env() if read_policy is None else read_policy
+        if not isinstance(self.policy, ReadPolicy):
+            raise TypeError("expected device ReadPolicy")
+        self._expected_policy = self.policy.signature()
+        self._contract = _contract(provider, self._expected_policy)
         self._export = _optional_method(provider.transport, "export_device_batch")
         self._call = _optional_method(provider.transport, "gather_device_batch")
         if self._export is None or self._call is None:
@@ -268,12 +355,16 @@ class DeviceGatherClient:
                 start = perf_counter_ns()
                 deadline = monotonic() + provider.timeout
                 target = self._export(destination, stream=stream, call_id=call_id, rails=tuple(expected), regions=regions)
-                request = dict(version=1, call=call_id, grant=target.descriptor,
+                request = dict(self._contract, call=call_id, grant=target.descriptor,
                                destination_bytes=len(destination), entries=entries)
                 if not isinstance(target.descriptor, str) or not target.descriptor or monotonic() >= deadline:
                     raise DrainError("invalid or expired export")
                 exported = perf_counter_ns()
-                result = self._call(request)
+                if request["version"] == 2:
+                    result = self._call(dict(request, integrity=request["integrity"].copy(),
+                                             read_policy=request["read_policy"].copy()))
+                else:
+                    result = self._call(request)
                 replied = perf_counter_ns()
                 _receipt(result, request, expected)
                 remaining = deadline - monotonic()
@@ -293,6 +384,10 @@ class DeviceGatherClient:
                                    owner_sparse_contiguous_bytes=result.get("packed_bytes", 0),
                                    **result["reads"], owner_zero_length_cqes=result["zeros"],
                                    owner_logical_bytes=sum(e[1] for e in entries))
+            if result.get("accounting") is not None:
+                counters[first].update(result["accounting"])
+            else:
+                counters[first]["owner_unmeasured_integrity_groups"] = result["reads"]["owner_read_groups"]
             if provider.time_control_calls:
                 counters[first].update(zip(_STAGES, result["segments_ns"]))
                 counters[first].update(device_export_ns=exported - start, device_rpc_ns=replied - exported,
@@ -309,8 +404,10 @@ def gather_plans(transfer, items, stream):
     pending = []
     ranges = []
     budget = transfer.store.window_bytes
-    used = spans_count = 0
+    used = charged = spans_count = 0
     tensor = None
+    exact = transfer.read_policy.mode == "exact"
+    coverage = {} if exact else None
 
     def flush():
         start = perf_counter_ns() if transfer.profile else 0
@@ -335,24 +432,47 @@ def gather_plans(transfer, items, stream):
         if not len(pairs):
             compile_spans(src_layout, dst_layout, pairs, ref.size, 0)
             continue
-        if ref.size > budget:
-            raise BufferError("device gather source exceeds the window")
         _, view, spans, current_stream = transfer._plan_rh2d(*item, stream)
         if len(spans) > _MAX_SPANS:
             raise ValueError("too many spans in one owner gather object")
-        current = sorted((dst, dst + size) for _, dst, size in spans.tolist())
+        parts = spans.tolist()
+        current = sorted((dst, dst + size) for _, dst, size in parts)
+        charge = ref.size
+        if exact:
+            if transfer.store.is_sampled(ref):
+                selected = ((0, ref.size),)
+            elif ref.chunk_bytes:
+                selected = choose_ranges(transfer.store, ref, ((s, n) for s, _, n in parts),
+                                         transfer.read_policy, granularity=ref.chunk_bytes)
+            else:
+                selected = cold_union((s, n) for s, _, n in parts)
+            size = sum(n for _, n in selected)
+            previous = coverage.get(ref.key)
+            if previous is None:
+                union, charge = selected, size
+            else:
+                union = cold_union(previous + selected)
+                charge = sum(n for _, n in union) - sum(n for _, n in previous)
         if pending and (target is not tensor or current_stream != consumer
-                        or len(pending) >= transfer.device_gather_limit or used + ref.size > budget
+                        or len(pending) >= transfer.device_gather_limit or charged + charge > budget
                         or spans_count + len(spans) > _MAX_SPANS or _overlaps(ranges, current)):
             flush()
             pending.clear()
             ranges.clear()
-            used = spans_count = 0
+            used = charged = spans_count = 0
+            if exact:
+                coverage.clear()
+                union, charge = selected, size
+        if charge > budget:
+            raise BufferError("device gather source exceeds the window")
+        if exact:
+            coverage[ref.key] = union
         if not pending:
             tensor, destination, consumer = target, view, current_stream
         ranges = sorted(ranges + current)
         pending.append((ref, spans))
         used += ref.size
+        charged += charge
         spans_count += len(spans)
     if pending:
         flush()

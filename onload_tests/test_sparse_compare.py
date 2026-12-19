@@ -15,12 +15,13 @@ class CompareIndexedTrials(unittest.TestCase):
         for mode in range(3):
             self.write(mode)
 
-    def write(self, mode, *, chunk=256, trace="f", reuse=False):
+    def write(self, mode, *, chunk=256, trace="f", reuse=False, integrity=0):
         out = self.paths[mode]
         out.mkdir(exist_ok=True)
         p = matched.plan("smoke", workload=dict(decode_writeback=False, requests=1, steps=4, layers=1,
                          max_active=1, batch_size=1, topk=1, pattern="controlled", miss_count=1), rounds=1,
-                         shared_policy=dict(env=dict(HISPARSE_SPARSE_CHUNK_BYTES=chunk, HISPARSE_READ_POLICY=mode)))
+                         shared_policy=dict(env=dict(HISPARSE_SPARSE_CHUNK_BYTES=chunk, HISPARSE_READ_POLICY=mode,
+                                                     HISPARSE_INTEGRITY_MODE=integrity)))
         p["trial_id"] = str(mode) * 32
         (out / "plan.json").write_text(json.dumps(p))
         for phase, arm in p["jobs"]:
@@ -40,6 +41,15 @@ class CompareIndexedTrials(unittest.TestCase):
                               owner_resolve_keys=4, owner_resolve_calls=4)
                 data.update(device_gather_limit=2, rail_profile=dict(rail_0=record))
                 prefix = "owner_sparse_"
+            if integrity:
+                data["sdk"].update(write_indexed_objects=0, write_chunk_base64_bytes=0,
+                                   write_indexed_bytes=0, write_confirm_bytes=16384)
+                if mode:
+                    if arm == "required":
+                        record.update(owner_raw_cold_bytes=1024, owner_planned_bytes=1024, owner_exact_bytes=1024)
+                    else:
+                        data["sdk"]["read_exact_bytes"] = 1024
+                        tx.update(read_sparse_raw_cold_bytes=1024, read_sparse_planned_bytes=1024)
             if mode:
                 record.update({prefix + k: v for k, v in dict(policy_pages=4, auto_pages=4 if mode == 2 else 0,
                               capable_pages=4, pages=4, ranges=4, bytes=1024, saved_bytes=15360, logical_bytes=16384).items()})
@@ -59,3 +69,17 @@ class CompareIndexedTrials(unittest.TestCase):
             self.write(2, **changes)
             with self.assertRaisesRegex(ValueError, reason):
                 sparse_compare.compare(*self.paths)
+
+    def test_memory_trials_require_measured_exact_bytes(self):
+        self.paths.append(self.paths[0].parent / "exact")
+        for mode in range(4):
+            self.write(mode, chunk=0, integrity=1)
+        result = sparse_compare.compare(*self.paths)
+        self.assertEqual(result["captures"], 16)
+        self.assertEqual(result["reports"]["exact"]["arms"]["required"]["owner_exact_bytes"], 1024)
+        path = next(self.paths[-1].glob("*-staged.json"))
+        run = json.loads(path.read_text())
+        run["data"]["sdk"]["read_exact_bytes"] = 0
+        path.write_text(json.dumps(run))
+        with self.assertRaisesRegex(ValueError, "exact byte evidence"):
+            sparse_compare.compare(*self.paths)

@@ -26,7 +26,7 @@ class ReadPolicy:
     def __post_init__(self):
         if type(self.share_ranges) is not bool:
             raise TypeError("share_ranges must be boolean")
-        if self.mode not in ("page", "sparse", "auto"):
+        if self.mode not in ("page", "sparse", "auto", "exact"):
             raise ValueError("invalid read policy")
         for value, lo, hi in ((self.max_ranges, 1, 4096), (self.max_percent, 1, 100),
                               (self.range_cost_bytes, 0, 1 << 40), (self.merge_gap_bytes, 0, 1 << 40),
@@ -51,7 +51,7 @@ class ReadPolicy:
         share = os.getenv("HISPARSE_SHARE_RANGES", "0")
         if share not in ("0", "1"):
             raise ValueError("HISPARSE_SHARE_RANGES must be 0 or 1")
-        return cls({"0": "page", "1": "sparse", "2": "auto"}.get(mode, mode),
+        return cls({"0": "page", "1": "sparse", "2": "auto", "3": "exact"}.get(mode, mode),
                    int(os.getenv("HISPARSE_READ_MAX_RANGES", "8")),
                    int(os.getenv("HISPARSE_READ_MAX_PERCENT", "65")),
                    int(os.getenv("HISPARSE_READ_RANGE_COST_BYTES", "0")),
@@ -68,45 +68,55 @@ def _bounded(offset, length, size):
 
 def choose_ranges(store, ref, ranges, policy, *, admit=False, granularity=None):
     full = ((0, ref.size),)
-    if policy.mode == "page" or admit:
+    exact = policy.mode == "exact"
+    if policy.mode == "page" or (admit and not exact):
         return full
     if granularity is None:
         capability = getattr(store, "sparse_read_granularity", None)
         granularity = capability(ref) if callable(capability) else 0
     if type(granularity) is not int or granularity < 0:
         raise ValueError("invalid verified block granularity")
-    if not granularity or granularity >= ref.size:
+    if not granularity or (granularity >= ref.size and granularity != 1):
+        if exact and not getattr(store, "is_sampled", lambda _: False)(ref):
+            raise NotImplementedError("exact reads need range support and a compatible object")
         return full
     segments = []
     packed = getattr(store, "packed_intervals", False) is True
     marginal = policy.sge_cost_bytes if packed else policy.range_cost_bytes
-    gap = policy.merge_gap_bytes
+    gap = 0 if exact else policy.merge_gap_bytes
     if policy.mode == "auto":
         gap = max(gap, marginal)
     for start, length in sorted(ranges):
         _bounded(start, length, ref.size)
-        lo = start // granularity * granularity
-        hi = min(ref.size, ((start + length - 1) // granularity + 1) * granularity)
+        if granularity == 1:
+            lo, hi = start, start + length
+        else:
+            lo = start // granularity * granularity
+            hi = min(ref.size, ((start + length - 1) // granularity + 1) * granularity)
         if segments and lo <= segments[-1][1] + gap:
             segments[-1][1] = max(segments[-1][1], hi)
         else:
             segments.append([lo, hi])
     if not segments:
         raise ValueError("empty page read")
+    if exact:
+        return tuple((lo, hi - lo) for lo, hi in segments)
     if len(segments) > policy.max_ranges:
         # Keep the largest gaps. This minimizes bytes at a fixed number of same-key reads.
         cuts = sorted(range(1, len(segments)), key=lambda i: segments[i-1][1] - segments[i][0])
         starts = [0, *sorted(cuts[:policy.max_ranges-1]), len(segments)]
         segments = [(segments[a][0], segments[b-1][1]) for a, b in zip(starts, starts[1:])]
     total = sum(hi - lo for lo, hi in segments)
-    scratch = len(segments) > 1 and not packed
+    parts = tuple((lo, hi - lo) for lo, hi in segments)
+    measure = getattr(store, "sparse_read_scratch", None)
+    scratch = measure(parts) if callable(measure) else (total if len(parts) > 1 and not packed else 0)
     if policy.mode == "auto":
         cost = total + policy.fixed_cost_bytes + (len(segments) - 1) * marginal
-        if cost * 100 > ref.size * policy.max_percent or (scratch and 2 * total > ref.size):
+        if cost * 100 > ref.size * policy.max_percent or total + scratch > ref.size:
             return full
-    if scratch and 2 * total > getattr(store, "window_bytes", ref.size):
+    if scratch and total + scratch > getattr(store, "window_bytes", ref.size):
         return full
-    return tuple((lo, hi - lo) for lo, hi in segments)
+    return parts
 
 
 def share_ranges(store, requests, policy, *, max_spans=None):
@@ -217,40 +227,71 @@ class RangeMap:
         return source_offset + self.biases[i]
 
 
+def cold_union(coords):
+    merged = []
+    for start, length in sorted(coords):
+        end = start + length
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return tuple((lo, hi - lo) for lo, hi in merged)
+
+
 def acquire_staged(transfer, items, admissions):
     store, policy = transfer.store, transfer.read_policy
     started = perf_counter_ns() if transfer.profile else 0
     capability = getattr(store, "sparse_read_granularity", None)
     acquire = getattr(store, "acquire_sparse_reads", None)
-    requests, span_lists = [], []
+    requests, span_lists, compiled = [], [], []
     history = transfer.range_history
     counts = Counter()
     partial = False
+    exact = policy.mode == "exact"
+    sources = {} if exact or transfer.profile else None
     for ref, dst, src, target, pairs in items:
-        spans = compile_spans(src, target, pairs, ref.size, len(_bytes(dst, True)))
+        bound = len(_bytes(dst, True))
+        spans = compile_spans(src, target, pairs, ref.size, bound)
+        compiled.append((bound, spans))
         coords = [(s, n) for s, _, n in spans.tolist()]
-        granularity = capability(ref) if callable(capability) and callable(acquire) else 0
+        span_lists.append(coords)
+        if sources is not None:
+            sources.setdefault(ref, []).extend(coords)
+    plans = {}
+    for item, coords in zip(items, span_lists, strict=True):
+        ref = item[0]
         admit = ref in admissions
-        ranges = choose_ranges(store, ref, coords, policy, admit=admit, granularity=granularity)
+        if exact and ref in plans:
+            ranges, granularity = plans[ref]
+        else:
+            granularity = capability(ref) if callable(capability) and callable(acquire) else 0
+            ranges = choose_ranges(store, ref, sources[ref] if exact else coords, policy,
+                                   admit=admit, granularity=granularity)
+            if exact:
+                plans[ref] = ranges, granularity
         if history is not None and ranges != ((0, ref.size),) and history.promote(ref.key, ref.size):
             ranges = ((0, ref.size),)
             if transfer.profile:
                 counts["read_sparse_promoted_pages"] += 1
                 counts["read_sparse_promoted_bytes"] += ref.size
         requests.append((ref, ranges))
-        span_lists.append(coords)
         partial |= ranges != ((0, ref.size),)
         if transfer.profile:
             counts["read_sparse_policy_pages"] += 1
             counts["read_sparse_auto_pages"] += int(policy.mode == "auto")
             counts["read_sparse_capable_pages"] += int(bool(granularity))
             counts["read_sparse_fallback_pages"] += int(not granularity)
+            if not granularity and getattr(store, "is_sampled", lambda _: False)(ref):
+                counts["read_sparse_sampled_pages"] += 1
             counts["read_sparse_admit_pages"] += int(admit)
             counts["read_sparse_logical_bytes"] += ref.size
-    if partial and policy.share_ranges:
+    if partial and policy.share_ranges and not exact:
         share_ranges(store, requests, policy)
     if transfer.profile:
         counts["read_sparse_plan_ns"] += perf_counter_ns() - started
+        counts["read_sparse_raw_cold_bytes"] += sum(n for parts in sources.values() for _, n in cold_union(parts))
+        unique = (p[0] for p in plans.values()) if exact else (parts for _, parts in dict.fromkeys(requests))
+        counts["read_sparse_planned_bytes"] += sum(n for parts in unique for _, n in parts)
     if partial:
         leases, stats = acquire(requests)
     else:
@@ -262,8 +303,8 @@ def acquire_staged(transfer, items, admissions):
     with ExitStack() as cleanup:
         for lease in leases:
             cleanup.callback(transfer._release_read, lease)
-        mapped = []
-        for item, (_, requested), coords, lease in zip(items, requests, span_lists, leases, strict=True):
+        mapped, validated = [], {}
+        for item, (_, requested), (bound, spans), lease in zip(items, requests, compiled, leases, strict=True):
             ref, dst, src, target, pairs = item
             full = ((0, ref.size),)
             actual = tuple(lease.ranges) if partial else full
@@ -272,14 +313,21 @@ def acquire_staged(transfer, items, admissions):
                 if length != ref.size:
                     raise ValueError("short whole-page read")
                 if requested != full:
+                    if exact:
+                        raise ValueError("unexpected whole-page fallback on exact read")
                     counts["read_sparse_fallback_pages"] += 1
             else:
-                if actual != requested or ref in admissions:
-                    raise ValueError("unexpected sparse coverage")
-                mapping = RangeMap(actual, length, ref.size)
-                for offset, size in coords:
-                    mapping.offset(offset, size)
+                prior = validated.get(ref) if exact else None
+                if prior is not None and actual is prior[0] and length == prior[1].packed_size:
+                    mapping = prior[1]
+                else:
+                    if actual != requested or ref in admissions:
+                        raise ValueError("unexpected sparse coverage")
+                    mapping = RangeMap(actual, length, ref.size)
+                    if exact:
+                        validated[ref] = (actual, mapping)
                 src = CompactSource(src, mapping)
+                src._bind(target, pairs, bound, spans)
                 if transfer.profile:
                     counts["read_sparse_pages"] += 1
                     counts["read_sparse_ranges"] += len(actual)

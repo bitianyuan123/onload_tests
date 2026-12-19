@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from operator import index
 
 import numpy as np
@@ -136,6 +136,13 @@ def _compile_small_spans(src, dst, pairs, src_size, dst_size):
 class CompactSource:
     layout: RowLayout
     mapping: object
+    _prepared: tuple = field(default=(), init=False, compare=False, repr=False)
+
+    def _bind(self, dst, pairs, dst_size, spans):
+        # A single submission owns this snapshot, including the validated destination offsets.
+        for span in spans:
+            span[0] = self.mapping.offset(int(span[0]), int(span[2]))
+        object.__setattr__(self, "_prepared", (dst, pairs, dst_size, spans))
 
     @property
     def segments(self):
@@ -147,6 +154,10 @@ def compile_spans(src, dst, pairs, src_size, dst_size):
         mapping = src.mapping
         if src_size != mapping.packed_size:
             raise ValueError("compact source changed after read")
+        if src._prepared:
+            target, rows, limit, spans = src._prepared
+            if dst is target and pairs is rows and dst_size == limit:
+                return spans
         spans = compile_spans(src.layout, dst, pairs, mapping.logical_size, dst_size)
         for span in spans:
             offset = mapping.offset(int(span[0]), int(span[2]))
