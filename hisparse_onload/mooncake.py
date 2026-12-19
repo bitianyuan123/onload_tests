@@ -51,9 +51,10 @@ class _Buffer:
 
 
 class _RangeBuffers:
-    __slots__ = ("_view", "_offsets")
+    __slots__ = ("_view", "_offsets", "native_keys")
 
-    def __init__(self, view, offsets):
+    def __init__(self, view, offsets, native_keys):
+        self.native_keys = native_keys
         self._view = memoryview(view).cast("B").toreadonly()
         self._offsets = offsets
 
@@ -395,7 +396,7 @@ class MooncakeClient:
                 with self._lock:
                     self._profile.update(mooncake_range_batches=1, mooncake_range_keys=len(keys),
                                          mooncake_range_fragments=len(requests), mooncake_range_bytes=total)
-            return _RangeBuffers(lease.buffer, offsets)
+            return _RangeBuffers(lease.buffer, offsets, len(keys))
 
 
 def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=False):

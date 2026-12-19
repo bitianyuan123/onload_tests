@@ -95,4 +95,7 @@ class TestPortableProbe(MooncakeFixture):
         reader = dict(self.config, mooncake=dict(base, global_segment_size=0), mooncake_options=dict(ranges="required"))
         result = probe.run(reader, writer_config=writer, **self.args)
         self.assertEqual(result["cleanup"], "purged")
-        self.assertEqual(result["evidence"]["sdk"]["mooncake_range_bytes"], result["selected_bytes"])
+        sdk = result["evidence"]["sdk"]
+        self.assertEqual(sdk["mooncake_range_bytes"], result["selected_bytes"])
+        self.assertEqual(sdk["read_native_keys"], sdk["mooncake_range_keys"])
+        self.assertEqual(sdk["mooncake_range_fragments"], 2 * sdk["read_native_keys"])
