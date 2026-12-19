@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**R9 URMA 主存中转**　[外部源码与提交对照](docs/compat/r9-lab-review.md) · [合批、缓存和本地验证](docs/compat/r9-staged-design.md) · [92 组记录](docs/compat/r9-staged-cpu.csv) · [现场 agent 完整任务](docs/compat/r9-staged-field.md)
+
 **R9 精准读取**　[根因、元数据和接口](docs/compat/r9-exact-reads.md) · [版本与验证](docs/compat/r9-exact-results.md) · [现场 agent 完整任务](docs/compat/r9-exact-field.md)
 
 **R9 独立兼容分支**　[vLLM 详细设计与接口](docs/compat/residency-r9-design.md) · [现场 agent 完整任务](docs/compat/residency-r9-field.md) · [开发机验证记录](docs/compat/r9-local-results.jsonl)

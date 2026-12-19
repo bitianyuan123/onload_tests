@@ -1,5 +1,7 @@
 # R9 现场 agent 完整任务　精准读取、内容校验与持续 decode
 
+> 本轮只验收 URMA 主存中转时，请使用[更新后的现场任务](r9-staged-field.md)和[合批与缓存设计](r9-staged-design.md)。
+
 以下内容可原样交给新会话。你负责在已授权的两台主机上独立准备隔离环境、测试、定位、修改代码、反证、复测和本地归档。A 是带 GPU 的推理节点，B 持有历史 KV。原场景是长上下文、高并发、每请求 KV 可超过 10 GiB，A 的 DRAM 无法放下全部历史。必须维持稀疏注意力正确性和 A 的内存上限。目标是降低持续 decode 的 onload p99、批次间隔、CPU 和端到端成本，分别报告历史发布、准入、增量写回与退出。不可把减少读取字节直接解释成加速。
 
 先通读 [R9 精读设计](r9-exact-reads.md)、[开发机基准](r9-exact-results.md)、[框架接口](residency-r9-design.md)、[UB 与 RH2D 环境重建](rh2d-environment.md)、[部署与准入](rh2d-residency-field.md)、[原生多区间](r8-datasystem-native.md)、[Mooncake 注册](mooncake-transports.md)、[现场留存规则](field-archive.md)。旧手册仅用于对应子任务，版本和有效判据以本任务为准。先检查上次测试进程和硬件占用，不覆盖已有工作树、环境、命名空间、测试记录或在途任务。

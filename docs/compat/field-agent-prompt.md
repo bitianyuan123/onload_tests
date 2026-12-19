@@ -1,6 +1,6 @@
 # 交给双机实测环境 agent 的任务
 
-当前版本请先读 [R4 现场执行任务](residency-r4-field.md)。本页保留旧版复现和专项步骤，R4 的分支、运行约束与安全要求见新入口。
+最新主存中转实验请使用 [R9 staged 现场完整任务](r9-staged-field.md)。精准读取双模式对照见 [R9 双模式任务](r9-exact-field.md)。本页与 [R4 现场任务](residency-r4-field.md) 保留用于历史复现。
 
 请在已配套的 openEuler / UMDK B089 双机上执行以下任务，交付可复现的功能结果、性能样本和仍待解决的问题。A 有 RTX 4090 D，B 提供池化 DRAM，两端的 host 通过 URMA 互联。使用现场批准的测试 worker 和独立命名空间，沿用现有内核、UB 软件栈、驱动及端口。
 

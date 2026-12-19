@@ -1,5 +1,7 @@
 # R9　精准读取与内容校验
 
+> 本轮只验收 URMA 主存中转时，请使用[更新后的现场任务](r9-staged-field.md)和[合批与缓存设计](r9-staged-design.md)。
+
 [现场任务](r9-exact-field.md) · [框架兼容改造](residency-r9-design.md) · [生态与读放大回放](hisparse-ecosystem-read-design.md)
 
 ## 需求分析与根因
