@@ -10,7 +10,7 @@ import struct
 from time import perf_counter_ns, thread_time_ns
 
 from hisparse_onload.sparse_reads import ReadPolicy, choose_ranges
-from .sparse_probe import ProbeError, Unsupported, _placement
+from .sparse_probe import ProbeError, Unsupported, _packed_requested, _placement, _verify_mode
 from .worker_metadata_probe import _open_probe_store
 
 
@@ -27,7 +27,7 @@ def _plan(step, rng, objects, batch, ranges, pattern, chunk_bytes):
         if pattern == "contiguous":
             yield obj, rng.randrange(17 - ranges) * chunk_bytes, ranges * chunk_bytes
         else:
-            first = rng.randrange(18 - 2 * ranges)
+            first = rng.randrange(max(2, 18 - 2 * ranges))
             for j in range(ranges):
                 yield obj, (first + 2 * j) * chunk_bytes, chunk_bytes
 
@@ -49,16 +49,22 @@ def bench(config, owner_id, consumer_id, *, objects=4, batch=4, ranges=1, patter
     page_bytes, selected = 16 * chunk_bytes, batch * ranges * chunk_bytes
     if objects * page_bytes > 128 << 20:
         raise ProbeError("reduce the local verification fixture below 128 MiB")
+    packed = _packed_requested(config)
+    packed_get = packed and pattern == "disjoint" and ranges > 1 and not merge_gaps
+    if packed_get and (batch * ranges > 10000 or selected > 64 << 20):
+        raise ProbeError("packed batch exceeds 10000 intervals or 64 MiB")
     store = _open_probe_store(config, owner_id, consumer_id, chunk_bytes)
+    _verify_mode(store, packed)
     requested = batch * (2 * ranges - 1) * chunk_bytes if merge_gaps else selected
     if max(page_bytes, requested) > store.window_bytes:
         raise ProbeError("window must hold one object and accommodate the selected batch")
     rng = random.Random(seed)
     workload = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
-    rounds = 1 if pattern == "contiguous" or merge_gaps else ranges
+    rounds = 1 if pattern == "contiguous" or packed_get or merge_gaps else ranges
     wall, cpu = [], []
     checks = 0
     with closing(store.private_request()) as request:
+        _verify_mode(request.store, packed)
         reader = request.store._reader
         if not getattr(reader, "supports_read_intervals", lambda: False)():
             raise Unsupported("missing interval binding")
@@ -99,6 +105,14 @@ def bench(config, owner_id, consumer_id, *, objects=4, batch=4, ranges=1, patter
             if any(bytes(buf.immutable_data()) != pages[i][pos:pos+size]
                    for buf, (i, pos, size) in zip(buffers, plan, strict=True)):
                 raise ProbeError("incorrect interval content")
+            if packed_get:
+                if not callable(getattr(buffers, "compact_view", None)):
+                    raise ProbeError("missing packed byte view")
+                for pos in range(0, len(plan), ranges):
+                    with memoryview(buffers.compact_view(pos, ranges)) as view:
+                        group = plan[pos:pos + ranges]
+                        if not view.readonly or view != b"".join(pages[i][s:s+n] for i, s, n in group):
+                            raise ProbeError("incorrect packed interval content")
             del buffers
             if step >= warmup:
                 wall.append(elapsed)
@@ -110,6 +124,7 @@ def bench(config, owner_id, consumer_id, *, objects=4, batch=4, ranges=1, patter
         raise ProbeError("undrained SDK window")
     return dict(status="VERIFIED", evidence="sdk_read_intervals_only", hint_activation="unverified",
                 workload=options, workload_sha256=workload.hexdigest(), window_bytes=store.window_bytes,
+                packed_intervals=packed, packed_get=packed_get,
                 merge_gaps=merge_gaps, requested_bytes_per_call=requested, timed_requested_bytes=iterations * requested,
                 page_bytes=page_bytes, selected_bytes_per_call=selected, timed_selected_bytes=iterations * selected,
                 native_calls_per_iteration=rounds, timed_native_calls=iterations * rounds,

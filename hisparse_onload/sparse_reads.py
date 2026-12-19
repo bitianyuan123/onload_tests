@@ -20,13 +20,14 @@ class ReadPolicy:
     range_cost_bytes: int = 0
     merge_gap_bytes: int = 0
     fixed_cost_bytes: int = 0
+    sge_cost_bytes: int = 0
 
     def __post_init__(self):
         if self.mode not in ("page", "sparse", "auto"):
             raise ValueError("invalid read policy")
         for value, lo, hi in ((self.max_ranges, 1, 4096), (self.max_percent, 1, 100),
                               (self.range_cost_bytes, 0, 1 << 40), (self.merge_gap_bytes, 0, 1 << 40),
-                              (self.fixed_cost_bytes, 0, 1 << 40)):
+                              (self.fixed_cost_bytes, 0, 1 << 40), (self.sge_cost_bytes, 0, 1 << 40)):
             if type(value) is not int or not lo <= value <= hi:
                 raise ValueError("invalid read policy limit")
 
@@ -34,7 +35,7 @@ class ReadPolicy:
         if self.mode == "page":
             return ["page"]
         return [self.mode, self.max_ranges, self.max_percent, self.range_cost_bytes, self.merge_gap_bytes,
-                self.fixed_cost_bytes]
+                self.fixed_cost_bytes] + ([self.sge_cost_bytes] if self.sge_cost_bytes else [])
 
     @classmethod
     def from_env(cls):
@@ -44,7 +45,8 @@ class ReadPolicy:
                    int(os.getenv("HISPARSE_READ_MAX_PERCENT", "65")),
                    int(os.getenv("HISPARSE_READ_RANGE_COST_BYTES", "0")),
                    int(os.getenv("HISPARSE_READ_MERGE_GAP_BYTES", "0")),
-                   int(os.getenv("HISPARSE_READ_FIXED_COST_BYTES", "0")))
+                   int(os.getenv("HISPARSE_READ_FIXED_COST_BYTES", "0")),
+                   int(os.getenv("HISPARSE_READ_SGE_COST_BYTES", "0")))
 
 
 def _bounded(offset, length, size):
@@ -65,9 +67,11 @@ def choose_ranges(store, ref, ranges, policy, *, admit=False, granularity=None):
     if not granularity or granularity >= ref.size:
         return full
     segments = []
+    packed = getattr(store, "packed_intervals", False) is True
+    marginal = policy.sge_cost_bytes if packed else policy.range_cost_bytes
     gap = policy.merge_gap_bytes
     if policy.mode == "auto":
-        gap = max(gap, policy.range_cost_bytes)
+        gap = max(gap, marginal)
     for start, length in sorted(ranges):
         _bounded(start, length, ref.size)
         lo = start // granularity * granularity
@@ -84,9 +88,9 @@ def choose_ranges(store, ref, ranges, policy, *, admit=False, granularity=None):
         starts = [0, *sorted(cuts[:policy.max_ranges-1]), len(segments)]
         segments = [(segments[a][0], segments[b-1][1]) for a, b in zip(starts, starts[1:])]
     total = sum(hi - lo for lo, hi in segments)
-    scratch = len(segments) > 1 and getattr(store, "packed_intervals", False) is not True
+    scratch = len(segments) > 1 and not packed
     if policy.mode == "auto":
-        cost = total + policy.fixed_cost_bytes + (len(segments) - 1) * policy.range_cost_bytes
+        cost = total + policy.fixed_cost_bytes + (len(segments) - 1) * marginal
         if cost * 100 > ref.size * policy.max_percent or (scratch and 2 * total > ref.size):
             return full
     if scratch and 2 * total > getattr(store, "window_bytes", ref.size):

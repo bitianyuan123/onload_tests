@@ -1,4 +1,4 @@
-"""Count worker metadata lookups for 16 staged CPU Gets. Scan logs in place on A and B."""
+"""Count worker metadata lookups for the R6 legacy 16-Get trace. Packed intervals must be disabled."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -13,7 +13,7 @@ import re
 from uuid import UUID, uuid4, uuid5
 
 from hisparse_onload import open_store
-from .sparse_probe import ProbeError, Unsupported, _placement
+from .sparse_probe import ProbeError, Unsupported, _packed_requested, _placement, _verify_mode
 
 
 _PHASES = {
@@ -70,9 +70,12 @@ def _open_probe_store(config, owner_id, consumer_id, chunk_bytes):
 
 def probe(config, owner_id, consumer_id, chunk_bytes=576):
     """Use raw KVClient reads to isolate the worker from SDK and framework data caches."""
+    if _packed_requested(config):
+        raise ProbeError("R6 traces require packed_intervals=false. Use packed_interval_probe for packed reads.")
     from yr.datasystem.util import Context
 
     store = _open_probe_store(config, owner_id, consumer_id, chunk_bytes)
+    _verify_mode(store, False)
     run_id = uuid4().hex
     tags = _tags(run_id)
     page = random.Random(917).randbytes(16 * chunk_bytes)
@@ -126,7 +129,8 @@ def probe(config, owner_id, consumer_id, chunk_bytes=576):
         replicas = _placement(scope, [ref], owner_id, consumer_id)
     if store.window_used:
         raise ProbeError("worker probe did not drain its window")
-    return dict(status="VERIFIED", evidence="functional_only", run_id=run_id, page_bytes=len(page),
+    return dict(status="VERIFIED", evidence="functional_only", packed_intervals=False, run_id=run_id,
+                page_bytes=len(page),
                 chunk_bytes=chunk_bytes, consumer_replicas_after_intervals=0, consumer_replicas_final=replicas,
                 native_gets={phase: sum(counts[n] for n in names) for phase, names in _PHASES.items()},
                 calibration_gets=2, indexed_objects=len(refs))

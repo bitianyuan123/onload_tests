@@ -5,13 +5,13 @@ def _names(prefix, names):
     return tuple(prefix + name for name in names.split())
 
 
-SPARSE_TUNING = _names("HISPARSE_", """SPARSE_CHUNK_BYTES CHUNK_INDEX_MAX_BPS READ_POLICY READ_MAX_RANGES READ_MAX_PERCENT
-READ_RANGE_COST_BYTES READ_MERGE_GAP_BYTES READ_FIXED_COST_BYTES READ_PROMOTE_RANGES
+SPARSE_TUNING = _names("HISPARSE_", """SPARSE_CHUNK_BYTES CHUNK_INDEX_MAX_BPS PACKED_INTERVALS READ_POLICY READ_MAX_RANGES READ_MAX_PERCENT
+READ_RANGE_COST_BYTES READ_SGE_COST_BYTES READ_MERGE_GAP_BYTES READ_FIXED_COST_BYTES READ_PROMOTE_RANGES
 READ_PROMOTE_BUDGET_BYTES READ_TRACK_PAGES""")
 _SPARSE_FIELDS = "policy_pages auto_pages capable_pages fallback_pages pages ranges bytes saved_bytes pack_bytes"
 SPARSE = _names("read_sparse_", _SPARSE_FIELDS + " admit_pages logical_bytes plan_ns promoted_pages promoted_bytes")
 SPARSE_SDK = _names("sparse_", """pages ranges selected_bytes fallback_pages unindexed_pages backend_missing_pages
-aligned_full_pages copy_bytes copy_ns""")
+aligned_full_pages contiguous_bytes copy_bytes copy_ns""")
 TUNING = SPARSE_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
 WRITE = _names("write_", """indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
@@ -25,7 +25,7 @@ runs_2_batches runs_3_4_batches runs_5p_batches reject_ns""")
 CACHE = _names("cache_", """ordered_groups range_check_ns mixed_groups group_hot_pages group_cold_pages
 hot_wait_ns cold_service_ns hot_deferred_groups""")
 GATHER = _names("owner_sparse_", _SPARSE_FIELDS) + tuple("""device_gather_calls device_gather_objects owner_read_groups owner_logical_bytes
-owner_cached_pages owner_cached_bytes owner_copy_bytes
+owner_cached_pages owner_cached_bytes owner_copy_bytes owner_sparse_contiguous_bytes
 owner_policy_mismatches owner_resolve_ns owner_resolve_keys owner_local_metadata_hits owner_resolve_calls
 owner_native_calls owner_native_keys owner_materialized_bytes owner_native_ns owner_checksum_ns owner_unmeasured_groups
 device_export_ns device_rpc_ns owner_check_ns owner_claim_ns owner_acquire_ns owner_bind_ns
@@ -107,6 +107,10 @@ def metrics(data, env):
             or (not sparse and (ranges or size or saved))
             or (limit and mode and eligible != pages - owner["owner_cached_pages"])):
         raise ValueError("sparse read policy or coverage accounting mismatch")
+    packed = owner["owner_sparse_contiguous_bytes"] if limit else result["sparse_contiguous_bytes"]
+    if env.get("HISPARSE_PACKED_INTERVALS") and ranges > sparse and (
+            result[prefix + "pack_bytes"] or not 0 < packed <= size):
+        raise ValueError("multi-range compact delivery was not observed")
     for key in WRITE:
         if "decode_" + key in data:
             result["decode_" + key] = data["decode_" + key]

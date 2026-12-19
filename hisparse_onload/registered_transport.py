@@ -126,6 +126,8 @@ class DataSystemPoolEndpoint:
                         stats["owner_" + key] += counts[key]
                     if requests is not None:
                         stats["owner_sparse_pack_bytes"] += counts["sparse_copy_bytes"]
+                        stats["owner_sparse_contiguous_bytes"] = (stats.get("owner_sparse_contiguous_bytes", 0)
+                                                                  + counts.get("sparse_contiguous_bytes", 0))
                 for pos, ((index, ref), lease) in enumerate(zip(group, leases, strict=True)):
                     cold_bytes -= ref.size
                     mapping = None
@@ -166,8 +168,7 @@ def _owner_requests(store, group, ranges, policy, admissions, slack, stats):
             continue
         stats["owner_sparse_capable_pages"] += 1
         selected = choose_ranges(store, ref, ranges[index], policy, admit=index in admissions, granularity=block)
-        # A multi-range lease temporarily owns native buffers and the packed copy.
-        if len(selected) > 1:
+        if len(selected) > 1 and getattr(store, "packed_intervals", False) is not True:
             extra = max(0, 2 * sum(n for _, n in selected) - ref.size)
             if extra > max(slack, 0):
                 stats["owner_sparse_fallback_pages"] += 1

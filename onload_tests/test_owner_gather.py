@@ -246,6 +246,24 @@ class DeviceGatherTests(unittest.TestCase):
         self.assertEqual(self.total("owner_materialized_bytes"), 1280)
         self.service.close()
 
+    def test_packed_owner_fits_without_second_window_and_proves_compact_bytes(self):
+        ref = self.enable_sparse("sparse", budget=1024)
+        self.kv.packed_intervals = True
+        read = self.kv.read_intervals
+
+        class Result(list):
+            def compact_view(self, start, count):
+                return b"".join(bytes(buf.immutable_data()) for buf in self[start:start+count])
+
+        self.kv.read_intervals = lambda requests: Result(read(requests))
+        self.tx.gather(*self.sparse_item(ref, [(0, 0), (32, 1), (48, 2)]))
+        self.assertEqual(self.intervals, [(ref.key, 0, 256), (ref.key, 512, 512)])
+        self.assertEqual(self.total("owner_sparse_contiguous_bytes"), 768)
+        self.assertEqual(self.total("owner_sparse_pack_bytes"), 0)
+        self.assertEqual(self.total("owner_sparse_fallback_pages"), 0)
+        self.assertEqual(bytes(self.dst[:48]), self.payload[:16] + self.payload[512:528] + self.payload[768:784])
+        self.assertEqual(self.owner.window_used, 0)
+
     def test_sparse_capability_and_temporary_budget_fall_back_before_binding(self):
         ref = self.enable_sparse("sparse", budget=1024)
         self.tx.gather(*self.sparse_item(ref, [(0, 0), (32, 1), (48, 2)]))

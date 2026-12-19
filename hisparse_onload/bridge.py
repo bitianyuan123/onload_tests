@@ -79,6 +79,8 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
             "HiSparseStore.prefix_candidate. Upgrade the SDK to use prefix sharing."
         )
     options = {}
+    if "packed_intervals" in config:
+        options["packed_intervals"] = config["packed_intervals"]
     if "expected_owner_id" in config:
         options["expected_owner_id"] = config["expected_owner_id"]
     mode = _read_mode(config.get("rh2d_mode", "staged"))
@@ -180,6 +182,8 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
         if limit and (mode != "required" or getattr(store, "device_gather_limit", 0) != limit
                       or not callable(getattr(store, "gather_device_batch", None))):
             raise RuntimeError("owner device gather requires required mode and the matching SDK capability")
+    store._hisparse_backend = backend
+    store._hisparse_host_fill = fill_path if cache_options is not None else "none"
     return _configure_host_cache(store, cache_options, mode, fill_path, profile)
 
 

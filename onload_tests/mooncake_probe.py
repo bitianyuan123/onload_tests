@@ -10,8 +10,11 @@ import socket
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
+
+from hisparse_onload import MissingRows, admit_prefix
 
 from hisparse_onload import open_store, PageTransfer, ReadPolicy, RowLayout
 from hisparse_onload.layout import ShardLayout
@@ -71,18 +74,16 @@ def exercise(producer, consumer, steps=6, *, whole=False):
     request = consumer.private_request()
     with ExitStack() as active:
         for _ in range(2):
-            snapshot = consumer.resolve_snapshot([prefix])
-            held = active.enter_context(snapshot.retain(prefix))
-            if dict(held) != roles:
+            admission = active.enter_context(admit_prefix(tx, storage, schema, ["prefix"], device="cpu"))
+            held = {role: admission.reference(0, role) for role in roles}
+            if held != roles:
                 raise AssertionError("wrong shared prefix")
-            bound = storage.bind_manifest(schema, held)
             for step in range(steps):
                 out = bytearray([0xA5]) * page
                 expected = out.copy()
                 pairs = [(step % 3, 2), (7 + step % 3, 4)]
-                groups = [(held[role], out, *bound[role], selected)
-                          for role, selected in (("kv", pairs), ("index", [(11, 6)]))]
-                tx.gather_batch(groups)
+                admission.gather([MissingRows(0, "kv", pairs), MissingRows(0, "index", [(11, 6)])],
+                                 {"kv": out, "index": out})
                 for source, selected in zip(payload, (pairs, [(11, 6)])):
                     for pos, slot in selected:
                         expected[slot*width:(slot+1)*width] = source[pos*width:(pos+1)*width]
@@ -102,7 +103,7 @@ def exercise(producer, consumer, steps=6, *, whole=False):
     count = 2 * steps
     selected = 3 * width * count
     touched = 2 * page * count
-    if (stats.get("mooncake_range_bytes", 0) != (0 if whole else selected)
+    if (before_cow.get("mooncake_range_bytes", 0) != (0 if whole else selected)
             or before_cow["materialized_bytes"] != (touched if whole else selected)
             or stats.get("resolve_manifest_get_keys") != 1
             or stats.get("mooncake_logical_holds") or stats.get("live_manifest_pages")
@@ -114,12 +115,16 @@ def exercise(producer, consumer, steps=6, *, whole=False):
     return dict(status="VERIFIED", protocol="tcp", active_readers=2, selected_rows=3*count,
                 touched_bytes=touched, selected_bytes=selected, materialized_bytes=before_cow["materialized_bytes"],
                 output_sha256=digest.hexdigest(), schema_sha256=schema.fingerprint,
+                decode_snapshot_reuses=before_cow.get("mooncake_snapshot_reuses", 0),
+                decode_snapshot_prepares=before_cow.get("mooncake_snapshot_prepares", 0),
                 compact_bytes=before_cow.get("sparse_contiguous_bytes", 0),
                 copy_bytes=before_cow.get("sparse_copy_bytes", 0),
                 **{key: value for key, value in stats.items() if key.startswith(("mooncake_", "resolve_manifest_"))})
 
 
-def probe(binary, snapshot_keys=8, *, whole=False):
+def probe(binary, snapshot_keys=8, *, whole=False, source_pool=False, native_host=False):
+    if whole and source_pool:
+        raise ValueError("registered source pool requires native ranges")
     if whole:
         snapshot_keys = 0
     env = dict(HISPARSE_SPARSE_CHUNK_BYTES="576", HISPARSE_CHUNK_INDEX_MAX_BPS="0",
@@ -137,8 +142,50 @@ def probe(binary, snapshot_keys=8, *, whole=False):
             store = open_store(config, require_prefix_candidate=True)
             stack.callback(store.close)
             stores.append(store)
+        producer, client = stores
+        if source_pool:
+            def register(view):
+                def bind(offset, size, descriptor, *, rails):
+                    return bytes(view[offset:offset + size])
+                return SimpleNamespace(close=lambda: None, bind_slice=bind)
+            arena = client.register_mooncake_source_pool(256 << 10, register)
         report = exercise(*stores, whole=whole)
-        if snapshot_keys >= 2 and report.get("mooncake_snapshot_reuses") != 11:
+        if source_pool:
+            refs = [producer.put(f"source-{i}", bytes([i]) * 2000) for i in (1, 2)]
+            with client.acquire_read(refs[0]) as first, client.acquire_read(refs[1]) as second:
+                for value, lease in enumerate((first, second), 1):
+                    if arena.register_slices(lease.view, None, rails=("mock",)) != bytes([value]) * 2000:
+                        raise AssertionError("wrong native source offset")
+            producer.purge_offline(["source-1", "source-2"])
+            stats = arena.stats()
+            if (stats["mooncake_source_binds"] != 2 or stats["mooncake_source_active_bytes"]
+                    or stats["mooncake_source_registrations"] != 1):
+                raise AssertionError("invalid registered source retention")
+            report.update(source_binding="mock", source_slice_checks=stats["mooncake_source_binds"])
+        if native_host:
+            import numpy as np
+            from hisparse_onload.mooncake_transport import MooncakeHostProvider
+
+            class CpuSlab(np.ndarray):
+                def data_ptr(self):
+                    return self.ctypes.data
+
+            slab = np.full(8192, 0xA5, np.uint8).view(CpuSlab)
+            payload = bytes(range(256)) * 4
+            ref = producer.put("registered", payload)
+            client._host_cache_provider = MooncakeHostProvider(client._reader)
+            with patch("hisparse_onload.mooncake_transport.pinned_bytes", return_value=slab.nbytes):
+                reg = client.register_host_cache(slab)
+            try:
+                for offset in (0, 4096):
+                    client.read_into_host_cache(ref, reg, offset)
+                    if bytes(slab[offset:offset + len(payload)]) != payload or slab[offset + len(payload)] != 0xA5:
+                        raise AssertionError("wrong registered host destination")
+            finally:
+                reg.close()
+            producer.purge_offline(["registered"])
+            report.update(cuda_pin="mock", native_host=reg.stats())
+        if snapshot_keys >= 2 and report["decode_snapshot_reuses"] != 11:
             raise AssertionError("native snapshot was not reused")
         return report
 
@@ -148,5 +195,8 @@ if __name__ == "__main__":
     parser.add_argument("--master-bin", type=Path, required=True)
     parser.add_argument("--snapshot-keys", type=int, default=8)
     parser.add_argument("--whole", action="store_true")
+    parser.add_argument("--source-pool", action="store_true", help="reuse a real BufferPool lease with mock site binding")
+    parser.add_argument("--native-host", action="store_true", help="real native transfer into a CPU slab, CUDA pin mocked")
     args = parser.parse_args()
-    print(json.dumps(probe(args.master_bin, args.snapshot_keys, whole=args.whole), sort_keys=True))
+    print(json.dumps(probe(args.master_bin, args.snapshot_keys, whole=args.whole, source_pool=args.source_pool,
+                           native_host=args.native_host), sort_keys=True))

@@ -75,6 +75,28 @@ class RecoveryLogsTest(unittest.TestCase):
         self.owner = dict(b_info=[self.b])
         self.run_id = "b" * 32
 
+    def test_packed_trace_needs_acknowledged_retry_and_matching_route(self):
+        access, a, b = [], [], []
+        for phase, tag in recovery._tags(self.run_id).items():
+            prefix = f"2026 | I | source |   | tid | {tag};child |  | "
+            access.append(prefix + "0 | DS_POSIX_GET | 15 | 9216 | private-object\n")
+            n = len(recovery._READS[phase])
+            for hits, cold in recovery._HINTS[phase]:
+                if cold:
+                    a.append(prefix + f"Query metadata from master: private, object_count: {cold}\n")
+                a.append(prefix + f"HiSparse packed keys={n} intervals={2*n} hits={hits} cold={cold} owners=1\n")
+            if phase == "recreated":
+                b.append(prefix + "HiSparse packed rejected code=2005\n")
+            b.append(prefix + f"HiSparse packed source keys={n} intervals={2*n} dma=1 pin_us=1\n")
+        for path, lines in zip((self.access, self.a, self.b), (access, a, b)):
+            path.write_text("".join(lines))
+        def scan(dma):
+            return recovery.scan(self.run_id, **self.consumer, **self.owner, packed=True, expect_dma=dma)["status"]
+        self.assertEqual(scan(True), "OBSERVED")
+        self.assertEqual(scan(False), "INCOMPLETE")
+        self.b.write_text("".join(line for line in b if "rejected" not in line))
+        self.assertEqual(scan(True), "INCOMPLETE")
+
     def build(self, batch=False):
         tags = recovery._tags(self.run_id)
         access, a, b = [], [], []

@@ -1,0 +1,98 @@
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest import skipUnless
+from unittest.mock import Mock, patch
+
+from hisparse_onload import PageTransfer
+from hisparse_onload.testing import NativeKVFixture
+from . import portable_onload_probe as probe
+from .mooncake_probe import _master
+from .test_mooncake import MooncakeFixture
+
+_MASTER = os.getenv("MOONCAKE_TEST_MASTER")
+if _MASTER:
+    import mooncake as _real_mooncake
+
+
+class TestPortableProbe(MooncakeFixture):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, HISPARSE_READ_POLICY="2"))
+        self.enterContext(patch.object(probe, "_quarantine", []))
+        self.args = dict(mode="staged", steps=6, warmup=2, seed=7, objects=2, page_rows=8, row_bytes=576,
+                         ranges=2, cold_groups=2)
+
+    def test_backends_use_identical_trace_and_separate_admissions(self):
+        original = self.config.copy()
+        mc = probe.run(self.config, **self.args)
+        self.assertFalse(self.native.objects)
+        self.assertEqual(self.config, original)
+        self.assertEqual(mc["evidence"]["sdk"]["mooncake_range_bytes"], 6 * 2 * 2 * 576)
+        self.assertEqual(mc["steps"]["cold"]["call_ns"]["n"], 3)
+        self.assertEqual(mc["steps"]["hot"]["wall_ns"]["n"], 3)
+        self.assertTrue(mc["all_hit_unchanged"])
+        self.assertFalse(mc["physical_transport_verified"])
+        kv = NativeKVFixture()
+        kv.init = Mock()
+        modules = {"yr.datasystem.hisparse": self.sdk,
+                   "yr.datasystem.kv_client": SimpleNamespace(KVClient=lambda **kw: kv)}
+        cfg = dict(namespace="test", local=dict(host="local", port=1), window_bytes=65536)
+        with patch.dict(sys.modules, modules):
+            ds = probe.run(cfg, writer_config=cfg, **self.args)
+        self.assertEqual(ds["output_sha256"], mc["output_sha256"])
+        self.assertEqual(ds["capabilities"]["backend"], "datasystem")
+        self.assertNotEqual(ds["namespace"], mc["namespace"])
+        self.assertFalse(kv.objects)
+        self.assertEqual(ds["admission"]["sdk"]["resolve_manifest_get_keys"], 6)
+        self.assertEqual(ds["evidence"]["sdk"].get("resolve_manifest_get_keys", 0), 0)
+
+    def test_guards_fail_without_reclaiming_data(self):
+        original = PageTransfer.gather_batch
+        def corrupt(tx, items, **kw):
+            original(tx, items, **kw)
+            items[0][1][0] = 0
+        with patch.object(PageTransfer, "gather_batch", corrupt), self.assertRaisesRegex(AssertionError, "guard"):
+            probe.run(self.config, **self.args)
+        self.assertTrue(self.native.objects)
+        self.assertFalse(self.native.removed)
+        self.assertFalse(self.native.closed)
+        self.assertTrue(probe._quarantine)
+
+    def test_transfer_failure_keeps_quarantined_buffers_and_namespace(self):
+        with patch.object(PageTransfer, "gather_batch", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            probe.run(self.config, **self.args)
+        self.assertTrue(probe._quarantine)
+        self.assertFalse(self.native.removed)
+        self.assertFalse(self.native.closed)
+
+    def test_mismatched_backend_and_unsafe_routes_rejected_before_open(self):
+        with patch.object(probe, "open_store") as open_store:
+            for overlay in (dict(mode="auto"), dict(mode="required"), dict(mode="required", device="cuda",
+                            config=dict(self.config, host_cache={})), dict(ranges=5),
+                            dict(writer_config=dict(self.config, backend="datasystem")),
+                            dict(writer_config=dict(self.config, namespace="other"))):
+                with self.assertRaises(ValueError):
+                    probe.run(**dict(dict(self.args, config=self.config), **overlay))
+            open_store.assert_not_called()
+
+    def test_warmup_does_not_contribute_bytes_or_change_trace(self):
+        first = probe.run(self.config, **self.args)
+        second = probe.run(self.config, **dict(self.args, warmup=0))
+        self.assertEqual(first["selected_bytes"], second["selected_bytes"])
+        self.assertEqual(first["output_sha256"], second["output_sha256"])
+        self.assertEqual(first["evidence"]["transfer"]["read_pages"], 12)
+
+    @skipUnless(_MASTER, "set MOONCAKE_TEST_MASTER for two real CPU clients")
+    def test_real_mooncake_reader_and_writer(self):
+        self.enterContext(patch.dict(sys.modules, mooncake=_real_mooncake))
+        self.enterContext(patch.dict(os.environ, MC_STORE_MEMCPY="0"))
+        address = self.enterContext(_master(Path(_MASTER)))
+        base = dict(local_hostname="127.0.0.1", metadata_server="P2PHANDSHAKE", protocol="tcp",
+                    rdma_devices="", local_buffer_size=4 << 20, master_server_addr=address)
+        writer = dict(self.config, mooncake=dict(base, global_segment_size=16 << 20))
+        reader = dict(self.config, mooncake=dict(base, global_segment_size=0), mooncake_options=dict(ranges="required"))
+        result = probe.run(reader, writer_config=writer, **self.args)
+        self.assertEqual(result["cleanup"], "purged")
+        self.assertEqual(result["evidence"]["sdk"]["mooncake_range_bytes"], result["selected_bytes"])

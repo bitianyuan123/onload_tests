@@ -240,6 +240,10 @@ class RangeDecisions(unittest.TestCase):
         self.assertEqual(choose_ranges(store, ref, ranges, ReadPolicy("sparse"), admit=True), ((0, 128),))
         store.window_bytes = 47
         self.assertEqual(choose(), ((0, 128),))
+        store.packed_intervals = True
+        self.assertEqual(choose(range_cost_bytes=64), ((0, 8), (16, 8), (96, 8)))
+        self.assertEqual(choose(sge_cost_bytes=8), ((0, 24), (96, 8)))
+        self.assertEqual(choose(sge_cost_bytes=64), ((0, 128),))
 
     def test_policy_configuration_and_trial_gates(self):
         with patch.dict(os.environ, {"HISPARSE_READ_POLICY": "2", "HISPARSE_READ_MAX_PERCENT": "35"}):

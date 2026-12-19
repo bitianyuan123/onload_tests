@@ -94,8 +94,11 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(chunk < (1 << 63) and env.get("HISPARSE_CHUNK_INDEX_MAX_BPS", 0) <= 10000, "invalid sparse chunk")
         require(policy in (0, 1, 2) and 1 <= env.get("HISPARSE_READ_MAX_RANGES", 8) <= 4096
                 and 1 <= env.get("HISPARSE_READ_MAX_PERCENT", 65) <= 100
-                and max(env.get("HISPARSE_READ_RANGE_COST_BYTES", 0), env.get("HISPARSE_READ_FIXED_COST_BYTES", 0),
+                and max(env.get("HISPARSE_READ_RANGE_COST_BYTES", 0), env.get("HISPARSE_READ_SGE_COST_BYTES", 0), env.get("HISPARSE_READ_FIXED_COST_BYTES", 0),
                         env.get("HISPARSE_READ_MERGE_GAP_BYTES", 0)) <= (1 << 40), "invalid sparse policy")
+        packed = env.get("HISPARSE_PACKED_INTERVALS", 0)
+        require(packed in (0, 1) and (not packed or (policy and env.get("HISPARSE_READ_MAX_RANGES", 8) <= 256)),
+                "packed intervals require a sparse policy with at most 256 ranges")
         if policy:
             require(0 < chunk < page // (2 if args["layout"] == "split-kv" else 1)
                     and not env.get("HISPARSE_SCOPED_READS") and

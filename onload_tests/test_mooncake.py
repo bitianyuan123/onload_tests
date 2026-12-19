@@ -22,6 +22,8 @@ class _Native:
         self.removed = []
         self.closed = False
         self.results = None
+        self.register_buffer = Mock(return_value=0)
+        self.unregister_buffer = Mock(return_value=0)
 
     def setup(self, **options):
         return 0
@@ -94,13 +96,14 @@ class _Pool:
         if block or size > self.limit:
             raise BufferError("unexpected Mooncake reservation")
         data = bytearray(size)
-        return SimpleNamespace(buffer=memoryview(data), ptr=ctypes.addressof(ctypes.c_ubyte.from_buffer(data)))
+        return SimpleNamespace(buffer=memoryview(data), ptr=ctypes.addressof(ctypes.c_ubyte.from_buffer(data)),
+                               release=Mock())
 
     def close(self):
         self.closed = True
 
 
-class TestMooncake(unittest.TestCase):
+class MooncakeFixture(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -119,6 +122,8 @@ class TestMooncake(unittest.TestCase):
     def open(self, **options):
         return open_store(dict(self.config, mooncake_options=options), require_prefix_candidate=True)
 
+
+class TestMooncake(MooncakeFixture):
     def test_write_shared_prefix_and_private_cow(self):
         producer, consumer = self.open(), self.open(snapshot_keys=8)
         result = exercise(producer, consumer)

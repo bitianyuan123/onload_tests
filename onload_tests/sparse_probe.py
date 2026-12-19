@@ -36,6 +36,25 @@ def _expect(counts, **expected):
             raise ProbeError(f"{key}: expected {value}, got {counts.get(key, 0)}")
 
 
+def _packed_requested(config):
+    enabled = config.get("packed_intervals")
+    if enabled is not None:
+        if type(enabled) is not bool:
+            raise ProbeError("packed_intervals must be boolean")
+        return enabled
+    setting = os.getenv("HISPARSE_PACKED_INTERVALS", "0")
+    if setting not in ("0", "1"):
+        raise ProbeError("HISPARSE_PACKED_INTERVALS must be 0 or 1")
+    return setting == "1"
+
+
+def _verify_mode(store, packed):
+    if packed and not getattr(store._reader, "supports_packed_intervals", lambda: False)():
+        raise Unsupported("packed interval binding unavailable")
+    if getattr(store, "packed_intervals", False) is not packed:
+        raise ProbeError("SDK did not select the requested interval mode")
+
+
 def _placement(store, refs, owner, consumer, *, initial=False):
     locations = store.locations(refs)
     if len(locations) != len(refs):
@@ -69,9 +88,11 @@ def _read(store, refs, data, chunk, shift):
         for lease, ranges, page in zip(leases, aligned, data, strict=True):
             if tuple(lease.ranges) != ranges or bytes(lease.view) != b"".join(page[i:i+n] for i, n in ranges):
                 raise ProbeError("incorrect compact bytes or original source offsets")
-        _expect(stats, native_calls=2, native_keys=4, materialized_bytes=5 * chunk,
-                sparse_selected_bytes=88, sparse_pages=2, sparse_ranges=4,
-                sparse_fallback_pages=0, sparse_copy_bytes=5 * chunk)
+        packed = getattr(store, "packed_intervals", False)
+        _expect(stats, native_calls=1 if packed else 2, native_keys=2 if packed else 4,
+                materialized_bytes=5 * chunk, sparse_selected_bytes=88, sparse_pages=2, sparse_ranges=4,
+                sparse_fallback_pages=0, sparse_copy_bytes=0 if packed else 5 * chunk,
+                sparse_contiguous_bytes=5 * chunk if packed else 0)
     return dict(requests=requests, verified_ranges=aligned, sdk=stats)
 
 
@@ -92,11 +113,13 @@ def _gather(store, refs, data, chunk, mode):
     after = store.profile_snapshot()
     sdk = {k: after.get(k, 0) - before.get(k, 0) for k in (
         "read_native_calls", "read_native_keys", "materializations", "materialized_bytes",
-        "read_native_ns", "read_checksum_ns", "sparse_copy_bytes", "sparse_copy_ns")}
+        "read_native_ns", "read_checksum_ns", "sparse_copy_bytes", "sparse_copy_ns", "sparse_contiguous_bytes")}
     compact = mode != "page"
-    _expect(sdk, read_native_calls=2 if compact else 1, read_native_keys=4 if compact else 2,
+    packed = compact and getattr(store, "packed_intervals", False)
+    copied = 4 * chunk if compact and not packed else 0
+    _expect(sdk, read_native_calls=2 if copied else 1, read_native_keys=4 if copied else 2,
             materializations=2, materialized_bytes=(4 if compact else 32) * chunk,
-            sparse_copy_bytes=4 * chunk if compact else 0)
+            sparse_copy_bytes=copied, sparse_contiguous_bytes=4 * chunk if packed else 0)
     stats = tx.stats()
     _expect(stats, read_pages=2, read_host_pages=2, read_selected_bytes=5 * width,
             read_object_bytes=32 * chunk, read_sparse_pages=2 if compact else 0,
@@ -104,7 +127,7 @@ def _gather(store, refs, data, chunk, mode):
     if compact:
         _expect(stats, read_sparse_policy_pages=2, read_sparse_auto_pages=2 if mode == "auto" else 0,
                 read_sparse_capable_pages=2, read_sparse_ranges=4, read_sparse_bytes=4 * chunk,
-                read_sparse_saved_bytes=28 * chunk, read_sparse_pack_bytes=4 * chunk)
+                read_sparse_saved_bytes=28 * chunk, read_sparse_pack_bytes=copied)
     return dict(output_sha256=hashlib.sha256(output).hexdigest(), sdk=sdk, transfer=stats)
 
 
@@ -115,9 +138,11 @@ def check(store, owner_id, consumer_id, chunk):
         raise Unsupported("SDK lacks verified interval reads")
     data = [random.Random(1234 + i).randbytes(16 * chunk) for i in range(2)]
     results = {}
+    packed = getattr(store, "packed_intervals", False)
     for mode in ("intervals", "sparse", "auto", "page"):
         with _stage(mode), closing(store.private_request()) as request:
             scope = request.store
+            _verify_mode(scope, packed)
             refs = [request.put(f"probe-{i}", page) for i, page in enumerate(data)]
             _placement(scope, refs, owner_id, consumer_id, initial=True)
             if any(ref.chunk_bytes != chunk or not ref.chunk_digests for ref in refs):
@@ -141,7 +166,7 @@ def check(store, owner_id, consumer_id, chunk):
             raise ProbeError("reader window not drained")
     if len({results[m]["output_sha256"] for m in ("sparse", "auto", "page")}) != 1:
         raise ProbeError("staged outputs differ between read policies")
-    return dict(status="VERIFIED", mode="staged_cpu", page_bytes=16 * chunk, chunk_bytes=chunk,
+    return dict(status="VERIFIED", mode="staged_cpu", packed_intervals=packed, page_bytes=16 * chunk, chunk_bytes=chunk,
                 private_requests_closed=4, window_used=store.window_used, **results)
 
 
@@ -152,6 +177,7 @@ def probe(config, owner_id, consumer_id, chunk_bytes=4096):
         raise ProbeError("configure distinct A/B workers matching the expected owner")
     if type(chunk_bytes) is not int or not 256 <= chunk_bytes <= 65536 or chunk_bytes % 4:
         raise ProbeError("chunk_bytes must be a multiple of four from 256 through 65536")
+    packed = _packed_requested(config)
     options = dict(config, namespace="sparse-probe-" + uuid4().hex, durable=False, profile=True,
                    rh2d_mode="staged", expected_owner_id=owner_id)
     options.pop("candidate_journal_dir", None)
@@ -165,6 +191,7 @@ def probe(config, owner_id, consumer_id, chunk_bytes=4096):
             os.environ[key] = value
         with _stage("open_store"):
             store = open_store(options, host_only=True)
+            _verify_mode(store, packed)
         return check(store, owner_id, consumer_id, chunk_bytes)
 
 

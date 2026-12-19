@@ -18,6 +18,14 @@ class IntervalBuffers(list):
 
 
 class Client(NativeKVFixture):
+    packed_intervals = False
+
+    def supports_packed_intervals(self):
+        return True
+
+    def set_packed_intervals(self, enabled):
+        self.packed_intervals = enabled
+
     def __init__(self):
         super().__init__()
         self.objects["unrelated"] = b"preserve"
@@ -37,7 +45,10 @@ class Client(NativeKVFixture):
     def read_intervals(self, requests):
         self.requests.append(requests)
         result = IntervalBuffers(Buffer(self.objects[key][start:start+n]) for key, start, n in requests)
-        result.native_calls = 2
+        result.native_calls = 1 if self.packed_intervals else 2
+        if self.packed_intervals:
+            parts = [v.data for v in result]
+            result.compact_view = lambda i, n: b"".join(parts[i:i+n])
         return result
 
     def get_read_only_buffers(self, keys):
@@ -60,7 +71,8 @@ class SparseProbeTests(unittest.TestCase):
         modules = {"yr.datasystem.hisparse": load_test_sdk(),
                    "yr.datasystem.kv_client": SimpleNamespace(KVClient=connect)}
         for handle in (patch.dict(sys.modules, modules),
-                       patch.dict(os.environ, HISPARSE_SPARSE_CHUNK_BYTES="0", HISPARSE_BATCH_ACQUIRE="0")):
+                       patch.dict(os.environ, HISPARSE_SPARSE_CHUNK_BYTES="0", HISPARSE_BATCH_ACQUIRE="0",
+                                  HISPARSE_PACKED_INTERVALS="0")):
             handle.start()
             self.addCleanup(handle.stop)
 
@@ -83,6 +95,31 @@ class SparseProbeTests(unittest.TestCase):
         self.assertEqual(report["page"]["sdk"]["materialized_bytes"], 8192)
         self.assertEqual(report["window_used"], 0)
         self.assertEqual(self.config["namespace"], "production")
+
+    def test_packed_matrix_preserves_gather_and_avoids_client_copy(self):
+        with patch.dict(os.environ, HISPARSE_PACKED_INTERVALS="1"):
+            current = sparse_probe.probe(self.config, "B", "A", 576)
+            legacy = sparse_probe.probe(dict(self.config, packed_intervals=False), "B", "A", 576)
+        self.assertTrue(current["packed_intervals"])
+        self.assertFalse(legacy["packed_intervals"])
+        for mode in ("sparse", "auto", "page"):
+            self.assertEqual(current[mode]["output_sha256"], legacy[mode]["output_sha256"])
+            stats = current[mode]["sdk"]
+            self.assertEqual((stats["read_native_calls"], stats["read_native_keys"]), (1, 2))
+            self.assertEqual(stats["sparse_copy_bytes"], 0)
+            self.assertEqual(stats["sparse_contiguous_bytes"], 0 if mode == "page" else 4 * 576)
+        for step in current["intervals"]["rounds"]:
+            stats = step["sdk"]
+            self.assertEqual((stats["native_calls"], stats["native_keys"]), (1, 2))
+            self.assertEqual((stats["sparse_copy_bytes"], stats["sparse_contiguous_bytes"]), (0, 5 * 576))
+        self.assertEqual(legacy["auto"]["sdk"]["sparse_copy_bytes"], 4 * 576)
+        self.assertEqual(current["page"]["sdk"]["materialized_bytes"], 32 * 576)
+
+    def test_requested_packed_reader_cannot_pass_as_legacy(self):
+        self.client.supports_packed_intervals = lambda: False
+        with self.assertRaises(sparse_probe.Unsupported):
+            sparse_probe.probe(dict(self.config, packed_intervals=True), "B", "A", 256)
+        self.assertFalse(self.client.requests)
 
     def test_placement_and_config_fail_closed(self):
         with self.assertRaises(sparse_probe.ProbeError):

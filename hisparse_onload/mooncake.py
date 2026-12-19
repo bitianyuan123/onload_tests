@@ -99,6 +99,10 @@ class MooncakeClient:
         self._native = store
         self._replication = replication
         self._pool = pool
+        self._source_pool = self._storage = None
+        self._device_reads = 0
+        self._registering = False
+        self._registered_hosts = 0
         self._snapshot_keys = snapshot_keys
         self._snapshots = OrderedDict()
         self._used = self._generation = 0
@@ -113,7 +117,7 @@ class MooncakeClient:
         self.supports_immutable_batch = callable(getattr(store, "put_batch", None))
 
     def _check(self):
-        if self._pid != os.getpid() or self._closed or self._poisoned:
+        if self._pid != os.getpid() or self._closed or self._poisoned or self._registering:
             raise RuntimeError("unavailable Mooncake session, isolate unresolved transfers before recovery")
 
     def _isolate(self, owner):
@@ -135,8 +139,53 @@ class MooncakeClient:
 
     def stats(self):
         with self._lock:
-            return dict(self._profile or {}, mooncake_snapshot_keys=self._used,
-                        mooncake_logical_holds=sum(self._holds.values()))
+            result = dict(self._profile or {}, mooncake_snapshot_keys=self._used,
+                          mooncake_logical_holds=sum(self._holds.values()),
+                          mooncake_registered_hosts=self._registered_hosts, mooncake_device_reads=self._device_reads,
+                          mooncake_storage_bytes=self._storage.capacity if self._storage is not None else 0)
+        if self._source_pool is not None:
+            result.update(self._source_pool.stats())
+        return result
+
+    @contextmanager
+    def _exclusive(self):
+        with self._lock:
+            self._check()
+            if (self._active or self._holds or self._device_reads or
+                    (self._source_pool and self._source_pool.stats()["mooncake_source_active_bytes"])):
+                raise BufferError("stop active Mooncake reads before changing registered pools")
+            self._registering = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._registering = False
+
+    def register_source_pool(self, capacity_bytes, register_pool):
+        from .mooncake_transport import MooncakeSourcePool
+
+        with self._exclusive():
+            if self._source_pool is not None:
+                raise BufferError("Mooncake source pool already registered")
+            self._source_pool = MooncakeSourcePool(self, capacity_bytes, register_pool)
+            return self._source_pool
+
+    def mount_storage(self, capacity_bytes, protocol):
+        from .mooncake_transport import MooncakeStorage
+
+        with self._exclusive():
+            if self._storage is not None:
+                raise BufferError("Mooncake storage already mounted")
+            self._storage = MooncakeStorage(self, capacity_bytes, protocol)
+
+    def unmount_storage_offline(self):
+        with self._exclusive():
+            if self._storage is not None:
+                self._storage.unmount()
+                self._storage = None
+                self._generation += 1
+                self._snapshots.clear()
+                self._used = 0
 
     def close(self):
         if self._closed:
@@ -144,12 +193,18 @@ class MooncakeClient:
         self._check()
         with self._lock:
             self._check()
-            if self._active or self._holds:
-                raise BufferError("Mooncake references or operations still active")
+            if self._storage is not None:
+                raise BufferError("quiesce all users and unmount Mooncake storage offline before close")
+            if self._active or self._holds or self._registered_hosts or self._device_reads:
+                raise BufferError("Mooncake references, operations or registrations still active")
+            if self._source_pool is not None and self._source_pool.stats()["mooncake_source_active_bytes"]:
+                raise BufferError("Mooncake source slots still held")
             self._closed = True
             self._snapshots.clear()
             self._used = 0
         try:
+            if self._source_pool is not None:
+                self._source_pool._close()
             if self._pool is not None:
                 self._pool.close()
             _ok(self._native.close(), "close")
@@ -212,6 +267,9 @@ class MooncakeClient:
             return result
 
     def get_read_only_buffers(self, keys):
+        if self._source_pool is not None and keys:
+            # HiSparse._check_ref has already bound the payload size to the immutable key.
+            return self.read_intervals([(key, 0, int(key.rsplit(".", 2)[-2])) for key in keys])
         with self._using() as store:
             handles = _batch(store.batch_get_buffer(keys), len(keys))
             return [None if item is None else _Buffer(item) for item in handles]
@@ -293,6 +351,20 @@ class MooncakeClient:
                 self._used += len(keys)
         return snapshot
 
+    def _transfer(self, store, keys, base, dsts, srcs, lengths, owner):
+        snapshot = self._snapshot(store, keys)
+        args = ([base], [list(keys)], [dsts], [srcs], [lengths])
+        try:
+            if snapshot is None:
+                result = store.get_into_ranges(*args)
+            else:
+                result = store.get_into_ranges_from_snapshot(snapshot, *args)
+            if result != [lengths] or any(type(n) is not int for group in result[0] for n in group):
+                raise RuntimeError("incomplete Mooncake ranged transfer")
+        except BaseException:
+            self._isolate(owner)
+            raise
+
     def read_intervals(self, requests):
         if not requests or self._pool is None:
             raise ValueError("expected nonempty Mooncake ranged read with BufferPool")
@@ -312,20 +384,13 @@ class MooncakeClient:
         keys = tuple(sorted(groups)) if len(groups) <= self._snapshot_keys else tuple(groups)
         dsts, srcs, lengths = map(list, zip(*(groups[key] for key in keys)))
         with self._using() as store:
-            snapshot = self._snapshot(store, keys)
-            lease = self._pool.acquire(total, block=False)
-            args = ([lease.ptr], [list(keys)], [dsts], [srcs], [lengths])
-            try:
-                if snapshot is None:
-                    result = store.get_into_ranges(*args)
-                else:
-                    result = store.get_into_ranges_from_snapshot(snapshot, *args)
-                if result != [lengths] or any(type(n) is not int for group in result[0] for n in group):
-                    raise RuntimeError("incomplete Mooncake ranged transfer")
-            except BaseException:
-                # A timed-out destination may still be written. Never return it to the pool.
-                self._isolate(lease)
-                raise
+            if self._source_pool is None:
+                lease = self._pool.acquire(total, block=False)
+            else:
+                lease = self._source_pool._acquire(total)
+                if lease.offset:
+                    dsts = [[pos + lease.offset for pos in group] for group in dsts]
+            self._transfer(store, keys, lease.ptr, dsts, srcs, lengths, lease)
             if self._profile is not None:
                 with self._lock:
                     self._profile.update(mooncake_range_batches=1, mooncake_range_keys=len(keys),
@@ -335,17 +400,30 @@ class MooncakeClient:
 
 def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=False):
     from .bridge import _configure_host_cache
+    from .providers import open_multirail_provider, resolve_device_read_provider
 
-    if config.get("rh2d_mode", "staged") != "staged" or config.get("durable", False):
-        raise ValueError("Mooncake supports volatile staged reads only")
+    mode = config.get("rh2d_mode", "staged")
+    if mode not in ("staged", "required") or config.get("durable", False):
+        raise ValueError("Mooncake requires volatile staged or required reads")
+    if host_only:
+        mode = "staged"
+    provider = config.get("rh2d_provider")
+    if "rh2d_multirail" in config and provider != "multirail":
+        raise ValueError("rh2d_multirail requires rh2d_provider=multirail")
+    if mode == "required" and not provider:
+        raise ValueError("Mooncake required reads need an explicit verified RH2D provider")
     if int(os.getenv("HISPARSE_READ_PROMOTE_RANGES", "0")) or int(os.getenv("HISPARSE_READ_PROMOTE_BUDGET_BYTES", "0")):
         raise ValueError("DataSystem worker promotion is unavailable for Mooncake")
-    if any(k in config for k in ("rh2d_multirail", "rh2d_provider", "expected_owner_id", "local", "owner",
-                                  "client_options", "client_options_file")):
+    if any(k in config for k in ("expected_owner_id", "local", "owner", "client_options", "client_options_file")):
         raise ValueError("Mooncake requires its own setup options and placement")
     cache = dict(config["host_cache"]) if "host_cache" in config and not host_only else None
-    if cache is not None and cache.pop("fill_path", "copy") != "copy":
-        raise ValueError("Mooncake has no dual-registration provider")
+    fill = cache.pop("fill_path", "copy") if cache is not None else "copy"
+    if fill not in ("copy", "dualreg", "mooncake") or (mode != "staged" and fill != "copy"):
+        raise ValueError("Mooncake registered host fills require staged mode")
+    if fill == "dualreg" and provider != "multirail":
+        raise ValueError("dualreg requires a multirail host-slab provider")
+    if fill == "mooncake" and provider is not None:
+        raise ValueError("select either Mooncake native host fills or an explicit provider")
     setup = dict(config["mooncake"])
     options = config.get("mooncake_options", {})
     if not isinstance(options, dict) or set(options) - {"snapshot_keys", "remove_timeout_ms", "ranges"}:
@@ -367,21 +445,46 @@ def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=Fal
         def profile_snapshot(self):
             return {**super().profile_snapshot(), **self._reader.stats()}
 
+        def mount_mooncake_storage(self, capacity_bytes):
+            if setup.get("global_segment_size") != 0 or setup.get("protocol") not in ("ub", "rdma", "tcp"):
+                raise ValueError("caller-owned storage requires zero automatic capacity and a supported transport")
+            if self.window_used:
+                raise BufferError("register storage before acquiring Mooncake leases")
+            self._reader.mount_storage(capacity_bytes, setup["protocol"])
+
+        def unmount_mooncake_storage_offline(self):
+            if self.window_used or self._device_gather_fault.is_set():
+                raise BufferError("quiesce Mooncake windows and device reads before storage unmount")
+            self._reader.unmount_storage_offline()
+
+        def register_mooncake_source_pool(self, capacity_bytes, register_pool):
+            if type(capacity_bytes) is not int or not 0 < capacity_bytes <= self.window_bytes:
+                raise ValueError("Mooncake source pool must fit in the SDK window")
+            if self.window_used:
+                raise BufferError("register the Mooncake source pool before acquiring leases")
+            return self._reader.register_source_pool(capacity_bytes, register_pool)
+
+        def _require_idle(self):
+            counts = self._reader.stats()
+            if (self.window_used or counts["mooncake_logical_holds"] or self._device_gather_fault.is_set()
+                    or counts["mooncake_device_reads"] or counts.get("mooncake_source_active_bytes")):
+                raise BufferError("outstanding Mooncake windows, references or transfers")
+
         def close(self):
-            if self.window_used or self._reader.stats()["mooncake_logical_holds"]:
-                raise BufferError("outstanding Mooncake windows or references")
+            self._require_idle()
+            if self._reader._storage is not None:
+                raise BufferError("quiesce all users and unmount Mooncake storage offline before close")
             settings = getattr(self, "_hisparse_host_cache_settings", None)
             if settings is not None:
                 settings[0].close()
             self._reader.close()
 
         def purge_offline(self, op_ids):
-            if self.window_used or self._reader.stats()["mooncake_logical_holds"]:
-                raise BufferError("quiesce Mooncake users before reclaiming the namespace")
+            self._require_idle()
             return super().purge_offline(op_ids)
 
     native = mc.MooncakeDistributedStore()
-    pool = None
+    client = pool = None
     try:
         _ok(native.setup(**setup), "setup")
         replication = mc.ReplicateConfig()
@@ -393,10 +496,33 @@ def open_mooncake_store(config, *, require_prefix_candidate=False, host_only=Fal
         client = MooncakeClient(native, replication, pool=pool, profile=profile,
                                 snapshot_keys=options.get("snapshot_keys", 0),
                                 remove_timeout_ms=options.get("remove_timeout_ms", 15000))
+        kwargs = {}
+        if fill == "mooncake":
+            from .mooncake_transport import MooncakeHostProvider
+            kwargs["host_cache_provider"] = MooncakeHostProvider(client)
+        elif provider == "multirail" and (mode == "required" or fill == "dualreg"):
+            option = "host_cache_provider" if fill == "dualreg" else "device_read_provider"
+            kwargs[option] = open_multirail_provider(config.get("rh2d_multirail"), client, client, profile=profile)
+        elif mode == "required":
+            kwargs["device_read_provider"] = resolve_device_read_provider(provider, client, client)
+        if mode == "required":
+            from .mooncake_transport import MooncakeDeviceProvider
+            kwargs["device_read_provider"] = MooncakeDeviceProvider(client, kwargs["device_read_provider"])
         store = MooncakeStore(client, config["window_bytes"], namespace=config["namespace"], profile=profile,
-                               candidate_journal_dir=config.get("candidate_journal_dir"))
-        return _configure_host_cache(store, cache, "staged", "copy", profile)
-    except BaseException:
+                              candidate_journal_dir=config.get("candidate_journal_dir"), rh2d_mode=mode, **kwargs)
+        if mode == "required":
+            limit = config.get("rh2d_multirail", {}).get("device_gather_limit", 0)
+            if store.rh2d_mode != mode or (limit and (getattr(store, "device_gather_limit", 0) != limit
+                                                    or not callable(getattr(store, "gather_device_batch", None)))):
+                raise RuntimeError("Mooncake requires an SDK with matching verified device read capability")
+        store._hisparse_backend = "mooncake"
+        store._hisparse_host_fill = fill if cache is not None else "none"
+        return _configure_host_cache(store, cache, mode, "dualreg" if fill == "mooncake" else fill, profile)
+    except BaseException as exc:
+        if client is not None and (client._poisoned or client._registered_hosts
+                                   or getattr(exc, "host_cache_drain_unknown", False)):
+            client._isolate(native)
+            raise
         if pool is not None:
             pool.close()
         native.close()

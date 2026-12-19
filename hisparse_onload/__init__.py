@@ -3,9 +3,14 @@ from .layout import RowLayout, Segment, ShardLayout, compact_by_mask, compact_by
 from .ops import Completion, DrainedWriteError, DrainError, gather_rows, pinned_budget_stats, write_blocks
 from .portable import PageSchema
 from .sparse_reads import ReadPolicy
+from .session import MissingRows, ReadCapabilities, admit_prefix, negotiate
 
 __all__ = [
     "PageSchema",
+    "MissingRows",
+    "ReadCapabilities",
+    "admit_prefix",
+    "negotiate",
     "Completion",
     "DrainedWriteError",
     "DrainError",

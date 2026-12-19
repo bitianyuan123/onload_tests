@@ -186,7 +186,8 @@ class OwnerGatherService:
             _quarantined.append((self, grant, group, sources))
             raise
         report = counts.stats()
-        return dict(version=1, call=request["call"], read_policy=self._policy.signature(), objects=len(sources), reads=reads, zeros=zeros,
+        packed = reads.pop("owner_sparse_contiguous_bytes", 0)
+        return dict(version=1, call=request["call"], packed_bytes=packed, read_policy=self._policy.signature(), objects=len(sources), reads=reads, zeros=zeros,
                     rails={name: report[f"rail_{self._scheduler.rails.index(name)}"] for name in rails},
                     segments_ns=[checked - started, claimed - checked, acquired - claimed,
                                  bind_ns, transfer_ns, release_ns])
@@ -224,7 +225,8 @@ def _receipt(result, request, expected):
             or not sparse <= capable <= policy or not policy - capable <= fallback <= policy - sparse
             or not sparse <= ranges <= _MAX_SPANS or (not sparse and ranges)
             or saved < sparse or compact < ranges or (not sparse and (saved or compact))
-            or reads["owner_sparse_pack_bytes"] > compact
+            or type(result.get("packed_bytes", 0)) is not int or result.get("packed_bytes", 0) < 0
+            or reads["owner_sparse_pack_bytes"] + result.get("packed_bytes", 0) > compact
             or not reads["owner_native_calls"] <= reads["owner_native_keys"] <= cold - sparse + ranges
             or reads["owner_materialized_bytes"] + reads["owner_cached_bytes"] + saved > logical
             or reads["owner_copy_bytes"] + reads["owner_cached_bytes"] + saved + compact > logical
@@ -289,6 +291,7 @@ class DeviceGatherClient:
             first = next(iter(expected))
             counters[first].update(device_gather_calls=1, device_gather_objects=len(entries),
                                    owner_policy_mismatches=int(result.get("read_policy") != self._expected_policy),
+                                   owner_sparse_contiguous_bytes=result.get("packed_bytes", 0),
                                    **result["reads"], owner_zero_length_cqes=result["zeros"],
                                    owner_logical_bytes=sum(e[1] for e in entries))
             if provider.time_control_calls:

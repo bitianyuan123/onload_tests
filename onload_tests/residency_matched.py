@@ -81,6 +81,10 @@ def _assess(p, result, group, cv_limit):
                 prefix = "owner_sparse_" if arm == "required" else "read_sparse_"
                 if not row.get(prefix + "pages") or not row.get("sparse_steady_pages"):
                     reasons.add("no_verified_sparse_read")
+                if env.get("HISPARSE_PACKED_INTERVALS"):
+                    field = "owner_sparse_contiguous_bytes" if arm == "required" else "sparse_contiguous_bytes"
+                    if not row.get(field) or row.get(prefix + "pack_bytes"):
+                        reasons.add("no_verified_packed_read")
                 if env.get("HISPARSE_READ_PROMOTE_RANGES") and not row.get("read_sparse_promoted_pages"):
                     reasons.add("no_worker_promotion")
                 if row.get(prefix + "fallback_pages") or row.get("owner_unmeasured_groups"):

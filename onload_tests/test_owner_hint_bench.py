@@ -2,6 +2,7 @@ from collections import Counter
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -15,6 +16,14 @@ from .test_worker_metadata_probe import _Client
 
 
 class _Batched(_Client):
+    packed_intervals = False
+
+    def supports_packed_intervals(self):
+        return True
+
+    def set_packed_intervals(self, enabled):
+        self.packed_intervals = enabled
+
     def __init__(self):
         super().__init__()
         self.batches = []
@@ -22,12 +31,18 @@ class _Batched(_Client):
     def read_intervals(self, items):
         self.batches.append(items)
         result = super().read_intervals(items)
-        result.native_calls = max(Counter(k for k, _, _ in items).values())
+        result.native_calls = 1 if self.packed_intervals else max(Counter(k for k, _, _ in items).values())
+        if self.packed_intervals:
+            parts = [v.data for v in result]
+            result.compact_view = lambda i, n: b"".join(parts[i:i+n])
         return result
 
 
 class OwnerHintBenchTest(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, HISPARSE_PACKED_INTERVALS="0")
+        env.start()
+        self.addCleanup(env.stop)
         self.client = _Batched()
         self.config = dict(local=dict(host="read", port=1), owner=dict(host="write", port=2),
                            window_bytes=32768, namespace="untouched", durable=True)
@@ -80,6 +95,39 @@ class OwnerHintBenchTest(unittest.TestCase):
             for start in (0, 3):
                 offsets = [off for _, off, _ in items[start:start+3]]
                 self.assertEqual(offsets, [offsets[0] + i * 1152 for i in range(3)])
+
+    def test_packed_get_only_for_disjoint_unmerged_ranges(self):
+        case = dict(objects=5, batch=2, ranges=3, pattern="disjoint")
+        old = self.measure(**case)
+        with patch.dict(os.environ, HISPARSE_PACKED_INTERVALS="1"):
+            packed = self.measure(**case)
+            merged = self.measure(**case, merge_gaps=True)
+            single = self.measure(ranges=1, pattern="disjoint")
+            contiguous = self.measure(ranges=3)
+        self.assertEqual(old["workload_sha256"], packed["workload_sha256"])
+        self.assertEqual(old["timed_requested_bytes"], packed["timed_requested_bytes"])
+        self.assertEqual([out["native_calls_per_iteration"] for out in (old, packed, merged)], [3, 1, 1])
+        self.assertFalse(old["packed_intervals"])
+        self.assertTrue(packed["packed_get"])
+        for out in (merged, single, contiguous):
+            self.assertTrue(out["packed_intervals"])
+            self.assertFalse(out["packed_get"])
+            self.assertEqual(out["native_calls_per_iteration"], 1)
+
+    def test_packed_control_limits_and_compact_bytes_are_checked(self):
+        self.config["packed_intervals"] = True
+        with self.assertRaisesRegex(bench.ProbeError, "10000"):
+            self.measure(objects=4096, batch=4096, ranges=3, pattern="disjoint")
+        self.assertFalse(self.client.intervals)
+        original = _Batched.read_intervals
+
+        def corrupt(client, items):
+            result = original(client, items)
+            result.compact_view = lambda i, n: b"wrong"
+            return result
+
+        with patch.object(_Batched, "read_intervals", corrupt), self.assertRaisesRegex(bench.ProbeError, "packed"):
+            self.measure(pattern="disjoint", ranges=2)
 
     def test_merge_matches_the_same_logical_rows_and_bounds_the_extra_bytes(self):
         case = dict(objects=5, batch=2, ranges=3, pattern="disjoint")

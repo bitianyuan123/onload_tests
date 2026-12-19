@@ -48,6 +48,9 @@ class _Client(NativeKVFixture):
 
 class WorkerMetadataProbeTest(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, HISPARSE_PACKED_INTERVALS="0")
+        env.start()
+        self.addCleanup(env.stop)
         self.client = _Client()
         self.config = dict(local=dict(host="read", port=1), owner=dict(host="write", port=2),
                            window_bytes=262144, namespace="existing", durable=True, rh2d_mode="required")
@@ -79,6 +82,18 @@ class WorkerMetadataProbeTest(unittest.TestCase):
         self.assertEqual(len(set(self.client.intervals)), 3)
         self.assertNotEqual(self.client.intervals[0], self.client.intervals[-1])
         self.assertTrue(all(".m.data2." in key for key in self.client.intervals))
+
+    def test_r6_calibration_refuses_a_packed_trace_before_access(self):
+        with self.assertRaisesRegex(probe.ProbeError, "R6 traces"):
+            probe.probe(dict(self.config, packed_intervals=True), "B", "A")
+        with patch.dict(os.environ, HISPARSE_PACKED_INTERVALS="1"):
+            with self.assertRaisesRegex(probe.ProbeError, "R6 traces"):
+                probe.probe(self.config, "B", "A")
+            self.assertFalse(self.client.intervals)
+            self.assertFalse(self.traces)
+            report = probe.probe(dict(self.config, packed_intervals=False), "B", "A")
+        self.assertFalse(report["packed_intervals"])
+        self.assertEqual(report["native_gets"]["disjoint"], 3)
 
     def test_chunk_and_budget_override_is_scoped(self):
         with patch.dict(os.environ, HISPARSE_CHUNK_INDEX_MAX_BPS="1", HISPARSE_SPARSE_CHUNK_BYTES="0"):
