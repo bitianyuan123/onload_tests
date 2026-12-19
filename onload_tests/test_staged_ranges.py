@@ -142,6 +142,35 @@ class StagedRanges(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.tx(**flags)
 
+    def test_decode_replay_preserves_attention_and_retires_private_cache(self):
+        from .replay_kv import KVShape, ReplayKV
+        from .replay_workload import ReplaySpec, run_replay
+
+        spec = ReplaySpec(requests=4, steps=4, context_rows=32, layers=2, topk=4, hot_rows=8,
+                          pattern="controlled", miss_count=2)
+        results = []
+        for enabled in (0, 1):
+            store = sdk.HiSparseStore(Packed(), 65536, profile=True, packed_intervals=True,
+                                      integrity_mode="standard")
+            with patch.dict(os.environ, HISPARSE_SCOPED_READS=str(enabled), HISPARSE_BATCH_ACQUIRE="1",
+                            HISPARSE_READ_POLICY="exact", HISPARSE_STAGED_CACHE_BYTES=str(enabled * 4096),
+                            HISPARSE_STAGED_ACQUIRE_PAGES="28", HISPARSE_STAGED_SUBMIT_PAGES="2"):
+                data = ReplayKV(KVShape(8, 1, 4, layout="split-kv"), context_rows=32, layers=2,
+                                hot_rows=8, store=store, io_workers=1)
+                try:
+                    report = run_replay(spec, data, max_active=4, batch_size=4)
+                finally:
+                    data.close()
+            stats = data.stats()
+            self.assertEqual(stats["verified_attention_outputs"], 32)
+            self.assertEqual(store.window_used, 0)
+            results.append((report["trace_id"], report["batch_schedule_id"], stats["selected_onload_bytes"]))
+            if enabled:
+                self.assertGreater(stats["transfer"]["read_staged_cache_peak_bytes"], 0)
+                self.assertEqual(stats["transfer"]["read_staged_cache_used_bytes"], 0)
+                self.assertEqual(stats["transfer"]["read_scoped_batches"], 8)
+        self.assertEqual(*results)
+
     def test_empty_selection_and_oversized_cache_bypass(self):
         tx = self.tx(budget=1)
         first, *others = self.reads(tx)

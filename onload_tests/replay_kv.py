@@ -820,7 +820,7 @@ class ReplayKV:
         if state.scope is None:
             del self.requests[request_id]
             return
-        if self.cache is not None:
+        if self.cache is not None or self.transfer.staged_cache is not None:
             try:
                 self.transfer.for_store(state.scope.store).discard_host_cache()
             except BaseException:
