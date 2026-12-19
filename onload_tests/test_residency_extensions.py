@@ -25,6 +25,54 @@ class Experiments(TestCase):
             plan(arms=["required"], workload={"decode_writeback": True},
                  policies={"required": policies("seal8", ["staged"])["staged"]})
 
+    def test_staged_widths_scoped_reads_and_bounded_cache_require_strategy(self):
+        from .residency_matched import plan as matched
+        for policy in (1, 2, 3):
+            env = dict(HISPARSE_READ_POLICY=policy, HISPARSE_INTEGRITY_MODE=1, HISPARSE_SCOPED_READS=1,
+                       HISPARSE_STAGED_ACQUIRE_PAGES=28, HISPARSE_STAGED_SUBMIT_PAGES=2,
+                       HISPARSE_STAGED_CACHE_BYTES=65536, HISPARSE_STAGED_CACHE_ENTRIES=28)
+            settings = dict(staged=dict(env=env))
+            with self.assertRaisesRegex(ValueError, "strategy"):
+                matched(policies=settings)
+            matched(group="strategy", policies=settings)
+        invalid = (dict(HISPARSE_STAGED_ACQUIRE_PAGES=10001), dict(HISPARSE_STAGED_SUBMIT_PAGES=29),
+                   dict(HISPARSE_STAGED_CACHE_BYTES=1 << 63), dict(HISPARSE_STAGED_CACHE_ENTRIES=0),
+                   dict(HISPARSE_BATCH_ACQUIRE=0), dict(HISPARSE_READ_POLICY=2, HISPARSE_READ_PROMOTE_RANGES=3,
+                                                        HISPARSE_READ_PROMOTE_BUDGET_BYTES=4096))
+        for change in invalid:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                plan(arms=["staged"], policies=dict(staged=dict(env=dict(env, **change))))
+        for arm in ("ds-local", "required"):
+            with self.assertRaises(ValueError):
+                plan(arms=[arm], policies={arm: dict(env=env)})
+        with self.assertRaises(ValueError):
+            plan(arms=["staged"], policies=dict(staged=dict(env=env, host_cache_bytes=65536)))
+
+    def test_exact_accounting_requires_proven_full_cache_coverage(self):
+        tx = dict(read_sparse_policy_pages=2, read_sparse_capable_pages=2, read_sparse_logical_bytes=128,
+                  read_sparse_pages=2, read_sparse_ranges=4, read_sparse_bytes=8, read_sparse_saved_bytes=120,
+                  read_staged_cache_hits=2, read_staged_cache_hit_bytes=8, read_staged_cache_capacity_bytes=64,
+                  read_staged_cache_misses=0, read_sparse_raw_cold_bytes=0, read_sparse_planned_bytes=0,
+                  read_staged_acquire_batches=1, read_staged_submit_batches=2)
+        env = dict(HISPARSE_READ_POLICY=3, HISPARSE_INTEGRITY_MODE=1, HISPARSE_PACKED_INTERVALS=1,
+                   HISPARSE_STAGED_CACHE_BYTES=64)
+        row = metrics(dict(transfer=tx), env)
+        self.assertEqual(row["read_staged_cache_hits"], 2)
+        self.assertEqual(row["read_staged_submit_batches"], 2)
+        self.assertEqual(row["planned_read_amplification"], 0)
+        for k in ("read_staged_cache_hits", "read_staged_cache_hit_bytes", "read_staged_cache_capacity_bytes"):
+            with self.subTest(k=k), self.assertRaises(ValueError):
+                metrics(dict(transfer={**tx, k: 0}), env)
+        with self.assertRaisesRegex(ValueError, "missing cold"):
+            metrics(dict(transfer=dict(tx, read_staged_cache_misses=1)), dict(env, HISPARSE_PACKED_INTERVALS=0))
+        mixed = dict(tx, read_sparse_ranges=3, read_staged_cache_hits=1, read_staged_cache_hit_bytes=4,
+                     read_staged_cache_misses=1, read_sparse_raw_cold_bytes=4, read_sparse_planned_bytes=4)
+        row = metrics(dict(transfer=mixed, sdk=dict(sparse_pages=1, sparse_ranges=1)), env)
+        self.assertEqual(row["sparse_contiguous_bytes"], 0)
+        self.assertEqual(row["planned_read_amplification"], 1)
+        with self.assertRaisesRegex(ValueError, "compact delivery"):
+            metrics(dict(transfer=mixed, sdk=dict(sparse_pages=1, sparse_ranges=2)), env)
+
     def test_claims_need_activation_and_drain(self):
         tx = dict(read_pack_batches=3, read_pack_fallback_batches=1, read_pack_fallback_oom=1)
         sdk = dict(commits=2, write_data_receipts=2, write_native_batch_calls=1, read_native_keys=12, read_native_calls=2)

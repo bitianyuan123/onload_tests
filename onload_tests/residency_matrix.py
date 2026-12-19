@@ -110,9 +110,8 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                 "packed intervals require a sparse policy with at most 256 ranges")
         if policy:
             require((integrity or 0 < chunk < page // (2 if args["layout"] == "split-kv" else 1))
-                    and not env.get("HISPARSE_SCOPED_READS") and
-                    (arm != "required" or env.get("HISPARSE_DIRECT_DEPTH", 1) == 1),
-                    "sparse reads need indexed or data3 objects, independent scopes and direct depth one")
+                    and (arm != "required" or env.get("HISPARSE_DIRECT_DEPTH", 1) == 1),
+                    "sparse reads need indexed or data3 objects and direct depth one")
         if any(k in env for k in ("HISPARSE_READ_PROMOTE_RANGES", "HISPARSE_READ_PROMOTE_BUDGET_BYTES",
                                   "HISPARSE_READ_TRACK_PAGES")):
             require(arm == "staged" and policy == 2 and not opts["host_cache_bytes"]
@@ -120,6 +119,18 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                     and 0 < env.get("HISPARSE_READ_PROMOTE_BUDGET_BYTES", 0) < 1 << 63
                     and 1 <= env.get("HISPARSE_READ_TRACK_PAGES", 4096) <= 1 << 20,
                     "worker promotion requires bounded staged auto without an A cache")
+        acquire = env.get("HISPARSE_STAGED_ACQUIRE_PAGES", 0)
+        submit = env.get("HISPARSE_STAGED_SUBMIT_PAGES", 0)
+        budget = env.get("HISPARSE_STAGED_CACHE_BYTES", 0)
+        entries = env.get("HISPARSE_STAGED_CACHE_ENTRIES", 512)
+        threshold = env.get("HISPARSE_STAGED_CACHE_ADMISSION_HITS", 1)
+        require(threshold in (1, 2) and (threshold == 1 or budget), "invalid staged admission threshold")
+        require(acquire <= 10000 and submit <= (acquire or 10000)
+                and budget < 1 << 63 and 1 <= entries <= 1 << 20, "invalid staged batch or cache limit")
+        if acquire or submit or budget or entries != 512:
+            require(arm == "staged" and not opts["host_cache_bytes"] and not env.get("HISPARSE_READ_PROMOTE_RANGES")
+                    and (not (acquire or submit) or env.get("HISPARSE_BATCH_ACQUIRE", 1)),
+                    "staged tuning requires a separate strategy without host cache or worker promotion")
         overlap = env.get("HISPARSE_CACHE_OVERLAP")
         if env.get("HISPARSE_REPLAY_COMPLETED_READS"):
             require(arm != "required" and opts["io_workers"] > 1, "worker drain elision requires parallel staged reads")
@@ -128,6 +139,8 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                     "overlap requires cache capacity and disabled group lookahead")
         if env.get("HISPARSE_SCOPED_READS"):
             require(arm != "required" and env.get("HISPARSE_BATCH_ACQUIRE", 1)
+                    and (not policy or (arm == "staged" and not opts["host_cache_bytes"]
+                                        and not env.get("HISPARSE_READ_PROMOTE_RANGES")))
                     and (not opts["host_cache_bytes"] or (overlap and opts["host_cache_fill"] != "dualreg")),
                     "scoped reads need staged batch acquire and compatible cache")
         require(env.get("HISPARSE_PACK_MAX_COPIES", 0) <= 64, "too many packed copy segments")
@@ -151,7 +164,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
             require(arm == "required" and not opts["host_cache_bytes"] and env.get("HISPARSE_DIRECT_CONCURRENT") == 1,
                     "concurrent RH2D requires confirmed CQ isolation and no host cache")
         require(all(env.get(k, 0) in (0, 1) for k in TUNABLE if k not in (
-            *counters.SPARSE_TUNING,
+            *counters.SPARSE_TUNING, *counters.STAGED_TUNING,
             "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
             "HISPARSE_ASYNC_SEAL_WORKERS", "HISPARSE_ASYNC_SEAL_DEPTH", "HISPARSE_PACK_MAX_COPIES", "HISPARSE_PACK_REUSE_BYTES",
             "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",

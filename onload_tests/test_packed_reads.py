@@ -255,6 +255,40 @@ class TestStagedPack(unittest.TestCase):
                     self.assertEqual(stats["read_pack_fallback_batches"], 1)
                     self.assertGreater(stats["read_pack_reject_ns"], 0)
 
+    def test_compact_fallback_preserves_sparse_destinations(self):
+        from hisparse_onload import ReadPolicy, sparse_reads
+        from hisparse_onload.testing import load_test_sdk
+        from .sparse_layouts import _IntervalKV
+
+        self.enterContext(patch.object(sparse_reads, "_bytes", ops._bytes))
+        store = load_test_sdk().HiSparseStore(_IntervalKV(), 128, integrity_mode="standard")
+        refs = [store.put(str(i), payload) for i, payload in enumerate((b"abcd", b"EFGH", b"ijkl"))]
+        for reason in ("descriptors", "overlap", "no_scatter", "quota", "oom"):
+            with self.subTest(reason=reason), ExitStack() as stack:
+                self.buffer.data.fill(ord("."))
+                self.scalar.reset_mock()
+                targets = (6, 1, 1) if reason == "overlap" else (6, 1, 4)
+                if reason == "descriptors":
+                    stack.enter_context(patch.dict(os.environ, HISPARSE_STAGING_BYTES="16"))
+                elif reason == "no_scatter":
+                    stack.enter_context(patch.object(self, "native", None))
+                elif reason == "quota":
+                    self.quota.reserve(255, 0)
+                    stack.callback(self.quota.release, 255)
+                elif reason == "oom":
+                    if not hasattr(torch, "OutOfMemoryError"):
+                        continue
+                    stack.enter_context(patch.object(torch, "empty", side_effect=torch.OutOfMemoryError()))
+                tx = PageTransfer(store, mapped=False, profile=True, read_policy=ReadPolicy("exact"))
+                items = [(ref, self.buffer, self.layout, self.layout, [(i, targets[i])])
+                         for i, ref in enumerate(refs)]
+                tx.gather_batch(items, stream=self.stream)
+                self.assertEqual(tx.stats()["read_pack_fallback_" + reason], 1)
+                self.assertEqual(self.scalar.call_count, 3)
+                self.assertEqual(store.window_used, 0)
+                self.assertEqual(bytes(self.buffer.data), b".k....a..." if reason == "overlap" else b".F..k.a...")
+                self.assertFalse(self.trace)
+
     def test_cache_admission_in_request_order_drains_after_failure(self):
         def admit(store, ref, source):
             self.trace.append(("admit", bytes(source)))

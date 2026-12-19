@@ -12,7 +12,11 @@ _SPARSE_FIELDS = "policy_pages auto_pages capable_pages fallback_pages pages ran
 SPARSE = _names("read_sparse_", _SPARSE_FIELDS + " admit_pages raw_cold_bytes planned_bytes sampled_pages logical_bytes plan_ns promoted_pages promoted_bytes")
 SPARSE_SDK = _names("sparse_", """pages ranges selected_bytes fallback_pages unindexed_pages backend_missing_pages
 aligned_full_pages contiguous_bytes copy_bytes copy_ns split_plans split_bytes sampled_pages""")
-TUNING = SPARSE_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
+STAGED_TUNING = _names("HISPARSE_STAGED_", "ACQUIRE_PAGES SUBMIT_PAGES CACHE_BYTES CACHE_ENTRIES CACHE_ADMISSION_HITS")
+STAGED_GAUGES = _names("read_staged_cache_", "used_bytes peak_bytes capacity_bytes entries")
+STAGED = STAGED_GAUGES + _names("read_staged_cache_", "hits misses hit_bytes fill_bytes deferred_bytes evictions lookup_ns copy_ns")
+STAGED += _names("read_staged_", "acquire_batches acquire_pages submit_batches submit_pages")
+TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
 WRITE = _names("write_", """confirm_bytes confirm_calls confirm_ns indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
 metadata_prepare_ns queue_ns task_ns native_batch_calls native_fallback_groups
@@ -22,7 +26,7 @@ FALLBACK = _names("read_pack_fallback_", "non_cuda destinations empty overlap pa
 PACK = FALLBACK + _names("read_pack_", """runs h2d_calls segmented_batches reuse_hits reuse_misses reuse_evictions
 wait_ns scatter_available_batches scatter_missing_batches planned_batches planned_pages planned_bytes runs_1_batches
 runs_2_batches runs_3_4_batches runs_5p_batches reject_ns""")
-CACHE = _names("cache_", """ordered_groups range_check_ns mixed_groups group_hot_pages group_cold_pages
+CACHE = STAGED + _names("cache_", """ordered_groups range_check_ns mixed_groups group_hot_pages group_cold_pages
 hot_wait_ns cold_service_ns hot_deferred_groups""")
 GATHER = _names("owner_sparse_", _SPARSE_FIELDS) + tuple("""device_gather_calls device_gather_objects owner_read_groups owner_logical_bytes
 owner_cached_pages owner_cached_bytes owner_copy_bytes owner_sparse_contiguous_bytes
@@ -43,6 +47,16 @@ read_cpu_ns read_wait_ns read_workers cuda_skipped""")
 RUN = ("seal_poll_ns", "seal_release_ns", "read_worker_avoided_jobs", "read_worker_drains",
        "read_worker_saved_drains", "read_worker_reused_events", "observe_samples", "attention_fences", "attention_deferred_layers", "attention_fence_layers",
        "event_reuse_hits", "event_reuse_misses", "idle_event_slots", "idle_pack_bytes")
+
+
+def staged_all_hot(tx, pages):
+    hits = tx.get("read_staged_cache_hits", 0)
+    hit_bytes = tx.get("read_staged_cache_hit_bytes", 0)
+    requested = tx.get("read_sparse_logical_bytes", 0) - tx.get("read_sparse_saved_bytes", 0)
+    return (0 < pages == hits == tx.get("read_sparse_policy_pages") and tx.get("read_staged_cache_misses", 0) == 0
+            and tx.get("read_staged_cache_capacity_bytes", 0) > 0
+            and 0 < requested == hit_bytes and not tx.get("read_sparse_raw_cold_bytes")
+            and not tx.get("read_sparse_planned_bytes"))
 
 
 def metrics(data, env):
@@ -112,8 +126,18 @@ def metrics(data, env):
         raise ValueError("sparse read policy or coverage accounting mismatch")
     packed = owner["owner_sparse_contiguous_bytes"] if limit else result["sparse_contiguous_bytes"]
     split = result.get("owner_sparse_split_bytes" if limit else "sparse_split_bytes", 0)
+    hits = result["read_staged_cache_hits"]
+    cache_bytes = env.get("HISPARSE_STAGED_CACHE_BYTES", 0)
+    if hits and (limit or not cache_bytes or result["read_staged_cache_capacity_bytes"] != cache_bytes
+                 or result["read_staged_cache_hit_bytes"] < hits):
+        raise ValueError("missing staged selection cache evidence")
+    all_hot = bool(hits and staged_all_hot(tx, eligible))
+    # A mixed batch may send only single ranges to the SDK. This does not prove packed delivery.
+    single_cold = (hits and 0 < sdk.get("sparse_pages", 0) == sdk.get("sparse_ranges")
+                   and sparse - hits <= sdk["sparse_pages"] <= min(sparse, result["read_staged_cache_misses"]))
     if env.get("HISPARSE_PACKED_INTERVALS") and ranges > sparse and (
-            result[prefix + "pack_bytes"] != split or not 0 < packed + split <= size):
+            result[prefix + "pack_bytes"] != split or not 0 <= packed + split <= size
+            or (packed + split == 0 and not (all_hot or single_cold))):
         raise ValueError("multi-range compact delivery was not observed")
     if mode == 3 or env.get("HISPARSE_INTEGRITY_MODE"):
         raw = result.get("owner_raw_cold_bytes" if limit else "read_sparse_raw_cold_bytes", 0)
@@ -122,7 +146,7 @@ def metrics(data, env):
             raise ValueError("exact source coverage mismatch")
         if limit and owner["owner_unmeasured_integrity_groups"]:
             raise ValueError("unmeasured owner integrity coverage")
-        if mode == 3 and sparse and not raw:
+        if mode == 3 and sparse and not raw and not all_hot:
             raise ValueError("missing cold source byte coverage")
         result["planned_read_amplification"] = planned / raw if raw else 0
     for key in WRITE:

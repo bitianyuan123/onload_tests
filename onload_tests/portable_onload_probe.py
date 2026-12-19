@@ -14,6 +14,7 @@ from uuid import uuid4
 import numpy as np
 
 from hisparse_onload import MissingRows, PageSchema, PageTransfer, RowLayout, ShardLayout, admit_prefix, negotiate, open_store
+from .residency_counters import STAGED_GAUGES, staged_all_hot
 
 
 _quarantine = []
@@ -32,8 +33,13 @@ def _counters(tx):
 
 
 def _delta(after, before):
-    return {k: _delta(v, before.get(k, {})) if isinstance(v, dict) else v - before.get(k, 0)
-            for k, v in after.items() if type(v) is int or isinstance(v, dict)}
+    changes = {}
+    for key, value in after.items():
+        if isinstance(value, dict):
+            changes[key] = _delta(value, before.get(key, {}))
+        elif type(value) is int:
+            changes[key] = value if key in STAGED_GAUGES else value - before.get(key, 0)
+    return changes
 
 
 def _settings(config, other, mode, device):
@@ -193,7 +199,10 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         else:
             raw = planned = materialized = None
         if tx.read_policy.mode == "exact" and getattr(reader, "integrity_mode", None) == "standard":
-            if not raw or planned != raw or materialized is None or materialized > planned:
+            all_hot = mode == "staged" and staged_all_hot(route, read_pages)
+            if all_hot:
+                raw = planned = 0
+            if (not raw and not all_hot) or planned != raw or materialized is None or materialized > planned:
                 raise RuntimeError("missing or inconsistent exact source accounting")
         unchanged = tx.stats()
         admission.gather([], {"kv": dst})
@@ -208,6 +217,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 timing[group] = {name: _stats([s[i] for s in rows]) for i, name in enumerate(metrics, 1)
                                  if all(s[i] is not None for s in rows)}
         start = perf_counter_ns()
+        tx.clear_staged_cache()
         context.close()
         release_ns = perf_counter_ns() - start
         if tx.host_cache is not None:

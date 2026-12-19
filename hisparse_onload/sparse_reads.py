@@ -238,8 +238,35 @@ def cold_union(coords):
     return tuple((lo, hi - lo) for lo, hi in merged)
 
 
-def acquire_staged(transfer, items, admissions):
+def _fetch(store, requests, partial, scopes):
+    if partial:
+        if scopes is None:
+            return store.acquire_sparse_reads(requests)
+        return store.acquire_scoped_sparse_reads((scope, ref, ranges)
+                                                 for scope, (ref, ranges) in zip(scopes, requests, strict=True))
+    if scopes is not None:
+        return store.acquire_scoped_reads((scope, r[0]) for scope, r in zip(scopes, requests, strict=True)), {}
+    if len(requests) == 1:
+        return [store.acquire_read(requests[0][0])], {}
+    return store.acquire_reads([ref for ref, _ in requests]), {}
+
+
+def _cached_fetch(transfer, requests, partial, scopes):
+    def load(indices):
+        selected = [requests[i] for i in indices]
+        owners = None if scopes is None else [scopes[i] for i in indices]
+        return _fetch(transfer.store, selected, partial, owners)
+
+    owners = scopes if scopes is not None else [transfer.store] * len(requests)
+    return transfer.staged_cache.acquire(requests, owners, load, transfer._release_read)
+
+
+def acquire_staged(transfer, items, admissions, scopes=None):
     store, policy = transfer.store, transfer.read_policy
+    if policy.mode == "page":
+        requests = [(ref, ((0, ref.size),)) for ref, *_ in items]
+        leases, _, _ = _cached_fetch(transfer, requests, False, scopes)
+        return leases, items
     started = perf_counter_ns() if transfer.profile else 0
     capability = getattr(store, "sparse_read_granularity", None)
     acquire = getattr(store, "acquire_sparse_reads", None)
@@ -258,14 +285,17 @@ def acquire_staged(transfer, items, admissions):
         if sources is not None:
             sources.setdefault(ref, []).extend(coords)
     plans = {}
-    for item, coords in zip(items, span_lists, strict=True):
+    for index, (item, coords) in enumerate(zip(items, span_lists, strict=True)):
+        owner = store if scopes is None else scopes[index]
         ref = item[0]
         admit = ref in admissions
         if exact and ref in plans:
             ranges, granularity = plans[ref]
         else:
+            if scopes is not None:
+                capability = owner.sparse_read_granularity
             granularity = capability(ref) if callable(capability) and callable(acquire) else 0
-            ranges = choose_ranges(store, ref, sources[ref] if exact else coords, policy,
+            ranges = choose_ranges(owner, ref, sources[ref] if exact else coords, policy,
                                    admit=admit, granularity=granularity)
             if exact:
                 plans[ref] = ranges, granularity
@@ -281,7 +311,7 @@ def acquire_staged(transfer, items, admissions):
             counts["read_sparse_auto_pages"] += int(policy.mode == "auto")
             counts["read_sparse_capable_pages"] += int(bool(granularity))
             counts["read_sparse_fallback_pages"] += int(not granularity)
-            if not granularity and getattr(store, "is_sampled", lambda _: False)(ref):
+            if not granularity and getattr(owner, "is_sampled", lambda _: False)(ref):
                 counts["read_sparse_sampled_pages"] += 1
             counts["read_sparse_admit_pages"] += int(admit)
             counts["read_sparse_logical_bytes"] += ref.size
@@ -289,20 +319,26 @@ def acquire_staged(transfer, items, admissions):
         share_ranges(store, requests, policy)
     if transfer.profile:
         counts["read_sparse_plan_ns"] += perf_counter_ns() - started
-        counts["read_sparse_raw_cold_bytes"] += sum(n for parts in sources.values() for _, n in cold_union(parts))
-        unique = (p[0] for p in plans.values()) if exact else (parts for _, parts in dict.fromkeys(requests))
-        counts["read_sparse_planned_bytes"] += sum(n for parts in unique for _, n in parts)
-    if partial:
-        leases, stats = acquire(requests)
+    if transfer.staged_cache is not None:
+        leases, stats, missing = _cached_fetch(transfer, requests, partial, scopes)
     else:
-        if len(requests) == 1:
-            leases = [store.acquire_read(requests[0][0])]
-        else:
-            leases = store.acquire_reads([ref for ref, _ in requests])
-        stats = {}
+        leases, stats = _fetch(store, requests, partial, scopes)
+        missing = None
     with ExitStack() as cleanup:
         for lease in leases:
             cleanup.callback(transfer._release_read, lease)
+        if transfer.profile:
+            if missing is None:
+                cold = requests
+            else:
+                cold, sources = [], {}
+                for i in missing:
+                    cold.append(requests[i])
+                    sources.setdefault(requests[i][0], []).extend(span_lists[i])
+            counts["read_sparse_raw_cold_bytes"] += sum(n for parts in sources.values() for _, n in cold_union(parts))
+            unique = (v[0] for v in plans.values()) if exact and missing is None else (
+                parts for _, parts in dict.fromkeys(cold))
+            counts["read_sparse_planned_bytes"] += sum(n for parts in unique for _, n in parts)
         mapped, validated = [], {}
         for item, (_, requested), (bound, spans), lease in zip(items, requests, compiled, leases, strict=True):
             ref, dst, src, target, pairs = item

@@ -7,7 +7,7 @@ from time import perf_counter_ns
 import numpy as np
 
 from . import ops
-from .layout import compile_spans
+from .layout import CompactSource, compile_spans
 
 
 @dataclass
@@ -50,6 +50,9 @@ def _plan(leases, items, destination_bytes, limit, max_copies=0, counters=None):
         spans = compile_spans(src_layout, dst_layout, pairs, len(source), destination_bytes)
         if not len(spans):
             return _decline(counters, "empty")
+        if type(src_layout) is CompactSource:
+            # Scalar fallback still needs the original destination offsets.
+            spans = spans.copy()
         pages.append((source, spans))
         for row, (_, dst, size) in enumerate(spans.tolist()):
             payload += size

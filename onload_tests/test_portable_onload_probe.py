@@ -47,6 +47,34 @@ class TestPortableProbe(MooncakeFixture):
         self.assertEqual(result["measured_source_bytes"], result["unique_source_bytes"])
         self.assertGreater(result["publication"]["write_confirm_bytes"], 0)
 
+    def test_exact_all_hot_fanout_requires_complete_cache_evidence(self):
+        from .staged_c4_probe import _PackedKV
+        kv = _PackedKV()
+        kv.init = Mock()
+        modules = {"yr.datasystem.hisparse": self.sdk,
+                   "yr.datasystem.kv_client": SimpleNamespace(KVClient=lambda **kw: kv)}
+        config = dict(namespace="test", local=dict(host="local", port=1), window_bytes=65536)
+        opts = dict(self.args, pattern="hot", fanout=2)
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, HISPARSE_PACKED_INTERVALS="1",
+                HISPARSE_STAGED_CACHE_BYTES="65536", HISPARSE_SPARSE_CHUNK_BYTES="0",
+                HISPARSE_READ_POLICY="3", HISPARSE_INTEGRITY_MODE="1"):
+            result = probe.run(config, **opts)
+            self.assertEqual(result["cold_group_bytes"], 0)
+            self.assertEqual(result["planned_source_bytes"], 0)
+            self.assertEqual(result["measured_source_bytes"], 0)
+            self.assertEqual(result["evidence"]["transfer"]["read_staged_cache_entries"], 2)
+            self.assertEqual(result["evidence"]["transfer"]["read_staged_cache_capacity_bytes"], 65536)
+            self.assertFalse(kv.objects)
+            original = probe._counters
+
+            def incomplete(tx):
+                counters = original(tx)
+                counters["transfer"].pop("read_staged_cache_hit_bytes", None)
+                return counters
+
+            with patch.object(probe, "_counters", incomplete), self.assertRaisesRegex(RuntimeError, "accounting"):
+                probe.run(config, **opts)
+
     def test_backends_use_identical_trace_and_separate_admissions(self):
         original = self.config.copy()
         mc = probe.run(self.config, **self.args)
