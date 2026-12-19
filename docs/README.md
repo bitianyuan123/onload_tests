@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+**R9 独立兼容分支**　[vLLM 详细设计与接口](compat/residency-r9-design.md) · [现场 agent 完整任务](compat/residency-r9-field.md) · [开发机验证记录](compat/r9-local-results.jsonl)
+
 **R8 设计正文与图册**　将 [架构与详细设计](hisparse-r8-design.html) 和 [页块与内存布局图册](hisparse-r8-layout-atlas.html) 放在同一目录，用浏览器离线阅读。两份文档可互相跳转，源码链接按提交固定。
 
 | 阅读目的 | 入口 |
@@ -9,7 +11,7 @@
 | 确认读放大与传输边界 | [读取粒度](hisparse-r8-design.html#policy) → [DataSystem](hisparse-r8-design.html#datasystem) → [staged 与 RH2D](hisparse-r8-design.html#transport) → [完成与失败](hisparse-r8-design.html#safety) |
 | 核对验收证据 | [实现边界](hisparse-r8-design.html#evidence) · [可运行的 CPU 示例](hisparse-r8-design.html#example) · [现场验收手册](compat/residency-r8-field.md) |
 
-**R8 当前版本**　[上游可行性、架构与开发机实测](compat/residency-r8-design.md) · [现场 agent 任务与版本](compat/residency-r8-field.md) · [框架插件配置](compat/r8-framework-upstream.md) · [vLLM 移植](compat/r8-vllm-port.md) · [DataSystem 多节点读取](compat/r8-datasystem-native.md) · [Mooncake 快照](compat/r8-mooncake.md) · [逐轮记录](compat/r8-local-results.jsonl)
+**R8 现场基线**　[上游可行性、架构与开发机实测](compat/residency-r8-design.md) · [现场 agent 任务与版本](compat/residency-r8-field.md) · [框架插件配置](compat/r8-framework-upstream.md) · [vLLM 移植](compat/r8-vllm-port.md) · [DataSystem 多节点读取](compat/r8-datasystem-native.md) · [Mooncake 快照](compat/r8-mooncake.md) · [逐轮记录](compat/r8-local-results.jsonl)
 
 整页前缀缓存优先使用框架原版工厂。逐层稀疏换入使用对应的 worker 分支。R8 的时延来自 CPU 回环及合成缺行，GPU、NPU、双机 URMA 和模型性能按现场手册单独验收。
 
