@@ -2,7 +2,7 @@
 
 [PageSchema](../../hisparse_onload/portable.py) 解决两个边界问题。生产者和消费者如何对同一份历史 KV 生成相同的页名，消费者如何在读数据前确认缓冲区里的字节可由本地 attention 正确解释。它复用 [ShardLayout、RowLayout 和 Segment](../../hisparse_onload/layout.py)，只产生地址无关的布局和页名。已有 DataSystem 键、manifest、读租约和算子 ABI 保持原样。选择这套契约的生产者和消费者需一起启用，旧前缀按原协议读或重新计算。
 
-本轮已在 [Mooncake 双客户端探针](../../onload_tests/mooncake_probe.py) 使用此接口。CPU 测试另走 DataSystem 的 Python SDK 和内存测试后端。没有给 vLLM、SGLang 或 NPU 注册新执行后端。设备能力和框架接入限制见 [Ascend 与推理框架源码对照](hisparse-ascend-survey.md)。
+R7 的 [请求会话](../../hisparse_onload/session.py) 在页契约上增加了能力检查、累计前缀准入、缺行计划和按步消费边界。[统一回放](../../onload_tests/portable_onload_probe.py) 已在真实 DataSystem B089 双 worker 和 Mooncake 双客户端上用同一轨迹校验。现有框架钩子和新会话可以独立使用。参见 [字段流和状态机](residency-r7-design.md)、[Ascend 显式绑定与限制](r7-ascend-bridge.md) 和 [框架源码对照](hisparse-ascend-survey.md)。
 
 ## 共享页的身份
 
@@ -85,4 +85,4 @@ flowchart TD
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 -B -m unittest -v onload_tests.test_portable onload_tests.test_mooncake
 ```
 
-CPU 用例使用固定输入并对完整输出做字节级比对。本机 6 个页契约用例和 15 个 Mooncake 适配器用例均通过。该命令不启动真实 Mooncake 集群或 DataSystem 服务，也不证明 NPU/GPU 算子精度、设备直写或现场 p99。后续新平台应先用相同向量验证格式，再对照设备原生行解析器与 attention 输出，最后分开测试本地、staged 和直写路径。
+CPU 用例使用固定输入并对完整输出做字节级比对。本机 6 个页契约用例和 17 个 Mooncake 适配器用例均通过。该命令不启动真实 Mooncake 集群或 DataSystem 服务，也不证明 NPU/GPU 算子精度、设备直写或现场 p99。后续新平台应先用相同向量验证格式，再对照设备原生行解析器与 attention 输出，最后分开测试本地、staged 和直写路径。

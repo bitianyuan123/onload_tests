@@ -1,6 +1,8 @@
 # HiSparse on DataSystem 设计文档
 
-**R6 当前版本**　[实测结论、位置提示与区间合并](compat/residency-r6-design.md) · [现场 agent 完整任务](compat/residency-r6-field.md) · [双 worker 诊断与恢复](compat/r6-worker-probe.md) · [逐轮结果](compat/r6-local-results.jsonl)
+**R7 当前版本**　[多区间读、公共接口与验证](compat/residency-r7-design.md) · [现场 agent 完整任务](compat/residency-r7-field.md) · [逐轮记录](compat/r7-local-results.jsonl) · [Mooncake 双模式与注册池](compat/mooncake-transports.md) · [vLLM-Ascend 与 LMCache 页交换](compat/r7-ascend-bridge.md)
+
+**R6 基线**　[实测结论、位置提示与区间合并](compat/residency-r6-design.md) · [现场 agent 完整任务](compat/residency-r6-field.md) · [双 worker 诊断与恢复](compat/r6-worker-probe.md) · [逐轮结果](compat/r6-local-results.jsonl)
 
 **跨后端与设备**　[Mooncake 实现和运行方法](compat/mooncake-store.md) · [vLLM、SGLang、昇腾、MemCache 与 LMCache 源码复核](compat/hisparse-ascend-survey.md) · [可执行的 KV 页契约](compat/portable-page-schema.md)
 
