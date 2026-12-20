@@ -261,7 +261,7 @@ def _cached_fetch(transfer, requests, partial, scopes):
     return transfer.staged_cache.acquire(requests, owners, load, transfer._release_read)
 
 
-def acquire_staged(transfer, items, admissions, scopes=None):
+def acquire_staged(transfer, items, admissions, scopes=None, *, bounds=None):
     store, policy = transfer.store, transfer.read_policy
     if policy.mode == "page":
         requests = [(ref, ((0, ref.size),)) for ref, *_ in items]
@@ -277,7 +277,7 @@ def acquire_staged(transfer, items, admissions, scopes=None):
     exact = policy.mode == "exact"
     sources = {} if exact or transfer.profile else None
     for ref, dst, src, target, pairs in items:
-        bound = len(_bytes(dst, True))
+        bound = len(_bytes(dst, True)) if bounds is None else bounds[len(compiled)]
         spans = compile_spans(src, target, pairs, ref.size, bound)
         compiled.append((bound, spans))
         coords = [(s, n) for s, _, n in spans.tolist()]

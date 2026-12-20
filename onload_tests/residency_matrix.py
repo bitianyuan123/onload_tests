@@ -135,6 +135,12 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(acquire <= 10000 and submit <= (acquire or 10000)
                 and budget < 1 << 63 and 1 <= entries <= 1 << 20, "invalid staged batch or cache limit")
         ranges = env.get("HISPARSE_STAGED_RANGE_CACHE_BYTES", 0)
+        if env.get("HISPARSE_PACKED_SINGLETONS"):
+            require(policy and env.get("HISPARSE_PACKED_INTERVALS") == 1, "singleton mode requires packed intervals")
+        if env.get("HISPARSE_STAGED_PIPELINE"):
+            require(acquire and policy == 3 and env.get("HISPARSE_PACKED_INTERVALS") == 1
+                    and not (budget or retained or ranges), "staged pipeline requires uncached exact packed batches")
+        require(env.get("HISPARSE_UVA_MIN_SPANS", 0) <= 128, "invalid UVA minimum")
         if retained:
             require(max(retained, reserve) < 1 << 63 and not (policy or budget or ranges)
                     and env.get("HISPARSE_BATCH_ACQUIRE", 1), "retained leases require whole-page staged reads")
@@ -188,7 +194,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
             *counters.SPARSE_TUNING, *counters.STAGED_TUNING,
             "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
             "HISPARSE_ASYNC_SEAL_WORKERS", "HISPARSE_ASYNC_SEAL_DEPTH", "HISPARSE_PACK_MAX_COPIES", "HISPARSE_PACK_REUSE_BYTES",
-            "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
+            "HISPARSE_UVA_MIN_SPANS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
             "HISPARSE_ASYNC_CLOSE_DEPTH", "HISPARSE_ASYNC_WRITE_BYTES")), "expected boolean switches")
         for k, v in DEFAULTS.items():
             if type(v) is int:

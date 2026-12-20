@@ -50,6 +50,8 @@ def _native():
     lib = ctypes.CDLL(path)
     ptr, size = ctypes.c_void_p, ctypes.c_size_t
     lib.hisparse_copy_host.argtypes = [ptr, size, ptr, size, ptr, size]
+    if hasattr(lib, "hisparse_gather_uva"):
+        lib.hisparse_gather_uva.argtypes = [ptr, ctypes.c_uint, ptr]
     if hasattr(lib, "hisparse_copy_device"):
         lib.hisparse_copy_device.argtypes = [ptr, ptr, ptr, size, ptr]
     if hasattr(lib, "hisparse_map_host") and hasattr(lib, "hisparse_unmap_host"):
@@ -518,6 +520,62 @@ def gather_rows(
     )
 
 
+def _uva_min_spans():
+    minimum = int(os.getenv("HISPARSE_UVA_MIN_SPANS", "0"))
+    if not 0 <= minimum <= 128:
+        raise ValueError("HISPARSE_UVA_MIN_SPANS must be between 0 and 128")
+    return minimum
+
+
+def _uva_plan(prepared, minimum):
+    count = sum(len(rows) for _, _, rows in prepared)
+    if not minimum or not minimum <= count <= 128:
+        return None
+    descriptors = []
+    for source, dest, rows in prepared:
+        src = source.data_ptr()
+        dst = dest.data_ptr()
+        descriptors.extend((src, start, dst + target, size) for start, target, size in rows)
+    end = -1
+    for address, size in sorted((row[2], row[3]) for row in descriptors):
+        if address < end:
+            return None
+        end = address + size
+    return np.asarray(descriptors, dtype=np.uint64)
+
+
+def _uva_gather(prepared, stream, minimum, copied, *, path):
+    lib = _native()
+    launch = getattr(lib, "hisparse_gather_uva", None)
+    if launch is None:
+        return None
+    plan = _uva_plan(prepared, minimum)
+    if plan is None:
+        return None
+    event, release = _completion_event(stream)
+    try:
+        status = launch(plan.ctypes.data, len(plan), stream.cuda_stream)
+        if status == -1:
+            if release:
+                release()
+            return None
+        if status:
+            raise RuntimeError(f"CUDA mapped gather failed ({status})")
+        event.record(stream)
+    except BaseException:
+        try:
+            stream.synchronize()
+        except BaseException as exc:
+            _quarantined.append((prepared, stream))
+            raise DrainError("mapped gather did not drain") from exc
+        raise
+    done = Completion(event, (prepared, stream), release=release, path=path)
+    done.copied_bytes = copied
+    done.mapped_stats = dict(read_uva_batches=1, read_uva_pages=len(prepared), read_uva_spans=len(plan),
+                             read_uva_plan_bytes=24 * len(plan), read_uva_selected_bytes=copied)
+    return done
+
+
 def gather_cached_rows(source, destination, src_layout, dst_layout, pairs, *, stream=None):
     """Copy from an already pinned cache slot, keeping it live through the consumer stream event."""
     if not _tensor(destination) or not destination.is_cuda:
@@ -556,6 +614,11 @@ def gather_cached_batch(items, *, stream=None):
     with torch.cuda.stream(stream):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("host-cache copies require eager CUDA execution")
+        minimum = _uva_min_spans()
+        if minimum:
+            done = _uva_gather(prepared, stream, minimum, copied, path="host_cache")
+            if done is not None:
+                return done
         event, release = _completion_event(stream)
         try:
             for src, dst, rows in prepared:
@@ -570,6 +633,8 @@ def gather_cached_batch(items, *, stream=None):
                 raise DrainError("host-cache copy could not be drained") from exc
             raise
     done = Completion(event, (prepared, stream), release=release, path="host_cache")
+    if minimum:
+        done.mapped_stats = dict(read_uva_fallbacks=1)
     done.copied_bytes = copied
     return done
 

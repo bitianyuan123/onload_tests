@@ -51,6 +51,33 @@ class PackedTraceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     scan(cases, **args)
 
+    def test_timed_steps_separate_directory_data_and_service(self):
+        with tempfile.TemporaryDirectory() as root:
+            access, a, b = (Path(root) / s for s in ("get", "consumer", "source"))
+            lead = " | ".join([""] * 5 + ["trace;cold", "step", ""])
+            access.write_text(lead + "0 | DS_POSIX_GET\n")
+            info = (lead + "HiSparse packed keys=4 intervals=8 hits=4 cold=0 owners=1 refresh=0"
+                    " local_ns=22 hint_ns=11 query_ns=0 route_ns=16 ways=4\n" +
+                    lead + "HiSparse packed fetch keys=4 ranges=8 elapsed_ns=91000 code=0\n")
+            a.write_text(info)
+            b.write_text(lead + "HiSparse packed source keys=4 intervals=8 dma=0 pin_us=1"
+                         " copy_or_plan_us=2 post_wait_us=0\n")
+            data = dict.fromkeys(_FIELDS, 0)
+            data.update(status="VERIFIED", steps=2, full_hit_batches=1, read_native_keys=4,
+                        read_native_calls=1, materialized_bytes=4 * 584)
+            args = dict(cases=[dict(tags=["hot", "trace"], result=data)], a_access=[access],
+                        a_info=[a], b_info=[b], slots=4096, ways=4)
+            details = []
+            row, = scan(**args, details=details)
+            self.assertEqual((row["data_without_directory_batches"], row["query_ns"], row["fetch_ns"]),
+                             (1, 0, 91000))
+            self.assertEqual((details[1]["owner_pin_ns"], details[1]["owner_copy_or_plan_ns"]), (1000, 2000))
+            for bad in (info.splitlines()[0], info.replace("ways=4", "ways=1"), info.replace("code=0", "code=2"),
+                        info.replace("ranges=8", "ranges=3"), info.replace("query_ns=0", "query_ns=1")):
+                a.write_text(bad)
+                with self.assertRaises(ValueError):
+                    scan(**args)
+
     def test_archived_pairs(self):
         path = Path(__file__).resolve().parents[1] / "docs/compat/r9-metadata-events.jsonl"
         data = [json.loads(row) for row in path.read_text().splitlines()]

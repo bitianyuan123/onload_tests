@@ -42,7 +42,11 @@ def gather_scoped(reads, *, stream=None):
             _gather_separate(first, group, stream)
             continue
         transfer = first[0]
-        for chunk in transfer._read_chunks(chain((first,), group), scoped=True):
+        chunks = transfer._read_chunks(chain((first,), group), scoped=True)
+        if transfer.staged_pipeline is not None:
+            transfer.staged_pipeline.gather(transfer, chunks, stream, scoped=True)
+            continue
+        for chunk in chunks:
             if transfer.cache_overlap:
                 from .cache_overlap import gather_mixed
                 gather_mixed(transfer, chunk, stream)

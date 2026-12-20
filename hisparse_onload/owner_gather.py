@@ -1,6 +1,6 @@
 """One authenticated owner call for a disjoint set of reads into one live device view."""
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from hashlib import blake2s
 from inspect import getattr_static
 from threading import Lock
@@ -14,7 +14,7 @@ from .ops import DrainError, _quarantined
 from .owner_aggregation import Aggregation, aggregate
 from .owner_handles import OwnerHandleTable
 from .owner_leases import OwnerLeaseCache
-from .rail_plan import WriteRequest, _contiguous_groups, plan_writes
+from .rail_plan import WriteRequest, _contiguous_groups, _work_requests, plan_writes
 from .registered_transport import (
     BindRejected, BindUnsupported, _MAX_SPANS, _OWNER_BYTES, _OWNER_SPARSE, _confirm_release, _integrity,
 )
@@ -72,12 +72,60 @@ def _matches(message, contract):
     return True
 
 
+class _GeometryPlans:
+    """Session-local cache. Keys contain only offsets, bounds, routing and device limits."""
+
+    def __init__(self, spans):
+        if type(spans) is not int or not 0 <= spans <= _MAX_WRITES:
+            raise ValueError("gather_plan_cache_spans must be an integer in [0,65536]")
+        self.capacity = spans
+        self.used = 0
+        self._lock = Lock()
+        self._items = OrderedDict()
+
+    def get(self, key):
+        with self._lock:
+            pair = self._items.get(key)
+            if pair is not None:
+                self._items.move_to_end(key)
+                return pair[0]
+
+    def put(self, key, value, cost):
+        if cost > self.capacity:
+            return
+        with self._lock:
+            if key in self._items:
+                return
+            while self.used + cost > self.capacity or len(self._items) >= 128:
+                self.used -= self._items.popitem(last=False)[1][1]
+            self._items[key] = value, cost
+            self.used += cost
+
+
+def _entry_writes(spans, size, bound, routes, cap, sges):
+    if len(routes) == 1:
+        if len(spans) == 1 and spans[0][2] <= cap:
+            src, dst, n = spans[0]
+            return (WriteRequest(routes[0], dst, ((src, n),), n),)
+        # Validated rows in canonical order need no NumPy conversion or re-sort.
+        for (a, b, n), (x, y, _) in zip(spans, spans[1:]):
+            if b + n > y or (b + n == y and a + n == x):
+                break
+        else:
+            return tuple(_work_requests(routes[0], spans, cap, sges))
+    return plan_writes(spans, source_bytes=size, destination_bytes=bound, rails=routes,
+                       max_wr_bytes=cap, max_src_sge=sges)
+
+
 def _plan(provider, entries, bound, limit):
+    return _prepare(provider, entries, bound, limit, None)[0]
+
+
+def _prepare(provider, entries, bound, limit, cache):
     if (type(bound) is not int or not 0 < bound < 1 << 63 or not isinstance(entries, list)
             or not 0 < len(entries) <= limit):
         raise ValueError("invalid destination or batch length")
-    plans, regions, expected = [], [], {}
-    total_wrs = 0
+    shapes, regions = [], []
     for key, size, digest, spans, names in entries:
         if (not isinstance(key, str) or not key or not isinstance(digest, str) or not digest
                 or type(size) is not int or not 0 < size < 1 << 63
@@ -87,38 +135,65 @@ def _plan(provider, entries, bound, limit):
             raise ValueError("malformed device gather entry")
         routes = tuple(provider.rails.index(name) for name in names)
         limits = [provider.limits[i] for i in routes]
-        if len(routes) > 1 and not all(lim.independent_byte_writes for lim in limits):
+        independent = all(lim.independent_byte_writes for lim in limits)
+        if len(routes) > 1 and not independent:
             raise ValueError("parallel connections require independent byte writes")
-        max_bytes = min(provider.max_wr_bytes, *(lim.max_wr_bytes for lim in limits))
+        cap = int(min(provider.max_wr_bytes, *(lim.max_wr_bytes for lim in limits)))
+        sges = int(min(provider.max_src_sge, *(lim.max_src_sge for lim in limits)))
+        if not 0 < cap < 1 << 63 or not 0 < sges < 1 << 63:
+            raise ValueError("invalid gather device limits")
+        rows = []
+        total = 0
         for src, dst, length in spans:
             if (type(src) is not int or type(dst) is not int or type(length) is not int or
                     src < 0 or dst < 0 or length < 1 or src + length > size or dst + length > bound
-                    or length > max_bytes * _MAX_WRITES):
+                    or length > cap * _MAX_WRITES):
                 raise ValueError("device gather range out of bounds")
             regions.append((dst, length))
-        if not len(routes) <= sum(row[2] for row in spans) <= max_bytes * (_MAX_WRITES - total_wrs):
-            raise ValueError("owner WR budget exceeded")
-        writes = plan_writes(spans, source_bytes=size, destination_bytes=bound, rails=routes,
-                             max_wr_bytes=max_bytes,
-                             max_src_sge=min(provider.max_src_sge, *(lim.max_src_sge for lim in limits)))
-        total_wrs += len(writes)
-        if total_wrs > _MAX_WRITES:
-            raise ValueError("owner WR budget exceeded")
-        for wr in writes:
-            counts = expected.setdefault(provider.rails[wr.rail], Counter())
-            counts.update(posted_bytes=wr.nbytes, posted_wrs=1, posted_sges=len(wr.src_sges))
-        plans.append((tuple(names), writes))
+            rows.append((src, dst, length))
+            total += length
+        shapes.append((size, tuple(rows), routes, cap, sges, independent, total))
+    key = None
+    if cache is not None and len(regions) <= cache.capacity:
+        key = (bound, provider.rails, provider.owner_aggregation, tuple(shapes))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached, True
     regions.sort()
     if any(a + n > b for (a, n), (b, _) in zip(regions, regions[1:])):
         raise ValueError("overlapping destination in device gather")
+    plans, expected = [], {}
+    total_wrs = 0
+    for size, spans, routes, cap, sges, _, total in shapes:
+        if not len(routes) <= total <= cap * (_MAX_WRITES - total_wrs):
+            raise ValueError("owner WR budget exceeded")
+        writes = _entry_writes(spans, size, bound, routes, cap, sges)
+        total_wrs += len(writes)
+        if total_wrs > _MAX_WRITES:
+            raise ValueError("owner WR budget exceeded")
+        names = tuple(provider.rails[i] for i in routes)
+        if provider.owner_aggregation is None:
+            for wr in writes:
+                name = provider.rails[wr.rail]
+                if name not in expected:
+                    expected[name] = Counter()
+                counts = expected[name]
+                counts["posted_bytes"] += wr.nbytes
+                counts["posted_wrs"] += 1
+                counts["posted_sges"] += len(wr.src_sges)
+        plans.append((names, writes))
     batch = None
     if provider.owner_aggregation is not None:
+        batch = aggregate(provider, plans)
+        expected = batch.expected(provider.rails)
         if len(expected) > 1 and any(not provider.limits[provider.rails.index(name)].independent_byte_writes
                                      for name in expected):
             raise ValueError("parallel connections require independent byte writes")
-        batch = aggregate(provider, plans)
-        expected = batch.expected(provider.rails)
-    return plans, tuple(regions), expected, batch
+    result = tuple(plans), tuple(regions), expected, batch
+    if key is not None:
+        cost = max(len(regions), sum(len(wr.src_sges) for _, writes in plans for wr in writes))
+        cache.put(key, result, cost)
+    return result, False
 
 
 def _compact_writes(writes, mapping):
@@ -150,10 +225,12 @@ class OwnerGatherService:
                  max_source_bytes, timeout_s=30.0, batch_limit=64, source_cache_bytes=0, admission_hits=2,
                  read_policy=None, integrity_mode=None, integrity_sample_bps=None,
                  source_lease_bytes=0, source_lease_entries=512, source_lease_reserve_bytes=0,
-                 coalesce_scopes=True, owner_aggregation=None, interleave_chains=False):
+                 coalesce_scopes=True, owner_aggregation=None, interleave_chains=False,
+                 gather_plan_cache_spans=0):
         if (type(max_source_bytes) is not int or max_source_bytes < 1 or not callable(claim)
                 or type(batch_limit) is not int or not 1 <= batch_limit <= 64):
             raise ValueError("invalid owner gather limits or grant verifier")
+        self._plans = _GeometryPlans(gather_plan_cache_spans)
         self._endpoint = endpoint
         self._claim = claim
         self._limit = batch_limit
@@ -252,16 +329,23 @@ class OwnerGatherService:
             if request.get("binding_tag") != _binding_tag(handles, resolved):
                 raise PermissionError("compact object binding mismatch")
             entries = [(*identity, spans, rails) for identity, (_, spans, rails) in zip(resolved, entries, strict=True)]
-        plans, regions, expected, batch = _plan(self._scheduler, entries, bound, self._limit)
+        planning = perf_counter_ns()
+        (plans, regions, expected, batch), hit = _prepare(self._scheduler, entries, bound, self._limit, self._plans)
+        planning = perf_counter_ns() - planning
         identities = [(key, size, digest) for key, size, digest, _, _ in entries]
         if self._policy.mode != "exact" and sum(size for _, size, _ in identities) > self._budget:
             raise BufferError("owner source window exceeded")
+        queued = perf_counter_ns()
         if not self._lock.acquire(timeout=max(0, deadline - monotonic())):
             raise TimeoutError("owner queue busy")
         try:
             if self._failed or self._closed or monotonic() >= deadline:
                 raise DrainError("owner session unavailable")
-            return self._execute(request, entries, identities, plans, regions, tuple(expected), started, deadline, handles, batch)
+            waiting = perf_counter_ns() - queued
+            result = self._execute(request, entries, identities, plans, regions, tuple(expected),
+                                   started, deadline, handles, batch)
+            result["planning"] = [planning, waiting, int(hit)]
+            return result
         finally:
             self._lock.release()
 
@@ -381,6 +465,11 @@ def _receipt(result, request, expected, handles=None, batch=None):
             or any(type(v) is not int or v < 0 for v in result["segments_ns"])
             or not isinstance(result.get("rails"), dict) or result["rails"].keys() != expected.keys()):
         raise DrainError("invalid owner gather receipt")
+    if "planning" in result:
+        timing = result["planning"]
+        if (not isinstance(timing, list) or len(timing) != 3 or any(type(v) is not int or v < 0 for v in timing)
+                or timing[2] > 1 or timing[0] + timing[1] > result["segments_ns"][0]):
+            raise DrainError("invalid owner planning accounting")
     reads = result["reads"]
     if request["version"] == 3 or request.get("compact") is True:
         returned = result.get("handles")
@@ -499,7 +588,8 @@ def _route_entries(provider, items, request_id):
 
 
 class DeviceGatherClient:
-    def __init__(self, provider, read_policy=None):
+    def __init__(self, provider, read_policy=None, gather_plan_cache_spans=0):
+        self._plans = _GeometryPlans(gather_plan_cache_spans)
         self._provider = provider
         self.policy = ReadPolicy.from_env() if read_policy is None else read_policy
         if not isinstance(self.policy, ReadPolicy):
@@ -521,8 +611,12 @@ class DeviceGatherClient:
         provider = self._provider
         request_id = current_request()
         snapshot = self.handles.snapshot(request_id) if self.handles is not None else None
+        planning = perf_counter_ns() if provider.time_control_calls else 0
         entries = _route_entries(provider, items, request_id)
-        _, regions, expected, batch = _plan(provider, entries, len(destination), provider.device_gather_limit)
+        (_, regions, expected, batch), hit = _prepare(provider, entries, len(destination),
+                                                     provider.device_gather_limit, self._plans)
+        if provider.time_control_calls:
+            planning = perf_counter_ns() - planning
         handles = None
         call_id = uuid4().hex
         queued = perf_counter_ns() if provider._profile else 0
@@ -566,6 +660,7 @@ class DeviceGatherClient:
             counters = result["rails"]
             first = next(iter(expected))
             counters[first].update(device_gather_calls=1, device_gather_objects=len(entries),
+                                   device_plan_batches=1, device_plan_cache_hits=int(hit),
                                    owner_policy_mismatches=int(result.get("read_policy") != self._expected_policy),
                                    owner_sparse_contiguous_bytes=result.get("packed_bytes", 0),
                                    **result["reads"], owner_zero_length_cqes=result["zeros"],
@@ -585,7 +680,13 @@ class DeviceGatherClient:
                 counters[first].update(result["accounting"])
             else:
                 counters[first]["owner_unmeasured_integrity_groups"] = result["reads"]["owner_read_groups"]
+            if "planning" in result:
+                planned, waited, owner_hit = result["planning"]
+                counters[first].update(owner_plan_batches=1, owner_plan_cache_hits=owner_hit)
+                if provider.time_control_calls:
+                    counters[first].update(owner_plan_ns=planned, owner_queue_ns=waited)
             if provider.time_control_calls:
+                counters[first].update(device_plan_ns=planning, device_queue_ns=acquired - queued)
                 counters[first].update(zip(_STAGES, result["segments_ns"]))
                 counters[first].update(device_export_ns=exported - start, device_rpc_ns=replied - exported,
                                        visibility_ns=visible - replied, release_ns=perf_counter_ns() - visible)

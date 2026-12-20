@@ -255,7 +255,8 @@ class DeviceGatherTests(unittest.TestCase):
         self.tx = PageTransfer(self.consumer, profile=True)
 
     def aggregate(self, mode, *, refs=None, sge=4, budget=64, savings=1, handles=True,
-                  rails=("first",), batch_routing="legacy", threshold=8, quarantine=False, routed=False):
+                  rails=("first",), batch_routing="legacy", threshold=8, quarantine=False, routed=False,
+                  cache_spans=0):
         refs = self.refs if refs is None else refs
         self.enable_leases(refs)
         self.install_handles(refs, rails=rails)
@@ -292,16 +293,119 @@ class DeviceGatherTests(unittest.TestCase):
                                           bind_registered_routed_vector=bind if routed else None)
         self.service = OwnerGatherService(endpoint, rails, claim=self.claim, max_wr_bytes=32, max_src_sge=sge,
                                           queue_depth=2, max_source_bytes=2048, source_lease_bytes=1024,
-                                          admission_hits=1, owner_aggregation=opts, interleave_chains=routed)
+                                          admission_hits=1, owner_aggregation=opts, interleave_chains=routed,
+                                          gather_plan_cache_spans=cache_spans)
         if not quarantine:
             self.addCleanup(self.service.close)
         transport = RegisteredRailTransport(self.endpoint, self, owner_handles=self.handles if handles else None)
         self.provider = MultiRailProvider(transport, rails, stripe_threshold_bytes=threshold, max_wr_bytes=32,
                                           max_src_sge=sge, queue_depth=2, profile=True, device_gather_limit=4,
-                                          owner_aggregation=opts, batch_routing=batch_routing)
+                                          owner_aggregation=opts, batch_routing=batch_routing,
+                                          time_control_calls=True, gather_plan_cache_spans=cache_spans)
         self.consumer = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True,
                                                rh2d_mode="required", device_read_provider=self.provider)
         self.tx = PageTransfer(self.consumer, profile=True)
+
+    def test_plan_reuse_does_not_reuse_grants_or_object_identity_over_128_gathers(self):
+        self.aggregate("vector", rails=("first", "second"), batch_routing="contiguous", routed=True, cache_spans=16)
+        self.service.prime_read_leases(self.owner_scopes[0], self.refs)
+        for step in range(128):
+            self.dst.fill_(255)
+            pages = [(step + i) % 4 for i in range(4)]
+            self.tx.gather_batch([self.item(index, slot) for slot, index in enumerate(pages)], request_id="decode")
+            self.assertEqual(bytes(self.dst[:16]), b"".join(bytes(range(i * 16, i * 16 + 4)) for i in pages))
+            self.assertTrue((self.dst[16:] == 255).all())
+        for arm in ("device", "owner"):
+            self.assertEqual(self.total(arm + "_plan_batches"), 128)
+            self.assertEqual(self.total(arm + "_plan_cache_hits"), 127)
+            self.assertGreater(self.total(arm + "_plan_ns"), 0)
+        self.assertLessEqual(self.total("owner_queue_ns") + self.total("owner_plan_ns"), self.total("owner_check_ns"))
+        self.assertEqual([self.log.count(k) for k in ("rpc", "claim", "revoke", "visible")], [128] * 4)
+        self.assertEqual(len({request["grant"] for request in self.wire}), 128)
+        self.assertEqual(self.total("owner_local_metadata_hits"), 512)
+        self.assertEqual(self.total("owner_resolve_calls"), 0)
+        self.assertEqual(self.total("owner_lease_full_hit_batches"), 128)
+        self.assertEqual(self.total("owner_native_calls"), 0)
+        self.assertEqual(self.total("posted_bytes"), 128 * 16)
+        self.assertEqual(self.total("posted_wrs"), 128 * 2)
+        self.assertEqual(self.total("posted_sges"), 128 * 4)
+        self.assertEqual(self.total("owner_pack_bytes"), 0)
+        self.table.revoke(self.owner_scopes[0])
+        self.assertEqual(self.owner.window_used, 0)
+        with self.assertRaises(PermissionError):
+            self.service.gather_device_batch(self.wire[0])
+        self.assertEqual(self.log.count("bind"), 128)
+
+    def test_cached_geometry_revalidates_bounds_routes_limits_types_and_charges_split_sges(self):
+        from hisparse_onload.owner_gather import _GeometryPlans, _prepare
+        self.aggregate("vector", rails=("first", "second"), batch_routing="contiguous")
+        p = self.provider
+        cache = _GeometryPlans(2)
+
+        def compile_plan(dst=0, src=0, length=1, rail="first", bound=16):
+            entries = [["key", 16, "digest", [[src, dst, length]], [rail]]]
+            return _prepare(p, entries, bound, 4, cache)
+
+        self.assertFalse(compile_plan()[1])
+        self.assertTrue(compile_plan()[1])
+        for args in (dict(src=False), dict(dst=0.), dict(length=True), dict(rail="third"), dict(src=16)):
+            with self.assertRaises(ValueError):
+                compile_plan(**args)
+        self.assertFalse(compile_plan(dst=1)[1])
+        self.assertFalse(compile_plan(rail="second")[1])
+        self.assertFalse(compile_plan()[1])
+        self.assertFalse(compile_plan(bound=17)[1])
+        self.assertFalse(compile_plan(length=8)[1])
+        p.max_wr_bytes = 2
+        for _ in range(2):
+            (plans, _, _, _), hit = compile_plan(length=8)
+            self.assertFalse(hit)
+            self.assertEqual(len(plans[0][1]), 4)
+        self.assertLessEqual(cache.used, 2)
+
+    def test_invalid_planning_receipt_never_releases_destination(self):
+        self.response_hook = lambda row: dict(row, planning=[0, 0, 2])
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 0))
+        self.assertNotIn("visible", self.log)
+
+    def test_receipt_from_owner_without_planning_metrics_is_accepted(self):
+        def old_owner(row):
+            row.pop("planning")
+            return row
+
+        self.response_hook = old_owner
+        self.tx.gather(*self.item(0, 0))
+        self.assertEqual(self.total("owner_plan_batches"), 0)
+        self.assertEqual(self.total("device_plan_batches"), 1)
+        self.assertEqual(self.total("device_plan_cache_hits"), 0)
+
+    def test_fast_entry_plans_match_reference_with_merges_gaps_and_stripes(self):
+        from random import Random
+        from hisparse_onload.owner_gather import _entry_writes
+        from hisparse_onload.rail_plan import plan_writes
+
+        random = Random(917)
+        for i in range(400):
+            rows = []
+            dst = 0
+            for _ in range(random.randint(1, 10)):
+                length = random.randint(1, 16)
+                rows.append((random.randrange(64), dst, length))
+                dst += length + random.randint(0, 1)
+            if i % 3 == 0:
+                random.shuffle(rows)
+            rails = (0,) if i % 5 else (0, 1)
+            cap, sge = random.randint(1, 64), random.randint(1, 8)
+            ref = plan_writes(rows, source_bytes=128, destination_bytes=dst, rails=rails,
+                              max_wr_bytes=cap, max_src_sge=sge)
+            self.assertEqual(_entry_writes(tuple(rows), 128, dst, rails, cap, sge), ref)
+
+    def test_configuration_rejects_invalid_plan_cache_bounds(self):
+        for limit, spans in ((0, 1), (1, True), (1, -1), (1, 65537)):
+            with self.assertRaises(ValueError):
+                multirail_settings(dict(transport="registered", rails=["first"], device_gather_limit=limit,
+                                        gather_plan_cache_spans=spans))
 
     def test_batch_routing_c4_two_independent_ports(self):
         transport = SimpleNamespace(limits=lambda _: RailLimits(8192, 4, 8, True),

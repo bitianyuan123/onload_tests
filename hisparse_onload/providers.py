@@ -97,6 +97,11 @@ def multirail_settings(settings):
     defaults = dict(stripe_threshold_bytes=65536, max_wr_bytes=262144, max_src_sge=8,
                     queue_depth=8, completion_timeout_s=30.0, require_queue_depth=False, batch_control=True,
                     time_control_calls=False, owner_fill=False, grouped_post=False, device_gather_limit=0)
+    if "gather_plan_cache_spans" in options:
+        spans = options["gather_plan_cache_spans"]
+        if type(spans) is not int or not 0 <= spans <= 65536 or (spans and not options.get("device_gather_limit")):
+            raise ValueError("gather_plan_cache_spans requires a bounded batch gather")
+        defaults["gather_plan_cache_spans"] = 0
     if "owner_aggregation" in options:
         defaults["owner_aggregation"] = None
     if "batch_routing" in options:

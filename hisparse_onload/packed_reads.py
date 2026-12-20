@@ -180,6 +180,48 @@ def _reject(transfer, counters, started):
     return None
 
 
+def _pinned_view(view):
+    import torch
+
+    # A raw SHM view does not own a CUDA registration. Only borrow tensor-backed storage.
+    owner = view if ops._tensor(view) else memoryview(view).obj
+    while isinstance(owner, np.ndarray):
+        owner = owner.base
+    if (not ops._tensor(owner) or owner.device.type != "cpu" or not owner.is_contiguous()
+            or not owner.is_pinned()):
+        return None
+    flat = owner.view(-1).view(torch.uint8)
+    if owner is view:
+        return flat
+    data = np.frombuffer(view, np.uint8)
+    offset = data.ctypes.data - owner.data_ptr()
+    if offset < 0 or offset + data.nbytes > owner.nbytes:
+        return None
+    return flat.narrow(0, offset, data.nbytes)
+
+
+def _lease_gather(leases, items, dst, stream, minimum):
+    import torch
+
+    prepared = []
+    copied = 0
+    for lease, item in zip(leases, items, strict=True):
+        source = _pinned_view(lease.view)
+        if source is None:
+            return None
+        _, _, src_layout, dst_layout, pairs = item
+        spans = compile_spans(src_layout, dst_layout, pairs, source.numel(), dst.numel())
+        if not len(spans):
+            return None
+        rows = ops.merge_adjacent_spans(spans).tolist()
+        prepared.append((source, dst, rows))
+        copied += sum(size for _, _, size in rows)
+    with torch.cuda.stream(stream):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("mapped host reads require eager CUDA execution")
+        return ops._uva_gather(prepared, stream, minimum, copied, path="mapped")
+
+
 def gather_packed(transfer, leases, items, stream, admissions):
     """None permits ordered scalar submission. Every error after submission is terminal."""
     started = perf_counter_ns() if transfer.profile else 0
@@ -202,22 +244,27 @@ def gather_packed(transfer, leases, items, stream, admissions):
     reuse_bytes = int(os.environ.get("HISPARSE_PACK_REUSE_BYTES", "0"))
     if not 0 <= max_copies <= 64 or reuse_bytes < 0:
         raise ValueError("invalid packed copy count or scratch budget")
-    plan = _plan(leases, items, len(dst), limit, max_copies, counters)
-    if plan is None:
-        return _reject(transfer, counters, started)
-    scatter = None
-    if len(plan.runs) > 1:
-        native = getattr(ops._native(), "hisparse_copy_device", None)
+    minimum = ops._uva_min_spans()
+    ticket = _lease_gather(leases, items, dst, stream, minimum) if minimum else None
+    if ticket is None:
+        if minimum and counters is not None:
+            counters["read_uva_fallbacks"] = 1
+        plan = _plan(leases, items, len(dst), limit, max_copies, counters)
+        if plan is None:
+            return _reject(transfer, counters, started)
+        scatter = None
+        if len(plan.runs) > 1:
+            native = getattr(ops._native(), "hisparse_copy_device", None)
+            if counters is not None:
+                counters["read_pack_scatter_missing_batches" if native is None else "read_pack_scatter_available_batches"] = 1
+            if not plan.segmented:
+                if native is None:
+                    _decline(counters, "no_scatter")
+                    return _reject(transfer, counters, started)
+                scatter = native
         if counters is not None:
-            counters["read_pack_scatter_missing_batches" if native is None else "read_pack_scatter_available_batches"] = 1
-        if not plan.segmented:
-            if native is None:
-                _decline(counters, "no_scatter")
-                return _reject(transfer, counters, started)
-            scatter = native
-    if counters is not None:
-        counters["read_pack_prepare_ns"] = perf_counter_ns() - started
-    ticket = _submit(plan, dst, stream, scatter, counters, reuse_bytes)
+            counters["read_pack_prepare_ns"] = perf_counter_ns() - started
+        ticket = _submit(plan, dst, stream, scatter, counters, reuse_bytes)
     if ticket is None:
         return _reject(transfer, counters, started)
     try:
@@ -231,7 +278,9 @@ def gather_packed(transfer, leases, items, stream, admissions):
     finally:
         begin_wait = perf_counter_ns() if transfer.profile else 0
         ticket.wait()
-    if counters is not None:
+    if counters is not None and ticket.path == "mapped":
+        counters.update(ticket.mapped_stats)
+    elif counters is not None:
         counters.update(read_pack_wait_ns=perf_counter_ns() - begin_wait,
                         read_pack_batches=1, read_pack_pages=len(items), read_pack_fences=1,
                         read_pack_h2d_bytes=plan.wire_bytes, read_pack_h2d_calls=len(plan.runs) if plan.segmented else 1,

@@ -16,18 +16,23 @@ _OWNER = re.compile(r"HiSparse packed source keys=(\d+) intervals=(\d+) dma=([01
 _POST = re.compile(r"HiSparse packed URMA post wrs=(\d+) sges=(\d+) bytes=(\d+)")
 _GATHER = re.compile(r"gather_spans=(\d+) gather_posts=(\d+) sge_limit=(\d+) chain_limit=(\d+) merge=(\d+)")
 _RAIL = re.compile(r"HiSparse packed completed rail=(\d+) bytes=(\d+) posts=(\d+) threshold=(\d+)")
+_ROUTE = re.compile(r"local_ns=(\d+) hint_ns=(\d+) query_ns=(\d+) route_ns=(\d+) ways=(\d+)")
+_FETCH = re.compile(r"HiSparse packed fetch keys=(\d+) ranges=(\d+) elapsed_ns=(\d+) code=(-?\d+)")
+_SERVICE = re.compile(r"pin_us=(\d+) copy_or_plan_us=(\d+) post_wait_us=(\d+)")
 _FIELDS = """pattern steps width cache_pages full_hit_batches read_native_calls read_native_keys
 materialized_bytes reclaimed_keys window_used output_sha256 workload_sha256""".split()
 
 
-def run(config):
+def run(config, steps=24):
+    if not 1 <= steps <= 1000:
+        raise ValueError("trace requires 1..1000 steps")
     from yr.datasystem.util import Context
 
     cases = []
     for pattern, pages in (("shift", 0), ("mixed", 0), ("mixed", 4), ("repeat", 4)):
-        tags = [str(uuid4()) for _ in range(25)]
+        tags = [str(uuid4()) for _ in range(steps + 1)]
         try:
-            result = probe(config, policy="exact", steps=24, width=4, cache_pages=pages, pattern=pattern,
+            result = probe(config, policy="exact", steps=steps, width=4, cache_pages=pages, pattern=pattern,
                            trace_step=lambda i: Context.set_trace_id(tags[i]))
         finally:
             Context.set_trace_id(str(uuid4()))
@@ -35,7 +40,7 @@ def run(config):
     return cases
 
 
-def scan(cases, *, a_access, a_info, b_info, slots, rails=None):
+def scan(cases, *, a_access, a_info, b_info, slots, rails=None, ways=None, details=None):
     tags = {tag: (i, j) for i, case in enumerate(cases) for j, tag in enumerate(case["tags"])}
     if (not cases or len(tags) != sum(c["result"]["steps"] for c in cases)
             or any(len(c["tags"]) != c["result"]["steps"] for c in cases)):
@@ -43,6 +48,8 @@ def scan(cases, *, a_access, a_info, b_info, slots, rails=None):
     steps = {pair: Counter() for pair in tags.values()}
     if rails is not None and rails not in range(1, 5):
         raise ValueError("expected 1..4 independent rails")
+    if ways is not None and (not 0 <= ways <= 4 or bool(slots) != bool(ways) or ways > slots):
+        raise ValueError("inconsistent owner hint configuration")
     completed = {pair: {} for pair in steps}
     topology = None
     policy = None
@@ -57,11 +64,21 @@ def scan(cases, *, a_access, a_info, b_info, slots, rails=None):
                 row["worker_get"] += 1
             elif source == "a" and (m := _QUERY.search(note)):
                 row.update(query_events=1, query_keys=int(m[1]))
+            elif source == "a" and (m := _FETCH.search(note)):
+                keys, count, elapsed, code = map(int, m.groups())
+                if code != 0 or not keys or not count:
+                    raise ValueError("failed or empty packed fetch")
+                row.update(fetch_calls=1, fetch_keys=keys, fetch_ranges=count, fetch_ns=elapsed)
             elif source == "a" and (m := _PACK.search(note)):
                 keys, count, hits, cold, owners, refresh = map(int, m.groups())
                 if not keys or keys != hits + cold or owners != 1 or refresh:
                     raise ValueError("expected one stable cold owner, no refresh")
                 row.update(packed_calls=1, hint_hits=hits, cold_keys=cold, packed_ranges=count)
+                if timing := _ROUTE.search(note):
+                    local, hint, query, route, actual_ways = map(int, timing.groups())
+                    if (ways is not None and actual_ways != ways) or (not cold and query):
+                        raise ValueError("owner hint mode or query duration disagrees with events")
+                    row.update(route_samples=1, local_ns=local, hint_ns=hint, query_ns=query, route_ns=route)
             elif source == "b" and (m := _RAIL.search(note)):
                 index, size, posts, threshold = map(int, m.groups())
                 if index in completed[pair] or index >= 4 or bool(posts) != bool(size) or threshold == 0:
@@ -72,6 +89,10 @@ def scan(cases, *, a_access, a_info, b_info, slots, rails=None):
             elif source == "b" and (m := _OWNER.search(note)):
                 keys, count, dma = map(int, m.groups())
                 row.update(owner_calls=1, owner_keys=keys, owner_ranges=count, dma_batches=dma)
+                if timing := _SERVICE.search(note):
+                    pin, plan, post = map(int, timing.groups())
+                    row.update(service_samples=1, owner_pin_ns=pin * 1000,
+                               owner_copy_or_plan_ns=plan * 1000, owner_post_wait_ns=post * 1000)
                 if "gather_spans=" in note:
                     match = _GATHER.search(note)
                     if not match:
@@ -111,6 +132,11 @@ def scan(cases, *, a_access, a_info, b_info, slots, rails=None):
                 if z["posted_bytes"] != 584 * z["owner_keys"] * z["dma_batches"]:
                     raise ValueError("packed URMA payload mismatch")
                 z.update(gather_spans=spans)
+            if ways is not None or z["route_samples"] or z["fetch_calls"]:
+                if (z["route_samples"] != z["fetch_calls"] or z["fetch_calls"] != z["owner_calls"]
+                        or z["fetch_keys"] != z["owner_keys"] or z["fetch_ranges"] != z["owner_ranges"]
+                        or z["service_samples"] != z["owner_calls"]):
+                    raise ValueError("missing or inconsistent per-step timing")
             ports = completed[i, j]
             if ports and (not batch or rails == 1):
                 raise ValueError("unexpected multi-rail records")
@@ -131,6 +157,14 @@ def scan(cases, *, a_access, a_info, b_info, slots, rails=None):
                         or sum(v[1] for v in ports.values()) != len(batch)):
                     raise ValueError("packed stripe accounting mismatch")
                 z["striped_batches" if active > 1 else "single_rail_batches"] = 1
+            if z["owner_calls"]:
+                z["data_without_directory_batches"] = int(not z["query_keys"])
+                z["directory_batches"] = int(bool(z["query_keys"]))
+                if j:
+                    z["after_first_query_keys"] = z["query_keys"]
+                    z["after_first_query_ns"] = z["query_ns"]
+            if details is not None:
+                details.append(dict(case=i, step=j, **z))
             total.update(z)
         if not (stats["status"] == "VERIFIED" and not stats["window_used"] and
                 total["owner_calls"] == stats["read_native_calls"] == stats["steps"] - stats["full_hit_batches"]
@@ -139,6 +173,8 @@ def scan(cases, *, a_access, a_info, b_info, slots, rails=None):
             raise ValueError("SDK totals disagree with Worker events")
         if rails and rails > 1:
             total.update(configured_rails=rails, stripe_bytes=topology)
+        if ways is not None:
+            total["hint_ways"] = ways
         results.append(dict(slots=slots, **(policy or {}), **{k: stats[k] for k in _FIELDS}, **total))
     return results
 
@@ -148,7 +184,10 @@ def main():
     sub = parser.add_subparsers(required=True, dest="action")
     launch = sub.add_parser("run")
     launch.add_argument("--config", type=Path, required=True)
+    launch.add_argument("--steps", type=int, default=24)
     analyze = sub.add_parser("scan")
+    analyze.add_argument("--ways", type=int, choices=range(5))
+    analyze.add_argument("--details", type=Path)
     analyze.add_argument("--trials", type=Path, required=True)
     analyze.add_argument("--rails", type=int, choices=range(1, 5))
     analyze.add_argument("--slots", type=int, required=True)
@@ -158,10 +197,16 @@ def main():
         command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.action == "run":
-        data = json.dumps(run(json.loads(args.config.read_bytes()))) + "\n"
+        data = json.dumps(run(json.loads(args.config.read_bytes()), args.steps)) + "\n"
     else:
+        details = [] if args.details else None
         rows = scan(json.loads(args.trials.read_bytes()), a_access=args.a_access, a_info=args.a_info,
-                    b_info=args.b_info, slots=args.slots, rails=args.rails)
+                    b_info=args.b_info, slots=args.slots, rails=args.rails,
+                    ways=args.ways, details=details)
+        if args.details:
+            with args.details.open("x") as fh:
+                for sample in details:
+                    print(json.dumps(sample, sort_keys=True), file=fh)
         data = "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows)
     with args.output.open("x") as fh:
         fh.write(data)

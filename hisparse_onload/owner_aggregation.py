@@ -44,8 +44,13 @@ class Batch:
     def expected(self, rails):
         result = {}
         for wr in self.writes:
-            result.setdefault(rails[wr.rail], Counter()).update(
-                posted_bytes=wr.nbytes, posted_wrs=1, posted_sges=1 if self.packed else len(wr.src_sges))
+            name = rails[wr.rail]
+            if name not in result:
+                result[name] = Counter()
+            counts = result[name]
+            counts["posted_bytes"] += wr.nbytes
+            counts["posted_wrs"] += 1
+            counts["posted_sges"] += 1 if self.packed else len(wr.src_sges)
         return result
 
     def materialize(self, sources, scratch, *, routed_rails=None):

@@ -271,6 +271,16 @@ class PageTransfer:
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
         self.pack_reads = os.getenv("HISPARSE_PACK_READS") == "1"
         self.acquire_pages, self.submit_pages, self.staged_cache = tuning(self)
+        self.staged_pipeline = None
+        pipeline = os.getenv("HISPARSE_STAGED_PIPELINE", "0")
+        if pipeline not in ("0", "1"):
+            raise ValueError("invalid staged pipeline switch")
+        if pipeline == "1" and self.rh2d_mode == "staged":
+            if (not self.acquire_pages or self.read_policy.mode != "exact" or self.staged_cache is not None
+                    or getattr(store, "packed_intervals", False) is not True):
+                raise ValueError("staged pipeline requires packed exact batches without a retained cache")
+            from .staged_pipeline import StagedPipeline
+            self.staged_pipeline = StagedPipeline()
         self.lease_cache = self.staged_cache if isinstance(self.staged_cache, LeaseCache) else None
         if self.lease_cache is not None:
             self._binding_users, self._binding_lock = Counter(), Lock()
@@ -573,6 +583,7 @@ class PageTransfer:
             counters = dict(read_host_cache_selected_bytes=done.copied_bytes,
                             host_cache_submit_ns=submitted - started,
                             host_cache_drain_release_ns=perf_counter_ns() - submitted)
+            counters.update(getattr(done, "mapped_stats", {}))
             if joined:
                 counters.update(read_host_cache_join_pages=1, read_host_cache_join_bytes=done.copied_bytes)
             self._record("read", started, ref.size, done.copied_bytes, "host_cache", counters)
@@ -597,6 +608,7 @@ class PageTransfer:
                             host_cache_submit_ns=submitted - started,
                             host_cache_drain_release_ns=perf_counter_ns() - submitted,
                             host_cache_batch_fences=1, host_cache_batch_pages=len(items))
+            counters.update(getattr(done, "mapped_stats", {}))
             self._record("read", started, sum(item[0].size for item in items), done.copied_bytes,
                          "host_cache", counters, pages=len(items))
 
@@ -737,6 +749,8 @@ class PageTransfer:
                 self.gather(*item, stream=stream, request_id=request_id)
             return
 
+        if self.staged_pipeline is not None:
+            return self.staged_pipeline.gather(self, self._read_chunks(items), stream)
         for chunk in self._read_chunks(items):
             self._gather_chunk(chunk, stream, request_id)
 
@@ -910,7 +924,8 @@ class PageTransfer:
                                      gather_drain_release_ns=perf_counter_ns() - submitted
                                      - times.get("host_cache_admission_ns", 0))
                         self._record("read", started, sum(item[0].size for item in items),
-                                     copied, "staging", times, pages=len(items))
+                                     copied, "mapped" if times.get("read_uva_batches") else "staging",
+                                     times, pages=len(items))
                     return
                 if self.profile:
                     with self._lock:

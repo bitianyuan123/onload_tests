@@ -18,8 +18,10 @@ STAGED_GAUGES = _names("read_staged_cache_", "used_bytes peak_bytes capacity_byt
 STAGED = STAGED_GAUGES + _names("read_staged_cache_", "batches full_hit_batches hits misses hit_bytes fill_bytes deferred_bytes evictions lookup_ns copy_ns admissions admitted_bytes pressure_events map_hits partial_hits bypass_pages cold_bytes assemble_ns")
 STAGED += _names("read_staged_", "acquire_batches acquire_pages submit_batches submit_pages")
 STAGED += ("write_lease_base_pages", "write_lease_base_bytes")
+STAGED += _names("read_pipeline_", "service_ns submitted wait_ns window_retries")
+STAGED += _names("read_uva_", "batches pages spans selected_bytes plan_bytes fallbacks")
 TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_LEASES REQUIRE_OWNER_METADATA REQUIRE_OWNER_HANDLES PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
-REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
+STAGED_PIPELINE PACKED_SINGLETONS UVA_MIN_SPANS REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
 WRITE = _names("write_", """confirm_bytes confirm_calls confirm_ns indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
 metadata_prepare_ns queue_ns task_ns native_batch_calls native_fallback_groups
 data_receipts failed_groups intent_set_ns intent_set_calls intent_set_keys data_set_ns data_set_calls data_set_keys
@@ -45,12 +47,13 @@ owner_policy_mismatches owner_resolve_ns owner_resolve_keys owner_local_metadata
 owner_raw_cold_bytes owner_planned_bytes owner_verified_bytes owner_exact_bytes owner_unmeasured_integrity_groups
 owner_sparse_split_plans owner_sparse_split_bytes owner_sampled_pages
 owner_native_calls owner_native_keys owner_materialized_bytes owner_native_ns owner_checksum_ns owner_unmeasured_groups
+device_plan_batches device_plan_cache_hits device_plan_ns device_queue_ns owner_plan_batches owner_plan_cache_hits owner_plan_ns owner_queue_ns
 device_export_ns device_rpc_ns owner_handle_lookup_ns owner_handle_queue_ns owner_check_ns owner_claim_ns owner_acquire_ns owner_bind_ns
 owner_transfer_ns owner_release_ns owner_zero_length_cqes post_batch_calls""".split())
 RESOLVE = tuple("""resolve_calls resolve_keys resolve_unique_keys resolve_hits resolve_ns retain_snapshot_calls
 resolve_manifest_hits resolve_manifest_fetch_keys resolve_manifest_fetch_calls resolve_manifest_get_keys resolve_manifest_get_calls
 live_manifest_bytes live_manifest_pages live_manifest_rejections retain_validation_calls retain_validation_ns retain_validation_keys
-read_reservations read_requested_refs read_joined_refs read_reordered_batches read_reordered_calls_saved""".split())
+read_packed_singleton_calls read_packed_singleton_keys read_reservations read_requested_refs read_joined_refs read_reordered_batches read_reordered_calls_saved""".split())
 SEAL = _names("seal_", "inline submitted confirmed copy_bytes borrowed_bytes peak commit_ns wait_ns enqueue_ns")
 OBSERVE = ("attention_deferred", "seal_poll_ns") + _names("observe_", """ordinal batch main_cpu_ns process_cpu_ns voluntary_switches
 involuntary_switches gc_count gc_ns cuda_index_ns cuda_compute_ns cuda_attention_ns read_queue_ns read_wall_ns

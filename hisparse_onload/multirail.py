@@ -57,7 +57,7 @@ class MultiRailProvider:
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
                  require_queue_depth=False, batch_control=True, time_control_calls=False, owner_fill=False,
                  grouped_post=False, device_gather_limit=0, integrity_mode=None, integrity_sample_bps=None,
-                 read_policy=None, owner_aggregation=None, batch_routing="legacy"):
+                 read_policy=None, owner_aggregation=None, batch_routing="legacy", gather_plan_cache_spans=0):
         if integrity_mode is None:
             integrity_mode = os.getenv("HISPARSE_INTEGRITY_MODE", "strict")
         integrity_mode = {"0": "strict", "1": "standard", "2": "sample"}.get(integrity_mode, integrity_mode)
@@ -125,11 +125,14 @@ class MultiRailProvider:
             raise ValueError("contiguous batch_routing requires owner_aggregation")
         self.batch_routing = batch_routing
         self.device_gather_limit = device_gather_limit
+        if type(gather_plan_cache_spans) is not int or not 0 <= gather_plan_cache_spans <= 65536 or (
+                gather_plan_cache_spans and not device_gather_limit):
+            raise ValueError("gather_plan_cache_spans requires a bounded batch gather")
         self._batch_client = None
         if device_gather_limit:
             from .owner_gather import DeviceGatherClient
 
-            self._batch_client = DeviceGatherClient(self, read_policy)
+            self._batch_client = DeviceGatherClient(self, read_policy, gather_plan_cache_spans)
 
     @property
     def device_read_policy(self):
