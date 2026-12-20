@@ -1,6 +1,8 @@
-# 现场 Agent 完整任务 · R9 融合主线的主动 READ、RH2D 和本机热缓存
+# 现场 Agent 完整任务 · R9 融合主线的本机行缓存、整页缓存与无缓存对照
 
 你负责 A、B 双机上的独立开发和验收。收到任务后直接执行，持续进行假设、修改、对照复测、保留或回滚和独立复验。现场 A 是有 GPU 的推理节点，B 是历史 KV 的远端 DRAM 池。长期主线为 `onload_tests/codex/hisparse-r9-compat`，包含 staged 和 RH2D。hisparse-lab 由另一位开发者负责，不切换、不修改、不合并其工作树。已有人在做 A 发起的 GPU READ 穿刺，先找该工作的当前状态和可信交付，避免干扰运行或重复修改驱动。
+
+**本轮核心任务是第 4.1 节和第 5 节。** 先读[页身份与行缓存设计](r9-row-design.md)、[回放与数据口径](r9-row-history.md)。已有同版本、同设备方向证据可复用，先确认环境和授权未变。先用当前可用的两臂跑通短测，再补方向和容量。把第 6 节的独立优化与复验做到现场归档。
 
 ## 工作边界和优先级
 
@@ -8,7 +10,7 @@
 - 只使用合成 KV。仅从批准的仓库拉取。任何文件、日志、数据和代码都不得传出现场，禁止推送、上传、外发补丁或开放外部访问。仅在批准的现场受控目录留存。每次用全新命名空间，不能以清库、放宽认证或跨租户注册换取成功。
 - 第一轮先给可解释的短测结果。优先跑已配套 B089，完成 A 主存 READ、B WRITE、独立 A GPU READ 能力判定。GPU READ 未通过时继续测 packed、A READ staged、B WRITE 与 B WRITE 加后台主存 READ，修复独立问题。必要时同时推进新版 SDK 构建。硬件不支持、软件缺失、测试未跑和执行失败要分别记录。
 - 优先复用已掌握现场状态的会话。首次接手读取[融合主线设计](r9-pull-design.md)、[环境重建](rh2d-environment.md)、[源池注册](r9-pull-native.md)、[控制协议](r9-pull-control.md)、[后台回填](r9-pull-cache.md)。[前一轮手册](r9-lease-field.md)仅用于复用原始 B WRITE、Worker、五路驻留和工具用法。版本、顺序和交付以本页为准。
-- 首轮需要回答三个问题。准备好源后 128 步中还发生多少同步查询与传输 RPC。相同真实缺行下各路径端到端 p99、CPU 和总有效带宽如何。异步全页读取在哪些复用距离和压力下开始损害前台。不得将同机 owner 数据、CPU 模拟或一次微基准推广到真实推理。
+- 首轮需要回答三个问题。准备好源后 128 步中还发生多少同步查询与传输 RPC。相同真实缺行下各路径端到端 p99、CPU 和总有效带宽如何。在相同 DRAM 和链路预算下，整页或逐行回填在哪些复用距离和压力下净受益，何时损害前台。不得将同机 owner 数据、CPU 模拟或一次微基准推广到真实推理。
 
 ## 1　固定版本，重建可回退环境
 
@@ -22,7 +24,7 @@ mkdir -m 700 "$RUN_ROOT"
 export OUT="$RUN_ROOT/evidence"
 mkdir "$OUT"
 branch=codex/hisparse-r9-compat
-code=e39ec3ab0568bcdac19953fb7a804ac36b278964
+code=ec49accf90fc3afd242fed25fa9418e6fc0fc4c5
 vcode=bc0c5ce6da5296238aff340b3981d209461cc10c
 flavor=${DS_FLAVOR:-b089}
 case "$flavor" in
@@ -75,6 +77,9 @@ done
 export HISPARSE_URMA_INCLUDE_DIR="$URMA_INCLUDE_DIR"
 python3 -B -m pytest -q -rs onload_tests/test_pull_*.py onload_tests/test_background_read.py \
   onload_tests/test_read_segments.py onload_tests/test_urma_read_queue.py onload_tests/test_r9_shm_owner_check.py
+python3 -B -m pytest -q -rs onload_tests/test_row_cache.py onload_tests/test_row_compare.py onload_tests/test_r9_row_history.py
+python3 -B -m onload_tests.r9_row_hot_probe | diff -u "$RUN_ROOT/docs/compat/r9-row-hot.jsonl" -
+python3 -B -m onload_tests.r9_row_replay > "$OUT/history-one.jsonl"
 python3 -B -m onload_tests.r9_pull_loopback > "$OUT/software-check.jsonl"
 ```
 
@@ -126,7 +131,7 @@ A 主存 READ 完成且 GPU 本地目的映射、写权限、保护区和排空�
 | `write-cache` | `DS_WRITE_CACHE` | 在 write 上按[完整增量配置](r9-pull-cache.md)加前台 write 与双注册后台 READ，保留 WRITE provider |
 | `pull-cache` | `DS_PULL_CACHE` | 在 pull-gpu 上加同一 host_cache，前台仍为 read |
 
-## 4　同一轨迹测六路，先短测再决选
+## 4　先建立可用路线的对照
 
 在 A 编译和核对 CUDA 算子。可独立先跑主存能力与 B WRITE，原始 vLLM 扩展未编译时并行修复，不阻塞其他组。沿用原 vLLM 的 C4 换入算子独立测一次，分别对比设备已有计划、CPU 计划上传、逐片复制、UVA 预建和动态计划。记录真实加载库、stream、设备、H2D 字节和保护区。下列命令须在 A 同一 shell 中按已验证能力构建参数。没有对应能力的可选变量留空，记录原因。若某臂在运行时失败，先保存状态、止损和恢复，再用新标签对其余臂补跑。
 
@@ -166,9 +171,89 @@ python3 -B -m onload_tests.r9_decode_read_audit --reports "${reports[@]}" > "$OU
 
 末条默认检查 packed 和已完成的 pull-host。UVA 组用同一轨迹筛选映射内存 kernel。核对 `read_uva_batches`、`read_uva_spans` 和 GPU trace，超过 128 段、地址不可用或符号缺失时可能回到逐片复制，不能仅据开关判定生效。预算为批间软限制，75 表示已到安全边界。检查当前慢项是启动、建池、注册、历史发布、等待、退出还是每步 gather 后再恢复。不可强杀在途 DMA。若启动很慢，先按两臂复测，优先给第一份 16 步证据。诊断运行有逐步快照，性能决选去掉 `--diagnostic`。
 
-- 默认轨迹是线性 64×576 B，每步 4 对象、2 消费者、每消费者 3 行，唯一源 9,216 B，目标 13,824 B。每轮校验所有有效行与哨兵、全命中空计划、清理结果和相同输出摘要。staged READ 按唯一源取数。GPU READ 允许相同源写往两个不同目标，默认每步实际选中 13,824 B。额外的 4,608 B 是分发成本。不能从源区间无空洞宣称没有重复流量。混合组还要累计后台字节。
+- 默认 mixed 轨迹是线性 64×576 B，每步 4 对象、2 消费者、每消费者 3 行，唯一源 9,216 B，目标 13,824 B。每轮校验所有有效行与哨兵、全命中空计划、清理结果和相同输出摘要。staged READ 按唯一源取数。GPU READ 允许相同源写往两个不同目标，默认每步实际选中 13,824 B。额外的 4,608 B 是分发成本。不能从源区间无空洞宣称没有重复流量。混合组还要累计后台字节。
 - `r9_pull_compare` 检查软件阶段、路径和 READ 计数。`physical_transport_verified=false` 保留原值，另附硬件证明。`measured_source_bytes=null` 表示需补 B 端实测。只有 A/B 双端控制计数、Worker Get、QueryMeta 和设备证据同时完整，才允许给出稳态零同步元数据与零传输 RPC 的结论。`pull_prepare_calls`、`pull_demand_prepare_calls` 和 `pull_retire_calls` 在固定源计时区间应为 0。WRITE 冷批仍有授权和转发请求。
 - 给出首步、扣首步、hot、cold、全体的 p50/p95/p99/max，端到端、提交线程、CPU 核秒、吞吐、实际入 HBM 字节、每批 WR/SGE/post/CQE、每口完成字节、主存复制量、峰值和回收。单列发布、resolve、准入、首次 bind、每步、退役和关闭。16/128 步仅作筛选。每轮同步 GPU 并逐字节比较的探针不代表持续模型的 TPOT。
+
+### 4.1　同预算比较无缓存、整页池和页内行池
+
+本轮必须实测这一节。先用线性 576 B，旧页池与行池相同容量，后台同限速。较大容量要同时扩大实际工作集。若图省事只反复选同一组 token，第二次起几乎全命中，不能判断混合访问时的收益。选择 `sticky` 保留部分固定行，其他行逐步变化。补 `hot`、`cold` 和 `mixed`，按复用距离复核是否真的冷。便携驱动从 HBM miss 后起测，不会自动模拟 HBM 命中。
+
+先对已接通的路线建私有配置。`DS_WRITE_CACHE` 与 `DS_PULL_CACHE` 应已经按第 3 节配置独立主存 READ 通道。即使 GPU READ 不成立，也要用验证好的 A 主存 READ 配合 B WRITE。若暂时只有 packed，先跑 packed 的两臂。所有示例变量均为现场私有 JSON 的绝对路径，保留已有 provider、认证与连接参数，涉及相对引用的路径先改为绝对路径，避免派生配置失效。禁止把该目录打包。`pull-host-rows` 需要 `site_pull` 提供已锁页、注册、长度至少等于 `capacity_bytes` 的 staging 区。`write-rows` 与 `pull-gpu-rows` 需要前台设备目标，staging 为空，后台单独注册行池。所有 READ 路线的 `binder.check_live()` 或 `control.check_live()` 均须可用且只检查本地状态。禁止用恒真桩。按原生接入示例检查 `NativePullBinder`。
+
+```bash
+mkdir -p -m 700 "$RUN_ROOT/private"
+make_r9_cache_case() {
+  local tag=$1 base=$2 route=$3 kib=$4 threshold=$5 protected=$6
+  local cfg="$RUN_ROOT/private/$tag.json"
+  python3 -B - "$base" "$cfg" "$route" "$kib" "$threshold" "$protected" <<'PY'
+import json, sys
+from pathlib import Path
+src, dst, route, kib, hits, pct = sys.argv[1:]
+c = json.loads(Path(src).read_text())
+cap = int(kib) * 1024
+direct = route in ("write-rows", "pull-gpu-rows", "write-cache", "pull-cache")
+if direct:
+    assert c["read_transport"].get("foreground", "read") == ("write" if route.startswith("write") else "read")
+elif route == "pull-host-rows":
+    assert c["read_transport"].get("foreground", "read") == "read"
+else:
+    assert route == "packed-rows" and not c.get("read_transport")
+    c["packed_intervals"] = True
+assert not c.get("durable", False) and c.get("integrity_mode", "standard") == "standard"
+c["rh2d_mode"] = "required" if direct else "staged"
+bg = dict(rate_bytes_per_sec=67108864, burst_bytes=65536, max_pending_bytes=min(cap, 131072))
+pages = c.pop("host_cache", None)
+assert "row_cache" not in c
+if route.endswith("-rows"):
+    cfg = dict(capacity_bytes=cap, slot_bytes=576, admission_hits=int(hits),
+               protected_percent=int(pct), history_entries=8192)
+    if direct:
+        cfg["background_read"] = dict(bg, max_batch_bytes=65536)
+    c["row_cache"] = cfg
+else:
+    assert pages["fill_path"] == "dualreg" and pages["allow_required_hits"] is True
+    pages.update(capacity_bytes=cap, admission_hits=int(hits), reuse_window_bytes=cap,
+                 background_read=dict(bg, min_observations=int(hits)))
+    c["host_cache"] = pages
+with open(dst, "x", encoding="utf-8") as out:
+    json.dump(c, out)
+PY
+  add_r9_arm "$route" "$cfg"
+}
+r9_cache_grid() {
+  local tag=$1 kib=$2 staged_hits=$3 protected=$4
+  arms=(--arm packed "$DS_STAGED")
+  make_r9_cache_case "$tag-packed" "$DS_STAGED" packed-rows "$kib" "$staged_hits" "$protected"
+  if [[ -n "${DS_PULL_HOST:-}" ]]; then
+    add_r9_arm pull-host "$DS_PULL_HOST"
+    make_r9_cache_case "$tag-host" "$DS_PULL_HOST" pull-host-rows "$kib" "$staged_hits" "$protected"
+  fi
+  add_r9_arm write "${DS_REQUIRED:-}"
+  if [[ -n "${DS_REQUIRED:-}" && -n "${DS_WRITE_CACHE:-}" ]]; then
+    make_r9_cache_case "$tag-wp" "$DS_WRITE_CACHE" write-cache "$kib" 2 0
+    make_r9_cache_case "$tag-wr" "$DS_WRITE_CACHE" write-rows "$kib" 2 "$protected"
+  fi
+  add_r9_arm pull-gpu "${DS_PULL_GPU:-}"
+  if [[ -n "${DS_PULL_GPU:-}" && -n "${DS_PULL_CACHE:-}" ]]; then
+    make_r9_cache_case "$tag-gp" "$DS_PULL_CACHE" pull-cache "$kib" 2 0
+    make_r9_cache_case "$tag-gr" "$DS_PULL_CACHE" pull-gpu-rows "$kib" 2 "$protected"
+  fi
+}
+r9_cache_grid small 64 2 75
+compare_r9 sticky-smoke --pattern sticky --steps 16 --objects 4 --fanout 2 --ranges 3 --seed 917 --budget-seconds 240
+compare_r9 sticky-64 --pattern sticky --steps 128 --diagnostic --reverse --budget-seconds 480
+r9_cache_grid medium 256 1 75
+compare_r9 sticky-256 --pattern sticky --steps 128 --diagnostic --budget-seconds 480
+```
+
+以上两档用于快速找异常，不得将容量和阈值同时变化的结果当成单因素实验。`r9_cache_grid` 每次使用新 tag，`compare_r9` 每次使用新输出标签，已有结果不覆盖。时间紧先按相同 seed 只保留同一路线的对照，再扩展。控制每轮规模，首次长耗时先查初始化与准入。`compare_r9` 自动为两种混合路径增加 `--hybrid`。全冷纯直通与混合组分表，不要把本地命中算成 RH2D 传输。
+
+1. **正确性和命中**。新四臂的 `host_fill` 必须为 `rows`。查 `summary.json` 的 `row_cache` 与每臂 `evidence.transfer`。对三种有复用的轨迹至少做一次含冷热混合的证明，检查相同页中已命中的行确实没有再发远端读取，冷行未被漏读，双目标、C4 value/scale 与跨步目标换位正确。核对 `row_unique_hits / row_unique`、`row_hits / row_requests`、`row_unique_hit_bytes / row_unique_bytes`、`row_full_hit_batches / row_batches`、部分命中、未命中和首次可用步。`read_host_cache_pages` 只算选中行全中的请求项。整页组按相同输入还原选中行和全批指标。空分母写未定义。
+2. **等预算与反例**。分路线选代表组合，在 64、256 KiB 内分别固定其他变量测 staged 准入 1/2、保护比例 0/75。直通先 2，再试 3/4，另做相同距离窗口和关闭距离限制的对照。试 8/32 对象和超过缓存的轮换序列，反证纯扫描是否增加 CPU 和流量。扩大前先核对 B 授权和 SDK 周转空间。保留旧 staged 页池控制组，按 `residency_matched` 的实际回放比较；便携工具没有 staged 页池标签，不能拿 RH2D 的页池替代。跨工具必须对齐工作轨迹和测量边界，必要时在现场添加独立驱动。记录每个 reader 的槽数、临时区、有效字节、历史目录、锁页、注册和 SDK/Worker 增量。固定实际总本机 DRAM 后再选优。
+3. **核账**。packed 冷物化和 `pull_staged_bytes` 分别应等于对应臂的唯一冷字节。记录 `row_sdk_copy_bytes`。GPU READ 冷传输按剩余消费者算，B WRITE 从 B 提交记录与设备补齐。合计前台、`pull_fill_bytes`、重试和失败传输，不能再把 `row_fill_bytes` 加一次。分开报告 H2D、URMA 和内存复制。主动 READ 需要核验双注册实际目的偏移与槽范围。无缓存同轨迹作为收益分母。保留工作集切换和冷流量不降的结果。
+4. **反复优化**。按 `row_plan_ns`、`row_lookup_queue_ns`、`row_sdk_get_ns`、`row_sdk_copy_release_ns`、`row_scatter_ns`、`row_background_ns` 和 CPU/GPU 观测定位。关注小池频繁淘汰、多消费者 CPU 构造、UVA 失败回退、锁竞争、临时槽分批放大、后台挤占与停顿。对突发和 `max_batch_bytes` 单独试小值；验证 `row_rate_skips`、`row_budget_skips`、`row_foreground_overlaps`、`row_fill_errors`、`row_inflight`。用 CPU 参考重放检查计数，真机计时不能在每步等待回填。发现超时、授权变化、短读、scale 不完整或槽复用错误先修正确性。至少复测行池关闭的对照，若时延收益不稳或 p99 退化，维持关闭。
+5. **真实业务的决定性对照**。执行第 5 节多步 decode，与无缓存和整页缓存使用相同 HBM 淘汰、同一批次边界与相同请求到达。先确认每步 `gather_batch` 实际经行目录，真实缺行逐步对齐；若适配器仍绕开该路径，先修复适配与测试。保持首步、持续 decode、整请求和撤销排空四套口径。最后给出推荐容量、阈值、应关闭的负载和证据不足的场景。
 
 ## 5　覆盖实际 HiSparse 工作负载
 
@@ -177,7 +262,7 @@ python3 -B -m onload_tests.r9_decode_read_audit --reports "${reports[@]}" > "$OU
 | 实验 | 第一轮 | 按证据扩展 |
 |---|---|---|
 | 去重和读放大 | `--fanout 1/2`、`--ranges 1/3/16`、4 对象 | 1/4/16/64 对象，1/2/4/8 路共享。固定唯一字节后扫段数，再固定段数扫字节 |
-| 稀疏和冷热 | `--pattern hot/mixed/cold`，记录工作集和真实复用距离 | 增大 `--cold-groups` 使冷区超过缓存。补顺序、随机、滑窗、Zipf、热点漂移、同一前缀跨请求和不同 TP 分片。cold 轨迹会循环，不能假定次次冷读 |
+| 稀疏和冷热 | `--pattern hot/mixed/cold/sticky`，记录工作集和真实复用距离 | 增大 `--cold-groups` 使冷区超过缓存。补顺序、随机、滑窗、Zipf、热点漂移、同一前缀跨请求和不同 TP 分片。cold 轨迹会循环，不能假定次次冷读 |
 | 实际布局 | 线性、C4 的 576+8 B 与 64 B padding | 热区 block stride、MHA 双平面、不同 dtype/shape、跨页、尾页、value/scale 独立区、错位和边界。便携探针只覆盖线性，使用 C4/推理回放或补现场驱动 |
 | 双口和通知 | 单口、另一单口、双口等总信用 | 固定总深度后扫小请求分流、大批条带，SGE 1/2/4，WR list 1/4/8/16，CQ batch 1/8/16/32，深度和 spin 受设备能力约束。与原厂 bonding 分开 |
 | 缓存 | 关闭、WRITE+回填、可用时 READ+回填 | 热缓存为工作集 1/32、1/8、1/2。重复阈值 2/4/8，复用距离默认容量，再设 0 做反证。后台起测额度为测得同形状带宽的 1%、5%、10%，小突发，从一页开始 |
@@ -214,5 +299,7 @@ python3 -B -m onload_tests.r9_decode_read_audit --reports "${reports[@]}" > "$OU
 现场最终交付目录总计 **不超过 50 个文件，每个文件最多 5,000 行、每行最多 16 KiB，全部为可读 UTF-8 文本**。禁止二进制、压缩包、Base64、perf.data、trace 原文件、内存转储、真实数据、主机标识、IP、EID、物理或虚拟地址、凭据、令牌及注册描述符。临时测量留在现场私有工作区，严格遵循现场保留规则。不得向外传文件或代码。参考[归档工具与检查](field-archive.md)。所有补丁脱敏、可应用、带顺序和基线，必要时按独立提交拆分并在总文件预算内重放。
 
 归档优先保留版本与拓扑、命令和复现说明、覆盖矩阵、原始短测、各轮汇总和内存水位、代表性正常与慢样本的分段时间线、分布和分位原始值、端口与 WR/CQE 记录、perf/SPE/BPF/ftrace 文本摘录、失败和负收益、每轮假设与配对差、保留和回滚补丁、重放与保留集证明。按 run_id 关联。精简时按时段均匀采样并保留尾部、丢样数及筛选规则，不只保留最快或最慢样本。给每个文件做行数、最长行、编码、敏感字段和 SHA-256 检查。
+
+归档额外保留同一轨迹的行和页命中、完整批次命中、每种模式实际读取字节、CPU 重排与失效回收证据，以及推荐和否决配置的原始配对记录。
 
 最终在现场会话汇报能力结论、证据等级和缺口，推荐配置和适用负载，按相同口径给出各路径 p50/p95/p99、CPU、吞吐、内存、总流量、放大、首步和生命周期，说明每项改动的收益与代价以及保留集复验结果。只报告脱敏摘要、受控目录和检查结果。不要停在“是否继续优化”的询问。

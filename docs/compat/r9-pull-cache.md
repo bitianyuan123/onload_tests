@@ -1,5 +1,7 @@
 # R9 在 RH2D 服务期间用低优先级 READ 回填本机缓存
 
+本页描述 `host_cache` 整页模式。[页内行缓存](r9-row-design.md)使用独立的 `row_cache` 配置，现场对照见[主线任务第 4.1 节](r9-pull-field.md)。
+
 [现场任务](r9-pull-field.md) · [换入与放大口径](r9-decode-read.md) · [源端 SHM](r9-pull-shm.md) · [缓存实现](../../hisparse_onload/host_cache.py) · [调度实现](../../hisparse_onload/background_read.py)
 
 ## 需求与边界

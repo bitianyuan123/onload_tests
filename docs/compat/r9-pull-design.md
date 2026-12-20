@@ -1,6 +1,6 @@
 # HiSparse R9 融合主线设计与证据
 
-[现场 Agent 完整任务](r9-pull-field.md) · [B 端借读](r9-pull-shm.md) · [授权与退役](r9-pull-control.md) · [原生注册和提交](r9-pull-native.md) · [异步回填](r9-pull-cache.md) · [基线逐段分析](r9-decode-read.md)
+[本机页与行缓存设计](r9-row-design.md) · [等容量回放](r9-row-history.md) · [现场 Agent 完整任务](r9-pull-field.md) · [B 端借读](r9-pull-shm.md) · [授权与退役](r9-pull-control.md) · [原生注册和提交](r9-pull-native.md) · [异步回填](r9-pull-cache.md) · [基线逐段分析](r9-decode-read.md)
 
 ## 需求分析与分支选择
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | onload_tests | `compat/hisparse-abbfde3-b089` · `b528dd7` | 早期 URMA 池化与 staged 对照。沿用现场原工作树 |
 | onload_tests | `codex/rh2d-onload` · `be94a74` → `codex/rh2d-multirail` · `6f9b2a3` | 早期直通及多口融合，保留历史验收和重放 |
-| onload_tests | **`codex/hisparse-r9-compat`** · 本轮之前 `1bd547c` | staged + RH2D 长期研究入口。包含 SDK 桥、通用算子、A READ、B WRITE、缓存、原生 URMA 适配和测试。旧主工作目录可能仍在 multirail |
+| onload_tests | **`codex/hisparse-r9-compat`** · 行池实现 `ec49acc` | staged + RH2D 长期研究入口。包含 SDK 桥、通用算子、A READ、B WRITE、缓存、原生 URMA 适配和测试。旧主工作目录可能仍在 multirail |
 | onload_tests | `codex/hisparse-lab-staged` · `f6e23d6` → `codex/hisparse-lab-archive02` · `a06aa93` → `codex/hisparse-lab-pool-read` · `7d71439` | 另一位开发者维护的短期路线，保留独立实验。R9 与该线的合并基点为 `51c8583`。仅迁移经过分析的机制 |
 | yuanrong-datasystem | `codex/hisparse-r9-compat-b089` · `5c50cdd14`，`codex/hisparse-r9-compat-mainline` · `b308c674a` | 两种配套 SDK、Worker、原生 packed、对象及只读 SHM 租约。选择其中一套配对构建 |
 | vllm | `codex/hisparse-r9-compat` · `bc0c5ce6da` | 框架页表、缺行、私有写回及池关闭排空。设备地址授权由独立 provider 提供 |
@@ -111,6 +111,8 @@ READ 的一个 WR 在当前实现取连续远端源，送往多个本地 SGE。�
 
 一页 C4 示例为 64 行 × 576 B value，加 64 行 × 8 B scale 及 64 B padding，共 37,440 B。读取第 i 行只取 `[576i,576i+576)` 与 `[36864+8i,36864+8i+8)`。后台补一页约等于 64.1 次单行 READ，若此后只少读 64 个这样的行，按字节仍未回本。应按将来实际减少的冷字节和节约的固定时延决策，不把 admission_hits=2 视作回本保证。
 
+开启 `row_cache` 时，[行缓存](r9-row-design.md)在同一对象内分开处理命中行与冷行。staged 按冷行填充，RH2D 仅为符合重复条件的行另做 READ。以下说明原有 `host_cache` 整页模式。两者互斥。
+
 A 本机命中优先，冷页仍在同一步走选定直通路径。跨前台轮次的重复访问才有资格后台回填。默认按缓存容量限制复用距离。待填队列和令牌桶限制排队与吞吐，前台活跃时停止新后台投递，已发的一页不能被抢占。分离 Jetty 和 CQ，前台不等待后台同页。多进程仍需按端口总预算分摊，当前没有跨进程全局仲裁和硬件 QoS 保证。[策略、参数和反例](r9-pull-cache.md)。
 
 ## 详细设计和验证入口
@@ -121,7 +123,7 @@ A 本机命中优先，冷页仍在同一步走选定直通路径。跨前台轮
 | [双端控制](../../hisparse_onload/pull_control.py) · [源池](../../hisparse_onload/read_segments.py) | 授权、只读 SHM、增量注册、窗口和回收。现场提供有鉴权的交换通道和可信 B 端授权表 |
 | [READ 换入](../../hisparse_onload/pull_transport.py) · [目标绑定](../../hisparse_onload/pull_native.py) · [原生适配](../../hisparse_onload/urma_read_segments.py) | 按目标和导入段复用绑定。实际 GPU slice、消费流可见性和连接失效通知由现场实现 |
 | [后台调度](../../hisparse_onload/background_read.py) · [主存池](../../hisparse_onload/host_cache.py) | 有界热度跟踪、令牌桶、回填、消费和取消。默认关闭 |
-| [六路对照](../../onload_tests/r9_pull_compare.py) · [CPU 回放](../../onload_tests/r9_pull_loopback.py) | 轨迹、保护区、首次与稳态、分路径字节和回收，禁止从软件计数推断物理 DMA |
+| [无缓存、页池及行池对照](../../onload_tests/r9_pull_compare.py) · [CPU 回放](../../onload_tests/r9_pull_loopback.py) | 轨迹、保护区、首次与稳态、分路径字节和回收，禁止从软件计数推断物理 DMA |
 
 [128 步 C4 软件回放](r9-pull-loopback.jsonl) 每步四个对象各取一行。三条路径逐步检查 value、scale 和未触及区域，得到同一输出摘要。每组单次准备、单次导入，稳态无新增控制请求或 B SDK Get。纯 staged 与 GPU 模拟各 299,008 B，1,024 个 WR、256 次 post、1,024 个 CQE。混合组在第二步后特意等回填完成，之后 504 次命中，前台 4,672 B 加回填 149,760 B 共 154,432 B。它是有利于复用的确定性例子。相反，只有 16 步且只用一个热页时，主动回填会把 9,344 B 增至 38,608 B。现场计时必须移除人为等待。
 
