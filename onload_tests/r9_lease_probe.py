@@ -183,7 +183,7 @@ def _save_trace(folder, trace, report):
 
 def probe(config=None, *, side="staged", policy="page", cache_pages=0, width=4, steps=12,
           seed=917, pattern="mixed", admission_hits=1, coalesce_scopes=True, ipc="configured",
-          diagnose_dir=None, rows=1, range_union=False):
+          diagnose_dir=None, rows=1, range_union=False, trace_step=None):
     if side not in _SIDES or policy not in _POLICIES or pattern not in _PATTERNS or ipc not in _IPC:
         raise ProbeError("unknown side, policy or pattern")
     for value, lo, hi in ((width, 2, 64), (steps, 1, 10000), (seed, 0, 2**63 - 1),
@@ -250,6 +250,8 @@ def probe(config=None, *, side="staged", policy="page", cache_pages=0, width=4, 
             trace = stack.enter_context(ClientTrace(store))
             (diagnose_dir / "ready").touch(exist_ok=False)
         for step in range(steps):
+            if trace_step is not None:
+                trace_step(step)
             if trace is not None:
                 trace.ordinal = step
             plan = tuple(_plan(pattern, width, step, rows))
@@ -281,6 +283,8 @@ def probe(config=None, *, side="staged", policy="page", cache_pages=0, width=4, 
             single += count == 1
             multi += count > 1
             joined += count > 1 and calls == 1
+        if trace_step is not None:
+            trace_step(steps)
         stats = route.stats()
         if range_union and budget and (native["materialized_bytes"] != stats.get("cold_bytes", 0)
                 or stats.get("hit_bytes", 0) + native["materialized_bytes"] != steps * width * rows * 584):

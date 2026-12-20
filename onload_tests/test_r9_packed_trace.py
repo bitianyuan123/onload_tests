@@ -1,0 +1,42 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from .r9_packed_trace import _FIELDS, scan
+
+
+class PackedTraceTests(unittest.TestCase):
+    def test_trace_join_and_loss_detection(self):
+        with tempfile.TemporaryDirectory() as root:
+            access, a, b = (Path(root) / s for s in ("get", "consumer", "source"))
+            lead = " | ".join([""] * 5 + ["trace;cold", "step", ""])
+            access.write_text(lead + "0 | DS_POSIX_GET\n")
+            a.write_text(lead + "Query metadata from master: test, object_count: 1\n" +
+                         lead + "HiSparse packed keys=4 intervals=8 hits=3 cold=1 owners=1 refresh=0\n")
+            b.write_text(lead + "HiSparse packed source keys=4 intervals=8 dma=1\n")
+            data = dict.fromkeys(_FIELDS, 0)
+            data.update(status="VERIFIED", steps=2, full_hit_batches=1, read_native_keys=4,
+                        read_native_calls=1, materialized_bytes=4 * 584)
+            cases = [dict(tags=["trace", "hot"], result=data)]
+            args = dict(a_access=[access], a_info=[a], b_info=[b], slots=4096)
+            result, = scan(cases, **args)
+            self.assertEqual((result["query_keys"], result["hint_hits"], result["dma_batches"]), (1, 3, 1))
+            for text in (b.read_text()*2, "", b.read_text().replace("keys=4", "keys=3")):
+                b.write_text(text)
+                with self.assertRaises(ValueError):
+                    scan(cases, **args)
+
+    def test_archived_pairs(self):
+        path = Path(__file__).resolve().parents[1] / "docs/compat/r9-metadata-events.jsonl"
+        data = [json.loads(row) for row in path.read_text().splitlines()]
+        self.assertEqual(len(data), 8)
+        for a, b in zip(data[:4], data[4:], strict=True):
+            self.assertEqual([a[k] for k in _FIELDS], [b[k] for k in _FIELDS])
+            self.assertEqual((a["slots"], b["slots"]), (0, 4096))
+            for r in (a, b):
+                self.assertEqual(r["read_native_calls"], r["worker_get"])
+                self.assertEqual(r["worker_get"], r["owner_calls"])
+                self.assertEqual(r["hint_hits"] + r["query_keys"], r["owner_keys"])
+                self.assertEqual(r["dma_batches"], 0)
+                self.assertEqual(r["window_used"], 0)
