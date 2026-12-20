@@ -43,7 +43,9 @@ def negotiate(transfer, device, *, require_packed=False, require_direct=False, r
     if require_durable and not durable:
         raise NotImplementedError("volatile store cannot provide persistent pages")
     intervals = "page"
-    if mode == "required" and transfer.device_gather_limit:
+    if getattr(transfer, "pull_foreground", False) is True:
+        intervals = "pull"
+    elif mode == "required" and transfer.device_gather_limit:
         intervals = "owner"
     elif transfer.sparse_staged:
         supports = getattr(store, "supports_read_intervals", None)
@@ -185,6 +187,9 @@ def admit_layers(transfer, layers, prefixes, *, device, group_refs=True, warm_ra
     layers = tuple(layers)
     with ExitStack() as refs:
         keys, held = _retain_layers(refs, transfer.store, [src for src, _ in layers], prefixes, grouped=group_refs)
+        if getattr(transfer, "pull", None) is not None and held:
+            release = transfer.retain_read_cache(ref for page in held.values() for ref in page.values())
+            refs.callback(release)
         bound = {}
         for storage, destination in layers:
             selected = keys[storage.layer]

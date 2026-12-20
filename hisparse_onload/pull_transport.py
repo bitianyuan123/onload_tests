@@ -1,0 +1,396 @@
+"""Persistent receiver-initiated READ over immutable DataSystem grants."""
+
+from collections import Counter, OrderedDict
+from contextlib import ExitStack, contextmanager, nullcontext
+from threading import Lock, RLock
+from time import perf_counter_ns
+
+from . import ops
+from .layout import CompactSource, compile_spans
+from .routing import request_scope
+from .sparse_reads import RangeMap, cold_union
+
+
+def _identity(ref):
+    return ref.key, ref.size, ref.digest
+
+
+def _target_key(target, stream):
+    flat = ops._bytes(target, True)
+    if ops._tensor(flat):
+        return flat.device, flat.data_ptr(), len(flat), stream.cuda_stream
+    return "host", flat.ctypes.data, len(flat), None
+
+
+def _compile(items):
+    segments, regions, sources = [], [], {}
+    for ref, dst, source, target, pairs in items:
+        buf = ops._bytes(dst, True)
+        spans = compile_spans(source, target, pairs, ref.size, len(buf))
+        if not len(spans):
+            continue
+        origin = buf.data_ptr() if ops._tensor(buf) else buf.ctypes.data
+        device = str(buf.device) if ops._tensor(buf) else "cpu"
+        runs = spans.tolist()
+        regions.extend((device, origin + to, origin + to + n) for _, to, n in runs)
+        sources.setdefault(ref, []).extend((start, n) for start, _, n in runs)
+        segments.append((ref, dst, source, target, pairs, spans))
+    regions.sort()
+    if any(a == b and end > start for (a, _, end), (b, start, _) in zip(regions, regions[1:])):
+        raise ValueError("overlapping pull targets")
+    return segments, {ref: cold_union(parts) for ref, parts in sources.items()}
+
+
+class _Lane:
+    def __init__(self, name, transport):
+        self.name = name
+        self.transport = transport
+        self.sessions = OrderedDict()
+        self.lock = RLock()
+
+    def close(self):
+        while self.sessions:
+            self._drop(next(iter(self.sessions)))
+
+    def retire(self, refs):
+        for key, (_, _, _, _, bound) in tuple(self.sessions.items()):
+            if not refs.isdisjoint(bound):
+                self._drop(key)
+
+    def _drop(self, key):
+        session = self.sessions[key][0]
+        try:
+            session.close()
+        except BaseException as exc:
+            self.transport._poison()
+            raise ops.DrainError("READ binding drain not confirmed") from exc
+        del self.sessions[key]
+
+    def read(self, rows, target, stream=None):
+        tx = self.transport
+        keys = tuple(dict.fromkeys(r[0] for r in rows))
+        indexed = {}
+        for ref, start, to, n in rows:
+            indexed.setdefault(ref, []).append((ref, start, to, n))
+        target_key = _target_key(target, stream)
+        for context in tx.imports.windows(keys):
+            with context as view:
+                regions = tuple(view.regions)
+                key = target_key, tuple(map(id, regions))
+                pair = self.sessions.get(key)
+                if pair is None:
+                    if len(self.sessions) >= tx.capacity:
+                        self._drop(next(iter(self.sessions)))
+                    start = perf_counter_ns()
+                    session, generation = tx.bind(view, target, kind=self.name, stream=stream)
+                    pair = self.sessions[key] = session, generation, target, regions, frozenset(view.refs)
+                    tx._add(binds=1, bind_ns=perf_counter_ns() - start)
+                else:
+                    self.sessions.move_to_end(key)
+                    tx._add(bind_hits=1)
+                session, generation = pair[:2]
+                selected = [row for ref in view.refs for row in indexed[ref]]
+                if not selected:
+                    raise ValueError("empty imported READ window")
+                for i in range(0, len(selected), 4096):
+                    block = selected[i:i + 4096]
+                    plan = view.spans(block)
+                    start = perf_counter_ns()
+                    result = session.read(plan, generation=generation, fanout=self.name == "gpu")
+                    if (result.nbytes != sum(row[3] for row in block) or not result.wrs
+                            or result.wrs != result.completions or sum(result.by_rail.values()) != result.nbytes):
+                        raise ops.DrainError("inconsistent READ completion")
+                    tx._record(self.name, result, perf_counter_ns() - start, session.rails)
+                    yield result.nbytes
+
+
+class _FillHandle:
+    def __init__(self, tx, slab):
+        self.tx = tx
+        self.slab = slab
+        self.used = self.fills = 0
+
+    def fill(self, key, size, digest, offset):
+        lane = self.tx.background
+        with lane.lock, self.tx._safe():
+            ref = self.tx.by_id.get((key, size, digest))
+            if ref is None or self.slab is None:
+                raise PermissionError("no active background READ grant")
+            self.tx._check_versions((ref,))
+            if type(offset) is not int or not 0 <= offset <= len(ops._bytes(self.slab, True)) - size:
+                raise ValueError("background READ outside host slab")
+            count = sum(lane.read([(ref, 0, offset, size)], self.slab))
+            self.fills += 1
+            self.used += count
+            return count
+
+    def stats(self):
+        return dict(confirmed_fills=self.fills, confirmed_bytes=self.used, quarantined=self.tx.poisoned)
+
+    def close(self):
+        with self.tx.background.lock, self.tx._safe():
+            self.tx.background.close()
+            self.slab = None
+
+
+class PullTransport:
+    """One trusted owner connection per store. Site callbacks own URMA contexts and GPU mappings."""
+
+    def __init__(self, control, imports, bind, *, staging=None, session_capacity=4, demand_prepare=False):
+        if (not callable(bind) or type(session_capacity) is not int or not 1 <= session_capacity <= 64
+                or type(demand_prepare) is not bool):
+            raise ValueError("invalid READ settings")
+        if staging is not None:
+            if ops._tensor(staging):
+                import torch
+                if (staging.device.type != "cpu" or staging.dtype != torch.uint8 or staging.ndim != 1
+                        or not staging.is_contiguous() or not staging.is_pinned()):
+                    raise ValueError("expected a contiguous pinned CPU byte vector")
+            else:
+                staging = ops._bytes(staging, True)
+            if not len(staging):
+                raise ValueError("empty staging slab")
+        self.control, self.imports, self.bind = control, imports, bind
+        self.staging = staging
+        self.capacity = session_capacity
+        self.demand_prepare = demand_prepare
+        self.foreground = _Lane("staged" if staging is not None else "gpu", self)
+        self.background = _Lane("fill", self)
+        self.by_id, self._versions, self._auto = {}, {}, set()
+        self._users, self._counts = Counter(), Counter()
+        self._lock, self._control = Lock(), Lock()
+        self.poisoned = self.closed = False
+
+    def _add(self, **values):
+        with self._lock:
+            self._counts.update(values)
+
+    def _record(self, name, result, ns, rails):
+        fields = dict(bytes=result.nbytes, wrs=result.wrs, sges=result.sges, posts=result.posts,
+                      completions=result.completions, transfer_ns=ns, batches=1)
+        fields.update({f"rail_{i}_bytes": result.by_rail.get(rail, 0) for i, rail in enumerate(rails)})
+        self._add(**{name + "_" + k: v for k, v in fields.items()})
+
+    def stats(self):
+        with self._lock:
+            return {"pull_" + k: v for k, v in self._counts.items()}
+
+    def _poison(self):
+        if not self.poisoned:
+            self.poisoned = True
+            ops._quarantined.append(self)
+
+    @contextmanager
+    def _safe(self):
+        if self.poisoned:
+            raise ops.DrainError("READ transport quarantined")
+        if self.closed:
+            raise RuntimeError("closed READ transport")
+        try:
+            yield
+            if self.poisoned:
+                raise ops.DrainError("concurrent READ quarantine")
+        except ops.DrainError:
+            self._poison()
+            raise
+
+    def register_host_cache(self, slab):
+        return _FillHandle(self, slab)
+
+    def _check_versions(self, refs, scope=None):
+        for ref in refs:
+            owner, version = self._versions[ref]
+            if (scope is not None and scope is not owner) or version != owner.cached_read_version(ref):
+                raise PermissionError("stale or foreign READ grant")
+
+    @contextmanager
+    def _guards(self, store, refs):
+        held = ExitStack()
+        try:
+            for ref in refs:
+                held.callback(store.acquire_cached_read_guard(ref).release)
+            yield
+        except ops.DrainError:
+            ops._quarantined.append((self, held.pop_all()))
+            raise
+        finally:
+            held.close()
+
+    def _install(self, store, fresh):
+        if not fresh:
+            return
+        if any(ref.durable or _identity(ref) in self.by_id for ref in fresh):
+            raise PermissionError("invalid or conflicting READ identity")
+        if len({_identity(r) for r in fresh}) != len(fresh):
+            raise PermissionError("ambiguous READ identity")
+        started = perf_counter_ns()
+        versions = {ref: (store, store.cached_read_version(ref)) for ref in fresh}
+        try:
+            manifest = self.control.prepare(fresh)
+            self.imports.install(manifest, fresh)
+        except BaseException as error:
+            self._poison()
+            raise ops.DrainError("READ prepare failed, reconcile remote tickets before reuse") from error
+        with self.foreground.lock, self.background.lock:
+            self._versions.update(versions)
+            self.by_id.update((_identity(ref), ref) for ref in fresh)
+        self._add(prepare_calls=1, prepared_objects=len(fresh), prepare_ns=perf_counter_ns() - started)
+
+    def prepare(self, store, refs):
+        refs = tuple(dict.fromkeys(refs))
+        with self._control, self._safe(), self._guards(store, refs):
+            self._check_versions((r for r in refs if r in self._versions), store)
+            fresh = [r for r in refs if r not in self._versions]
+            if fresh:
+                self._install(store, fresh)
+                self._auto.update(fresh)
+
+    def retain(self, store, refs):
+        refs = tuple(dict.fromkeys(refs))
+        with self._control, self._safe(), self._guards(store, refs):
+            self._check_versions((r for r in refs if r in self._versions), store)
+            fresh = [r for r in refs if r not in self._versions]
+            if fresh:
+                self._install(store, fresh)
+            self._users.update(refs)
+
+        def release():
+            nonlocal refs
+            with self._control, self._safe():
+                last = [r for r in refs if self._users[r] == 1 and r not in self._auto]
+                self._retire(last)
+                self._users.subtract(refs)
+                for r in refs:
+                    if not self._users[r]:
+                        del self._users[r]
+                refs = ()
+        return release
+
+    def _retire(self, refs):
+        if not refs:
+            return
+        try:
+            with self.foreground.lock, self.background.lock:
+                retiring = set(refs)
+                self.background.retire(retiring)
+                self.foreground.retire(retiring)
+                tickets = self.imports.retire(refs)
+                for ref in refs:
+                    self._auto.discard(ref)
+                    del self.by_id[_identity(ref)], self._versions[ref]
+            self.control.retire(tickets)
+        except BaseException as exc:
+            self._poison()
+            raise ops.DrainError("READ retirement unconfirmed") from exc
+        self._add(retire_calls=1, retired_objects=len(refs))
+
+    def discard(self, scope, ref=None):
+        with self._control, self._safe():
+            matching = [r for r, (s, _) in self._versions.items() if scope is s and (ref is None or ref == r)]
+            if any(self._users[r] for r in matching):
+                raise BufferError("cannot retire a shared READ grant")
+            self._retire(matching)
+
+    def close(self):
+        if self.closed:
+            return
+        with self._control, self._safe():
+            if self._users:
+                raise BufferError("READ admissions still live")
+            self._retire(list(self._auto))
+            with self.foreground.lock, self.background.lock:
+                self.foreground.close()
+                self.background.close()
+                try:
+                    if callable(getattr(self.bind, "close", None)):
+                        self.bind.close()
+                    self.imports.close()
+                    self.control.close()
+                    self.staging = None
+                except BaseException as exc:
+                    self._poison()
+                    raise ops.DrainError("READ teardown unconfirmed") from exc
+                self.closed = True
+
+    def gather(self, transfer, items, stream, request_id):
+        started = perf_counter_ns()
+        segments, union = _compile(items)
+        if not segments:
+            return
+        selected = sum(int(spans[:, 2].sum()) for *_, spans in segments)
+        unique = sum(n for ranges in union.values() for _, n in ranges)
+        prepared = perf_counter_ns()
+        control = self._control if self.demand_prepare else nullcontext()
+        with control, self.foreground.lock, self._safe(), self._guards(transfer.store, union), (
+                request_scope(request_id) if request_id is not None else nullcontext()):
+            missing = [r for r in union if r not in self._versions]
+            if missing:
+                if not self.demand_prepare:
+                    raise PermissionError("READ source was not prepared at admission")
+                self._install(transfer.store, missing)
+                self._auto.update(missing)
+                self._add(demand_prepare_calls=1)
+            self._check_versions(union, transfer.store)
+            checked = perf_counter_ns()
+            if self.staging is None:
+                count, extra = self._direct(segments, stream)
+                expected, path = selected, "rh2d"
+            else:
+                count, extra = self._staged(segments, union, unique, stream)
+                expected, path = unique, "pull_staged"
+            if count != expected:
+                raise ops.DrainError("incomplete imported READ windows")
+            self._check_versions(union, transfer.store)
+            self._add(selected_bytes=selected, unique_bytes=unique, plan_ns=prepared - started,
+                      lookup_and_queue_ns=checked - prepared, calls=1)
+            if transfer.profile:
+                transfer._record("read", started, sum(row[0].size for row in segments), selected,
+                                 path, extra, pages=len(segments))
+
+    def _direct(self, segments, stream):
+        from .bridge import _rh2d_destination
+
+        groups = {}
+        for ref, dst, _, _, _, spans in segments:
+            if id(dst) not in groups:
+                target, device_stream = _rh2d_destination(dst, stream)
+                groups[id(dst)] = target, device_stream, []
+            groups[id(dst)][2].extend((ref, *span) for span in spans.tolist())
+        return sum(n for target, cuda, rows in groups.values()
+                   for n in self.foreground.read(rows, target, cuda)), {}
+
+    def _staged(self, segments, union, unique, stream):
+        slab = self.staging
+        if unique > len(ops._bytes(slab, True)):
+            raise BufferError("exact READ batch exceeds staging slab")
+        cuda = ops._tensor(segments[0][1]) and segments[0][1].is_cuda
+        if any(bool(ops._tensor(dst) and dst.is_cuda) != cuda for _, dst, *_ in segments):
+            raise ValueError("mixed READ destinations")
+        if cuda and (not ops._tensor(slab) or not slab.is_pinned() or slab.is_cuda):
+            raise ValueError("GPU staging needs a pinned CPU slab")
+        base, mapped, requests = 0, {}, []
+        for ref, ranges in union.items():
+            size = sum(n for _, n in ranges)
+            mapped[ref] = slab[base:base + size], RangeMap(ranges, size, ref.size)
+            for start, n in ranges:
+                requests.append((ref, start, base, n))
+                base += n
+        copies = []
+        for ref, dst, src, target, pairs, spans in segments:
+            view, mapping = mapped[ref]
+            compact = CompactSource(src, mapping)
+            compact._bind(target, pairs, len(ops._bytes(dst, True)), spans)
+            copies.append((view, dst, compact, target, pairs))
+        count = sum(self.foreground.read(requests, slab))
+        if count != unique:
+            raise ops.DrainError("short staging READ")
+        before = perf_counter_ns()
+        if cuda:
+            done = ops.gather_cached_batch(copies, stream=stream)
+            done.wait()
+            extra = getattr(done, "mapped_stats", {})
+        else:
+            for item in copies:
+                ops.gather_rows(*item, stream=stream).wait()
+            extra = {}
+        return count, dict(extra, pull_copy_ns=perf_counter_ns() - before)

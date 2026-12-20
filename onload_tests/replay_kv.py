@@ -360,6 +360,8 @@ class ReplayKV:
                 del objects, raw
         with self._placement_lock:
             self._check_placement(state, state.pages.values(), True)
+        if state.scope is not None and self.transfer.pull is not None:
+            self.transfer.for_store(state.scope.store).prepare_reads(state.pages.values())
 
     def _pack_local(self, state, layer, pages):
         count = 0
@@ -823,7 +825,7 @@ class ReplayKV:
         if state.scope is None:
             del self.requests[request_id]
             return
-        if self.cache is not None or self.transfer.staged_cache is not None:
+        if self.cache is not None or self.transfer.staged_cache is not None or self.transfer.pull is not None:
             try:
                 self.transfer.for_store(state.scope.store).discard_host_cache()
             except BaseException:
@@ -892,7 +894,9 @@ class ReplayKV:
         finally:
             if self.publish_pool is not None:
                 self.publish_pool.shutdown(wait=True)
-            if self.cache is not None and not self.cache_quarantined:
+            if self.transfer is not None and self.transfer.pull is not None and not self.cache_quarantined:
+                self.transfer.close_reads()
+            elif self.cache is not None and not self.cache_quarantined:
                 self.cache.close()
             if int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0")) or os.getenv("HISPARSE_REUSE_EVENTS") == "1":
                 from hisparse_onload import ops

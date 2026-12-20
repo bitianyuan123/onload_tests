@@ -118,3 +118,99 @@ void hso_urma_coherent_cpu_acquire(void)
     atomic_thread_fence(memory_order_seq_cst);
 #endif
 }
+
+static urma_seg_attr_t read_pool_attr(void)
+{
+    urma_seg_attr_t attr = {0};
+    attr.bs.token_policy = URMA_TOKEN_PLAIN_TEXT;
+    attr.bs.access = URMA_ACCESS_READ;
+    return attr;
+}
+
+int hso_urma_register_read_pool(urma_context_t *ctx, uint64_t va, uint64_t size, uint32_t token,
+                                hso_urma_host_segment *wire, urma_target_seg_t **result)
+{
+    if (!ctx || !va || !size || size > UINT64_MAX - va || !token || !wire || !result)
+        return -EINVAL;
+    urma_seg_cfg_t cfg = {.va = va, .len = size, .token_value.token = token};
+    cfg.flag.bs.token_policy = URMA_TOKEN_PLAIN_TEXT;
+    cfg.flag.bs.access = URMA_ACCESS_READ;
+    *result = urma_register_seg(ctx, &cfg);
+    if (!*result)
+        return -ENODEV;
+    const urma_seg_t *s = &(*result)->seg;
+    if ((*result)->urma_ctx != ctx || s->ubva.va != va || s->len != size ||
+        s->attr.value != read_pool_attr().value || s->ubva.uasid != ctx->uasid ||
+        memcmp(s->ubva.eid.raw, ctx->eid.raw, URMA_EID_SIZE))
+        return -EPROTO;
+    *wire = (hso_urma_host_segment){.uasid = s->ubva.uasid, .token_id = s->token_id, .va = va,
+                                    .length = size, .attr = s->attr.value, .token = token};
+    memcpy(wire->eid, s->ubva.eid.raw, URMA_EID_SIZE);
+    return 0;
+}
+
+int hso_urma_import_read_pool(const hso_urma_lane *lane, const hso_urma_host_segment *wire,
+                              urma_target_seg_t **result)
+{
+    if (!lane || !lane->send || !lane->peer || !lane->send->urma_ctx ||
+        lane->peer->urma_ctx != lane->send->urma_ctx || !wire || !result || !wire->token ||
+        !wire->va || !wire->length || wire->length > UINT64_MAX - wire->va)
+        return -EINVAL;
+    const urma_jetty_id_t *id = &lane->peer->id;
+    if (wire->uasid != id->uasid || memcmp(wire->eid, id->eid.raw, URMA_EID_SIZE))
+        return -EXDEV;
+    if (wire->attr != read_pool_attr().value)
+        return -EACCES;
+    urma_seg_t remote = {.ubva = {.eid = id->eid, .uasid = id->uasid, .va = wire->va},
+                         .len = wire->length, .token_id = wire->token_id, .attr.value = wire->attr};
+    urma_token_t token = {.token = wire->token};
+    urma_import_seg_flag_t flags = {.bs = {.access = URMA_ACCESS_READ, .mapping = URMA_SEG_NOMAP}};
+    *result = urma_import_seg(lane->send->urma_ctx, &remote, &token, 0, flags);
+    if (!*result)
+        return -ENODEV;
+    const urma_seg_t *s = &(*result)->seg;
+    if ((*result)->urma_ctx != lane->send->urma_ctx || s->ubva.va != wire->va || s->len != wire->length ||
+        s->token_id != wire->token_id || s->attr.value != wire->attr || s->ubva.uasid != wire->uasid ||
+        memcmp(s->ubva.eid.raw, wire->eid, URMA_EID_SIZE))
+        return -EPROTO;
+    return 0;
+}
+
+int hso_urma_unimport_read_pool(urma_target_seg_t *seg)
+{
+    return seg && urma_unimport_seg(seg) == URMA_SUCCESS ? 0 : -EIO;
+}
+
+int hso_urma_bind_read_pool(const hso_urma_lane *lane, const hso_urma_slice *source,
+                            const hso_urma_slice *destination, hso_urma_binding *binding)
+{
+    if (!lane || !lane->send || !lane->peer || !source || !source->segment || !destination || !binding ||
+        source->segment->seg.attr.value != read_pool_attr().value)
+        return -EINVAL;
+    const urma_ubva_t *peer = &source->segment->seg.ubva;
+    if (!destination->segment || lane->send->urma_ctx != destination->segment->urma_ctx ||
+        lane->send->urma_ctx != source->segment->urma_ctx || peer->uasid != lane->peer->id.uasid ||
+        memcmp(peer->eid.raw, lane->peer->id.eid.raw, URMA_EID_SIZE))
+        return -EXDEV;
+    *binding = (hso_urma_binding){lane, source, destination, lane->send->jetty_id.id};
+    return 0;
+}
+
+int hso_urma_register_read_local(const hso_urma_lane *lane, uint64_t va, uint64_t size,
+                                 urma_target_seg_t **result)
+{
+    if (!lane || !lane->send || !lane->send->urma_ctx || !va || !size || size > UINT64_MAX - va || !result)
+        return -EINVAL;
+    urma_context_t *ctx = lane->send->urma_ctx;
+    urma_seg_cfg_t cfg = {.va = va, .len = size};
+    cfg.flag.bs.access = URMA_ACCESS_LOCAL_ONLY;
+    *result = urma_register_seg(ctx, &cfg);
+    if (!*result)
+        return -ENODEV;
+    const urma_seg_t *s = &(*result)->seg;
+    if ((*result)->urma_ctx != ctx || s->ubva.va != va || s->len != size ||
+        s->attr.bs.access != URMA_ACCESS_LOCAL_ONLY || s->ubva.uasid != ctx->uasid ||
+        memcmp(s->ubva.eid.raw, ctx->eid.raw, URMA_EID_SIZE))
+        return -EPROTO;
+    return 0;
+}

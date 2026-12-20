@@ -70,19 +70,31 @@ class RegisteredReadQueue(RegisteredWriteQueue):
             if not 1 <= count <= 32:
                 raise PostRejected("invalid URMA READ chain size")
             descriptors = (_Read * count)()
-            local = []
+            ranges = (_Range * (count * 6))()
+            vector = sources is None
+            if vector:
+                sources = (C.c_void_p * count)()
+            n = 0
             for i, (rail, wr_id, local_sges, remote_offset) in enumerate(writes):
                 if rail != self.name or not 1 <= len(local_sges) <= 6:
                     raise PostRejected("invalid URMA READ rail or local SGE count")
-                descriptors[i] = (_uint64(remote_offset), _uint64(wr_id), len(local_sges))
-                local.extend((_uint64(offset), _uint64(length)) for offset, length in local_sges)
-            ranges = (_Range * len(local))(*local)
+                if vector:
+                    index, remote_offset = remote_offset
+                    if type(index) is not int or not 0 <= index < len(self._sources):
+                        raise PostRejected("source outside authorized READ set")
+                    sources[i] = self._sources[index]
+                desc = descriptors[i]
+                desc.src_offset, desc.wr_id, desc.count = _uint64(remote_offset), _uint64(wr_id), len(local_sges)
+                for offset, length in local_sges:
+                    part = ranges[n]
+                    part.offset, part.length = _uint64(offset), _uint64(length)
+                    n += 1
         except (TypeError, ValueError) as exc:
             raise PostRejected("invalid URMA READ chain") from exc
         binding = self._binding
         accepted, status = C.c_uint32(), C.c_int()
         rc = post(
-            binding.lane, sources, binding.destination, descriptors, count, ranges, len(ranges),
+            binding.lane, sources, binding.destination, descriptors, count, ranges, n,
             C.byref(accepted), C.byref(status))
         if rc < 0:
             raise PostRejected(f"URMA READ validation failed on {self.name}: {rc}")
@@ -99,19 +111,10 @@ class RegisteredReadVectorQueue(_VectorBindings, RegisteredReadQueue):
         super().__init__(library, rail, self._capsules[0], cq_batch=cq_batch)
         if not hasattr(library, "hso_urma_post_read_vector_chain"):
             raise NotImplementedError("multi-source READ ABI unavailable")
+        self._sources = tuple(b.source for b in self.bindings)
 
     def post_chain(self, writes):
-        if not 1 <= len(writes) <= 32:
-            raise PostRejected("invalid READ list")
-        selected, descriptors = [], []
-        for rail, number, local, remote in writes:
-            index, offset = remote
-            if type(index) is not int or not 0 <= index < len(self.bindings):
-                raise PostRejected("source outside authorized READ set")
-            selected.append(self.bindings[index].source)
-            descriptors.append((rail, number, local, offset))
-        pointers = (C.c_void_p * len(selected))(*selected)
-        return self._submit(descriptors, self._library.hso_urma_post_read_vector_chain, pointers)
+        return self._submit(writes, self._library.hso_urma_post_read_vector_chain, None)
 
 
 class RegisteredReadGroup(OwnerWriteGroup):

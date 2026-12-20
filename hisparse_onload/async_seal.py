@@ -36,6 +36,13 @@ def _commit(store, lease, op_id, size):
         raise
 
 
+def _commit_scope(tx, lease, op_id, size):
+    ref, cost = _commit(tx.store, lease, op_id, size)
+    if getattr(tx, "pull", None) is not None:
+        tx.prepare_reads([ref])
+    return ref, cost
+
+
 class DeferredSeals:
     def __init__(self):
         self.depth = int(os.getenv("HISPARSE_ASYNC_SEAL_DEPTH", "0"))
@@ -130,12 +137,12 @@ class DeferredSeals:
             if not inline:
                 if self.executor is None:
                     self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal")
-                future = self.executor.submit(_commit, store, lease, op_id, tail.size)
+                future = self.executor.submit(_commit_scope, tx, lease, op_id, tail.size)
         except BaseException:
             store.abort(lease)
             raise
         if inline:
-            ref, cost = _commit(store, lease, op_id, tail.size)
+            ref, cost = _commit_scope(tx, lease, op_id, tail.size)
             install(ref)
         else:
             self.jobs.append((future, tail, install))

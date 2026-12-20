@@ -27,7 +27,7 @@ class ReadResult:
 
 
 def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold,
-          *, contiguous=False, next_rail=0):
+          *, contiguous=False, next_rail=0, fanout=False):
     if not 1 <= len(spans) <= 4096:
         raise ValueError("expected 1..4096 READ spans")
     ordered, total = _destination_order(spans, source_bytes, destination_bytes)
@@ -35,7 +35,11 @@ def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_s
         raise ValueError("READ plan exceeds WR budget")
     # A READ has a contiguous remote source, dual to a WRITE's contiguous remote destination.
     transposed = [(local, remote, size) for remote, local, size in ordered]
-    runs, _ = _destination_order(transposed, destination_bytes, source_bytes)
+    if fanout:
+        # Repeating a remote source is safe. Local targets were checked for overlap above.
+        runs = sorted(transposed, key=lambda part: part[1])
+    else:
+        runs, _ = _destination_order(transposed, destination_bytes, source_bytes)
     count = min(len(rails), total) if total >= threshold else 1
     home = 0
     if contiguous and count == 1 and len(rails) > 1:
@@ -157,9 +161,9 @@ class RegisteredReadSession:
             flat.append((self._starts[i] + offset, _bounded_integer(dst, "destination", 0), n))
         return flat
 
-    def read(self, spans, *, generation):
+    def read(self, spans, *, generation, fanout=False):
         """Use (src, dst, n) for one extent or (index, src, dst, n) for a tuple of extents."""
-        if type(generation) is not int or generation != self._generation:
+        if type(generation) is not int or generation != self._generation or type(fanout) is not bool:
             raise PermissionError("wrong READ generation")
         with self._lock:
             self._check()
@@ -167,7 +171,8 @@ class RegisteredReadSession:
             if self._starts is not None:
                 spans = self._indexed_spans(spans)
             requests = _plan(spans, self._source, self._destination, self._rails, self._max_bytes,
-                             self._max_sge, self._threshold, contiguous=self._contiguous, next_rail=self._next_rail)
+                             self._max_sge, self._threshold, contiguous=self._contiguous, next_rail=self._next_rail,
+                             fanout=fanout)
             if self._next + len(requests) > 1 << 64:
                 raise OverflowError("rotate exhausted READ session")
             self._fence(deadline)
@@ -243,6 +248,10 @@ class RegisteredReadSession:
             raise DrainError("READ data visibility unknown")
         self._remaining(deadline)
         return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, dict(moved))
+
+    @property
+    def rails(self):
+        return self._rails
 
     def queue_stats(self):
         with self._lock:

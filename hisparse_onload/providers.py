@@ -127,3 +127,17 @@ def open_multirail_provider(settings, reader, owner, *, profile, integrity_mode=
     transport = factory(reader=reader, owner=owner, rails=rails, **transport_settings)
     return MultiRailProvider(transport, rails, profile=profile, integrity_mode=integrity_mode,
                              integrity_sample_bps=integrity_sample_bps, read_policy=read_policy, **provider_options)
+
+
+def open_pull_transport(config, reader, owner, *, mode, profile, namespace):
+    from .pull_transport import PullTransport
+
+    options = config.get("options", {})
+    if not isinstance(options, dict):
+        raise ValueError("read_transport.options must be an object")
+    factory = _installed_factory("hisparse_onload.pull_transports", config.get("provider"))
+    tx = factory(reader=reader, owner=owner, mode=mode, profile=profile, namespace=namespace,
+                 options=dict(options))
+    if not isinstance(tx, PullTransport):
+        raise TypeError("pull provider must return a PullTransport")
+    return tx

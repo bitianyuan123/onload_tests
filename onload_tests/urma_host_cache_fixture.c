@@ -46,7 +46,9 @@ urma_status_t urma_unregister_seg(urma_target_seg_t *segment)
 urma_target_seg_t *urma_import_seg(urma_context_t *ctx, urma_seg_t *seg, urma_token_t *token,
                                    uint64_t addr, urma_import_seg_flag_t flags)
 {
-    if (!token->token || flags.bs.mapping != URMA_SEG_NOMAP || addr || flags.bs.access != URMA_ACCESS_WRITE)
+    if (!token->token || flags.bs.mapping != URMA_SEG_NOMAP || addr ||
+        (flags.bs.access != URMA_ACCESS_WRITE && flags.bs.access != URMA_ACCESS_READ) ||
+        (flags.bs.access == URMA_ACCESS_READ && seg->attr.bs.access != URMA_ACCESS_READ))
         return NULL;
     urma_target_seg_t *segment = calloc(1, sizeof(*segment));
     if (!segment)

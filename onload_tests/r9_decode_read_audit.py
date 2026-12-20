@@ -21,7 +21,8 @@ def audit(name, report):
         raise ValueError("unexpected manifest lookup count")
     unique = report["unique_source_bytes"]
     materialized = report["measured_source_bytes"]
-    if not unique or materialized is None:
+    pull = report.get("capabilities", {}).get("intervals") == "pull"
+    if not unique or (materialized is None and not pull):
         raise ValueError("missing source counters")
     rails = report["evidence"]["rails"].values()
     def total(key):
@@ -36,7 +37,8 @@ def audit(name, report):
                 pipeline_retries=route.get("read_pipeline_window_retries", 0),
                 selected=report["selected_bytes"], unique=unique, cold=report["cold_group_bytes"],
                 planned=report["planned_source_bytes"], materialized=materialized,
-                materialized_per_unique=materialized / unique,
+                materialized_per_unique=None if materialized is None else materialized / unique,
+                **({"pull": {k: v for k, v in route.items() if k.startswith("pull_")}} if pull else {}),
                 directory_queries=None, physical_transport_verified=False)
 
 

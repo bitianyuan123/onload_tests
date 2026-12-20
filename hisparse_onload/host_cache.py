@@ -3,7 +3,7 @@
 from bisect import bisect_left
 from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from mmap import PAGESIZE
 from threading import Condition, Lock
 from weakref import WeakValueDictionary
@@ -63,7 +63,7 @@ class HostPageCache:
     """One fixed byte slab per cache. Hold each lease until device access has drained."""
 
     def __init__(self, capacity_bytes, *, pin_memory=True, prefetch_workers=1, max_pending=1, history_entries=4096,
-                 register_with=None, fill_workers=1, fill_cq_mode="serial", reuse_window_bytes=0):
+                 register_with=None, fill_workers=1, fill_cq_mode="serial", reuse_window_bytes=None, background_read=None):
         if any(type(n) is not int or n <= 0 for n in (capacity_bytes, prefetch_workers, max_pending, history_entries)):
             raise ValueError("expected positive byte capacity, prefetch limits and history limit")
         if type(pin_memory) is not bool:
@@ -76,8 +76,17 @@ class HostPageCache:
             raise ValueError("fill concurrency requires a dualreg cache")
         if fill_workers > 1 and fill_cq_mode == "serial":
             raise ValueError("concurrent fills require per_group CQ or exclusive post-to-drain ownership")
+        if reuse_window_bytes is None:
+            reuse_window_bytes = 0 if background_read is None else capacity_bytes
         if type(reuse_window_bytes) is not int or reuse_window_bytes < 0:
             raise ValueError("reuse_window_bytes must be nonnegative")
+        self.background_read = None
+        if background_read is not None:
+            from .background_read import BackgroundRead
+            if (not isinstance(background_read, dict) or register_with is None or fill_workers != 1
+                    or prefetch_workers != 1 or fill_cq_mode != "serial"):
+                raise ValueError("background READ requires a registered cache with one serial fill and prefetch worker")
+            self.background_read = BackgroundRead(self, **background_read)
         self.reuse_window_bytes = reuse_window_bytes
         self.fill_workers = fill_workers
         self.fill_cq_mode = fill_cq_mode
@@ -178,6 +187,9 @@ class HostPageCache:
             page.unused_prefetch = False
         return lease
 
+    def foreground(self):
+        return self.background_read.foreground() if self.background_read is not None else nullcontext()
+
     def try_acquire(self, scope, ref):
         return self.observe(scope, ref, 1)[0]
 
@@ -191,13 +203,16 @@ class HostPageCache:
                 return None, False
             key = identity + (self._version(scope, ref),)
             self._counts["lookups"] += 1
-            if self.reuse_window_bytes:
+            repeated = self.background_read is not None and self.background_read.repeated(key)
+            if self.reuse_window_bytes and not repeated:
                 self._demand_bytes += ref.size
             page = self._pages.get(key)
             if page is not None and not page.loading:
                 self._counts["hits"] += 1
                 return self._hold(page), False
             self._counts["misses"] += 1
+            if repeated:
+                return None, False
             _, count, last = self._history.pop(key, (None, 0, 0))
             if count and self.reuse_window_bytes and self._demand_bytes - last > self.reuse_window_bytes:
                 self._counts["stale_observations"] += 1
@@ -229,6 +244,8 @@ class HostPageCache:
             key = identity + (self._version(scope, ref),)
             page = self._pages.get(key)
             if page is None:
+                return None
+            if page.loading and self.background_read is not None:
                 return None
             if page.loading:
                 self._counts["pending_joins"] += 1
@@ -281,12 +298,12 @@ class HostPageCache:
             if not page.readers:
                 self._free(page)
 
-    def _reserve(self, scope, ref, prefetched):
+    def _reserve(self, scope, ref, prefetched, *, candidate=None):
         identity = self._identity(scope, ref)
         if self._unavailable(scope, identity):
             return None
         key = identity + (self._version(scope, ref),)
-        if key in self._pages:
+        if key in self._pages or (candidate is not None and candidate.key != key):
             return None
         if ref.size > self.capacity_bytes - self._used + self._evictable_bytes:
             self._counts["capacity_bypasses"] += 1
@@ -298,7 +315,11 @@ class HostPageCache:
                         self._holes.pop(i)
                     else:
                         self._holes[i] = (lo + ref.size, hi)
-                    page = _Page(scope, ref, key, lo, prefetched)
+                    if candidate is not None:
+                        page = candidate
+                        page.offset = lo
+                    else:
+                        page = _Page(scope, ref, key, lo, prefetched)
                     self._pages[key] = page
                     self._track(key)
                     self._used += ref.size
@@ -327,6 +348,8 @@ class HostPageCache:
             current = False
         with self._changed:
             self._active_fills.discard(page)
+            if self.background_read is not None:
+                self.background_read.complete(page)
             if page in self._pipeline:
                 self._pipeline.remove(page)
                 self._pipeline_bytes -= page.size
@@ -427,6 +450,9 @@ class HostPageCache:
                 return None
             self._active_fills.add(page)
             self._counts["pipeline_peak_active"] = max(self._counts["pipeline_peak_active"], len(self._active_fills))
+        return self._execute_registered_fill(page, take_lease=take_lease)
+
+    def _execute_registered_fill(self, page, *, take_lease):
         try:
             visible = page.scope.read_into_host_cache(page.ref, self._registration, page.offset)
             if type(visible) is not int or visible != page.size:
@@ -443,8 +469,8 @@ class HostPageCache:
 
     def fill_for_read(self, scope, ref):
         """Fill an admitted cold page in place and hold it through its first H2D."""
-        if self.fill_path != "dualreg":
-            raise RuntimeError("in-place fill requires a registered cache")
+        if self.fill_path != "dualreg" or self.background_read is not None:
+            raise RuntimeError("in-place demand fill requires a foreground registered cache")
         with self._changed:
             page = self._reserve(scope, ref, False)
             if page is None:
@@ -506,7 +532,8 @@ class HostPageCache:
         with self._changed:
             if self._unavailable(scope, self._identity(scope, ref)):
                 return False
-            if self.reuse_window_bytes and not self.should_admit(scope, ref, 1):
+            minimum = self.background_read.minimum if self.background_read is not None else int(bool(self.reuse_window_bytes))
+            if minimum and not self.should_admit(scope, ref, minimum):
                 self._counts["cold_hint_bypasses"] += 1
                 return False
             if validate is not None:
@@ -515,6 +542,9 @@ class HostPageCache:
             if window is not None and self._prefetch_bytes + ref.size > window // 2:
                 self._counts["prefetch_window_bypasses"] += 1
                 return False
+            if self.background_read is not None:
+                key = self._identity(scope, ref) + (self._version(scope, ref),)
+                return self.background_read.offer(_Page(scope, ref, key, None, True))
             if self._pending >= self._pending_limit:
                 self._counts["prefetch_queue_bypasses"] += 1
                 return False
@@ -532,7 +562,29 @@ class HostPageCache:
             self._counts["prefetch_submitted"] += 1
             return True
 
+    def drain_background(self, scope, refs):
+        """Before releasing READ grants, cancel only their queued hints and drain accepted DMA."""
+        if self.background_read is None:
+            return
+        with self._changed:
+            self._check_health()
+            pending = {page for page in self._prefetches if page.scope is scope}
+        if not pending:
+            return
+        keys = {page.key[:-1] for page in pending}
+        for ref in refs:
+            keys.discard(self._identity(scope, ref))
+            if not keys:
+                break
+        affected = {page for page in pending if page.key[:-1] not in keys}
+        with self._changed:
+            self.background_read.cancel_pages(affected)
+            self._changed.wait_for(lambda: affected.isdisjoint(self._prefetches))
+            self._check_health()
+
     def wait_prefetch(self):
+        if self.background_read is not None and self.background_read.in_foreground:
+            raise RuntimeError("cannot drain background READs inside a foreground gather")
         with self._changed:
             accepted = self._prefetches | self._pipeline
             self._changed.wait_for(lambda: accepted.isdisjoint(self._prefetches) and accepted.isdisjoint(self._pipeline))
@@ -556,6 +608,8 @@ class HostPageCache:
             self._retiring.add(identity)
         try:
             with self._changed:
+                if self.background_read is not None:
+                    self.background_read.cancel(identity=identity)
                 self._forget(identity)
                 self._changed.notify_all()
                 self._changed.wait_for(lambda: identity not in self._fills_by_object)
@@ -570,6 +624,8 @@ class HostPageCache:
         """Call before closing this SDK read authority; older leases retain their slots."""
         with self._changed:
             self._retired_scopes[id(scope)] = scope
+            if self.background_read is not None:
+                self.background_read.cancel(scope=scope)
             for identity in tuple(self._scope_keys.get(id(scope), ())):
                 self._forget(identity)
             self._changed.notify_all()
@@ -583,6 +639,8 @@ class HostPageCache:
     def _close(self):
         with self._changed:
             self._closed = True
+            if self.background_read is not None:
+                self.background_read.cancel()
             for page in list(self._pages.values()):
                 self._retire(page)
             self._history.clear()
@@ -621,6 +679,8 @@ class HostPageCache:
                       "registered_fill_pages", "registered_fill_bytes", "cpu_copy_bytes", "quarantined_bytes",
                       "pipeline_submitted", "pipeline_failures", "pipeline_peak_active", "pipeline_window_bypasses")
             counts = {k: self._counts[k] for k in fields}
+            if self.background_read is not None:
+                counts.update(self.background_read.stats())
             allocated = 0 if self._arena is None else self.capacity_bytes
             reg = self._registration.stats() if self._registration is not None else self._registration_stats
             return dict(counts, reuse_window_bytes=self.reuse_window_bytes, fill_path=self.fill_path, slab_registrations=int(self.fill_path == "dualreg"), registration=reg,

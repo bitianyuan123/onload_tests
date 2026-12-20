@@ -21,8 +21,8 @@ _quarantine = []
 
 
 def _stats(values):
-    median, p99 = np.percentile(values, [50, 99])
-    return dict(n=len(values), p50=float(median), p99=float(p99), max=max(values))
+    median, p95, p99 = np.percentile(values, [50, 95, 99])
+    return dict(n=len(values), p50=float(median), p95=float(p95), p99=float(p99), max=max(values))
 
 
 def _counters(tx):
@@ -42,10 +42,12 @@ def _delta(after, before):
     return changes
 
 
-def _settings(config, other, mode, device):
+def _settings(config, other, mode, device, hybrid=False):
     if mode not in ("staged", "required") or device not in ("cpu", "cuda"):
         raise ValueError("select staged or required and cpu or cuda")
-    if mode == "required" and (device != "cuda" or config.get("host_cache") is not None):
+    if hybrid and (mode != "required" or not config.get("host_cache", {}).get("background_read")):
+        raise ValueError("hybrid replay requires explicit background READ")
+    if mode == "required" and (device != "cuda" or (config.get("host_cache") is not None and not hybrid)):
         raise ValueError("strict required needs a CUDA destination without host caching")
     if config.get("rh2d_mode", mode) != mode:
         raise ValueError("configured route differs from requested route")
@@ -92,8 +94,8 @@ def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout
 
 def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10, seed=1, objects=4,
         ranges=2, row_bytes=576, page_rows=64, pattern="mixed", cold_groups=4, announce=None,
-        group_refs=True, warm_ranges=False, fanout=1, step_records=None):
-    _settings(config, writer_config, mode, device)
+        group_refs=True, warm_ranges=False, fanout=1, step_records=None, hybrid=False):
+    _settings(config, writer_config, mode, device, hybrid)
     if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups, fanout))
             or type(seed) is not int or seed < 0 or type(warmup) is not int or warmup < 0
             or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed")):
@@ -122,7 +124,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
             writer = reader
         tx = PageTransfer(reader, profile=True)
         retained.append(tx)
-        caps = negotiate(tx, device, require_direct=mode == "required")
+        caps = negotiate(tx, device, require_direct=mode == "required" and not hybrid)
         expected = config.get("backend", "datasystem")
         if caps.route != mode or (expected != "plugin" and caps.backend != expected):
             raise RuntimeError("backend or route mismatch")
@@ -141,7 +143,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         start = perf_counter_ns()
         admission = context.enter_context(admit_prefix(tx, schema, schema, handles, device=device,
                                                       group_refs=group_refs, warm_ranges=warm_ranges,
-                                                      require_direct=mode == "required"))
+                                                      require_direct=mode == "required" and not hybrid))
         admit_ns = perf_counter_ns() - start
         admission_delta = _delta(_counters(tx), before)
         if len(admission) != len(handles) or any(admission.reference(i, "kv") != refs[i // fanout]
@@ -184,14 +186,26 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         route = evidence["transfer"]
         read_pages = steps * objects * fanout
         selected = read_pages * ranges * row_bytes
+        local_hits = route.get("read_host_cache_pages", 0) if hybrid else 0
         if (route.get("read_pages") != read_pages or route.get("read_selected_bytes") != selected
                 or route.get("read_rh2d_fallback_pages") or route.get("read_rh2d_pages", 0) !=
-                (read_pages if mode == "required" else 0)):
+                (read_pages - local_hits if mode == "required" else 0)):
             raise RuntimeError("incomplete transfer accounting or route fallback")
         # Each consumer shifts the stride-two selection by one row of the same cycle.
         unique_rows = min(page_rows // gcd(page_rows, 2), ranges + fanout - 1)
         unique = steps * objects * unique_rows * row_bytes
-        if mode == "staged":
+        if tx.pull_foreground:
+            lane = "pull_staged" if mode == "staged" else "pull_gpu"
+            raw = planned = route.get("pull_unique_bytes", 0)
+            materialized = None  # Admission pinning and B SDK counters belong to the owner.
+            target = selected - (route.get("read_host_cache_selected_bytes", 0) if hybrid else 0)
+            if (route.get("pull_selected_bytes", 0) != target or (not hybrid and raw != unique)
+                    or route.get(lane + "_bytes", 0) != (target if mode == "required" else raw)
+                    or route.get(lane + "_completions", 0) != route.get(lane + "_wrs", 0)
+                    or route.get("pull_prepare_calls") or route.get("pull_demand_prepare_calls")
+                    or evidence["sdk"].get("read_native_calls") or evidence["sdk"].get("resolve_calls")):
+                raise RuntimeError("unexpected pull control work or incomplete READ evidence")
+        elif mode == "staged":
             materialized = evidence["sdk"].get("materialized_bytes", 0)
             raw = route.get("read_sparse_raw_cold_bytes")
             planned = route.get("read_sparse_planned_bytes")
@@ -205,8 +219,12 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         else:
             raw = planned = materialized = None
         all_hot = (staged_all_hot(route, read_pages) if mode == "staged"
-                   else owner_all_hot(route, evidence["rails"], read_pages))
-        if tx.read_policy.mode == "exact" and getattr(reader, "integrity_mode", None) == "standard":
+                   else local_hits == read_pages or owner_all_hot(route, evidence["rails"], read_pages - local_hits))
+        if hybrid and local_hits == read_pages and not tx.pull_foreground:
+            raw = planned = materialized = 0
+        if tx.pull_foreground:
+            all_hot = local_hits == read_pages
+        elif tx.read_policy.mode == "exact" and getattr(reader, "integrity_mode", None) == "standard":
             if all_hot:
                 raw = planned = 0
             if (not raw and not all_hot) or planned != raw or materialized is None or materialized > planned:
@@ -231,8 +249,9 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         tx.clear_staged_cache()
         context.close()
         release_ns = perf_counter_ns() - start
-        if tx.host_cache is not None:
-            tx.host_cache.close()
+        start = perf_counter_ns()
+        tx.close_reads()
+        teardown_ns = perf_counter_ns() - start
         if reader.window_used or writer.window_used:
             raise BufferError("outstanding windows after drain")
         if reader is not writer and callable(getattr(reader, "close", None)):
@@ -252,7 +271,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 unique_source_bytes=unique, cold_group_bytes=raw, planned_source_bytes=planned,
                 measured_source_bytes=materialized, all_hot_no_steady_cold_evidence=all_hot,
                 source_amplification=None if materialized is None else materialized / unique,
-                release_ns=release_ns, purge_ns=purge_ns,
+                release_ns=release_ns, teardown_ns=teardown_ns, purge_ns=purge_ns,
                 group_refs=group_refs, prepared_range_keys=admission.prepared_keys,
                 selected_bytes=selected, output_sha256=digest.hexdigest(), steps=timing, evidence=evidence,
                 all_hit_unchanged=True, physical_transport_verified=False)
@@ -265,6 +284,7 @@ def main():
     parser.add_argument("--step-output", type=Path, help="diagnostic JSONL, sampled outside the gather timer")
     parser.add_argument("--group-refs", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--warm-ranges", action="store_true")
+    parser.add_argument("--hybrid", action="store_true", help="allow explicit background READ with required cold misses")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--mode", choices=("staged", "required"), required=True)
     parser.add_argument("--pattern", choices=("hot", "cold", "mixed"), default="mixed")
