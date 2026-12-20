@@ -75,7 +75,14 @@ def _options(a):
     if a.arm == "lease" and not (0 <= a.lease_reserve_bytes <= a.window_bytes - _PITCH
                                   and a.window_bytes >= 2 * _PITCH and a.cache_bytes >= _PITCH):
         raise ProbeError("reserve at least one retained page and one working page")
-    if a.admission_hits != 1 and a.arm not in ("lease", "repeat", "page-copy"):
+    if a.row_cache_bytes:
+        if not resident or a.direct_policy != "exact" or a.row_cache_bytes < 584:
+            raise ProbeError("row cache needs a resident exact arm and at least 584 bytes")
+        if a.row_cache_direct_fill and not a.mapped:
+            raise ProbeError("direct row placement needs a mapped consumer")
+    elif a.row_cache_direct_fill or a.row_cache_policy != "segmented":
+        raise ProbeError("row placement or eviction options require --row-cache-bytes")
+    if a.admission_hits != 1 and not a.row_cache_bytes and a.arm not in ("lease", "repeat", "page-copy"):
         raise ProbeError("unsupported cache admission policy")
     if a.ipc != "configured" and not a.config:
         raise ProbeError("IPC selection requires a DataSystem deployment")
@@ -103,7 +110,7 @@ def _options(a):
                 HISPARSE_MAP_HOST="0", HISPARSE_BATCH_ACQUIRE="1",
                 HISPARSE_STAGED_ACQUIRE_PAGES=str(0 if lab or resident or a.arm == "registered" else a.acquire),
                 HISPARSE_STAGED_SUBMIT_PAGES=str(0 if lab or resident or a.arm == "registered" else a.submit),
-                HISPARSE_LAB_MAPPED_GATHER=str(int(mapped)), HISPARSE_STAGED_CACHE_ADMISSION_HITS=str(a.admission_hits),
+                HISPARSE_LAB_MAPPED_GATHER=str(int(mapped)), HISPARSE_STAGED_CACHE_ADMISSION_HITS=str(1 if a.row_cache_bytes else a.admission_hits),
                 HISPARSE_STAGED_CACHE_BYTES=str(a.cache_bytes if a.arm in ("repeat", "page-copy") else 0),
                 HISPARSE_LAB_LEASE_BYTES=str(a.cache_bytes if a.arm == "lease" else 0),
                 HISPARSE_LAB_LEASE_RESERVE_BYTES=str(a.lease_reserve_bytes),
@@ -252,8 +259,14 @@ class Reader:
                        open_direct(self.a.direct_config, self.store, self.a.arm.removeprefix("urma-")))
         except NotImplementedError as exc:
             raise Unsupported(str(exc)) from exc
-        self.direct = DirectGather(self.store, session, first, self.a.direct_policy, self.a.overread_bps,
-                                   pipeline=self.a.pipeline, tile_pages=self.a.tile_pages, second=second)
+        try:
+            self.direct = DirectGather(self.store, session, first, self.a.direct_policy, self.a.overread_bps,
+                                       pipeline=self.a.pipeline, tile_pages=self.a.tile_pages, second=second,
+                                       row_cache_bytes=self.a.row_cache_bytes, admission_hits=self.a.admission_hits,
+                                       row_cache_policy=self.a.row_cache_policy, direct_fill=self.a.row_cache_direct_fill)
+        except BaseException:
+            session.close()
+            raise
         self.source.private_batch = self.direct.gather
         prepared = perf_counter_ns()
         self.direct.prepare(self.source.pages.values())
@@ -617,6 +630,9 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                 if reader.direct:
                     refs = [p for k, p in reader.source.pages.items() if k != 65 or not reader.tail]
                     summary["direct_final"] = reader.direct.session.stats()
+                    if reader.direct.row_cache:
+                        summary["row_cache"] = dict(reader.direct.row_cache.snapshot(), policy=a.row_cache_policy,
+                                                    admission_hits=a.admission_hits, direct_fill=a.row_cache_direct_fill)
                 summary.update(a_replicas_final=_placement(a, refs), window_bytes=reader.store.window_bytes,
                                peak_window_bytes=reader.store.peak_window_bytes)
                 if a.arm == "registered":
@@ -637,6 +653,11 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
         summary["registration_after_close"] = reader.tx.host_cache.stats()["registration"]
     if reader and reader.direct:
         summary["direct_after_close"] = reader.direct.session.stats()
+        if reader.direct.row_cache:
+            after = reader.direct.row_cache.snapshot()
+            summary["row_cache_after_close"] = after
+            if after["rows"] or after["pages"] or after["held_rows"]:
+                raise ProbeError("cache entries survived owner release")
     if reader and a.verify_reclaim:
         summary["reclaim"] = reader.verify_reclaimed()
     if reader and reader.tx.staged_cache is not None:
@@ -653,8 +674,16 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
     if a.sequence == "decode" and len(measured) > 1:
         summary["later_steps"] = _summarize(measured[1:])
     totals = summary["totals"]
+    if reader and reader.direct and reader.direct.row_cache:
+        hits, misses = totals.get("row_cache_hits", 0), totals.get("row_cache_misses", 0)
+        batches = totals.get("row_cache_batches", 0)
+        if not hits + misses or not batches:
+            raise ProbeError("no row cache lookups")
+        summary["row_cache"].update(hit_fraction=hits / (hits + misses),
+                                    full_batch_fraction=totals.get("row_cache_full_batches", 0) / batches,
+                                    skipped_source_bytes=hits * 584)
     if reader and reader.direct and a.pipeline != "sync" and a.device == "cuda":
-        if totals.get("direct_slot_completions", 0) != totals.get("direct_transfers"):
+        if totals.get("direct_slot_completions", 0) != totals.get("row_cache_tiles", totals.get("direct_transfers")):
             raise ProbeError("unconfirmed GPU slot recycling")
     if a.mapped or a.arm == "mapped":
         summary["mapped_confirmed"] = (totals.get("read_lab_mapped_payload_bytes", 0) == summary["selected_bytes"] - totals.get("read_tail_pages", 0) * 584
@@ -667,9 +696,17 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
     local = arm == "local-direct"
     if local and (wrs or totals.get("direct_control_calls") or totals.get("direct_local_copy_bytes") != totals.get("direct_bytes")):
         raise ProbeError("local lease path or copy evidence missing")
-    if (batches <= 0 or (not local and (wrs <= 0 or totals.get("direct_cqe_count") != wrs))
-            or totals.get("direct_bytes", 0) <= 0 or totals["direct_bytes"] != totals.get("read_direct_planned_bytes")
-            or batches != totals.get("read_submits") or totals.get("read_native_calls") or totals.get("materializations")
+    hits, misses = totals.get("row_cache_hits", 0), totals.get("row_cache_misses", 0)
+    cached = bool(totals.get("row_cache_tiles"))
+    full = cached and hits > 0 and not misses
+    moved = totals.get("direct_bytes", 0)
+    if cached and (misses * 584 != moved or totals["row_cache_tiles"] != batches + totals.get("row_cache_full_tiles", 0)
+                   or hits < 0 or misses < 0 or not 0 < (hits + misses) * 584 <= totals["read_selected_bytes"]):
+        raise ProbeError("inconsistent row-cache coverage")
+    if ((full and (batches or wrs or totals.get("direct_cqe_count") or moved or totals.get("direct_metadata_hits")))
+            or (not full and (batches <= 0 or moved <= 0 or (not local and (wrs <= 0 or totals.get("direct_cqe_count") != wrs))))
+            or moved != totals.get("read_direct_planned_bytes", 0)
+            or batches != totals.get("read_submits", 0) or totals.get("read_native_calls") or totals.get("materializations")
             or totals.get("direct_prepare_calls") or totals.get("direct_retire_calls")
             or totals.get("direct_source_copy_bytes") or totals.get("direct_owner_registrations")
             or totals.get("direct_imports") or totals.get("direct_pool_registered_bytes")
@@ -677,15 +714,15 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
         raise ProbeError("incomplete URMA evidence or unexpected SDK access in reader")
     if policy is not None:
         useful, extra = totals.get("read_direct_useful_bytes", 0), totals.get("read_direct_extra_bytes", 0)
-        if (not 0 < useful <= totals["read_selected_bytes"] or extra < 0 or useful + extra != totals["direct_bytes"]
+        if ((not full and not 0 < useful <= totals["read_selected_bytes"]) or extra < 0 or useful + extra != moved
                 or (policy == "exact" and extra) or (policy == "adaptive" and extra * 10000 > useful * overread_bps)):
             raise ProbeError("inconsistent or excessive registered payload")
     if totals.get("direct_metadata_hits", 0) < batches:
         raise ProbeError("missing resident metadata lookups")
     if arm == "urma-read" and (totals.get("direct_control_calls") or totals.get("direct_write_requests")):
         raise ProbeError("one-sided read used a control request during onload")
-    if arm == "urma-write" and (totals.get("direct_write_requests") != batches
-                                or totals.get("direct_control_calls") != batches):
+    if arm == "urma-write" and (totals.get("direct_write_requests", 0) != batches
+                                or totals.get("direct_control_calls", 0) != batches):
         raise ProbeError("missing owner WRITE requests")
 
 
@@ -695,8 +732,8 @@ def _check_gpu_submits(summary):
     counts = summary["totals"]
     mapped = summary.get("mapped_confirmed") is True
     fused = summary.get("runtime", {}).get("fuse_h2d", False) and not mapped
-    batches = counts["direct_transfers"]
-    size = counts["direct_bytes"] + counts["read_direct_descriptor_bytes"]
+    batches = counts.get("row_cache_tiles", counts.get("direct_transfers", 0))
+    size = counts.get("direct_bytes", 0) + 584 * counts.get("row_cache_hits", 0) + counts["read_direct_descriptor_bytes"]
     if (counts.get("read_direct_h2d_calls", 0) != (0 if mapped else (1 if fused else 2) * batches)
             or counts.get("read_direct_fused_h2d_calls", 0) != (batches if fused else 0)
             or counts.get("read_direct_h2d_bytes", 0) != (0 if mapped else size)):
@@ -850,6 +887,9 @@ def arguments(argv=None):
     p.add_argument("--lease-reserve-bytes", type=int, default=0)
     p.add_argument("--admission-hits", type=int, choices=(1, 2), default=1)
     p.add_argument("--cache-entries", type=int, default=512)
+    p.add_argument("--row-cache-bytes", type=int, default=0, help="reserve C4 rows within the registered staging slab")
+    p.add_argument("--row-cache-policy", choices=("segmented", "lru"), default="segmented")
+    p.add_argument("--row-cache-direct-fill", action="store_true", help="mapped consumer reads directly placed rows")
     p.add_argument("--lab-client", action="store_true", help="historical KVClient with the bundled page adapter")
     p.add_argument("--owner-id")
     p.add_argument("--consumer-id")

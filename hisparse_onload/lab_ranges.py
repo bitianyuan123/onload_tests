@@ -1,7 +1,7 @@
 """Compact C4 reads for the Lab replay. One consumer owns a session and its CUDA scratch."""
 
 from array import array
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from operator import index
 from os import environ
@@ -327,7 +327,8 @@ def tiles(plan, pages):
 
 class DirectGather:
     def __init__(self, store, session, consumer, policy, overread_bps=500, *,
-                 pipeline="sync", tile_pages=8, second=None):
+                 pipeline="sync", tile_pages=8, second=None, row_cache_bytes=0,
+                 admission_hits=1, row_cache_policy="segmented", direct_fill=False):
         if pipeline not in ("sync", "event", "tiled") or tile_pages <= 0:
             raise ValueError("invalid pipeline or tile size")
         if pipeline != "sync" and (second is None or second is consumer):
@@ -335,6 +336,15 @@ class DirectGather:
         self.store, self.session, self.consumer = store, session, consumer
         self.policy, self.overread_bps = policy, overread_bps
         self.pipeline, self.tile_pages = pipeline, tile_pages
+        self.row_cache = None
+        if row_cache_bytes:
+            from .lab_row_cache import C4RowCache
+
+            if policy != "exact":
+                raise ValueError("C4 row caching requires exact reads")
+            self.row_cache = C4RowCache(session.config["slab_bytes"], row_cache_bytes,
+                                        1 if pipeline == "sync" else 2, mapped=getattr(consumer, "mapped", False),
+                                        admission_hits=admission_hits, direct_fill=direct_fill, policy=row_cache_policy)
         self.bindings, self.pending = {}, {}
         self.consumers, self.next_slot = (consumer, second), 0
         self.trace = None
@@ -351,7 +361,7 @@ class DirectGather:
                                 and environ.get("HISPARSE_LAB_FUSED_TILES", "1") == "1")
         if self.fuse_h2d and self.consumer.window is None:
             count = 1 if self.pipeline == "sync" else 2
-            capacity = self.session.config["slab_bytes"] // count
+            capacity = self.row_cache.window if self.row_cache else self.session.config["slab_bytes"] // count
             for i in range(count):
                 self.consumers[i].bind_slot(self.session.slab[i * capacity:(i + 1) * capacity])
         additions = {}
@@ -384,6 +394,8 @@ class DirectGather:
     def retire(self, page):
         if page.users == 1:
             self.drain()
+            if self.row_cache:
+                self.row_cache.retire(page.ref)
             self.session.retire(page.ref)
             _, guard = self.bindings.pop(page.ref)
             guard.release()
@@ -396,6 +408,8 @@ class DirectGather:
         try:
             elapsed = self.consumers[slot].finish()
             self.session.release_buffer(offset)
+            if self.row_cache:
+                self.row_cache.release(slot)
         except BaseException as exc:
             ops._quarantined.append(self)
             raise ops.DrainError("cannot recycle the CUDA staging slot") from exc
@@ -415,6 +429,8 @@ class DirectGather:
                 for consumer in self.consumers:
                     if consumer is not None:
                         consumer.bind_slot(None)
+            if self.row_cache:
+                self.row_cache.close()
             self.session.close()
         except BaseException as exc:
             ops._quarantined.append(self)
@@ -429,7 +445,10 @@ class DirectGather:
         consumer = self.consumers[slot]
         self._finish(slot)
         begin = perf_counter_ns()
-        if async_copy:
+        if self.row_cache:
+            metrics = Counter()
+            source, plan, offset = self.row_cache.stage(self.session, plan, slot, self.fuse_h2d, metrics)
+        elif async_copy:
             capacity = self.session.config["slab_bytes"] // 2
             offset = slot * capacity
             source = self.session.transfer(plan.refs, plan.ranges, offset=offset, capacity=capacity)
@@ -448,20 +467,28 @@ class DirectGather:
             raise
         except BaseException:
             self.session.release_buffer(offset)
+            if self.row_cache:
+                self.row_cache.release(slot)
             raise
         if slot not in self.pending:
             self.session.release_buffer(offset)
+            if self.row_cache:
+                self.row_cache.release(slot)
         if async_copy:
             self.next_slot ^= 1
         if self.trace is not None:
             self.trace.append(("direct_visible", begin, visible))
             self.trace.append(("scatter_host", visible, perf_counter_ns()))
-        counters.update(read_direct_visible_ns=visible - begin, read_submits=1, read_waits=1)
+        if self.row_cache:
+            counters.update(metrics)
+            counters.update(read_direct_ranges=len(plan.ranges), read_direct_planned_bytes=plan.useful,
+                            read_direct_useful_bytes=plan.useful)
+        else:
+            counters.update(read_direct_visible_ns=visible - begin, read_submits=1, read_waits=1)
         return counters
 
     def gather(self, reads, *, stream):
         import torch
-        from collections import Counter
         from .private_tail import PrivateTail
 
         started = perf_counter_ns()
@@ -519,8 +546,10 @@ class DirectGather:
             page_count += len(part.refs)
             if split_tiles:
                 split = perf_counter_ns()
-        counters.update(read_direct_plan_ns=planned - started, read_direct_ranges=ranges,
-                        read_direct_planned_bytes=payload, read_direct_useful_bytes=useful,
-                        read_direct_extra_bytes=payload - useful)
+        counters.update(read_direct_plan_ns=planned - started, read_direct_extra_bytes=payload - useful)
+        if self.row_cache:
+            counters.update(row_cache_batches=1, row_cache_full_batches=int(not counters["row_cache_misses"]))
+        else:
+            counters.update(read_direct_ranges=ranges, read_direct_planned_bytes=payload, read_direct_useful_bytes=useful)
         tx._record("read", started, page_count * C4.page_bytes, selected, "direct",
                    counters, pages=page_count)

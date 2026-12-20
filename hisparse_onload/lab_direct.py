@@ -544,13 +544,20 @@ class DirectSession:
                 self.counts["imports"] += 1
             self.table[ref] = Binding(ticket, region, offset, ref.size)
 
-    def transfer(self, refs, ranges, *, offset=0, capacity=None):
+    def _capacity(self, offset, capacity):
         self._idle(allow_active=True)
-        started = perf_counter_ns()
         capacity = _window(self.destination.size, offset, capacity)
         if len(self.active) >= 2 or any(offset < end and base < offset + capacity
                                         for base, end in self.active.items()):
             raise DrainError("destination reserved by an unfinished GPU consumer")
+        return capacity
+
+    def reserve_buffer(self, offset, capacity):
+        self.active[offset] = offset + self._capacity(offset, capacity)
+
+    def transfer(self, refs, ranges, *, offset=0, capacity=None):
+        started = perf_counter_ns()
+        capacity = self._capacity(offset, capacity)
         lookup = perf_counter_ns()
         sources = self.batches.resolve(refs, self.table)
         resolved = perf_counter_ns()

@@ -139,6 +139,41 @@ class PoolSession(unittest.TestCase):
         self.req.close()
         self.assertEqual(self.kv.objects, {})
 
+    def test_pool_cache_uses_registered_memory_and_skips_hot_wrs(self):
+        import torch
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.lab_local import HostConsumer
+        from hisparse_onload.lab_ranges import C4, DirectGather
+
+        with self.session() as session:
+            session.slab = torch.frombuffer(session.slab, dtype=torch.uint8)
+            consumer = HostConsumer()
+            consumer.mapped = True
+            tx = PageTransfer(self.req.store._parent, profile=True).for_store(self.req.store)
+            gather = DirectGather(self.req.store._parent, session, consumer, "exact",
+                                  row_cache_bytes=584 * 8, direct_fill=True)
+            pages = [SimpleNamespace(owner=self.req, transfer=tx, ref=r, users=1) for r in self.refs]
+            gather.prepare(pages)
+            dst = torch.zeros(PITCH, dtype=torch.uint8)
+            before = session.stats()
+            for rows in ((1, 3), (1, 3), (1, 7)):
+                dst.zero_()
+                gather.gather([(tx, None, (ref, dst, C4, C4, [(r, i*2+k) for k, r in enumerate(rows)]))
+                               for i, ref in enumerate(self.refs)], stream=None)
+                for i in range(3):
+                    self.assertTrue(dst[1152*i:1152*(i+1)].eq(i + 1).all())
+                    self.assertTrue(dst[36864+i*16:36864+(i+1)*16].eq(i + 1).all())
+                self.assertFalse(dst[-64:].any())
+            after = session.stats()
+            self.assertEqual(after["direct_transfers"], 2)
+            self.assertEqual(after["direct_bytes"], (6 + 3) * 584)
+            self.assertEqual(after["direct_wr_count"], after["direct_cqe_count"])
+            self.assertEqual(after["direct_control_calls"], before["direct_control_calls"])
+            self.assertEqual(tx.stats()["row_cache_hits"], 9)
+            self.assertGreaterEqual(tx.stats()["row_cache_direct_rows"], 6)
+            gather.close()
+            self.assertEqual(self.owner.window_used, 0)
+
     def test_chunks_coalesce_in_one_batch_and_keep_payload_offsets(self):
         with self.session(pool_chunk_bytes=PAGE) as s:
             s.prepare(self.pages[:2])

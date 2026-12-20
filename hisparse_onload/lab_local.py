@@ -72,13 +72,20 @@ class LocalSession:
             raise
         self.counts.update(prepare_calls=1, prepared_pages=len(items), local_acquire_ns=perf_counter_ns()-begin)
 
-    def transfer(self, refs, ranges, *, offset=0, capacity=None):
+    def _capacity(self, offset, capacity):
         self._check(idle=False)
-        begin = perf_counter_ns()
         capacity = len(self.dst) - offset if capacity is None else capacity
         if not (0 <= offset < offset + capacity <= len(self.dst)) or any(
                 offset < end and base < offset + capacity for base, end in self.active.items()):
             raise BufferError("local slot overlap or out of bounds")
+        return capacity
+
+    def reserve_buffer(self, offset, capacity):
+        self.active[offset] = offset + self._capacity(offset, capacity)
+
+    def transfer(self, refs, ranges, *, offset=0, capacity=None):
+        begin = perf_counter_ns()
+        capacity = self._capacity(offset, capacity)
         key = tuple(refs)
         if self.pack:
             table = self.batches.get(key) if self.limit else None

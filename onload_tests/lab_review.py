@@ -56,12 +56,18 @@ def _direct_report(rows, summary):
                          "direct_local_copy_ns", "direct_write_encode_ns", "direct_write_rpc_ns",
                          "direct_validate_ns", "direct_native_validate_ns", "direct_marshal_ns", "direct_native_ns", "direct_write_unpack_ns", "direct_slot_wait_ns",
                          "direct_scatter_gpu_ns", "read_scatter_gpu_ns", "read_tile_split_ns",
+                         "row_cache_plan_ns", "row_cache_assemble_ns",
                          "gather_submit_ns", "gather_drain_release_ns") if k in totals}
     update = Counter()
     for row in rows:
         update.update(row.get("direct_update", {}))
     measures = dict(step_timing_ns=timings, incremental_totals=dict(update),
-                    bytes_per_selected_byte=totals["direct_bytes"] / summary["selected_bytes"])
+                    bytes_per_selected_byte=totals.get("direct_bytes", 0) / summary["selected_bytes"])
+    if totals.get("row_cache_batches"):
+        hits = totals.get("row_cache_hits", 0)
+        measures.update(row_hit_fraction=hits / (hits + totals.get("row_cache_misses", 0)),
+                        full_batch_fraction=totals.get("row_cache_full_batches", 0) / totals["row_cache_batches"],
+                        skipped_source_bytes=hits * 584)
     useful = totals.get("read_direct_useful_bytes", 0)
     if useful:
         measures.update(unique_useful_bytes=useful, overread_bytes=totals["direct_bytes"] - useful,
@@ -149,8 +155,16 @@ def inspect(path, bpf=None):
     if s["arm"] in _RESIDENT:
         _check_direct_lifetime(s)
         _check_gpu_submits(s)
+        if s.get("row_cache") or s["totals"].get("row_cache_tiles"):
+            c, final = s["row_cache"], s["row_cache_after_close"]
+            if (any(final[k] for k in ("rows", "pages", "held_rows"))
+                    or not 0 < c["capacity_rows"] * 584 == c["capacity_bytes"] < s["direct_options"]["slab_bytes"]
+                    or c["peak_rows"] > c["capacity_rows"] or c["rows"] > c["peak_rows"]
+                    or final["inserted"] != final.get("evicted", 0) + final.get("invalidated", 0)):
+                raise ValueError("invalid row cache capacity or retirement")
         if s.get("pipeline", "sync") != "sync" and s["device"] == "cuda" and any(
-                row["metrics"].get("direct_slot_completions", 0) != row["metrics"].get("direct_transfers")
+                row["metrics"].get("direct_slot_completions", 0) != row["metrics"].get(
+                    "row_cache_tiles", row["metrics"].get("direct_transfers"))
                 for row in rows):
             raise ValueError("missing GPU completion evidence")
         if s.get("direct_policy") not in ("exact", "scale-span", "adaptive"):
@@ -182,6 +196,7 @@ def inspect(path, bpf=None):
     data.update(first=rows[0]["onload_ns"], active=_summarize(main),
                 p99_exploratory=len(main) < 1000, physical_urma_verified=None)
     data.update({k: s[k] for k in ("worker", "runtime", "pipeline", "tile_pages", "tail_mode", "seal_every",
+                                   "row_cache", "row_cache_after_close",
                                    "tail_write", "critical_path_ns", "sequence_wall_ns",
                                    "write_profile", "direct_setup_profile") if k in s})
     critical = sum(r["incremental_write_ns"] + r["wall_ns"] for r in measured) + tail.get("drain_ns", 0)

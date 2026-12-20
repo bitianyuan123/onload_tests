@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+**hisparse-lab 本地 DRAM 行缓存**　[设计、代码及实测边界](compat/lab-row-cache.md) · [7 组同轨迹 CPU 结果](compat/lab-row-cache-cpu.jsonl)
+
 **hisparse-lab 单边 READ**　[原池注册与内存预算](compat/lab-pool-read.md) · [本机验证](compat/lab-pool-validation.json) · [现场 Agent 任务 v4](compat/lab-pool-field-v4.md)
 
 **hisparse-lab 早期交付**　[读放大与直接传输](compat/lab-metadata-registered-reads.md) · [12 组 B089 回放](compat/lab-direct-loopback.jsonl) · [历史现场 Agent 任务 v3](compat/lab-direct-field.md)
