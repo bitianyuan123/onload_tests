@@ -87,16 +87,20 @@ def load_write_library(path):
     return lib
 
 
+def _binding_from_capsule(capsule):
+    get_pointer = C.pythonapi.PyCapsule_GetPointer
+    get_pointer.argtypes = [C.py_object, C.c_char_p]
+    get_pointer.restype = C.c_void_p
+    pointer = get_pointer(capsule, b"hisparse_onload.urma_binding.v1")
+    return C.cast(pointer, C.POINTER(_Binding)).contents
+
+
 class RegisteredWriteQueue:
     """Own a bound connection and its exclusive JFC on the authenticated source host."""
 
     def __init__(self, library, name, capsule, *, cq_batch=16):
-        get_pointer = C.pythonapi.PyCapsule_GetPointer
-        get_pointer.argtypes = [C.py_object, C.c_char_p]
-        get_pointer.restype = C.c_void_p
-        pointer = get_pointer(capsule, b"hisparse_onload.urma_binding.v1")
         self._capsule = capsule
-        self._binding = C.cast(pointer, C.POINTER(_Binding)).contents
+        self._binding = _binding_from_capsule(capsule)
         self._library = library
         self.name = name
         self._events = (_CQE * cq_batch)()
@@ -122,7 +126,6 @@ class RegisteredWriteQueue:
             raise DrainError(f"URMA acceptance unknown on {self.name}: {status.value}")
 
     def post_chain(self, writes):
-        binding = self._binding
         try:
             count = len(writes)
             n_ranges = sum(len(sges) for _, _, sges, _ in writes)
@@ -136,10 +139,13 @@ class RegisteredWriteQueue:
             ))
         except (TypeError, ValueError) as exc:
             raise PostRejected("invalid URMA write chain") from exc
+        return self._submit_chain(self._library.hso_urma_post_chain, self._binding.source, descriptors, ranges)
+
+    def _submit_chain(self, post, source, descriptors, ranges):
+        count = len(descriptors)
         accepted, status = C.c_uint32(), C.c_int()
-        rc = self._library.hso_urma_post_chain(
-            binding.lane, binding.source, binding.destination, descriptors, count, ranges, n_ranges,
-            C.byref(accepted), C.byref(status))
+        rc = post(self._binding.lane, source, self._binding.destination, descriptors, count, ranges, len(ranges),
+                  C.byref(accepted), C.byref(status))
         if rc < 0:
             raise PostRejected(f"URMA chain validation failed on {self.name}: {rc}")
         if rc == 2 and accepted.value < count:
@@ -163,6 +169,50 @@ class RegisteredWriteQueue:
         return result
 
 
+class _VectorBindings:
+    def _set_bindings(self, capsules):
+        if not isinstance(capsules, (tuple, list)) or not 1 <= len(capsules) <= 64:
+            raise ValueError("expected 1..64 registered source slices")
+        self._capsules = tuple(capsules)
+        self.bindings = tuple(map(_binding_from_capsule, self._capsules))
+        first = self.bindings[0]
+        if any(b.lane != first.lane or b.destination != first.destination or
+               b.local_jetty_id != first.local_jetty_id for b in self.bindings):
+            raise ValueError("all sources must share the exact queue and destination grant")
+
+
+class RegisteredVectorQueue(_VectorBindings, RegisteredWriteQueue):
+    def __init__(self, library, name, capsules, *, cq_batch):
+        self._set_bindings(capsules)
+        super().__init__(library, name, self._capsules[0], cq_batch=cq_batch)
+
+    def post(self, wr_id, src_sges, dst_offset):
+        _, rejection = self.post_chain(((self.name, wr_id, src_sges, dst_offset),))
+        if rejection is not None:
+            raise PostRejected(rejection)
+
+    def post_chain(self, writes):
+        try:
+            if not 1 <= len(writes) <= 32:
+                raise PostRejected("invalid vector WRITE list")
+            descriptors = (_Write * len(writes))()
+            pointers, local = [], []
+            for i, (rail, number, sges, dst) in enumerate(writes):
+                if rail != self.name or not 1 <= len(sges) <= 255 or len(local) + len(sges) > 256:
+                    raise PostRejected("invalid vector WRITE rail or SGE count")
+                descriptors[i] = (_uint64(number), _uint64(dst), len(sges))
+                for (source, offset), length in sges:
+                    if type(source) is not int or not 0 <= source < len(self.bindings):
+                        raise PostRejected("source outside the authorized batch")
+                    pointers.append(self.bindings[source].source)
+                    local.append((_uint64(offset), _uint64(length)))
+            slices = (C.c_void_p * len(pointers))(*pointers)
+            ranges = (_Range * len(local))(*local)
+        except (TypeError, ValueError) as exc:
+            raise PostRejected("invalid vector WRITE descriptor") from exc
+        return self._submit_chain(self._library.hso_urma_post_vector_chain, slices, descriptors, ranges)
+
+
 @dataclass(frozen=True)
 class OwnerRegistration:
     """Returned by the B-side registrar after verifying the destination grant."""
@@ -176,7 +226,7 @@ class OwnerRegistration:
 
 def open_registered_pool_endpoint(limits, *, resolve_object, register_slices, write_library,
                                   post_chain=1, cq_batch=16, spin_polls=0, stats=None,
-                                  posted_length_on_zero=False):
+                                  posted_length_on_zero=False, register_vector=None):
     """Opt in to chained WRs only on a provider verified to accept a WQE list."""
     for value, name, minimum, maximum in ((post_chain, "post_chain", 1, 32), (cq_batch, "cq_batch", 1, 64),
                                            (spin_polls, "spin_polls", 0, 64)):
@@ -195,20 +245,35 @@ def open_registered_pool_endpoint(limits, *, resolve_object, register_slices, wr
     check.argtypes = [C.POINTER(C.POINTER(_Binding)), C.c_uint32, C.c_uint64, C.c_uint64]
     check.restype = C.c_int
 
+    if register_vector is not None:
+        post = getattr(write_library, "hso_urma_post_vector_chain", None)
+        if not callable(register_vector) or post is None:
+            raise NotImplementedError("multi-source WRITE requires a registrar and the vector ABI")
+        post.argtypes = [C.c_void_p, C.POINTER(C.c_void_p), C.c_void_p, C.POINTER(_Write), C.c_uint32,
+                         C.POINTER(_Range), C.c_uint32, C.POINTER(C.c_uint32), C.POINTER(C.c_int)]
+        post.restype = C.c_int
+
     def bind(view, descriptor, *, rails):
-        if not view.readonly or not view.c_contiguous:
+        vector = isinstance(view, tuple)
+        views = view if vector else (view,)
+        if not 1 <= len(views) <= 64 or any(not v.readonly or not v.c_contiguous for v in views):
             raise ValueError("expected a pinned, contiguous, immutable owner view")
-        reg = register_slices(view, descriptor, rails=rails)
+        reg = (register_vector if vector else register_slices)(view, descriptor, rails=rails)
         try:
             if set(reg.bindings) != set(rails):
                 raise ValueError("registration must bind exactly the requested connections")
             if not all(callable(f) for f in (reg.wait_activity, reg.confirm_drained, reg.release)):
                 raise TypeError("registration requires queue wakeup, drain and release callbacks")
-            queues = [RegisteredWriteQueue(write_library, name, reg.bindings[name], cq_batch=cq_batch) for name in rails]
-            pointers = (C.POINTER(_Binding) * len(queues))(*(C.pointer(q._binding) for q in queues))
-            rc = check(pointers, len(queues), view.nbytes, _uint64(reg.destination_bytes))
-            if rc:
-                raise ValueError(f"invalid registered slices or completion queues: {rc}")
+            cls = RegisteredVectorQueue if vector else RegisteredWriteQueue
+            queues = [cls(write_library, name, reg.bindings[name], cq_batch=cq_batch) for name in rails]
+            if vector and any(len(q.bindings) != len(views) for q in queues):
+                raise ValueError("expected one binding for each authorized source")
+            for i, item in enumerate(views):
+                pointers = (C.POINTER(_Binding) * len(queues))(*(
+                    C.pointer(q.bindings[i] if vector else q._binding) for q in queues))
+                rc = check(pointers, len(queues), item.nbytes, _uint64(reg.destination_bytes))
+                if rc:
+                    raise ValueError(f"invalid registered slices or completion queues: {rc}")
             return OwnerWriteGroup(queues, wait_activity=reg.wait_activity, confirm_visible=reg.confirm_drained,
                                    release=reg.release, post_chain=post_chain, poll_many=poll_many,
                                    spin_polls=spin_polls, stats=stats)
@@ -221,6 +286,7 @@ def open_registered_pool_endpoint(limits, *, resolve_object, register_slices, wr
             raise
 
     return DataSystemPoolEndpoint(limits, resolve_object=resolve_object, bind_registered_group=bind,
+                                  bind_registered_vector=bind if register_vector is not None else None,
                                   post_chain=post_chain, posted_length_on_zero=posted_length_on_zero)
 
 
@@ -273,6 +339,12 @@ class OwnerWriteGroup:
             self._counts.update(post_calls=1, chain_calls=1, posted_wrs=accepted,
                                 posted_sges=sum(len(w[2]) for w in writes[:accepted]))
         return accepted, rejection
+
+    def queue_stats(self):
+        """Snapshot while the producer is quiescent, before release merges group totals."""
+        if self._counts is None:
+            raise RuntimeError("queue statistics are disabled")
+        return dict(self._counts)
 
     def _poll(self, spins):
         if self._poll_many is None and self._counts is None:

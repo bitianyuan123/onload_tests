@@ -105,6 +105,8 @@ class TestRegisteredWriteQueue(unittest.TestCase):
         byte_ptr = ctypes.POINTER(ctypes.c_uint8)
         lib.test_queue_new.argtypes = [ctypes.c_uint32, byte_ptr, byte_ptr, ctypes.c_uint32]
         lib.test_queue_new.restype = ctypes.c_void_p
+        lib.test_sibling_source.argtypes = [ctypes.c_void_p, byte_ptr, ctypes.c_uint32]
+        lib.test_sibling_source.restype = ctypes.c_void_p
         lib.test_queue_free.argtypes = [ctypes.c_void_p]
         lib.test_queue_free.restype = None
         lib.test_reset.argtypes = []
@@ -122,6 +124,9 @@ class TestRegisteredWriteQueue(unittest.TestCase):
 
     def capsule(self, local_id):
         binding = self.lib.test_queue_new(local_id, self.source, self.destination, len(self.source))
+        return self.wrap(binding)
+
+    def wrap(self, binding):
         self.addCleanup(self.lib.test_queue_free, binding)
         new_capsule = ctypes.pythonapi.PyCapsule_New
         new_capsule.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
@@ -143,6 +148,44 @@ class TestRegisteredWriteQueue(unittest.TestCase):
                                                  register_slices=register, write_library=self.lib, **options)
         pinned = endpoint.acquire_verified_source(ref.key, ref.size, ref.digest)
         return pinned, view, register, store.acquire_read.return_value.release
+
+    def test_vector_chain_two_sources_one_list_and_bounds(self):
+        other = (ctypes.c_uint8 * 32)(*range(100, 132))
+        ptr = self.lib.test_queue_new(7, self.source, self.destination, 32)
+        sibling = self.lib.test_sibling_source(ptr, other, 32)
+        reg = OwnerRegistration({"a": (self.wrap(ptr), self.wrap(sibling))}, 30, Mock(),
+                                Mock(return_value=None), Mock(return_value=None))
+        endpoint = open_registered_pool_endpoint(
+            {"a": RailLimits(32, 4, 32, True)}, resolve_object=None, register_slices=None, write_library=self.lib,
+            register_vector=Mock(return_value=reg), post_chain=4)
+        views = tuple(memoryview(buf).cast("B")[1:-1].toreadonly() for buf in (self.source, other))
+        group = endpoint._bind_vector(views, "grant", rails=("a",))
+        batch = [("a", 1, (((0, 0), 3), ((1, 2), 2)), 1), ("a", 2, (((1, 0), 1),), 20)]
+        for invalid in (((1, 29), 2), ((2, 0), 2)):
+            with self.assertRaises(PostRejected):
+                group.post_chain([batch[0], ("a", 2, (invalid,), 10)])
+        self.assertEqual(self.lib.test_post_calls(), 0)
+        self.assertEqual(group.post_chain(batch), (2, None))
+        self.assertEqual(self.lib.test_post_calls(), 1)
+        self.assertEqual(group.wait_completions(timeout_s=1), [Completion(2, "a", 1), Completion(1, "a", 5)])
+        group.wait_visible(timeout_s=1)
+        expected = bytearray([0xfa] * 32)
+        expected[2:7] = bytes([1, 2, 3, 103, 104])
+        expected[21] = 101
+        self.assertEqual(bytes(self.destination), expected)
+        group.release()
+        reg.release.assert_called_once()
+
+    def test_vector_rejects_unrelated_capsules_before_post(self):
+        reg = OwnerRegistration({"a": (self.capsule(1), self.capsule(2))}, 30, Mock(),
+                                Mock(return_value=None), Mock(return_value=None))
+        endpoint = open_registered_pool_endpoint(
+            {"a": RailLimits(32, 4, 32, True)}, resolve_object=None, register_slices=None, write_library=self.lib,
+            register_vector=Mock(return_value=reg), post_chain=4)
+        with self.assertRaises(ValueError):
+            endpoint._bind_vector((memoryview(bytes(30)),)*2, "grant", rails=("a",))
+        self.assertEqual(self.lib.test_post_calls(), 0)
+        reg.release.assert_called_once()
 
     def test_owner_chain_cq_capacity_and_bounded_spin(self):
         for chain, capacity, spins, calls, batches, waits in ((1, 16, 0, 24, 2, 1), (8, 32, 2, 3, 1, 0)):

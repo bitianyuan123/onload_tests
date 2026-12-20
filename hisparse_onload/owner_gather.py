@@ -11,6 +11,7 @@ from .host_cache import HostPageCache
 from .host_cache_transport import _HostWrites
 from .multirail import MultiRailProvider, _Gather, _optional_method
 from .ops import DrainError, _quarantined
+from .owner_aggregation import Aggregation, aggregate
 from .owner_handles import OwnerHandleTable
 from .owner_leases import OwnerLeaseCache
 from .rail_plan import WriteRequest, plan_writes
@@ -22,6 +23,8 @@ from .sparse_reads import ReadPolicy, choose_ranges, cold_union
 
 
 _MAX_WRITES = 65536
+_AGGREGATE = ("owner_post_calls", "owner_chain_calls", "owner_pack_bytes",
+              "owner_original_wrs", "owner_vector_wrs", "owner_assemble_ns")
 _STAGES = ("owner_check_ns", "owner_claim_ns", "owner_acquire_ns", "owner_bind_ns",
            "owner_transfer_ns", "owner_release_ns")
 _COUNTS = ("posted_bytes", "completed_bytes", "posted_wrs", "completed_wrs", "posted_sges",
@@ -47,6 +50,9 @@ def _binding_tag(handles, entries):
 
 def _contract(provider, read_policy, *, handles=False):
     integrity = _integrity(provider)
+    if provider.owner_aggregation is not None:
+        return dict(version=4, compact=handles, integrity=integrity, read_policy=read_policy,
+                    aggregation=provider.owner_aggregation.signature())
     if handles:
         return {"version": 3, "integrity": integrity, "read_policy": read_policy}
     if integrity == ["strict"] and read_policy[0] != "exact":
@@ -105,7 +111,11 @@ def _plan(provider, entries, bound, limit):
     regions.sort()
     if any(a + n > b for (a, n), (b, _) in zip(regions, regions[1:])):
         raise ValueError("overlapping destination in device gather")
-    return plans, tuple(regions), expected
+    batch = None
+    if provider.owner_aggregation is not None:
+        batch = aggregate(provider, plans)
+        expected = batch.expected(provider.rails)
+    return plans, tuple(regions), expected, batch
 
 
 def _compact_writes(writes, mapping):
@@ -137,7 +147,7 @@ class OwnerGatherService:
                  max_source_bytes, timeout_s=30.0, batch_limit=64, source_cache_bytes=0, admission_hits=2,
                  read_policy=None, integrity_mode=None, integrity_sample_bps=None,
                  source_lease_bytes=0, source_lease_entries=512, source_lease_reserve_bytes=0,
-                 coalesce_scopes=True):
+                 coalesce_scopes=True, owner_aggregation=None):
         if (type(max_source_bytes) is not int or max_source_bytes < 1 or not callable(claim)
                 or type(batch_limit) is not int or not 1 <= batch_limit <= 64):
             raise ValueError("invalid owner gather limits or grant verifier")
@@ -152,8 +162,17 @@ class OwnerGatherService:
                                             max_src_sge=max_src_sge, queue_depth=queue_depth, profile=True,
                                             completion_timeout_s=timeout_s, grouped_post=endpoint.post_chain > 1,
                                             integrity_mode=integrity_mode, integrity_sample_bps=integrity_sample_bps)
-        self._contract = _contract(self._scheduler, self._policy.signature())
         self._metadata = getattr(endpoint, "_metadata", None)
+        self._scratch = None
+        if owner_aggregation is not None:
+            if self._metadata is None or not isinstance(owner_aggregation, dict):
+                raise ValueError("aggregation requires authorized owner metadata and a policy dictionary")
+            policy = Aggregation(**owner_aggregation)
+            if policy.mode != "pack" and not callable(endpoint._bind_vector):
+                raise NotImplementedError("vector aggregation requires multi-source registration")
+            self._scheduler.owner_aggregation = policy
+            self._scratch = bytearray(policy.pack_bytes)
+        self._contract = _contract(self._scheduler, self._policy.signature())
         self._handles = _contract(self._scheduler, self._policy.signature(), handles=True)
         self._lock = Lock()
         self._failed = False
@@ -207,7 +226,8 @@ class OwnerGatherService:
     def gather_device_batch(self, request):
         started = perf_counter_ns()
         deadline = monotonic() + self._scheduler.timeout
-        compact = isinstance(request, dict) and request.get("version") == 3
+        compact = isinstance(request, dict) and (request.get("version") == 3 or
+                                                 (request.get("version") == 4 and request.get("compact") is True))
         if not isinstance(request, dict) or not _matches(request, self._handles if compact else self._contract):
             raise ValueError("incompatible owner protocol, integrity or read policy")
         if (not isinstance(request.get("call"), str) or len(request["call"]) != 32
@@ -225,7 +245,7 @@ class OwnerGatherService:
             if request.get("binding_tag") != _binding_tag(handles, resolved):
                 raise PermissionError("compact object binding mismatch")
             entries = [(*identity, spans, rails) for identity, (_, spans, rails) in zip(resolved, entries, strict=True)]
-        plans, regions, expected = _plan(self._scheduler, entries, bound, self._limit)
+        plans, regions, expected, batch = _plan(self._scheduler, entries, bound, self._limit)
         identities = [(key, size, digest) for key, size, digest, _, _ in entries]
         if self._policy.mode != "exact" and sum(size for _, size, _ in identities) > self._budget:
             raise BufferError("owner source window exceeded")
@@ -234,11 +254,11 @@ class OwnerGatherService:
         try:
             if self._failed or self._closed or monotonic() >= deadline:
                 raise DrainError("owner session unavailable")
-            return self._execute(request, entries, identities, plans, regions, tuple(expected), started, deadline, handles)
+            return self._execute(request, entries, identities, plans, regions, tuple(expected), started, deadline, handles, batch)
         finally:
             self._lock.release()
 
-    def _execute(self, request, entries, identities, plans, regions, rails, started, deadline, handles):
+    def _execute(self, request, entries, identities, plans, regions, rails, started, deadline, handles, batch):
         checked = perf_counter_ns()
         grant = group = None
         sources = []
@@ -260,11 +280,25 @@ class OwnerGatherService:
                 identities, cache=self._cache, admission_hits=self._admission_hits,
                 source_ranges=source_ranges, read_policy=self._policy, max_source_bytes=self._budget,
                 owner_grant=grant, integrity=_integrity(self._scheduler), **opts)
-            if any(source.mapping is not None for source in sources):
-                plans = [(names, _compact_writes(writes, src.mapping) if src.mapping is not None else writes)
-                         for src, (names, writes) in zip(sources, plans, strict=True)]
+            payload = None
+            extra = {}
+            if batch is not None:
+                for source in sources:
+                    source.check_permit()
+                assembling = perf_counter_ns()
+                payload, writes = batch.materialize(sources, self._scratch)
+                groups = [(sources, rails, writes)]
+                extra = dict(aggregation=self._scheduler.owner_aggregation.signature(), compact=handles is not None,
+                             owner_assemble_ns=perf_counter_ns() - assembling,
+                             owner_pack_bytes=batch.nbytes if batch.packed else 0,
+                             owner_original_wrs=batch.original_wrs, owner_vector_wrs=batch.vector_wrs)
+            else:
+                if any(source.mapping is not None for source in sources):
+                    plans = [(names, _compact_writes(writes, src.mapping) if src.mapping is not None else writes)
+                             for src, (names, writes) in zip(sources, plans, strict=True)]
+                groups = _write_groups(sources, plans, self._policy.mode == "exact")
             acquired = perf_counter_ns()
-            for peers, names, writes in _write_groups(sources, plans, self._policy.mode == "exact"):
+            for peers, names, writes in groups:
                 if monotonic() >= deadline:
                     raise TimeoutError("owner deadline expired")
                 before = perf_counter_ns()
@@ -273,7 +307,7 @@ class OwnerGatherService:
                 try:
                     for peer in peers[1:]:
                         peer.check_permit()
-                    group = source.bind(grant.descriptor, rails=names)
+                    group = source.bind(grant.descriptor, rails=names, payload=payload)
                 except (BindRejected, BindUnsupported):
                     binding_started = False
                     raise
@@ -284,6 +318,8 @@ class OwnerGatherService:
                     raise DrainError("short owner device write")
                 finished = perf_counter_ns()
                 zeros += group.zero_length_cqes
+                if batch is not None:
+                    extra.update(owner_post_calls=group.post_calls, owner_chain_calls=group.chain_calls)
                 group.release()
                 group = None
                 for peer in peers:
@@ -313,7 +349,7 @@ class OwnerGatherService:
         packed = reads.pop("owner_sparse_contiguous_bytes", 0)
         accounting = {key: reads.pop(key) for key in _OWNER_BYTES}
         reuse = {key: reads.pop(key, 0) for key in _REUSE}
-        return dict(version=request["version"], call=request["call"], packed_bytes=packed,
+        return dict(version=request["version"], call=request["call"], packed_bytes=packed, **extra,
                     **({"handles": handles} if handles is not None else {}),
                     integrity=_integrity(self._scheduler), read_policy=self._policy.signature(),
                     objects=len(sources), reads=reads, zeros=zeros, accounting=accounting, reuse=reuse,
@@ -322,7 +358,7 @@ class OwnerGatherService:
                                  bind_ns, transfer_ns, release_ns])
 
 
-def _receipt(result, request, expected, handles=None):
+def _receipt(result, request, expected, handles=None, batch=None):
     n = len(request["entries"])
     logical = sum(e[1] for e in request["entries"])
     if (not isinstance(result, dict) or type(result.get("version")) is not int or result["version"] != request["version"]
@@ -337,7 +373,7 @@ def _receipt(result, request, expected, handles=None):
             or not isinstance(result.get("rails"), dict) or result["rails"].keys() != expected.keys()):
         raise DrainError("invalid owner gather receipt")
     reads = result["reads"]
-    if request["version"] == 3:
+    if request["version"] == 3 or request.get("compact") is True:
         returned = result.get("handles")
         if (not handles or not isinstance(returned, list) or returned != handles or
                 any(type(i) is not int for i in returned) or reads["owner_local_metadata_hits"] != n):
@@ -364,12 +400,25 @@ def _receipt(result, request, expected, handles=None):
     capable = reads["owner_sparse_capable_pages"]
     fallback = reads["owner_sparse_fallback_pages"]
     contract = {"version": request["version"]}
-    if request["version"] in (2, 3):
+    if request["version"] in (2, 3, 4):
         contract.update(read_policy=request["read_policy"], integrity=request["integrity"])
+    if request["version"] == 4:
+        contract.update(aggregation=request["aggregation"], compact=request["compact"])
+        if batch is None or any(type(result.get(k)) is not int or result[k] < 0 for k in _AGGREGATE):
+            raise DrainError("missing aggregated WRITE accounting")
+        posts, chains = result["owner_post_calls"], result["owner_chain_calls"]
+        if (result["owner_pack_bytes"] != (batch.nbytes if batch.packed else 0)
+                or result["owner_assemble_ns"] > result["segments_ns"][2]
+                or result["owner_original_wrs"] != batch.original_wrs
+                or result["owner_vector_wrs"] != batch.vector_wrs
+                or reads["owner_local_metadata_hits"] != n
+                or not 1 <= posts <= len(batch.writes) or chains > posts
+                or not posts + chains <= len(batch.writes) <= posts + 31 * chains):
+            raise DrainError("inconsistent aggregated WRITE receipt")
     if not _matches(result, contract):
         raise DrainError("owner integrity or read policy mismatch")
     accounting = result.get("accounting")
-    if accounting is not None or request["version"] in (2, 3):
+    if accounting is not None or request["version"] in (2, 3, 4):
         if (not isinstance(accounting, dict) or accounting.keys() != set(_OWNER_BYTES)
                 or any(type(v) is not int or v < 0 for v in accounting.values())
                 or not (int(cold > 0) <= accounting["owner_raw_cold_bytes"] <= accounting["owner_planned_bytes"]
@@ -384,10 +433,10 @@ def _receipt(result, request, expected, handles=None):
                 or (accounting["owner_sampled_pages"] and result.get("integrity", ["strict"])[0] != "sample")
                 or (accounting["owner_exact_bytes"] and result.get("integrity", ["strict"])[0] == "strict")):
             raise DrainError("invalid owner byte accounting")
-        if request["version"] in (2, 3) and (accounting["owner_unmeasured_integrity_groups"] or
+        if request["version"] in (2, 3, 4) and (accounting["owner_unmeasured_integrity_groups"] or
                 accounting["owner_verified_bytes"] + accounting["owner_exact_bytes"] != reads["owner_materialized_bytes"]):
             raise DrainError("invalid owner byte accounting")
-    exact = request["version"] in (2, 3) and request["read_policy"][0] == "exact"
+    exact = request["version"] in (2, 3, 4) and request["read_policy"][0] == "exact"
     if exact and (policy != cold or reads["owner_materialized_bytes"] > accounting["owner_planned_bytes"]):
         raise DrainError("owner exact read exceeded the requested coverage")
     if (not int(cold > 0) <= reads["owner_read_groups"] <= cold
@@ -443,7 +492,7 @@ class DeviceGatherClient:
         for key, size, digest, spans in items:
             routes = provider._routes(sum(row[2] for row in spans), current_request())
             entries.append((key, size, digest, spans, tuple(provider.rails[i] for i in routes)))
-        _, regions, expected = _plan(provider, entries, len(destination), provider.device_gather_limit)
+        _, regions, expected, batch = _plan(provider, entries, len(destination), provider.device_gather_limit)
         handles = None
         call_id = uuid4().hex
         queued = perf_counter_ns() if provider._profile else 0
@@ -464,18 +513,16 @@ class DeviceGatherClient:
                 if not isinstance(target.descriptor, str) or not target.descriptor or monotonic() >= deadline:
                     raise DrainError("invalid or expired export")
                 exported = perf_counter_ns()
+                message = request.copy()
+                for key in ("integrity", "read_policy", "aggregation"):
+                    if key in request:
+                        message[key] = request[key].copy()
                 if handles is not None:
                     wire = [(number, entry[3], entry[4]) for number, entry in zip(handles, entries, strict=True)]
-                    result = self._call(dict(request, entries=wire, binding_tag=binding_tag,
-                                             integrity=request["integrity"].copy(),
-                                             read_policy=request["read_policy"].copy()))
-                elif request["version"] == 2:
-                    result = self._call(dict(request, integrity=request["integrity"].copy(),
-                                             read_policy=request["read_policy"].copy()))
-                else:
-                    result = self._call(request)
+                    message.update(entries=wire, binding_tag=binding_tag)
+                result = self._call(message)
                 replied = perf_counter_ns()
-                _receipt(result, request, expected, handles)
+                _receipt(result, request, expected, handles, batch)
                 remaining = deadline - monotonic()
                 if remaining <= 0 or target.wait_visible(timeout_s=remaining) is not None or monotonic() >= deadline:
                     raise DrainError("missing consumer visibility")
@@ -499,6 +546,9 @@ class DeviceGatherClient:
                                        owner_handle_bytes=8 * len(handles),
                                        owner_identity_bytes=sum(len(e[0].encode()) + len(e[2].encode()) + 8
                                                                 for e in entries))
+            if batch is not None:
+                counters[first].update({key: result[key] for key in _AGGREGATE})
+                counters[first].update(owner_aggregated_batches=1, owner_packed_batches=int(batch.packed))
             if "reuse" in result:
                 counters[first].update(result["reuse"])
             if result.get("accounting") is not None:

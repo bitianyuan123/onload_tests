@@ -72,9 +72,21 @@ int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
                         const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
                         int *provider_status);
 
+/* One authorized local slice per source SGE, all on one connection and one target grant. */
+int hso_urma_post_vector_chain(const hso_urma_lane *lane, const hso_urma_slice *const *sources,
+                        const hso_urma_slice *destination, const hso_urma_write *writes, uint32_t count,
+                        const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
+                        int *provider_status);
+
 /* One contiguous imported source per READ. Split source gaps into separate WRs.
  * The lane's two limits describe bytes per WR and local SGE count for this direction. */
 int hso_urma_post_read_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+                             const hso_urma_slice *destination, const hso_urma_read *reads, uint32_t count,
+                             const hso_urma_range *dst_sges, uint32_t range_count, uint32_t *accepted,
+                             int *provider_status);
+
+/* One imported read-only slice per WR. A list can span multiple authorized objects. */
+int hso_urma_post_read_vector_chain(const hso_urma_lane *lane, const hso_urma_slice *const *sources,
                              const hso_urma_slice *destination, const hso_urma_read *reads, uint32_t count,
                              const hso_urma_range *dst_sges, uint32_t range_count, uint32_t *accepted,
                              int *provider_status);

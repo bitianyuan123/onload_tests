@@ -39,6 +39,8 @@ CACHE = STAGED + _names("cache_", """ordered_groups range_check_ns mixed_groups 
 hot_wait_ns cold_service_ns hot_deferred_groups""")
 GATHER = OWNER_LEASE + OWNER_HANDLES + ("owner_coalesced_groups",) + _names("owner_sparse_", _SPARSE_FIELDS) + tuple("""device_gather_calls device_gather_objects owner_read_groups owner_logical_bytes
 owner_cached_pages owner_cached_bytes owner_copy_bytes owner_sparse_contiguous_bytes
+owner_aggregated_batches owner_packed_batches owner_post_calls owner_chain_calls owner_pack_bytes
+owner_original_wrs owner_vector_wrs owner_assemble_ns
 owner_policy_mismatches owner_resolve_ns owner_resolve_keys owner_local_metadata_hits owner_resolve_calls
 owner_raw_cold_bytes owner_planned_bytes owner_verified_bytes owner_exact_bytes owner_unmeasured_integrity_groups
 owner_sparse_split_plans owner_sparse_split_bytes owner_sampled_pages

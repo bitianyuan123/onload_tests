@@ -22,7 +22,16 @@ class PackedTraceTests(unittest.TestCase):
             args = dict(a_access=[access], a_info=[a], b_info=[b], slots=4096)
             result, = scan(cases, **args)
             self.assertEqual((result["query_keys"], result["hint_hits"], result["dma_batches"]), (1, 3, 1))
-            for text in (b.read_text()*2, "", b.read_text().replace("keys=4", "keys=3")):
+            old = b.read_text()
+            post = lead + "HiSparse packed URMA post wrs=2 sges=4 bytes=1168\n"
+            source = old.rstrip() + " pin_us=1 gather_spans=8 gather_posts=2 sge_limit=2 chain_limit=2 merge=2\n"
+            b.write_text(post * 2 + source)
+            r, = scan(cases, **args)
+            self.assertEqual(tuple(r[k] for k in ("post_calls", "posted_wrs", "posted_sges", "posted_bytes")),
+                             (2, 4, 8, 2336))
+            for text in (old*2, "", old.replace("keys=4", "keys=3"), post+source, post+old, post*3+source,
+                         post*2+source.replace("chain_limit=2", "chain_limit=1"),
+                         (post*2+source).replace("bytes=1168", "bytes=1169")):
                 b.write_text(text)
                 with self.assertRaises(ValueError):
                     scan(cases, **args)

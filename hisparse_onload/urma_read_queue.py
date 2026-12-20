@@ -8,7 +8,7 @@ from .ops import DrainError, _quarantined
 from .registered_transport import _confirm_release
 from .urma_owner import (
     OwnerQueueStats, OwnerRegistration, OwnerWriteGroup, RegisteredWriteQueue,
-    _Binding, _CQE, _PollQueue, _Range, _uint64,
+    _Binding, _CQE, _PollQueue, _Range, _VectorBindings, _uint64,
 )
 
 
@@ -27,6 +27,10 @@ def _configure_read(library):
         C.c_uint32, C.POINTER(C.c_uint32), C.POINTER(C.c_int),
     ]
     post.restype = C.c_int
+    vector = getattr(library, "hso_urma_post_read_vector_chain", None)
+    if vector is not None:
+        vector.argtypes = [C.c_void_p, C.POINTER(C.c_void_p), *post.argtypes[2:]]
+        vector.restype = C.c_int
     library.hso_urma_poll.argtypes = [C.c_void_p, C.POINTER(_CQE), C.c_uint32]
     library.hso_urma_poll.restype = C.c_int
     poll_many = getattr(library, "hso_urma_poll_many", None)
@@ -57,6 +61,9 @@ class RegisteredReadQueue(RegisteredWriteQueue):
             raise PostRejected(rejection)
 
     def post_chain(self, writes):
+        return self._submit(writes, self._library.hso_urma_post_read_chain, self._binding.source)
+
+    def _submit(self, writes, post, sources):
         """One contiguous remote source per WR, scattered to at most six local SGEs."""
         try:
             count = len(writes)
@@ -74,8 +81,8 @@ class RegisteredReadQueue(RegisteredWriteQueue):
             raise PostRejected("invalid URMA READ chain") from exc
         binding = self._binding
         accepted, status = C.c_uint32(), C.c_int()
-        rc = self._library.hso_urma_post_read_chain(
-            binding.lane, binding.source, binding.destination, descriptors, count, ranges, len(ranges),
+        rc = post(
+            binding.lane, sources, binding.destination, descriptors, count, ranges, len(ranges),
             C.byref(accepted), C.byref(status))
         if rc < 0:
             raise PostRejected(f"URMA READ validation failed on {self.name}: {rc}")
@@ -84,6 +91,27 @@ class RegisteredReadQueue(RegisteredWriteQueue):
         if rc or accepted.value != count:
             raise DrainError(f"URMA READ acceptance unknown on {self.name}: {status.value}")
         return count, None
+
+
+class RegisteredReadVectorQueue(_VectorBindings, RegisteredReadQueue):
+    def __init__(self, library, rail, capsules, *, cq_batch):
+        self._set_bindings(capsules)
+        super().__init__(library, rail, self._capsules[0], cq_batch=cq_batch)
+        if not hasattr(library, "hso_urma_post_read_vector_chain"):
+            raise NotImplementedError("multi-source READ ABI unavailable")
+
+    def post_chain(self, writes):
+        if not 1 <= len(writes) <= 32:
+            raise PostRejected("invalid READ list")
+        selected, descriptors = [], []
+        for rail, number, local, remote in writes:
+            index, offset = remote
+            if type(index) is not int or not 0 <= index < len(self.bindings):
+                raise PostRejected("source outside authorized READ set")
+            selected.append(self.bindings[index].source)
+            descriptors.append((rail, number, local, offset))
+        pointers = (C.c_void_p * len(selected))(*selected)
+        return self._submit(descriptors, self._library.hso_urma_post_read_vector_chain, pointers)
 
 
 class RegisteredReadGroup(OwnerWriteGroup):
@@ -114,7 +142,12 @@ def open_registered_read_group(reg, *, source_bytes, rails, read_library, post_c
             raise ValueError("spin_polls must be in [0, 64]")
         if stats is not None and not isinstance(stats, OwnerQueueStats):
             raise TypeError("stats must be an OwnerQueueStats instance")
-        queues = [RegisteredReadQueue(read_library, name, reg.bindings[name], cq_batch=cq_batch) for name in rails]
+        vector = isinstance(source_bytes, tuple)
+        sizes = source_bytes if vector else (source_bytes,)
+        cls = RegisteredReadVectorQueue if vector else RegisteredReadQueue
+        queues = [cls(read_library, name, reg.bindings[name], cq_batch=cq_batch) for name in rails]
+        if vector and any(len(q.bindings) != len(sizes) for q in queues):
+            raise ValueError("expected one imported slice per remote object")
         poll_many = None
         if spin_polls or cq_batch != 16:
             poll_many = getattr(read_library, "hso_urma_poll_many", None)
@@ -123,10 +156,12 @@ def open_registered_read_group(reg, *, source_bytes, rails, read_library, post_c
         check = read_library.hso_urma_validate_bindings
         check.argtypes = [C.POINTER(C.POINTER(_Binding)), C.c_uint32, C.c_uint64, C.c_uint64]
         check.restype = C.c_int
-        pointers = (C.POINTER(_Binding) * len(queues))(*(C.pointer(q._binding) for q in queues))
-        rc = check(pointers, len(queues), _uint64(source_bytes), _uint64(reg.destination_bytes))
-        if rc:
-            raise ValueError(f"invalid registered READ slices or completion queues: {rc}")
+        for i, size in enumerate(sizes):
+            pointers = (C.POINTER(_Binding) * len(queues))(*(
+                C.pointer(q.bindings[i] if vector else q._binding) for q in queues))
+            rc = check(pointers, len(queues), _uint64(size), _uint64(reg.destination_bytes))
+            if rc:
+                raise ValueError(f"invalid registered READ slices or completion queues: {rc}")
         return RegisteredReadGroup(
             queues, wait_activity=reg.wait_activity, confirm_visible=reg.confirm_drained,
             release=reg.release, post_chain=post_chain, poll_many=poll_many, spin_polls=spin_polls, stats=stats)

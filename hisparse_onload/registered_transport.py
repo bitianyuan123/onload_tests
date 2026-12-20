@@ -134,7 +134,8 @@ class BindUnsupported(NotImplementedError):
 class DataSystemPoolEndpoint:
     """Instantiate on B for one authenticated client session and its allowed rails."""
 
-    def __init__(self, limits, *, resolve_object, bind_registered_group, post_chain=1, posted_length_on_zero=False):
+    def __init__(self, limits, *, resolve_object, bind_registered_group, post_chain=1, posted_length_on_zero=False,
+                 bind_registered_vector=None):
         if type(post_chain) is not int or not 1 <= post_chain <= 32:
             raise ValueError("post_chain must be in [1, 32]")
         if type(posted_length_on_zero) is not bool:
@@ -145,6 +146,7 @@ class DataSystemPoolEndpoint:
         self._resolve = resolve_object
         self._metadata = resolve_object if isinstance(resolve_object, OwnerMetadata) else None
         self._bind = bind_registered_group
+        self._bind_vector = bind_registered_vector
 
     def limits(self, rail):
         return self._limits[rail]
@@ -466,7 +468,11 @@ class _PinnedSource:
             except Exception as exc:
                 raise BindRejected("owner grant invalid before binding") from exc
 
-    def bind(self, export, *, rails):
+    @property
+    def view(self):
+        return self._read.view
+
+    def bind(self, export, *, rails, payload=None):
         if not rails or len(set(rails)) != len(rails) or set(rails) - self._endpoint._limits.keys():
             raise BindRejected("connections outside this owner session")
         with self._lock:
@@ -474,7 +480,13 @@ class _PinnedSource:
                 raise DrainError("source lease is closed or already bound")
             self.check_permit()
             try:
-                backend = self._endpoint._bind(self._read.view, export, rails=rails)
+                if isinstance(payload, tuple):
+                    if not callable(self._endpoint._bind_vector):
+                        raise BindUnsupported("multi-source registration unavailable")
+                    backend = self._endpoint._bind_vector(payload, export, rails=rails)
+                else:
+                    view = self._read.view if payload is None else payload
+                    backend = self._endpoint._bind(view, export, rails=rails)
             except NotImplementedError as exc:
                 raise BindUnsupported(str(exc)) from exc
             except (PermissionError, ValueError, TypeError, PostRejected) as exc:
@@ -512,6 +524,8 @@ class _PoolGroup:
         self._pending = {}
         self.posted_length_on_zero = source._endpoint.posted_length_on_zero
         self.zero_length_cqes = 0
+        self.post_calls = 0
+        self.chain_calls = 0
         self._drained = True
         self._uncertain = False
 
@@ -557,6 +571,8 @@ class _PoolGroup:
                     start = end
                     continue
                 accepted, rejection = self._backend.post_chain(writes[start:end])
+                self.post_calls += 1
+                self.chain_calls += 1
                 if (type(accepted) is not int or not 0 <= accepted <= end - start
                         or (accepted == end - start and rejection is not None)
                         or (accepted < end - start and not isinstance(rejection, str))):
@@ -590,6 +606,7 @@ class _PoolGroup:
         except BaseException:
             self._uncertain = True
             raise
+        self.post_calls += 1
         self._pending[wr_id] = rail, posted
         self._drained = False
 

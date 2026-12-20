@@ -1,5 +1,6 @@
-"""Experimental A-initiated reads from one already leased immutable B extent."""
+"""Experimental A-initiated reads from already leased immutable B extents."""
 
+from bisect import bisect_right
 from collections import Counter, deque
 from dataclasses import dataclass
 from heapq import heapreplace
@@ -75,6 +76,17 @@ class RegisteredReadSession:
             raise ValueError("local authorization and consumer fences are required")
         if type(timeout_s) not in (int, float) or not isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("expected positive timeout")
+        self._starts = None
+        if isinstance(source_bytes, tuple):
+            if not 1 <= len(source_bytes) <= 64:
+                raise ValueError("expected 1..64 imported source objects")
+            self._sizes = tuple(_bounded_integer(n, "source size", 1) for n in source_bytes)
+            self._starts = []
+            end = 0
+            for size in self._sizes:
+                self._starts.append(end)
+                end += size + 1  # A gap prevents coalescing across a registration boundary.
+            source_bytes = end - 1
         self._source = _bounded_integer(source_bytes, "source_bytes", 1)
         self._destination = _bounded_integer(destination_bytes, "destination_bytes", 1)
         self._generation = _bounded_integer(generation, "generation", 1)
@@ -114,12 +126,28 @@ class RegisteredReadSession:
         self._unsafe = True
         _quarantined.append(self)
 
+    def _indexed_spans(self, spans):
+        if not 1 <= len(spans) <= 4096:
+            raise ValueError("expected 1..4096 object READ spans")
+        flat = []
+        for i, offset, dst, n in spans:
+            i = _bounded_integer(i, "source index", 0)
+            offset = _bounded_integer(offset, "source offset", 0)
+            n = _bounded_integer(n, "length", 1)
+            if i >= len(self._sizes) or offset + n > self._sizes[i]:
+                raise ValueError("READ exceeds one imported source")
+            flat.append((self._starts[i] + offset, _bounded_integer(dst, "destination", 0), n))
+        return flat
+
     def read(self, spans, *, generation):
+        """Use (src, dst, n) for one extent or (index, src, dst, n) for a tuple of extents."""
         if type(generation) is not int or generation != self._generation:
             raise PermissionError("wrong READ generation")
         with self._lock:
             self._check()
             deadline = monotonic() + self._timeout
+            if self._starts is not None:
+                spans = self._indexed_spans(spans)
             requests = _plan(spans, self._source, self._destination, self._rails, self._max_bytes,
                              self._max_sge, self._threshold)
             if self._next + len(requests) > 1 << 64:
@@ -155,7 +183,11 @@ class RegisteredReadSession:
                     batch = []
                     for _ in range(n):
                         wr = queue.popleft()
-                        batch.append((rail, self._next, wr.src_sges, wr.dst_offset))
+                        remote = wr.dst_offset
+                        if self._starts is not None:
+                            index = bisect_right(self._starts, remote) - 1
+                            remote = index, remote - self._starts[index]
+                        batch.append((rail, self._next, wr.src_sges, remote))
                         self._next += 1
                     try:
                         accepted, reason = self._group.post_chain(batch)
@@ -191,6 +223,12 @@ class RegisteredReadSession:
             raise DrainError("READ data visibility unknown")
         self._remaining(deadline)
         return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, dict(moved))
+
+    def queue_stats(self):
+        with self._lock:
+            if self._closed or self._unsafe:
+                raise RuntimeError("READ queue is unavailable")
+            return self._group.queue_stats()
 
     def close(self):
         self._stop.set()

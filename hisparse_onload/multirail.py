@@ -58,7 +58,7 @@ class MultiRailProvider:
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
                  require_queue_depth=False, batch_control=True, time_control_calls=False, owner_fill=False,
                  grouped_post=False, device_gather_limit=0, integrity_mode=None, integrity_sample_bps=None,
-                 read_policy=None):
+                 read_policy=None, owner_aggregation=None):
         if integrity_mode is None:
             integrity_mode = os.getenv("HISPARSE_INTEGRITY_MODE", "strict")
         integrity_mode = {"0": "strict", "1": "standard", "2": "sample"}.get(integrity_mode, integrity_mode)
@@ -115,6 +115,12 @@ class MultiRailProvider:
         self._profile = {rail: Counter() for rail in self.rails} if profile else {}
         if type(device_gather_limit) is not int or not 0 <= device_gather_limit <= 64:
             raise ValueError("device_gather_limit must be an integer in [0,64]")
+        self.owner_aggregation = None
+        if owner_aggregation is not None:
+            from .owner_aggregation import Aggregation
+            if not device_gather_limit or not isinstance(owner_aggregation, dict):
+                raise ValueError("owner_aggregation requires batch device gather and a policy dictionary")
+            self.owner_aggregation = Aggregation(**owner_aggregation)
         self.device_gather_limit = device_gather_limit
         self._batch_client = None
         if device_gather_limit:

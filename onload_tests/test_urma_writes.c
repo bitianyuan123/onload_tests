@@ -126,6 +126,15 @@ hso_urma_binding *test_queue_new(uint32_t id, uint8_t *src, uint8_t *dst, uint32
     return &q->binding;
 }
 
+hso_urma_binding *test_sibling_source(hso_urma_binding *primary, uint8_t *src, uint32_t size)
+{
+    hso_urma_binding *other = test_queue_new(primary->local_jetty_id, src, src, size);
+    other->lane = primary->lane;
+    other->destination = primary->destination;
+    other->source->segment->urma_ctx = primary->lane->send->urma_ctx;
+    return other;
+}
+
 hso_urma_binding *test_read_queue_new(uint32_t id, uint8_t *src, uint8_t *dst, uint32_t size)
 {
     test_queue *q = (test_queue *)test_queue_new(id, src, dst, size);
@@ -135,6 +144,14 @@ hso_urma_binding *test_read_queue_new(uint32_t id, uint8_t *src, uint8_t *dst, u
     q->dst_seg.seg.attr.bs.access = URMA_ACCESS_LOCAL_ONLY;
     q->lane.max_src_sge = q->send.jetty_cfg.jfs_cfg.max_sge = HSO_URMA_MAX_READ_DST_SGE;
     return &q->binding;
+}
+
+hso_urma_binding *test_read_sibling(hso_urma_binding *primary, uint8_t *src, uint32_t size)
+{
+    hso_urma_binding *other = test_sibling_source(primary, src, size);
+    other->source->segment->seg.attr.bs.access = URMA_ACCESS_READ;
+    other->source->segment->seg.ubva.uasid = primary->lane->peer->id.uasid;
+    return other;
 }
 
 hso_urma_binding *test_read_lease(uint32_t id, uint8_t *src, uint8_t *dst, uint32_t size, uint32_t local_size)

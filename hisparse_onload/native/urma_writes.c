@@ -62,7 +62,8 @@ int hso_urma_validate_bindings(const hso_urma_binding *const *bindings, uint32_t
 static int prepare_rw(const hso_urma_lane *lane, const hso_urma_slice *local_slice,
                       const hso_urma_slice *remote_slice, uint64_t remote_offset,
                       const hso_urma_range *ranges, uint32_t count, uint64_t wr_id,
-                      urma_jfs_wr_t *wr, urma_sge_t *sges, urma_sge_t *single, bool read)
+                      urma_jfs_wr_t *wr, urma_sge_t *sges, urma_sge_t *single, bool read,
+                      const hso_urma_slice *const *sources)
 {
     int ret = check_lane(lane);
     if (ret)
@@ -99,6 +100,15 @@ static int prepare_rw(const hso_urma_lane *lane, const hso_urma_slice *local_sli
         return -EACCES;
     uint32_t bytes = 0;
     for (uint32_t i = 0; i < count; ++i) {
+        if (sources && sources[i] != local_slice) {
+            local_slice = sources[i];
+            ret = slice_base(local_slice, ctx, &local_base);
+            if (ret)
+                return ret;
+            local = &local_slice->segment->seg.ubva;
+            if (local->uasid != ctx->uasid || memcmp(local->eid.raw, ctx->eid.raw, URMA_EID_SIZE))
+                return -EXDEV;
+        }
         uint64_t off = ranges[i].offset, len = ranges[i].length;
         if (!len || off > local_slice->size || len > local_slice->size - off)
             return -ERANGE;
@@ -130,7 +140,7 @@ int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
         return count ? -E2BIG : -EINVAL;
     urma_sge_t sges[count], dst;
     urma_jfs_wr_t wr;
-    int ret = prepare_rw(lane, source, destination, dst_offset, src_sges, count, wr_id, &wr, sges, &dst, false);
+    int ret = prepare_rw(lane, source, destination, dst_offset, src_sges, count, wr_id, &wr, sges, &dst, false, NULL);
     if (ret)
         return ret;
     urma_jfs_wr_t *bad_wr = NULL;
@@ -160,10 +170,10 @@ static int post_chain(const hso_urma_lane *lane, urma_jfs_wr_t *wrs, uint32_t co
     return HSO_URMA_POST_UNKNOWN;
 }
 
-int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+static int write_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
                         const hso_urma_slice *destination, const hso_urma_write *writes, uint32_t count,
                         const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
-                        int *provider_status)
+                        int *provider_status, const hso_urma_slice *const *sources)
 {
     if (!accepted || !provider_status)
         return -EINVAL;
@@ -178,10 +188,11 @@ int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
     uint32_t at = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const hso_urma_write *req = &writes[i];
-        if (req->count > range_count - at)
+        if (!req->count || req->count > range_count - at)
             return -EINVAL;
-        int rc = prepare_rw(lane, source, destination, req->dst_offset, src_sges + at,
-                            req->count, req->wr_id, &wrs[i], src + at, &dst[i], false);
+        int rc = prepare_rw(lane, sources ? sources[at] : source, destination, req->dst_offset,
+                            src_sges + at, req->count, req->wr_id, &wrs[i], src + at, &dst[i], false,
+                            sources ? sources + at : NULL);
         if (rc)
             return rc;
         if (i)
@@ -193,10 +204,26 @@ int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
     return post_chain(lane, wrs, count, accepted, provider_status);
 }
 
-int hso_urma_post_read_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+                        const hso_urma_slice *destination, const hso_urma_write *writes, uint32_t count,
+                        const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
+                        int *provider_status)
+{
+    return write_chain(lane, source, destination, writes, count, src_sges, range_count, accepted, provider_status, NULL);
+}
+
+int hso_urma_post_vector_chain(const hso_urma_lane *lane, const hso_urma_slice *const *sources,
+                        const hso_urma_slice *destination, const hso_urma_write *writes, uint32_t count,
+                        const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
+                        int *provider_status)
+{
+    return write_chain(lane, NULL, destination, writes, count, src_sges, range_count, accepted, provider_status, sources);
+}
+
+static int read_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
                              const hso_urma_slice *destination, const hso_urma_read *reads, uint32_t count,
                              const hso_urma_range *dst_sges, uint32_t range_count, uint32_t *accepted,
-                             int *provider_status)
+                             int *provider_status, const hso_urma_slice *const *sources)
 {
     if (!accepted || !provider_status)
         return -EINVAL;
@@ -218,8 +245,8 @@ int hso_urma_post_read_chain(const hso_urma_lane *lane, const hso_urma_slice *so
             if (req->wr_id == reads[j].wr_id)
                 return -EINVAL;
         }
-        int rc = prepare_rw(lane, destination, source, req->src_offset, dst_sges + at,
-                            req->count, req->wr_id, &wrs[i], dst + at, &src[i], true);
+        int rc = prepare_rw(lane, destination, sources ? sources[i] : source, req->src_offset, dst_sges + at,
+                            req->count, req->wr_id, &wrs[i], dst + at, &src[i], true, NULL);
         if (rc)
             return rc;
         if (i)
@@ -239,6 +266,22 @@ int hso_urma_post_read_chain(const hso_urma_lane *lane, const hso_urma_slice *so
     if (at != range_count)
         return -EINVAL;
     return post_chain(lane, wrs, count, accepted, provider_status);
+}
+
+int hso_urma_post_read_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+                             const hso_urma_slice *destination, const hso_urma_read *reads, uint32_t count,
+                             const hso_urma_range *dst_sges, uint32_t range_count, uint32_t *accepted,
+                             int *provider_status)
+{
+    return read_chain(lane, source, destination, reads, count, dst_sges, range_count, accepted, provider_status, NULL);
+}
+
+int hso_urma_post_read_vector_chain(const hso_urma_lane *lane, const hso_urma_slice *const *sources,
+                             const hso_urma_slice *destination, const hso_urma_read *reads, uint32_t count,
+                             const hso_urma_range *dst_sges, uint32_t range_count, uint32_t *accepted,
+                             int *provider_status)
+{
+    return read_chain(lane, NULL, destination, reads, count, dst_sges, range_count, accepted, provider_status, sources);
 }
 
 static int poll_bounded(const hso_urma_lane *lane, hso_urma_cqe *events, uint32_t capacity)

@@ -97,6 +97,8 @@ def multirail_settings(settings):
     defaults = dict(stripe_threshold_bytes=65536, max_wr_bytes=262144, max_src_sge=8,
                     queue_depth=8, completion_timeout_s=30.0, require_queue_depth=False, batch_control=True,
                     time_control_calls=False, owner_fill=False, grouped_post=False, device_gather_limit=0)
+    if "owner_aggregation" in options:
+        defaults["owner_aggregation"] = None
     if options.keys() - defaults.keys():
         raise ValueError(f"unknown rh2d_multirail settings: {sorted(options.keys() - defaults.keys())}")
     limit = options.get("device_gather_limit", 0)

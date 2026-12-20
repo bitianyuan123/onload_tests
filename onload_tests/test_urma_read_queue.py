@@ -62,6 +62,8 @@ class TestRegisteredReadQueue(unittest.TestCase):
             f.restype = C.c_void_p
         cls.lib.test_read_lease.argtypes = [C.c_uint32, C.c_void_p, C.c_void_p, C.c_uint32, C.c_uint32]
         cls.lib.test_read_lease.restype = C.c_void_p
+        cls.lib.test_read_sibling.argtypes = [C.c_void_p, C.c_void_p, C.c_uint32]
+        cls.lib.test_read_sibling.restype = C.c_void_p
         cls.lib.test_queue_free.argtypes = [C.c_void_p]
         cls.lib.test_queue_free.restype = None
         for f in (cls.lib.test_lost_reply, cls.lib.test_reject_at, cls.lib.test_skip_polls):
@@ -84,6 +86,33 @@ class TestRegisteredReadQueue(unittest.TestCase):
         capsule.argtypes = [C.c_void_p, C.c_char_p, C.c_void_p]
         capsule.restype = C.py_object
         return capsule(binding, CAPSULE, None)
+
+    def test_preimported_object_set_one_list_no_cross_object_sge(self):
+        from hisparse_onload.urma_pull import open_read_session
+
+        primary = self.lib.test_read_queue_new(1, self.remote, self.local, 32)
+        second = (C.c_uint8 * 24)(*range(100, 124))
+        sibling = self.lib.test_read_sibling(primary, second, 24)
+        reg = OwnerRegistration({"a": (self.wrap(primary), self.wrap(sibling))}, 30, Mock(),
+                                Mock(return_value=None), Mock(return_value=None))
+        session = open_read_session(
+            reg, rails=("a",), source_bytes=(30, 22), read_library=self.lib, max_wr_bytes=32,
+            generation=7, is_live=lambda g: g == 7, wait_reusable=lambda **kw: None,
+            queue_depth=8, max_dst_sge=4, post_chain=8, stats=OwnerQueueStats())
+        self.assertEqual(session.queue_stats().get('posted_wrs', 0), 0)
+        for bad in ([(0, 29, 0, 2)], [(2, 0, 0, 1)], [(0, 1, 2, 1), (1, 5, 2, 1)]):
+            with self.assertRaises(ValueError):
+                session.read(bad, generation=7)
+        result = session.read([(0, 28, 0, 2), (1, 0, 2, 2), (1, 2, 8, 2), (1, 12, 16, 2)], generation=7)
+        self.assertEqual((result.nbytes, result.posts, result.wrs, result.sges, result.completions), (8, 1, 3, 4, 3))
+        live = session.queue_stats()
+        self.assertEqual(tuple(live[k] for k in ("posted_wrs", "post_calls", "completion_events")), (3, 1, 3))
+        expected = bytearray([0xfa]*32)
+        expected[1:5] = bytes([29, 30, 101, 102])
+        expected[9:11], expected[17:19] = bytes([103, 104]), bytes([113, 114])
+        self.assertEqual(bytes(self.local), expected)
+        session.close()
+        reg.release.assert_called_once()
 
     def test_one_owner_lease_to_many_local_reads_then_revoke(self):
         import numpy as np

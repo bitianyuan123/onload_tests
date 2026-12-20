@@ -252,6 +252,103 @@ class DeviceGatherTests(unittest.TestCase):
                                                rh2d_mode="required", device_read_provider=self.provider)
         self.tx = PageTransfer(self.consumer, profile=True)
 
+    def aggregate(self, mode, *, refs=None, sge=4, budget=64, savings=1, handles=True):
+        refs = self.refs if refs is None else refs
+        self.enable_leases(refs)
+        self.install_handles(refs, rails=("first",))
+        self.service.close()
+        self.addCleanup(self.table.close)
+        opts = dict(mode=mode, pack_bytes=0 if mode == "vector" else budget, min_saved_wrs=savings)
+
+        def bind(payload, dst, *, rails):
+            self.log.append("vector" if isinstance(payload, tuple) else "pack")
+            group = self.bind(payload, dst, rails=rails)
+            post = group.post
+
+            def submit(rail, number, pieces, offset):
+                if isinstance(payload, tuple):
+                    data = b"".join(payload[i][start:start+n] for (i, start), n in pieces)
+                    group.transport.data = data
+                    pieces = [(0, len(data))]
+                post(rail, number, pieces, offset)
+
+            def chain(writes):
+                for wr in writes:
+                    submit(*wr)
+                return len(writes), None
+
+            group.post, group.post_chain = submit, chain
+            return group
+
+        endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=self.table, bind_registered_group=bind,
+                                          bind_registered_vector=bind, post_chain=4)
+        self.service = OwnerGatherService(endpoint, ("first",), claim=self.claim, max_wr_bytes=32, max_src_sge=sge,
+                                          queue_depth=2, max_source_bytes=2048, source_lease_bytes=1024,
+                                          admission_hits=1, owner_aggregation=opts)
+        self.addCleanup(self.service.close)
+        transport = RegisteredRailTransport(self.endpoint, self, owner_handles=self.handles if handles else None)
+        self.provider = MultiRailProvider(transport, ("first",), stripe_threshold_bytes=8, max_wr_bytes=32,
+                                          max_src_sge=sge, queue_depth=2, profile=True, device_gather_limit=4,
+                                          owner_aggregation=opts)
+        self.consumer = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True,
+                                               rh2d_mode="required", device_read_provider=self.provider)
+        self.tx = PageTransfer(self.consumer, profile=True)
+
+    def test_vector_one_grant_merges_distinct_objects_and_hot_lease_hits(self):
+        self.aggregate("vector", sge=2)
+        self.service.prime_read_leases(self.owner_scopes[0], self.refs)
+        self.tx.gather_batch([self.item(i, i) for i in range(4)], request_id="decode")
+        self.assertEqual(bytes(self.dst[:16]), b"".join(bytes(range(i*16, i*16+4)) for i in range(4)))
+        self.assertTrue((self.dst[16:] == 255).all())
+        self.assertEqual(self.log.count("bind"), 1)
+        self.assertEqual(self.log.count("rpc"), 1)
+        self.assertEqual(self.wire[0]["version"], 4)
+        self.assertTrue(self.wire[0]["compact"])
+        self.assertNotIn(self.refs[0].key, json.dumps(self.wire))
+        self.assertEqual([self.total(k) for k in ("owner_native_calls", "owner_original_wrs", "posted_sges",
+                         "posted_wrs", "owner_post_calls", "owner_chain_calls", "owner_pack_bytes")],
+                         [0, 4, 4, 2, 1, 1, 0])
+
+    def test_packed_selected_bytes_skip_holes_and_legacy_identities(self):
+        self.aggregate("pack", handles=False)
+        self.tx.gather_batch([self.item(i, i*2) for i in range(4)])
+        self.assertFalse(self.wire[0]["compact"])
+        self.assertEqual(self.log.count("pack"), 1)
+        for i in range(4):
+            self.assertEqual(bytes(self.dst[8*i:8*i+8]), bytes(range(16*i, 16*i+4)) + bytes([255]*4))
+        self.assertEqual([self.total(k) for k in ("owner_pack_bytes", "posted_bytes", "posted_wrs",
+                         "owner_post_calls", "owner_chain_calls")], [16, 16, 4, 2, 2])
+
+    def test_adaptive_saves_wrs_but_never_packs_across_gaps(self):
+        self.aggregate("adaptive", sge=1, budget=16, savings=2)
+        for stride in (1, 2):
+            self.dst.fill_(255)
+            self.tx.gather_batch([self.item(i, i*stride) for i in range(4)], request_id="decode")
+        self.assertEqual([self.total(k) for k in ("owner_aggregated_batches", "owner_packed_batches",
+                         "owner_pack_bytes", "posted_wrs", "owner_vector_wrs")], [2, 1, 16, 5, 8])
+
+    def test_exact_compact_mapping_and_shared_references(self):
+        ref = self.exact(packed=True)
+        self.aggregate("vector", refs=[ref])
+        self.tx.gather_batch([self.sparse_item(ref, [(7, 0)]), self.sparse_item(ref, [(55, 1)])],
+                             request_id="decode")
+        self.assertEqual(bytes(self.dst[:32]), self.payload[112:128] + self.payload[880:896])
+        self.assertEqual(self.total("posted_bytes"), 32)
+        self.assertEqual(self.total("owner_pack_bytes"), 0)
+
+    def test_forced_packing_cannot_exceed_budget(self):
+        self.aggregate("pack", budget=4)
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.item(1, 1)], request_id="decode")
+        self.assertNotIn("export", self.log)
+
+    def test_bad_aggregate_receipt_blocks_visibility(self):
+        self.aggregate("vector")
+        self.response_hook = lambda r: dict(r, owner_post_calls=0)
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.item(1, 1)], request_id="decode")
+        self.assertNotIn("visible", self.log)
+
     def test_handle_gather_one_rail_cold_warm_and_revocation(self):
         from .residency_counters import metrics
         ref = self.exact(packed=True)

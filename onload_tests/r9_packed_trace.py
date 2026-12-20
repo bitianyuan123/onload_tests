@@ -13,6 +13,8 @@ from .worker_metadata_probe import _QUERY, _trace_records
 
 _PACK = re.compile(r"HiSparse packed keys=(\d+) intervals=(\d+) hits=(\d+) cold=(\d+) owners=(\d+) refresh=(\d+)")
 _OWNER = re.compile(r"HiSparse packed source keys=(\d+) intervals=(\d+) dma=([01])\b")
+_POST = re.compile(r"HiSparse packed URMA post wrs=(\d+) sges=(\d+) bytes=(\d+)")
+_GATHER = re.compile(r"gather_spans=(\d+) gather_posts=(\d+) sge_limit=(\d+) chain_limit=(\d+) merge=(\d+)")
 _FIELDS = """pattern steps width cache_pages full_hit_batches read_native_calls read_native_keys
 materialized_bytes reclaimed_keys window_used output_sha256 workload_sha256""".split()
 
@@ -38,6 +40,9 @@ def scan(cases, *, a_access, a_info, b_info, slots):
             or any(len(c["tags"]) != c["result"]["steps"] for c in cases)):
         raise ValueError("missing or duplicated step tags")
     steps = {pair: Counter() for pair in tags.values()}
+    policy = None
+    reported = {}
+    submitted = {pair: [] for pair in steps}
     for source, paths in (("get", a_access), ("a", a_info), ("b", b_info)):
         for pair, _, parts in _trace_records(paths, tags):
             row, note = steps[pair], parts[7]
@@ -52,9 +57,22 @@ def scan(cases, *, a_access, a_info, b_info, slots):
                 if not keys or keys != hits + cold or owners != 1 or refresh:
                     raise ValueError("expected one stable cold owner, no refresh")
                 row.update(packed_calls=1, hint_hits=hits, cold_keys=cold, packed_ranges=count)
+            elif source == "b" and (m := _POST.search(note)):
+                submitted[pair].append(tuple(map(int, m.groups())))
             elif source == "b" and (m := _OWNER.search(note)):
                 keys, count, dma = map(int, m.groups())
                 row.update(owner_calls=1, owner_keys=keys, owner_ranges=count, dma_batches=dma)
+                if "gather_spans=" in note:
+                    match = _GATHER.search(note)
+                    if not match:
+                        raise ValueError("incomplete gather accounting")
+                    spans, posts, sge, chain, merge = map(int, match.groups())
+                    current = dict(sge_limit=sge, chain_limit=chain, merge=merge)
+                    if (not 1 <= sge <= 13 or not 1 <= chain <= 32 or merge > 2
+                            or (policy is not None and policy != current)):
+                        raise ValueError("invalid or changing gather policy")
+                    policy = current
+                    reported[pair] = spans, posts
     results = []
     for i, case in enumerate(cases):
         stats = case["result"]
@@ -65,13 +83,29 @@ def scan(cases, *, a_access, a_info, b_info, slots):
                     and z["query_keys"] == z["cold_keys"] and z["hint_hits"] + z["cold_keys"] == z["owner_keys"]
                     and z["packed_ranges"] == z["owner_ranges"] == 2 * z["owner_keys"]):
                 raise ValueError(f"incomplete or inconsistent logs at case {i}, step {j}")
+            batch = submitted[i, j]
+            if policy is not None and z["owner_calls"] and (i, j) not in reported:
+                raise ValueError("missing gather policy")
+            if batch or (i, j) in reported:
+                spans, posts = reported.get((i, j), (0, 0))
+                if (posts != len(batch) or bool(batch) != bool(z["dma_batches"]) or
+                        (batch and not 0 < spans <= z["owner_ranges"])):
+                    raise ValueError("missing or duplicate URMA post")
+                for wrs, sges, nbytes in batch:
+                    if not (0 < wrs <= policy["chain_limit"] and wrs <= sges <= min(256, wrs * policy["sge_limit"])
+                            and nbytes > 0):
+                        raise ValueError("invalid packed URMA list")
+                    z.update(post_calls=1, posted_wrs=wrs, posted_sges=sges, posted_bytes=nbytes)
+                if z["posted_bytes"] != 584 * z["owner_keys"] * z["dma_batches"]:
+                    raise ValueError("packed URMA payload mismatch")
+                z.update(gather_spans=spans)
             total.update(z)
         if not (stats["status"] == "VERIFIED" and not stats["window_used"] and
                 total["owner_calls"] == stats["read_native_calls"] == stats["steps"] - stats["full_hit_batches"]
                 and total["owner_keys"] == stats["read_native_keys"] and total["owner_keys"] > 0
                 and stats["materialized_bytes"] == 584 * total["owner_keys"]):
             raise ValueError("SDK totals disagree with Worker events")
-        results.append(dict(slots=slots, **{k: stats[k] for k in _FIELDS}, **total))
+        results.append(dict(slots=slots, **(policy or {}), **{k: stats[k] for k in _FIELDS}, **total))
     return results
 
 
