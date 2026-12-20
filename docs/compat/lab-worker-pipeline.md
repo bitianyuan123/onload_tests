@@ -1,6 +1,6 @@
 # HiSparse 在本地与远端 DataSystem 上的多步回载
 
-**开发与验收范围**　[代码 02c7784](https://github.com/bitianyuan123/onload_tests/commit/02c778414a76c130a20679aa03c8f699e4e7405b) · [归档 01 复核](lab-archive-01.md) · [本地验证数据](lab-worker-validation.json) · [现场执行任务](lab-direct-field.md) · [初版协议与 UMDK 源码依据](lab-metadata-registered-reads.md)
+**开发与验收范围**　[代码 66a6b87](https://github.com/bitianyuan123/onload_tests/commit/66a6b874cbc89f159358dae812300a71f9958643) · [归档 01 复核](lab-archive-01.md) · [本地验证数据](lab-worker-validation.json) · [现场执行任务](lab-direct-field.md) · [初版协议与 UMDK 源码依据](lab-metadata-registered-reads.md)
 
 ## 1　需求分析与已有证据
 
@@ -51,11 +51,59 @@ flowchart TB
   X -->|put| K[(KV object)]
 ```
 
-[Worker 适配](../../onload_tests/lab_worker.py)沿用 Lab 的源码清单、AST 提取及补丁 overlay。`35beec23` 对应 Lab 的 Worker 源码，`31c9d6cc` 提供本分支使用的 R9 SourceLayer 与计划接口。`45fe4a1` 固定 Lab 脚本、补丁和采样输入。三者职责不同。没有改动原 Lab、上游框架仓库和 DataSystem 服务端。
+[Worker 适配](../../onload_tests/lab_worker.py)沿用 Lab 的源码清单、AST 提取及补丁 overlay。`35beec23` 对应 Lab 的 Worker 源码，`31c9d6cc` 提供本分支使用的 R9 SourceLayer 与计划接口。`45fe4a1` 固定 Lab 脚本、补丁和采样输入。三者职责不同。独立入口只加入个人 Lab 分支，原始轨迹、上游框架仓库和 DataSystem 服务端保持原样。
 
 - **DataSystem 组**通过 `register_kv_caches` 取得 Worker 自己的缓存、索引和 SourceLayer。主机池是 meta tensor，读写绑定同一个 store。最新 C4 行通过保留的设备暂存块写入，避免覆盖活跃热槽。`_swap_rows` 消费当前批次的计划，调用 `private_batch`。完成后清理计划。
 - **所有组**在 `--worker` 下经过 V4 的 `_forward_decode`。内存基线保留原始数据通路，不安装 DataSystem connector。CUDA 必须加载两个指定的 Lab 库，CPU 仅用参考选择和 Torch attention。每一步同时核对完整上下文结果、热区字节、索引槽、标签及 LRU。记录实际调用次数、源文件摘要、库摘要和关闭状态。
 - **回放边界**由测试夹具装配配置、调度元数据与块表，并把缺行计划注入 Worker。暂不支持 CUDA Graph、进程间并发调度、抢占恢复、多租户设备授权或在线模型服务。GPU 主路径仍将缺行计划导出到 CPU。`native` 组在计时后导出供验证。
+
+### 测试入口与部署边界
+
+[版本表](lab-archive02-versions.md) · [页块和控制流图册](lab-archive02-atlas.md) · [归档 02 性能分析](lab-archive02.md)
+
+```mermaid
+flowchart LR
+  U[实验人员] --> L[Lab direct02]
+  L --> Q[复核归档]
+  L --> C[配对回放]
+  L --> P[慢步采样]
+  C --> H[HBM]
+  C --> F[框架 pinned]
+  C --> D[本地 DS]
+  C --> R[远端 DS]
+  P --> X[阶段与符号]
+```
+
+**新增同机 owner 对照。** `loop-read` 和 `loop-write` 把 owner 放在 A，与 A 的数据客户端使用两套独立端点、证书和进程。`local` 直接读 A 的共享内存租约。`read/write` 使用 B 持有的页。区分这三条路径后，才能分别评价授权、URMA 栈和跨机传输。`lab_campaign` 的 `local_owner_sessions` 和 `remote_owner_sessions` 分开计数。开发机 CPU 模拟只证明流程与字节正确性。
+
+### 新实现的参数与状态
+
+| 入口 | 输入、装配和输出 | 生命周期及约束 |
+|---|---|---|
+| `lab_source.source_tree` | 校验两个提交和注入点，`HISPARSE_LAB_HOIST_SHAPE=1` 将热区容量读取移到遍历前，仍逐对校验 | 只在本次受控加载生效。改为 0 恢复原逻辑，不修改 vLLM 工作树 |
+| `plan_tiles` | 页索引、选行、目标槽、页数上限及批次预算 → 原生去重、桥接、分片 → 每片 refs、紧凑区间和 scatter | 原生 tiled 默认启用。先按全批计算再切片，不能给每片重发一份预算。线程临时区用前移出，重入创建新实例，输出独立 |
+| `_BindingCache.resolve` | A 的有序 ObjectRef 或 B 的 ticket 序列 → 当前会话授权表 → 只读源向量 | 配置 `binding_cache_entries=0..16`，两端独立，默认 0。只复用元数据，换序、换版本不得误命中，退役按绑定身份失效 |
+| `LocalSession.transfer` | 有序 ref → `ReadLease.view` 指针表 → 原生范围检查与 pack | `HISPARSE_LAB_LOCAL_BINDINGS=0..64`，默认 0。未命中从已有表装配，不触发新的 SDK Get。退役移除所有包含该版本的项 |
+| `C4Consumer.bind_slot / submit` | 已完成 DMA 的 pinned 槽，payload 末端追加 `(src,dst,length)` 三个 64 位字段 → 单次 H2D → 设备基址加 payload 作为描述符地址 | `HISPARSE_LAB_FUSE_H2D=1` 仅供显式复制对照。非 8 B 对齐、超槽、源首地址不符则拒绝。默认 0。mapped 保持独立路径 |
+| `lab_review / lab_phase_samples` | 输出摘要、轨迹、阶段边界、perf 单调时间与主 TID → 交叉验证 → 进程配对统计及分阶段热点 | 预热和步骤外样本单列。时钟不符、解码缺失或丢样不算完整证据 |
+
+```mermaid
+flowchart TB
+  R[ObjectRef 序列] --> M{已绑定}
+  M -->|否| P[批量 prepare]
+  P --> T[会话授权表]
+  M -->|是| T
+  T --> B{有序批命中}
+  B -->|否| A[装配段表]
+  B -->|是| V[校验本次范围]
+  A --> V
+  V --> X[pack / post]
+  X --> E[完成与消费]
+  E --> D[drain]
+  D --> I[清表与退租]
+```
+
+元数据分三层。框架页表管理逻辑身份、有效行和共享引用。会话表限制可以使用的物理版本。可选的有序表只避免反复装配段描述符。固定版本上的读不需要每步到目录同步，版本首次导出、写入、撤销和失效仍需协调。没有在客户端永久复制物理地址，也没有用全局读写锁锁住整个 KV。大规模部署需要限制源页数、远端 arena 拷贝和已注册内存总量，并建立跨进程租期、故障隔离和全局额度。当前是受控实验会话，未实现多租户分布式协调。
 
 ### 组件协作及字段级 IPO
 
@@ -242,9 +290,9 @@ cost    = sum(step) + final_snapshot_drain
 
 | 成本 | 向下追踪的字段 | 解释 |
 |---|---|---|
-| 元数据与计划 | `direct_setup_profile`、`read_direct_plan_ns`、`direct_lookup_ns`、`read_tile_split_ns`、`framework_outside_direct_ns` | setup 单列，lookup 还包含输入校验。计划导出和框架开销要同时保留 |
+| 元数据与计划 | `direct_setup_profile`、`read_direct_plan_ns`、`direct_lookup_ns`、`read_tile_split_ns`、`framework_outside_direct_ns` | setup 单列，归档 02 的 lookup 包含输入校验，新版拆出 direct_validate_ns。计划导出和框架开销要同时保留 |
 | 主存预读 | SDK 的 `acquire_ns/read_native_ns`，或 `read_direct_visible_ns` 内的 `direct_local_copy_ns`、`direct_marshal_ns`、`direct_native_ns`、`direct_post_ns/direct_poll_ns` | 可读总时间包含子段。WRITE 的 `direct_write_rpc_ns` 包含 B 解包、提交与完成，不能再加一次 |
-| 主存到热槽 | `read_direct_descriptors_ns`、`gather_submit_ns`、`gather_drain_release_ns`、`direct_slot_wait_ns`、`read_scatter_gpu_ns/direct_scatter_gpu_ns` | 常规每批 2 次 H2D，映射组按 GPU 访存。GPU 事件与 CPU 时间分开 |
+| 主存到热槽 | `read_direct_descriptors_ns`、`gather_submit_ns`、`gather_drain_release_ns`、`direct_slot_wait_ns`、`read_scatter_gpu_ns/direct_scatter_gpu_ns` | 常规每批 2 次 H2D，融合 1 次，映射组按 GPU 访存。GPU 事件与 CPU 时间分开 |
 | attention 与写入 | `attention_and_drain_ns`、`stream_*_ns`、`incremental_write_ns`、`direct_update`、`tail_write` | 异步后等待可移到后段。按含写整步和结束排空裁决。`sequence_wall_ns` 还包括回放校验 |
 
 [lab_review](../../onload_tests/lab_review.py)从逐步日志重算统计、输入和输出指纹。冷首步另列，定点剔除预热。`sdk_reads` 来自诊断采样，非诊断轮的 0 不单独构成证据。把 `read_native_calls`、准备/退役数、数据位置、WR/CQE、控制次数与两个节点的流量放在一起。`direct_bytes / read_direct_useful_bytes` 衡量传输放大。按实际选中总字节归一时，私有最新行和一源多发会使比值低于 1。
@@ -252,6 +300,10 @@ cost    = sum(step) + final_snapshot_drain
 [lab_campaign](../../onload_tests/lab_campaign.py)交替反转组序，每组每轮独立进程。`paired.json` 的 `pooled_p99` 使用活跃步顺序统计量，按匹配的整条序列重采样 2,000 次。`per_run` 则是逐轮统计的配对差。候选减基线为负表示更快。8 轮、每轮 127 步才达到 1,016 个活跃样本。重放相同轨迹可验证系统扰动下的稳定性，无法证明对其他模型负载的泛化。`thread_cpu_ns` 只覆盖前台 wall 区间，后台线程和两台 Worker 的 CPU 要另测。
 
 ## 7　开发机验证与尚待现场回答的问题
+
+**归档 02 后的验证**　[新结果](lab-archive02-dev.json)包括 4,000 组现场规划器差分、8 组 B089 回环、CPU 微基准及 perf/BPF。B089 与主线 SDK 的目标回归各 231 项通过、6 项需 CUDA、83 个子测试通过。CMake CTest、UMDK 头文件下的批处理和端点替身测试通过。四组 CPU 消融已运行，合并 H2D 需现场验收。
+
+### 上一版 v2 开发机对照
 
 [验证记录](lab-worker-validation.json)使用 CPU 参考计划和注意力。B089 的两个 Worker、etcd、真实 KVClient、TLS、批量提交及完成处理参与回环。硬件 provider 为替身，无物理 URMA 或 CUDA 性能结论。
 

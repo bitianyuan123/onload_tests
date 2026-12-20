@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**hisparse-lab 归档 02**　[版本与分支](docs/compat/lab-archive02-versions.md) · [性能与证据](docs/compat/lab-archive02.md) · [页块和流程](docs/compat/lab-archive02-atlas.md) · [新一轮现场任务](docs/compat/lab-direct-field.md)
+
 **hisparse-lab Worker 验收**　[现场结果复核](docs/compat/lab-archive-01.md) · [多步回载与异步封页](docs/compat/lab-worker-pipeline.md) · [开发机数据](docs/compat/lab-worker-validation.json) · [现场执行与迭代任务](docs/compat/lab-direct-field.md)
 
 **hisparse-lab 初版协议**　[读放大与直接传输](docs/compat/lab-metadata-registered-reads.md) · [12 组 B089 回放](docs/compat/lab-direct-loopback.jsonl)

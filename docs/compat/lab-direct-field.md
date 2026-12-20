@@ -1,14 +1,16 @@
-# 现场 Agent 完整任务 · hisparse-lab Worker、批量 READ、聚合 WRITE 与异步封页
+# 现场 Agent v3 · 归档 02 之后的独立任务 · hisparse-lab Worker、批量 READ、聚合 WRITE 与异步封页
 
 请在 hisparse-lab 原测试环境，独立完成以下 staged 双机验收、同负载性能比较、剖析、修改、反证、复测和补丁归档。可以新开会话，无须历史上下文。目标是在 A 的 DRAM 无法驻留全量 KV 时降低持续 decode 的 p99、CPU 开销和读放大。A 有 GPU，B 持有 DataSystem 冷页。本轮路径均经过 A 主存，不做远端直写 HBM。严禁把本机 CPU mock 数据标为现场 DMA 或 GPU 收益。
 
 从干净代码复现，先保证真实 Worker 路径和参考输出正确，再独立完成系统剖析、代码优化和配对复测。执行到可以给出可重放的结论，不要停在建议清单。授权资源受限时，继续其余独立实验，列明未完成的单元和原因。以下用 Bash，A、B 分别开独立终端，替换尖括号内容。所有路径与设备信息从本次现场核实。
 
+**先完成当前 v2 会话，回收后新开独立会话执行以下任务。** 不得在原进程、原工作树或原端口上叠加本轮变更。先读取[分支与版本](lab-archive02-versions.md)。
+
 ## 1　范围与准备
 
 - 仅用授权的隔离测试资源。允许 clone/pull，禁止向外发送任何文件、日志、补丁或数据，禁止 push、提 PR、上传、外部符号查询。不要覆盖他人的未提交修改，不要修改共享驱动、固件、全局网络或生产服务。测试数据、凭据、设备地址和完整跟踪留在现场受控目录。
 - 先读 [Worker 与流水设计](lab-worker-pipeline.md)、[上轮证据复算](lab-archive-01.md)、[原环境](lab-environment.md)、[SDK 与系统分析](lab-staged-field.md)以及[剖析方法](lab-profile.md)。使用 Lab 原记录定位环境，逐项核实两端实际版本。原环境曾使用 aarch64、4090 D、SM89、Torch 2.7.1/CUDA 12.6。IP、NUMA、设备、EID、网络模式、DataSystem Worker ID 全部重新探测，只在现场使用。
-- 源码为 `git@github.com:bitianyuan123/onload_tests.git` 的 `codex/hisparse-lab-staged`。代码基线 `02c778414a76c130a20679aa03c8f699e4e7405b`。在两台机器取同一包含本任务的分支提交，核对下方代码差异。若头部已有后续改动，使用该代码基线的独立 worktree 保留文档。上轮代码为 `6bec1b181e768d73accc0e682f2b09930271a01d`，现场另加 CTP 适配。禁止将旧协议和新协议混跑。禁止直接在他人工作区切分支。
+- 源码为 `git@github.com:bitianyuan123/onload_tests.git` 的 `codex/hisparse-lab-archive02`。代码基线 `66a6b874cbc89f159358dae812300a71f9958643`。在两台机器取同一包含本任务的分支提交，核对下方代码差异。若头部已有后续改动，使用该代码基线的独立 worktree 保留文档。v2 原代码为 `02c778414a76c130a20679aa03c8f699e4e7405b`，仅用于独立对照。归档 01 的代码为 `6bec1b181e768d73accc0e682f2b09930271a01d`，现场另加 CTP 适配。禁止将旧协议和新协议混跑。禁止直接在他人工作区切分支。
 - 参考源码为 `https://gitcode.com/weixin_43325008/hisparse-lab.git` 的 `feat/hisparse-ds-4090d`，固定 `45fe4a1ccdae192987f0ef3e867b910e5b80cce5`。vLLM 为 `git@github.com:bitianyuan123/vllm.git` 的 `codex/hisparse-r9-compat`，固定 `31c9d6cc8950172e767c019109c39cbb39944166`。大仓库可复用符合提交的干净检出。
 - DataSystem 用 `git@github.com:bitianyuan123/yuanrong-datasystem.git` 的 `codex/hisparse-r9-compat-b089`，固定 `0d7f0353c8870fad21423f55273389f60b22f1d4`。可用同样方法复验 `codex/hisparse-r9-compat-mainline`，固定 `adc5e55691079823cca0fc8b9b4f92bd64ba5ce4`。同一组客户端、Python SDK、Worker 采用配套构建。历史 0.8.2 wheel 只作旧路径对照。新路径依赖 R9 `data3` 和跨私有作用域借读。不要把历史 wheel 配合旧 Worker 的结果标为新路径。
 - 建立独立的两 Worker 集群，A、B 都用过往验证过的隔离端口、鉴权和容量预算。`DS_BASE` 指向本机 0600 私有 JSON，含 `local.host/port`、`owner.host/port`、可选 `client_options_file`。A 配 local=A、owner=B。B 的授权进程按 owner=B 打开本机 SDK。去掉 host_cache、RH2D、其他插件配置。先用原环境指南核实 A_ID、B_ID、B 独占放置、A 读写、删除及常规 URMA 状态。
@@ -24,7 +26,7 @@
 set -euo pipefail
 umask 077
 cd "$LAB_ROOT"
-base=02c778414a76c130a20679aa03c8f699e4e7405b
+base=66a6b874cbc89f159358dae812300a71f9958643
 git merge-base --is-ancestor "$base" HEAD
 git diff --exit-code "$base" HEAD -- hisparse_onload onload_tests patches
 mkdir -p "$PRIVATE"
@@ -34,6 +36,7 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export HISPARSE_UMDK_INCLUDE_DIR="$URMA_INCLUDE" HISPARSE_URMA_INCLUDE_DIR="$URMA_INCLUDE"
 unset HISPARSE_SPARSE_CHUNK_BYTES HISPARSE_CHUNK_INDEX_MAX_BPS HISPARSE_PRIVATE_DATA_RECEIPT
 unset HISPARSE_LAB_LEASE_BYTES HISPARSE_LAB_LEASE_RESERVE_BYTES HISPARSE_LAB_RANGE_CACHE_BYTES
+unset HISPARSE_LAB_HOIST_SHAPE HISPARSE_LAB_MULTI_OMP HISPARSE_LAB_FUSED_TILES HISPARSE_LAB_LOCAL_BINDINGS HISPARSE_LAB_FUSE_H2D
 unset HISPARSE_LAB_PLAN HISPARSE_LAB_SLOW_SCATTER HISPARSE_LAB_REUSE_ATTENTION
 unset HISPARSE_LAB_MAPPED_GATHER HISPARSE_STAGED_CACHE_BYTES HISPARSE_READ_PROMOTE_RANGES
 export HISPARSE_MAP_HOST=0 HISPARSE_PACK_REUSE_BYTES=0 HISPARSE_PACK_MAX_COPIES=0
@@ -204,6 +207,48 @@ campaign fixed "${fixed[@]}"
 
 另建独立进程运行 `lab_fabric_bench --lab-root "$LAB"` 可复现本机模拟开销，只允许加载测试替身，不参与真实硬件验收。为分离 CPU 计划和协议成本，对比 `HISPARSE_LAB_PLAN=python` 配 `HISPARSE_LAB_SLOW_SCATTER=1`、Python 连续描述符、native 连续描述符，再只切两端 `compact_io=false/true`，分别重启。保持其他配置和输入指纹不变。
 
+### 归档 02 追加验证
+
+先保留正在运行的 `lab-direct-field-v2.md` 结果和基线，不中断现有进程、不覆盖库、不更改其亲和性。完成和清理后，本轮用新目录、新构建和同样的现场资源做配对。复查 [归档 02](lab-archive02.md)、[图册](lab-archive02-atlas.md) 和 [版本表](lab-archive02-versions.md)。旧归档是固定第二步同机 owner，不能用其 795.61 µs 充当跨机或 Worker 的验收阈值。不要把报告中的旧快照覆盖到新代码上。
+
+1. A 上另备 `DIRECT_LOOP` 和 `DIRECT_LOOP_OWNER`，分别为 A 的读端与同机授权进程参数。两者 `owner_id=A_ID`，证书、对端指纹、端点资源及监听地址按同机实际配置，使用单独控制端口。仍保留 `DS_BASE.local=A, owner=B` 两个不同 Worker。授权端 `--local-owner` 仅在进程内将 owner 目标覆盖为 A。先验证本机双端点和一致性，不支持就注明缺口，跨机组继续独立执行。
+2. A 分别在不同终端执行下列调度与授权命令。通常只有一端需要 owner。混合组分别按 `local_owner_sessions` 与 `remote_owner_sessions` 在 A、B 启动，不能各使用两者之和。A 的本地 owner 与普通 `local` 共享内存读取分列。固定步 A 副本为 64/64/64，连续同步提交最后为 65，私有尾页保持 64。跨机 direct 应为 0/0/0，另要给两端端口字节差、时窗和空载对照。
+
+```bash
+export DIRECT_LOOP
+loop=(--sequence second --warmup 32 --iterations 1024 --rounds 2 --cases local loop-read loop-write)
+schedule loop "${loop[@]}"
+# 同机独立终端执行，确认 LISTENING 后再在原终端运行 campaign
+"$PY" -B -m onload_tests.lab_direct_owner --config "$DS_BASE" --local-owner \
+  --direct-config "$DIRECT_LOOP_OWNER" --sessions 4
+campaign loop "${loop[@]}"
+```
+
+3. 先用第 5 节主矩阵建立相同 Worker 对照，再在诊断轮和计分轮分别执行以下单变量配对。每次先运行 `schedule`，按清单启动对应 owner 后调用 `campaign`。同一目录名不可复用。示例为本地、同机和跨机各一组。将 H2D 和 shape 对照扩到 `local/read/write`，将 tiles 对照扩到所有 tiled 组。每轮检查 `runtime.flags`、线程数、实际规划后端、`read_direct_native_tiles`、H2D 调用数及字节，未生效的对照作废。
+
+```bash
+bindings=(--steps 128 --rounds 8 --cases local --ablate local-bindings)
+shape=(--steps 128 --rounds 8 --cases local --ablate shape)
+planner=(--sequence second --iterations 1024 --warmup 32 --rounds 8 --cases loop-read --ablate planner)
+tile=(--steps 128 --tile-pages 8 --rounds 8 --cases read-tiles --ablate tiles)
+submit=(--steps 128 --rounds 8 --cases write-event --ablate h2d)
+schedule bindings "${bindings[@]}"
+campaign bindings "${bindings[@]}"
+schedule shape "${shape[@]}"
+campaign shape "${shape[@]}"
+# 下列三组分开，逐组在对应终端启动 owner，另一个终端运行 campaign
+schedule planner "${planner[@]}"   # A owner 16 次
+schedule tile "${tile[@]}"         # B owner 16 次
+schedule submit "${submit[@]}"     # B owner 16 次
+# 确认各自 LISTENING 后分别执行
+campaign planner "${planner[@]}"
+campaign tile "${tile[@]}"
+campaign submit "${submit[@]}"
+```
+
+4. `binding_cache_entries` 是 direct JSON 的本地参数，默认 0，范围 0 到 16。重新启动会话，先比较 0 和 8。READ 查 A，WRITE 检查 A 和 B 两端，报告 `direct_after_close.direct_owner_*`。对照固定第二步、128 步和页序轮换，统计命中、未命中、退役失效和驱逐，不能只测重复页序。默认三个数值线程池均为 1。恢复多线程时明确设置三项数值并导出 `HISPARSE_LAB_MULTI_OMP=1`，确认 runtime 中的实际值。禁止在存活会话中突改 owner 绑核。
+5. 分别将 planning、binding、合并 H2D 和 event/tiled 的获益项叠加后，按相同顺序复测新的瓶颈。随后用独立保留组再次比较全量 HBM、原生 pinned、普通 pinned、本地共享租约、远端 READ 与 WRITE。每批次统计 CPU、网络、GPU 时间和字节，连续 decode 加上后台服务及末次排空。记录至少一轮反证，保留无收益或失败数据。未在真实设备验收的候选不得标成正式默认值。
+
 ## 6　瓶颈归因与独立优化
 
 每组先读 `schedule.json`、`rNNN/comparison.json`、`paired.json` 和每步 `steps.jsonl`。固定采样时钟与单位。以每步分布和同批时间线解释结果，禁止相加分段 p99。四种驻留条件均输出 onload、wall、含写整步、含结束排空的摊销、前台与全进程 CPU、首步和生命周期。给 p50/p95/p99、均值、样本量及配对差。`pooled_p99` 以完整序列为重采样单位，`per_run` 为每轮统计量之差。负值表示候选更快。记录每轮输赢、95% 区间、计时和监控扰动。若同一轨迹的独立轮数不足，标探索性。
@@ -212,7 +257,7 @@ campaign fixed "${fixed[@]}"
 |---|---|---|
 | 元数据、计划 | 历史发布、准入、owner 安装、SDK 次数、标签与 LRU、导出、分组、`direct_lookup_ns`、计划和描述符 | 用已授权版本验证读时无 RPC。检查 Python 分配、哈希、排序、数组转换、CPU/GPU 标量同步。对比原生计划和复用结构 |
 | DataSystem 到 A 主存 | 本机 SHM 视图和 CPU pack、远端 WR/SGE、post、poll、可见性、WRITE 编解码与控制往返 | 同字节扫批量和空隙预算。对比 A/B 暖副本、NUMA、Owner CPU 与 GPU 并行度。WRITE 的 B 执行包在 RPC 内，不重复计费 |
-| A 主存到 GPU | pinned payload 和描述符 H2D、mapped、scatter、槽等待、CUDA 事件和 attention 边界 | 与 Lab 原始 bound.copy 用相同缺行比较。核算每批 2 次 H2D，验证原生/映射/紧凑路径与工作区复用 |
+| A 主存到 GPU | pinned payload 和描述符 H2D、mapped、scatter、槽等待、CUDA 事件和 attention 边界 | 与 Lab 原始 bound.copy 用相同缺行比较。核算常规 2 次、融合 1 次、mapped 0 次显式 H2D，验证原生/映射/紧凑路径与工作区复用 |
 | 写入与生命周期 | 4 步一次追加、D2H、commit、授权变动、快照后台服务、积压、排空、撤销和对象回收 | 将追加步和非追加步分列。单看前台 onload 变快不够，结束排空、后台线程与两端 CPU 一并检验 |
 
 A 应用进程、A Worker、B owner、B Worker/元数据服务分开剖析。先从无探针慢步找主耗时，另开相同配置长跑，只在稳定区间采，避开模块导入和进程退出。用 `lab_staged --sequence second --iterations 50000` 等足够长的独立进程，沿用相同路径和参数。确认 PID 属于真实子进程，不要采只等待的 campaign 父进程。每个模式分轮执行，先 dry-run 核对。进程不足 10 秒时延长回放或缩短采样。
@@ -238,6 +283,25 @@ profile_target bpf
 - BPF 关注慢 syscall、futex、off-CPU、唤醒到运行。需要时按 [等待归因工具](lab-wait-tool.md)定位用户栈、唤醒者和等待对象。用 `"$PY" -B -m onload_tests.lab_review "$RUN_DIR" --bpf "$BPF_DIR" --out "$PRIVATE/sdk-bpf.json"` 对齐同一轮诊断 SDK 记录。不能从 futex 符号推断网络慢。用隔离 tracefs 实例按 TID 过滤 sched_switch、sched_wakeup、sys_enter/exit、IRQ 和空闲，结束清理本次实例。禁止改全局 tracer 或放宽系统策略。工具受限时给出缺口和替代证据。
 - 绑定同 NUMA、隔离提交核、调整后台线程和 OMP 只在证据支持时单独试。跨机用轮次、会话、步和批次关联，报告时钟误差。没有公共时钟时不能相减两机时间戳。若长尾在 HBM 也存在，优先核对 GPU 时钟、共用内核、CPU 抢占、调度或同步，禁止全部归给网络。
 - 每轮建立假设、量化上限和可推翻它的实验。修改最小可归因的代码，补单测和故障回归，重新跑相同输入、交替基线与候选，再找下一主瓶颈。确认收益可信、无明显 CPU、容量、正确性、回收或可靠性退化后才更新当前基线。置信区间跨零先增加独立轮数，仍不确定则保留证据并回退该实验。连续两轮无有效改善或已达明确硬件上限时停止该方向，继续其他有依据的方向。最后在干净检出按顺序重放保留补丁，独立复测四种场景，汇总每个优化的单项和组合效果。
+
+### 将采样落到实际慢步
+
+启用 `--diagnose` 单跑诊断组，保留每步 `subphases` 和 `gather_context_ns / gather_views_ns / gather_payload_h2d_ns / gather_descriptor_h2d_ns / gather_fused_h2d_ns / gather_kernel_launch_ns / gather_event_record_ns`。这些是嵌套的主机提交区间。以 CUDA Event 判定设备时间，mapped 单列。区分 `direct_lookup_ns`、`direct_validate_ns`，`direct_native_validate_ns` 已包含于 native 内。旧口径 lookup 含输入校验。不要跨版本直接比较同名字段。
+
+用相同进程、相同时钟和 PID 命名空间的 `steps.jsonl` 与 perf 文件执行下列命令。`PROFILE` 指向上面的 record 目录。SPE 另开独立目录，先确认可支持的事件名和样本时钟。只有现场获准的原件目录可存含地址的样本，严禁放入交付目录。
+
+```bash
+PROFILE="$PRIVATE/profile-$LABEL-record"
+FRONT_TID=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["runtime"]["main_tid"])' "$RUN_DIR/summary.json")
+DEBUGINFOD_URLS= perf script --ns -G --show-lost-events \
+  -F tid,time,event,ip,sym,symoff,dso -i "$PROFILE/capture.data" \
+  > "$PRIVATE/$LABEL-perf.txt" 2> "$PRIVATE/$LABEL-decode.err"
+"$PY" -B -m onload_tests.lab_phase_samples --tid "$FRONT_TID" \
+  --steps "$RUN_DIR/steps.jsonl" --stats "$PROFILE/stats.txt" \
+  --samples "$PRIVATE/$LABEL-perf.txt" --out "$PRIVATE/$LABEL-phases.json"
+```
+
+返回 77 表示证据不完整。检查丢样、节流、符号覆盖、事件支持、TID 及频率，保留原因。按 wall 和 onload 各自最慢 1% 与其他步比较同一时间窗的独占分段均值、栈、符号相对偏移、访存事件、系统调用和运行队列。对照正常步看是否集中在 H2D、内核启动、同步、缺页或唤醒延迟。只在独立授权环境补采 sched_switch/sched_wakeup 等 ftrace，限制到相关进程和短窗口，保持原配置可恢复。系统级热点必须下钻到相关进程和线程才能作判断，不能把空闲线程的 futex 总量算作主线程等待。
 
 ## 7　现场本地归档与最终答复
 
