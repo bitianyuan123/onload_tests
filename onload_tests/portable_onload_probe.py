@@ -92,7 +92,7 @@ def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout
 
 def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10, seed=1, objects=4,
         ranges=2, row_bytes=576, page_rows=64, pattern="mixed", cold_groups=4, announce=None,
-        group_refs=True, warm_ranges=False, fanout=1):
+        group_refs=True, warm_ranges=False, fanout=1, step_records=None):
     _settings(config, writer_config, mode, device)
     if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups, fanout))
             or type(seed) is not int or seed < 0 or type(warmup) is not int or warmup < 0
@@ -153,6 +153,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 if tx.host_cache is not None:
                     tx.host_cache.wait_prefetch()
                 before = _counters(tx)
+                last = before
             label, misses, expected = _plan(step, seed, objects, ranges, pattern, page_rows, row_bytes, cold_groups, fanout)
             prior = tx.stats()
             reset()
@@ -169,6 +170,11 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 raise AssertionError(f"payload or guard mismatch at step {step}")
             if step >= 0:
                 digest.update(actual)
+                if step_records is not None:
+                    now = _counters(tx)
+                    step_records.append(dict(step=step, group=label, wall_ns=wall, call_ns=returned - started,
+                                             thread_cpu_ns=cpu, evidence=_delta(now, last)))
+                    last = now
                 stats = _delta(tx.stats(), prior)
                 submit = stats.get("gather_submit_ns", 0) + stats.get("host_cache_submit_ns", 0)
                 samples.append((label, returned - started, cpu, wall, None if stats.get("read_owner_batches") else submit))
@@ -217,6 +223,10 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 metrics = ("call_ns", "thread_cpu_ns", "wall_ns", "submit_accounted_ns")
                 timing[group] = {name: _stats([s[i] for s in rows]) for i, name in enumerate(metrics, 1)
                                  if all(s[i] is not None for s in rows)}
+        if steps > 1:
+            timing["after_first"] = {metric: _stats([r[i] for r in samples[1:]])
+                                     for i, metric in enumerate(("call_ns", "thread_cpu_ns", "wall_ns"), 1)}
+        timing["first"] = dict(call_ns=samples[0][1], thread_cpu_ns=samples[0][2], wall_ns=samples[0][3])
         start = perf_counter_ns()
         tx.clear_staged_cache()
         context.close()
@@ -252,6 +262,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--writer-config", type=Path)
+    parser.add_argument("--step-output", type=Path, help="diagnostic JSONL, sampled outside the gather timer")
     parser.add_argument("--group-refs", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--warm-ranges", action="store_true")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
@@ -261,6 +272,8 @@ def main():
                           ("row-bytes", 576), ("page-rows", 64), ("cold-groups", 4)):
         parser.add_argument("--" + name, type=int, default=default)
     args = vars(parser.parse_args())
+    output = args.pop("step_output")
+    records = [] if output else None
     for key in ("config", "writer_config"):
         if args[key] is not None:
             args[key] = json.loads(args[key].read_text(encoding="utf-8"))
@@ -270,7 +283,12 @@ def main():
               file=sys.stderr, flush=True)
 
     try:
-        print(json.dumps(run(**args, announce=announce), sort_keys=True))
+        result = run(**args, announce=announce, step_records=records)
+        if output:
+            with output.open("x") as stream:
+                for record in records:
+                    print(json.dumps(record, sort_keys=True), file=stream)
+        print(json.dumps(result, sort_keys=True))
     except Exception as exc:
         print(json.dumps(dict(status="failed", error=type(exc).__name__, cleanup="inspect-before-recovery")),
               file=sys.stderr)

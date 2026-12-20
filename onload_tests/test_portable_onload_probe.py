@@ -51,6 +51,15 @@ class TestPortableProbe(MooncakeFixture):
         self.assertEqual(b["evidence"]["sdk"]["materialized_bytes"], b["selected_bytes"] * 3 // 4)
         self.assertGreater(b["evidence"]["sdk"]["read_joined_refs"], 0)
 
+    def test_diagnostic_step_ledger_keeps_warmup_out(self):
+        rows = []
+        report = probe.run(self.config, **self.args, step_records=rows)
+        self.assertEqual([r["step"] for r in rows], list(range(self.args["steps"])))
+        self.assertEqual(rows[0]["wall_ns"], report["steps"]["first"]["wall_ns"])
+        self.assertEqual(report["steps"]["after_first"]["wall_ns"]["n"], len(rows) - 1)
+        for section, key in (("sdk", "read_native_calls"), ("transfer", "read_selected_bytes")):
+            self.assertEqual(sum(r["evidence"][section].get(key, 0) for r in rows), report["evidence"][section][key])
+
     def test_exact_fanout_counts_physical_source_only_once(self):
         with patch.dict(os.environ, HISPARSE_SPARSE_CHUNK_BYTES="0", HISPARSE_READ_POLICY="3",
                         HISPARSE_INTEGRITY_MODE="1"):
