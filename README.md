@@ -1,6 +1,8 @@
 # HiSparse on DataSystem
 
-**hisparse-lab 归档 02**　[版本与分支](docs/compat/lab-archive02-versions.md) · [性能与证据](docs/compat/lab-archive02.md) · [页块和流程](docs/compat/lab-archive02-atlas.md) · [新一轮现场任务](docs/compat/lab-direct-field.md)
+**hisparse-lab 单边 READ**　[原池注册与内存预算](docs/compat/lab-pool-read.md) · [本机验证](docs/compat/lab-pool-validation.json) · [现场 Agent 任务 v4](docs/compat/lab-pool-field-v4.md)
+
+**hisparse-lab 归档 02**　[版本与分支](docs/compat/lab-archive02-versions.md) · [性能与证据](docs/compat/lab-archive02.md) · [页块和流程](docs/compat/lab-archive02-atlas.md) · [归档 02 现场任务 v3](docs/compat/lab-direct-field.md)
 
 **hisparse-lab Worker 验收**　[现场结果复核](docs/compat/lab-archive-01.md) · [多步回载与异步封页](docs/compat/lab-worker-pipeline.md) · [开发机数据](docs/compat/lab-worker-validation.json) · [现场执行与迭代任务](docs/compat/lab-direct-field.md)
 

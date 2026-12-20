@@ -1,6 +1,8 @@
 # HiSparse on DataSystem 设计文档
 
-**hisparse-lab 本轮交付**　[读放大与直接传输](compat/lab-metadata-registered-reads.md) · [12 组 B089 回放](compat/lab-direct-loopback.jsonl) · [当前现场 Agent 任务](compat/lab-direct-field.md)
+**hisparse-lab 单边 READ**　[原池注册与内存预算](compat/lab-pool-read.md) · [本机验证](compat/lab-pool-validation.json) · [现场 Agent 任务 v4](compat/lab-pool-field-v4.md)
+
+**hisparse-lab 早期交付**　[读放大与直接传输](compat/lab-metadata-registered-reads.md) · [12 组 B089 回放](compat/lab-direct-loopback.jsonl) · [历史现场 Agent 任务 v3](compat/lab-direct-field.md)
 
 **hisparse-lab 独立分支**　[本机 Get 与读租约](compat/lab-lease.md) · [等待栈](compat/lab-wait-tool.md) · [RH2D 对照](compat/lab-rh2d-cache.md) · [审阅与实测](compat/lab-staged.md) · [原始基线和系统剖析](compat/lab-staged-field.md) · [复用 Lab 环境](compat/lab-environment.md) · [SDK 与 URMA](compat/lab-rpc.md) · [GPU 搬运](compat/lab-h2d.md) · [系统剖析](compat/lab-profile.md)
 
