@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+**hisparse-lab 独立分支**　[审阅与实测](compat/lab-staged.md) · [现场 Agent 完整任务](compat/lab-staged-field.md) · [复用 Lab 环境](compat/lab-environment.md) · [SDK 与 URMA](compat/lab-rpc.md) · [GPU 搬运](compat/lab-h2d.md) · [系统剖析](compat/lab-profile.md)
+
 **R9 URMA 主存中转**　[外部源码与提交对照](compat/r9-lab-review.md) · [合批、缓存和本地验证](compat/r9-staged-design.md) · [92 组记录](compat/r9-staged-cpu.csv) · [现场 agent 完整任务](compat/r9-staged-field.md)
 
 **R9 精准读取**　[根因、元数据和接口](compat/r9-exact-reads.md) · [版本与验证](compat/r9-exact-results.md) · [现场 agent 完整任务](compat/r9-exact-field.md)

@@ -1,0 +1,297 @@
+{
+  "complete_reads": 1260,
+  "above_3ms": 93,
+  "contained_examples": [
+    {
+      "ordinal": 34,
+      "sdk_ns": 4630860,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 4078701,
+      "blocked_ns": 4077111,
+      "wake_to_run_ns": 1590
+    },
+    {
+      "ordinal": 34,
+      "sdk_ns": 4630860,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 4100621,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 35,
+      "sdk_ns": 5162237,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 4467742,
+      "blocked_ns": 4459203,
+      "wake_to_run_ns": 8539
+    },
+    {
+      "ordinal": 35,
+      "sdk_ns": 5162237,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 4484451,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 36,
+      "sdk_ns": 3787957,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3295208,
+      "blocked_ns": 3288428,
+      "wake_to_run_ns": 6780
+    },
+    {
+      "ordinal": 36,
+      "sdk_ns": 3787957,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3319577,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 37,
+      "sdk_ns": 4105051,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3287580,
+      "blocked_ns": 3269870,
+      "wake_to_run_ns": 17710
+    },
+    {
+      "ordinal": 37,
+      "sdk_ns": 4105051,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3307388,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 41,
+      "sdk_ns": 3750930,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3008954,
+      "blocked_ns": 3006854,
+      "wake_to_run_ns": 2100
+    },
+    {
+      "ordinal": 41,
+      "sdk_ns": 3750930,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3042103,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 41,
+      "sdk_ns": 3599502,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3068003,
+      "blocked_ns": 3066272,
+      "wake_to_run_ns": 1731
+    },
+    {
+      "ordinal": 41,
+      "sdk_ns": 3599502,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3095803,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 42,
+      "sdk_ns": 4148080,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3628811,
+      "blocked_ns": 3626662,
+      "wake_to_run_ns": 2149
+    },
+    {
+      "ordinal": 42,
+      "sdk_ns": 4148080,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3653130,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 42,
+      "sdk_ns": 4120410,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3572322,
+      "blocked_ns": 3553712,
+      "wake_to_run_ns": 18610
+    },
+    {
+      "ordinal": 42,
+      "sdk_ns": 4120410,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3590851,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 46,
+      "sdk_ns": 4366376,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3849676,
+      "blocked_ns": 3847856,
+      "wake_to_run_ns": 1820
+    },
+    {
+      "ordinal": 46,
+      "sdk_ns": 4366376,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3867496,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 48,
+      "sdk_ns": 6327053,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3956214,
+      "blocked_ns": 3952704,
+      "wake_to_run_ns": 3510
+    },
+    {
+      "ordinal": 48,
+      "sdk_ns": 6327053,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3986704,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 52,
+      "sdk_ns": 3652630,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3234209,
+      "blocked_ns": 3227769,
+      "wake_to_run_ns": 6440
+    },
+    {
+      "ordinal": 52,
+      "sdk_ns": 3652630,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3253918,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 53,
+      "sdk_ns": 4290286,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3755637,
+      "blocked_ns": 3754508,
+      "wake_to_run_ns": 1129
+    },
+    {
+      "ordinal": 53,
+      "sdk_ns": 4290286,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3810536,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 57,
+      "sdk_ns": 3672480,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3144851,
+      "blocked_ns": 3091473,
+      "wake_to_run_ns": 53378
+    },
+    {
+      "ordinal": 57,
+      "sdk_ns": 3672480,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3171320,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 59,
+      "sdk_ns": 5473851,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 4703349,
+      "blocked_ns": 4688488,
+      "wake_to_run_ns": 14861
+    },
+    {
+      "ordinal": 59,
+      "sdk_ns": 5473851,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 4725258,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 59,
+      "sdk_ns": 3822227,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3237570,
+      "blocked_ns": 3232970,
+      "wake_to_run_ns": 4600
+    },
+    {
+      "ordinal": 59,
+      "sdk_ns": 3822227,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3254309,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    },
+    {
+      "ordinal": 62,
+      "sdk_ns": 3462525,
+      "syscall": null,
+      "kind": "slow_offcpu",
+      "elapsed_ns": 3041944,
+      "blocked_ns": 3040284,
+      "wake_to_run_ns": 1660
+    },
+    {
+      "ordinal": 62,
+      "sdk_ns": 3462525,
+      "syscall": 202,
+      "kind": "slow_syscall",
+      "elapsed_ns": 3060864,
+      "blocked_ns": null,
+      "wake_to_run_ns": null
+    }
+  ],
+  "source": "B089 local lab-pairs CPU loopback, 2-page batches, main TID, bounded illustrative events",
+  "raw_sha256": "f5d930f3221368d5ef353b526b8fdaa8b3a1b6be3a9bb2c59010450dd114b099",
+  "client_sha256": "eae3da30b2dc290c1bd2dad380d5f06bcb2983a29b715b276a29ddae795f4f77"
+}
