@@ -1,0 +1,50 @@
+R9 原生独立设备与快速回放开发机验证记录
+2026-12-20
+
+源码
+onload_tests codex/hisparse-r9-compat 6bd2ef24216ccac242863e22d9284b1198d43254
+yuanrong-datasystem codex/hisparse-r9-compat-b089 e902c0662bca5673f7ef0d0f592a4282e6860c89
+yuanrong-datasystem codex/hisparse-r9-compat-mainline 6c2919ca7789085041595a4a1efa749c028e7146
+主线包含上游 8d528e853。两版均保持原 UMDK。R5 现场未操作。
+
+按 SDK 独立运行 onload_tests，单进程、限制 BLAS 和 OpenMP 线程
+python -B -m pytest -q -rs --tb=short --noconftest -c /dev/null -p no:cacheprovider onload_tests
+共享 page_store.py   1000 passed, 19 skipped, 798 subtests passed
+B089 hisparse.py     1000 passed, 19 skipped, 798 subtests passed
+主线 hisparse.py     1000 passed, 19 skipped, 798 subtests passed
+三次为同一批测试，非 3000 个独立用例。需将对应 SDK、vLLM、SGLang 和扩展源码加入测试环境。
+每组 1 个 vLLM 未生成 _version 的警告。跳过的 GPU 和外部服务等用例不计通过。
+test_owner_gather / test_urma_owner / test_urma_writes 覆盖按口选择源、WR 重编号、跨口共享源、交错提交、部分接收、错误绑定和回收。
+test_r9_packed_trace 拒绝缺口、错误字节和配置漂移。test_field_budget 覆盖部分结果、截止时间、单路和双路、短测统计。
+原生 C 队列另以两套头文件、内存及未定义行为检查、AArch64 QEMU 做开发机验证。未连接真实硬件。
+
+DataSystem
+两版复用已有构建依赖，重新生成协议并定向编译 packed_intervals_test 和 interval_owner_hints_test。
+B089   30 tests from 2 test suites, 30 passed
+主线   30 tests from 2 test suites, 30 passed
+B089   UrmaPackedResourceTest.SecondaryCannotUseBonding 通过，无 ubagg 的模拟 liburma 显式装载通过。
+主线   mock 后端 58 项、门控和端口 12 项、物理状态查询相关 4 项通过。独立测试目标之间可能重叠。
+主线   tests/ut/common/rdma/urma_packed_loopback_test.cpp 单独编译和链接，执行 5 次，每次父子进程都通过。
+       真实 UrmaManager 搭配 CPU mock 的进程间 memfd、双向握手、各自两口注册、每口 2 WR × 2 SGE、反序等待、整窗口守卫、移除连接。
+       缺失次口、重复 EID、过期实例拒绝。关闭时有界等待修复后，5 次均未出现 non-converged 或 Quarantined URMA Jetty。
+       mock UDS 监听器关闭时仍可记录 accept failed: Invalid argument，随后 listener shut down，进程退出码均为 0。
+可用标准构建入口（本次没有执行完整项目构建）
+       CMake 主线启用 BUILD_WITH_URMA_MOCK 和单测，显式目标 ds_ut_urma_packed_loopback
+       bazel test --config=urma_mock //tests/ut/common/rdma:urma_packed_loopback_test
+
+编译和部署边界
+AArch64 交叉编译使用 GCC 14、-mcpu=neoverse-n2、USE_URMA，两版分别使用配套头文件。
+覆盖管理器、资源、传输包装、Worker 收发、B089 arena 和启动等改动。主线同步上游后再检 Worker、manager 和 resource。
+主线 DS_URMA_PHYSICAL_ONLY 下 7 个关键对象的 nm -u 检查未发现 bondp/ubagg 未解析符号。
+FindURMA CMake 发现逻辑在占位核心库、无 ubagg 时通过物理专用配置，原默认要求保持。未验证完整原厂库链接与动态依赖。
+开发机没有 UB、物理 UDMA、GPU 或现场授权导出组件，未验双口物理带宽、GPU 可见性、异常撤权和正式 p99。
+
+短测脚本
+onload_pair_screen 测试隔离进程调度、反向次序、混合轨迹及摘要、回退/错误数据拒绝、预算和不完整输出。使用模拟子进程，未执行真机 GPU 配对。
+staged_c4_sweep --study screen --device cpu --rounds 1 --warmup 2 --iterations 16 --seed 917 --budget-seconds 45
+3 组 fixture 均返回 16 个计时样本，宽度 2/2、28/2、28/28，未给 p99。仅检查命令与数据语义。
+r9_aggregation_sweep plan --target host --routes write --patterns isolated --layouts compact --strategies zero-copy --rails 2 --total-depth 8 --lists 1 4 --sges 1 4 --cq-batches 16 --depths 8 --warmup 2 --iterations 16 --rounds 1
+生成 4 组。r9_lease_matrix exact-batch --pair --tail 8388608 与 residency_matched plan --case screen --rounds 1 生成 4 个作业。
+field_budget 在未开始的计划上返回 jobs=4, completed=0, minimum_batch_layers_per_job=80, unpriced_jobs={staged:2, required:2}。
+R5 的 52 个进程与 266240 批层是原命令全部执行的推算。当前 R5 进度需要在现场只读查询。
+从 R5 5f597e2 导出原生成器并实跑 plan。双路 origin 三轮加校验为 8 个作业、每作业至少 5120 批层，screen-r5.json 为 4 个作业、每作业至少 80 批层。两文件独立快照可读取两份计划。

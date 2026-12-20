@@ -1,5 +1,7 @@
 # R9 精准读取的两级 URMA 聚合
 
+> 本文记录此前的 provider 和 bonding 方案。当前 R9 的 DS 原生 packed Get 已支持显式独立多设备，无需改 UMDK。请先读[原生多口实现](r9-native-rails.md)和[短测](r9-fast-field.md)。
+
 [B089 移植与独立 UDMA 对照](r9-b089-bond.md) · [现场完整任务](r9-lease-field.md) · [READ 与 WRITE 的边界](r9-direct-read-design.md) · [对象、区间与校验](r9-exact-reads.md) · [18 组本地计数](r9-aggregation-counts.jsonl)
 
 原始 B089 的拆链说明适用于发行版。后续的[可选移植补丁](../../compat/umdk-b089/0001-bond-rw-list.patch)仅在显式开启的合格多设备 Jetty 上改变这一行为。独立连接也可在 WRITE 和 READ 显式设置 `batch_routing="contiguous"`。

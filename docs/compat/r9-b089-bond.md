@@ -1,12 +1,14 @@
 # B089 的 WR list 移植与多独立 UDMA 分流
 
+> 本文记录此前的 provider 和 bonding 方案。当前 R9 的 DS 原生 packed Get 已支持显式独立多设备，无需改 UMDK。请先读[原生多口实现](r9-native-rails.md)和[短测](r9-fast-field.md)。
+
 [现场执行任务](r9-lease-field.md) · [两级聚合](r9-urma-aggregation.md) · [B089 版本复原](urma-b089.md) · [补丁](../../compat/umdk-b089/0001-bond-rw-list.patch) · [本地验证记录](r9-bond-checks.txt)
 
 ## 一、需求和建议
 
 同一条 KV 稀疏读取轨迹应能在原版 B089 bonding、移植版 bonding、独立单口和独立双口之间切换。比较对象是相同源版本、相同缺行和最终热槽、相同总在途额度下的正确性、持续 decode p99、A/B CPU 和有效吞吐。每次只改变一个调度或聚合变量。
 
-**建议保留两条实现。** 已经以 B089 虚拟设备部署的 staged 路径先测 provider 移植版。需要明确选择 GPU 邻近的物理口、按字节分片、确保同批多口并行时，优先试独立 UDMA。软件多口需要真实的多套设备资源，相关路由只在已接入 R9 的传输实现中生效。两者都不改变 KV 对象、校验、读租约及 A/B 控制协议。
+**建议保留两条实现。** 已有 B089 虚拟设备可保留原版和移植版作为专项对照。需要明确选择 GPU 邻近的物理口、按字节分片、确保同批多口并行时，优先试独立 UDMA。软件多口需要真实的多套设备资源，相关路由只在已接入 R9 的传输实现中生效。两者都不改变 KV 对象、校验、读租约及 A/B 控制协议。
 
 最容易误判的是把一条应用链直接送到一个物理 SQ。它有利于降低提交开销，却可能让另一个口闲置。选不同的子链长度可观测这一取舍。对一次 32 WR 的孤立批，原版可以在两个口分别投递 16 次，移植版可以在两个口分别投递两条 8 WR 链，或在一个口投递一条 32 WR 链。持续并发时，单批单口也可能通过不同批次的调度达到总体双口利用，须分别统计批内和时间窗内的使用情况。
 
@@ -104,7 +106,7 @@ sequenceDiagram
 - **B WRITE** 在 A 侧 `rh2d_multirail` 配 `batch_routing="contiguous"`、`device_gather_limit>0`，配合与 B 一致的 `owner_aggregation`。入口 [DeviceGatherClient](../../hisparse_onload/owner_gather.py) 的 `_route_entries` 先处理本就超过阈值的大对象，其余对象按批累计。小于阈值按请求亲和，无 ID 时整批轮转。达到阈值则按首个目标偏移排序，[连续分组算法](../../hisparse_onload/rail_plan.py) 将完整对象切在靠近累计字节目标的位置，保留原 entry 序号。B 继续使用 `entries[].rails`，按连接、目标连续性和设备限额合并，不增加 wire 字段。跨口写要求所有参与连接声明支持独立区间写。不同对象的目标交错时，按首偏移排序只是一种近似。
 - **A READ** 在 [open_read_session](../../hisparse_onload/urma_pull.py) 显式选 `batch_routing="contiguous"`。小批采用同样的请求亲和与无 ID 轮转。大批按远端连续源形成完整 WR，尝试按源顺序划分。最重口不超过 `ceil(total/N) + floor(ceil(total/N)/8)` 才保留，超过则尝试整 WR 再均衡或精确按字节分条。例子中 9 B 和 7 B 的两个离散段可用两个 WR，严格 8:8 分配需三个。15 B 与 1 B 会退回 8:8。12.5% 是已实现的初始启发式阈值，待实测调整。
 - **应用边界** 两侧均默认 `legacy`。独立口不通过同一个虚拟 SQ。每个连接有独立的提交信用、完整源与目标授权、物理注册切片及 CQ。A READ 多源不能把远端不连续区域合成一个 WR。既有 B WRITE 直写证据不能证明 A READ 直达 GPU，也不能证明虚拟设备能注册相同 GPU 映射。
-- **staged 边界** B089 DS `urma_manager.cpp:1546–1665` 的一次 `UrmaGatherWrite` 取得一个连接、Jetty 和目标后提交。主线 `BuildGatherWriteRequests → PostGatherWriteRequests` 同样按已选通道提交。本次软件分流覆盖 R9 多连接 provider 的主存或设备目的，以及显式 READ 会话。原生 DS packed Get 不会因为多填两个设备名就自动跨设备条带化。其原版和移植版 bonding 可以直接对照。独立双口主存实验若走外部 provider，要单列路径，不作为同一 Worker 原生 Get 的测量结果。
+- **旧版本 staged 边界** B089 DS `urma_manager.cpp:1546–1665` 的一次 `UrmaGatherWrite` 取得一个连接、Jetty 和目标后提交。主线 `BuildGatherWriteRequests → PostGatherWriteRequests` 同样按已选通道提交。本次软件分流覆盖 R9 多连接 provider 的主存或设备目的，以及显式 READ 会话。原生 DS packed Get 不会因为多填两个设备名就自动跨设备条带化。其原版和移植版 bonding 可以直接对照。独立双口主存实验若走外部 provider，要单列路径，不作为同一 Worker 原生 Get 的测量结果。
 
 ### 从计数到决策
 

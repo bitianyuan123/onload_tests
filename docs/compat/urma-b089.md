@@ -1,5 +1,7 @@
 # UMDK B089 与 DataSystem 的 URMA 兼容性
 
+> 本文记录此前的 provider 和 bonding 方案。当前 R9 的 DS 原生 packed Get 已支持显式独立多设备，无需改 UMDK。请先读[原生多口实现](r9-native-rails.md)和[短测](r9-fast-field.md)。
+
 [多设备 bonding 移植、隔离验证与独立 UDMA 分流](r9-b089-bond.md) · [现场 Agent 完整任务](r9-lease-field.md)
 
 稳定基线 `abbfde3b6fbdf3f94a7cc3417ec326c4b129bac1` 可以继续使用现场 B089。其 URMA 适配器需要的 38 个函数全部存在。对照 DataSystem 开发提交 `372256457abab456fea479a31872206ae02d896b`，面向真实硬件的适配器直接调用 42 个函数。B089 缺少其中的 `urma_get_rjetty`、`urma_put_rjetty`、`urma_get_seg_ctx`、`urma_put_seg_ctx`，分别用于取得和释放远端 jetty、segment 的握手上下文。将新握手原样移回稳定版需要新的软件栈。HiSparse 页、清单、窗口和算子均不依赖这四个函数。稳定分支继续用原握手，在传输层之上实现同一份对象契约。[DataSystem 移植与 API](datasystem-b089.md) · [上游握手变更](https://github.com/openeuler-mirror/yuanrong-datasystem/commit/5a383b7ccaeb31c0fac7045b007645ed4ac328e8)
