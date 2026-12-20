@@ -1,0 +1,11 @@
+rows,side,policy,cache_kind,cache_peak_bytes,read_native_calls,materialized_bytes,window_used,pattern,cache_pages,steps,width,seed
+2,staged,exact,range_union,114464,24,58400,0,shift,4,24,4,917
+2,staged,exact,selection_copy,112128,24,112128,0,shift,4,24,4,917
+2,owner,exact,lease,18688,24,112128,0,shift,4,24,4,917
+1,staged,page,lease,149760,12,973440,0,mixed,4,24,4,917
+1,owner,page,lease,149760,12,973440,0,mixed,4,24,4,917
+1,staged,exact,selection_copy,4672,3,4672,0,mixed,4,24,4,917
+1,owner,exact,lease,4672,3,4672,0,mixed,4,24,4,917
+8,staged,exact,range_union,37376,24,387192,0,shift,1,24,4,917
+8,staged,exact,selection_copy,37376,24,448512,0,shift,1,24,4,917
+8,owner,exact,lease,37376,24,448512,0,shift,1,24,4,917

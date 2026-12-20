@@ -1,0 +1,109 @@
+[
+  {
+    "capture_sha256": "59d230ffde78a33f9a9e803fcfbbd7a6965fa185dad79f0a0feb5904ec36590e",
+    "client_sha256": "504e719730a078ffa87d01276f426a2d0d6d3570895a938015b154a0b498f8a4",
+    "complete_reads": {
+      "calls": 790,
+      "sdk_ns": 1147969106,
+      "with_wait": 790,
+      "wait_ns": 842913155,
+      "with_get_reply": 790,
+      "get_reply_ns": 842913155,
+      "get_reply_over_3ms": 2,
+      "sdk_median_ns": 1309858.5,
+      "cpu_median_ns": 370843.5,
+      "get_reply_median_ns": 935750.0
+    },
+    "over_3ms_reads": {
+      "calls": 14,
+      "sdk_ns": 46495595,
+      "with_wait": 14,
+      "wait_ns": 39709637,
+      "with_get_reply": 14,
+      "get_reply_ns": 39709637,
+      "get_reply_over_3ms": 2,
+      "sdk_median_ns": 3247118.5,
+      "cpu_median_ns": 424443.0,
+      "get_reply_median_ns": 2809637.5
+    },
+    "syscall": "futex",
+    "status": "CORRELATED",
+    "samples": 6615,
+    "left_boundary_exits": 0,
+    "right_boundary_enters": 1,
+    "read_waits_with_named_symbol": 794,
+    "trial": {
+      "sdk_samples": 4608,
+      "sdk_over_3ms": 114,
+      "trace_dropped": 0,
+      "workload_sha256": "d7128f640bb19029df76d6714ec1cb079318a39a46d79390313cc25bb4449b30",
+      "output_sha256": "daf581a64427b0017d917dbddfe9edb65bb58b5e7202f17151e00ac19b6a648a",
+      "ipc_requested": "shared",
+      "side": "owner",
+      "policy": "page",
+      "steps": 1152,
+      "pattern": "repeat",
+      "width": 4,
+      "window_used": 0
+    }
+  },
+  {
+    "capture_sha256": "fa884b5c73711e93516687beae5d36cc736d038f695dbfdfc4eb84dff0ce3336",
+    "client_sha256": "82c8e23dbb7e63a8d86fd0ff86aef5b47e4113399df22f07905e967e93c01edb",
+    "complete_reads": {
+      "calls": 1089,
+      "sdk_ns": 1043933015,
+      "with_wait": 1089,
+      "wait_ns": 579387062,
+      "with_get_reply": 1089,
+      "get_reply_ns": 579387062,
+      "get_reply_over_3ms": 0,
+      "get_recv_calls": 6534,
+      "get_recv_bytes": 450030,
+      "get_recv_call_histogram": {
+        "6": 1089
+      },
+      "first_recv32_calls": 1089,
+      "first_recv32_ns": 545250593,
+      "first_recv32_median_ns": 511140,
+      "sdk_median_ns": 932151,
+      "cpu_median_ns": 417462,
+      "get_reply_median_ns": 543000
+    },
+    "over_3ms_reads": {
+      "calls": 0,
+      "sdk_ns": 0,
+      "with_wait": 0,
+      "wait_ns": 0,
+      "with_get_reply": 0,
+      "get_reply_ns": 0,
+      "get_reply_over_3ms": 0,
+      "get_recv_calls": 0,
+      "get_recv_bytes": 0,
+      "get_recv_call_histogram": {},
+      "first_recv32_calls": 0,
+      "first_recv32_ns": 0,
+      "first_recv32_median_ns": null
+    },
+    "syscall": "recvfrom",
+    "status": "CORRELATED",
+    "samples": 13078,
+    "left_boundary_exits": 0,
+    "right_boundary_enters": 0,
+    "read_waits_with_named_symbol": 6539,
+    "trial": {
+      "sdk_samples": 4608,
+      "sdk_over_3ms": 1,
+      "trace_dropped": 0,
+      "workload_sha256": "d7128f640bb19029df76d6714ec1cb079318a39a46d79390313cc25bb4449b30",
+      "output_sha256": "daf581a64427b0017d917dbddfe9edb65bb58b5e7202f17151e00ac19b6a648a",
+      "ipc_requested": "exclusive",
+      "side": "owner",
+      "policy": "page",
+      "steps": 1152,
+      "pattern": "repeat",
+      "width": 4,
+      "window_used": 0
+    }
+  }
+]

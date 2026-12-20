@@ -1,10 +1,12 @@
 # HiSparse on DataSystem
 
-**R9 URMA 主存中转**　[外部源码与提交对照](docs/compat/r9-lab-review.md) · [合批、缓存和本地验证](docs/compat/r9-staged-design.md) · [92 组记录](docs/compat/r9-staged-cpu.csv) · [现场 agent 完整任务](docs/compat/r9-staged-field.md)
+**R9 最新联调**　[R5 完成后交给现场 Agent 的完整任务](docs/compat/r9-lease-field.md) · [A/B 读租约与冷读合批](docs/compat/r9-leases.md) · [48 组实测](docs/compat/r9-lease-results.jsonl) · [等待归因](docs/compat/r9-lease-waits.json)
 
-**R9 精准读取**　[根因、元数据和接口](docs/compat/r9-exact-reads.md) · [版本与验证](docs/compat/r9-exact-results.md) · [现场 agent 完整任务](docs/compat/r9-exact-field.md)
+**R9 URMA 主存中转**　[外部源码与提交对照](docs/compat/r9-lab-review.md) · [合批、缓存和本地验证](docs/compat/r9-staged-design.md) · [92 组记录](docs/compat/r9-staged-cpu.csv) · [历史专项任务](docs/compat/r9-staged-field.md)
 
-**R9 独立兼容分支**　[vLLM 详细设计与接口](docs/compat/residency-r9-design.md) · [现场 agent 完整任务](docs/compat/residency-r9-field.md) · [开发机验证记录](docs/compat/r9-local-results.jsonl)
+**R9 精准读取**　[根因、元数据和接口](docs/compat/r9-exact-reads.md) · [版本与验证](docs/compat/r9-exact-results.md) · [历史专项任务](docs/compat/r9-exact-field.md)
+
+**R9 独立兼容分支**　[vLLM 详细设计与接口](docs/compat/residency-r9-design.md) · [历史专项任务](docs/compat/residency-r9-field.md) · [开发机验证记录](docs/compat/r9-local-results.jsonl)
 
 **跨框架与稀疏读**　[社区接口、读放大和元数据预算](docs/compat/hisparse-ecosystem-read-design.md) · [CPU 回放脚本](docs/compat/read_cost_probe.py) · [134 项结果](docs/compat/read_cost.csv)
 

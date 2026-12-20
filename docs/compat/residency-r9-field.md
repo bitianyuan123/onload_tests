@@ -1,5 +1,7 @@
 # R9 现场 agent 任务　vLLM HiSparse 兼容性和性能验收
 
+> **R5 交接后请先读 [R9 双模式现场任务](r9-lease-field.md)**。本文仅保留历史专项方法。版本、授权、工作范围和运行顺序均以新任务为准。
+
 > 本轮只验收 URMA 主存中转时，请使用[更新后的现场任务](r9-staged-field.md)和[合批与缓存设计](r9-staged-design.md)。
 
 > 本文记录前一阶段基线。R9 的精准读取、可信易失对象和 owner v2 以[读路径设计](r9-exact-reads.md)和[现场任务](r9-exact-field.md)为准。原有 strict 配置继续有效。
