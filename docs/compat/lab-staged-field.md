@@ -1,6 +1,6 @@
 # 现场 Agent 任务 · hisparse-lab 双机主存中转
 
-请独立完成测试、定位、修改代码、复测、反证、回滚无效改动并归档。以 hisparse-lab 的测试环境为准，可以复用它记录的机器、软件与启动方式。只评估远端 DataSystem 经本机 DRAM 到 GPU 的 staged 链路，禁止切换远端写 HBM。不要依赖之前的对话。遇到单项工具或硬件不可用，保留失败证据并继续其他可做的组。任何正确性或完成状态异常都停止受影响路径的性能验收。
+本轮优先执行第 1～3 节、第 4 节本机 Get 与租约对照、第 5 节等待归因。确认正确性和回收后扩展其余矩阵，再按第 6 节交付。请独立完成测试、定位、修改代码、复测、反证、回滚无效改动并归档。以 hisparse-lab 的测试环境为准，可以复用它记录的机器、软件与启动方式。只评估远端 DataSystem 经本机 DRAM 到 GPU 的 staged 链路，禁止切换远端写 HBM。不要依赖之前的对话。遇到单项工具或硬件不可用，保留失败证据并继续其他可做的组。任何正确性或完成状态异常都停止受影响路径的性能验收。
 
 ## 1　准备独立工作目录
 
@@ -22,20 +22,20 @@ export LAB="$PRIVATE/lab" VLLM="$PRIVATE/vllm" LAB_ROOT="$PRIVATE/onload"
 git -C "$LAB" switch --detach 45fe4a1ccdae192987f0ef3e867b910e5b80cce5
 git -C "$VLLM" switch --detach 31c9d6cc8950172e767c019109c39cbb39944166
 cd "$LAB_ROOT"
-git merge-base --is-ancestor ac69cab3dfea67b08bc26109b63a25953cd1858d HEAD
-git diff --exit-code ac69cab3dfea67b08bc26109b63a25953cd1858d HEAD -- hisparse_onload onload_tests patches
+git merge-base --is-ancestor df3da25f3af34ade35c5b4c296b61703e1017cd0 HEAD
+git diff --exit-code df3da25f3af34ade35c5b4c296b61703e1017cd0 HEAD -- hisparse_onload onload_tests patches
 git rev-parse HEAD > "$PRIVATE/onload-base"
 export PYTHONDONTWRITEBYTECODE=1 DEBUGINFOD_URLS=""
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 ```
 
-如分支已有新代码，用 `ac69cab3dfea67b08bc26109b63a25953cd1858d` 建独立代码工作树，保留分支文档。大仓库可用已有 checkout，需有脚本、standalone、对应 vendor 和 HS-023 输入样本。不要从实验报告启动历史 SSH 批处理。
+如分支已有新代码，用 `df3da25f3af34ade35c5b4c296b61703e1017cd0` 建独立代码工作树，保留分支文档。大仓库可用已有 checkout，需有脚本、standalone、对应 vendor 和 HS-023 输入样本。不要从实验报告启动历史 SSH 批处理。
 
-先读 [专项审阅](lab-staged.md)、[环境复用](lab-environment.md)、[SDK/URMA 路径](lab-rpc.md)、[H2D 对照](lab-h2d.md)、[系统采样](lab-profile.md)。按环境指南的本地交叉校验生成 `history-private.json`，从历史 reader、owner、port、metastore_port、GPU 序号及运行记录定位环境，只在现场私有终端查看。A 为 GPU 读端，B 为远端 owner。已知历史是 aarch64、4090 D SM89、Python 3.11.18、Torch 2.7.1 / CUDA 12.6、nvcc 12.8.93、DataSystem 0.8.2。重查内核、UB 驱动/用户态、网卡、EID、NUMA、PCIe 协商速率、CPU 亲和、GPU 频率和功耗、隔离容量、代理与两端库。历史版本只用于复现，环境发生变化要记录。特别检查 Protobuf 冲突及 B 端运行库。
+先读 [本机借读优化](lab-lease.md)、[专项审阅](lab-staged.md)、[环境复用](lab-environment.md)、[SDK/URMA 路径](lab-rpc.md)、[H2D 对照](lab-h2d.md)、[系统采样](lab-profile.md)。按环境指南的本地交叉校验生成 `history-private.json`，从历史 reader、owner、port、metastore_port、GPU 序号及运行记录定位环境，只在现场私有终端查看。A 为 GPU 读端，B 为远端 owner。已知历史是 aarch64、4090 D SM89、Python 3.11.18、Torch 2.7.1 / CUDA 12.6、nvcc 12.8.93、DataSystem 0.8.2。重查内核、UB 驱动/用户态、网卡、EID、NUMA、PCIe 协商速率、CPU 亲和、GPU 频率和功耗、隔离容量、代理与两端库。历史版本只用于复现，环境发生变化要记录。特别检查 Protobuf 冲突及 B 端运行库。
 
 ## 2　建立可证实的通信对照
 
-- 原 Lab 的 `153e3f226b2602a402864ca40fbe04332464406a` 两端模板都关闭 URMA。保留这个负对照。若有旧 wheel 和 Worker，先核摘要，再独立跑原环境整页基线。新驱动 `--lab-client` 用该 KVClient 配分支自带页适配器，只支持 `lab-rows/lab-pairs/lab-pins/lab-width/page`。原始脚本数据、移植对照、R9 结果分列。旧服务不能直接按多区间协议测试。
+- 原 Lab 的 `153e3f226b2602a402864ca40fbe04332464406a` 两端模板都关闭 URMA。保留这个负对照。若有旧 wheel 和 Worker，先核摘要，再独立跑原环境整页基线。新驱动 `--lab-client` 用该 KVClient 配分支自带页适配器，只支持 `lab-rows/lab-pairs/lab-pins/lab-width/page/lease/page-copy`。原始脚本数据、移植对照、R9 结果分列。旧服务不能直接按多区间协议测试。
 - 独立建立 R9 隔离集群，优先 B089。源码为 `git@github.com:bitianyuan123/yuanrong-datasystem.git`，分支 `codex/hisparse-r9-compat-b089`，提交 `0d7f0353c8870fad21423f55273389f60b22f1d4`。可复核 `codex/hisparse-r9-compat-mainline`，提交 `adc5e55691079823cca0fc8b9b4f92bd64ba5ce4`。每套用同版 A/B Worker、客户端原生绑定和 Python SDK，分别记录实际加载摘要。按照本机已有配套构建方式加 `build.sh -M on` 的 URMA 选项，核实 `USE_URMA` 和正确链接库。基线不开诊断。两份可选补丁在 `patches/`，按 lab-rpc 文档分别建原版、trace、gather、trace+gather 四个隔离构建。性能比较时两边关闭详细日志，保留同等编译优化。
 - 复用现场可信的集群启动流程和鉴权。指定独立端口、etcd 命名空间、测试对象命名空间及资源预算。不要占用生产实例。按原机容量预留普通对象、副本、在途区间、注册内存及日志开销。先通过同主机、两端各自主读、双向远程读和删除检查，再进入 GPU 测试。
 
@@ -63,6 +63,7 @@ cd "$LAB_ROOT"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export HISPARSE_LAB_ROOT="$LAB" HISPARSE_VLLM_ROOT="$VLLM"
 export HISPARSE_MAP_HOST=0 HISPARSE_PACK_REUSE_BYTES=0 HISPARSE_PACK_MAX_COPIES=0
+unset HISPARSE_LAB_LEASE_BYTES HISPARSE_LAB_LEASE_RESERVE_BYTES HISPARSE_STAGED_CACHE_ADMISSION_HITS
 unset HISPARSE_LAB_RANGE_CACHE_BYTES HISPARSE_LAB_MAPPED_GATHER HISPARSE_STAGED_CACHE_BYTES
 unset HISPARSE_READ_PROMOTE_RANGES HISPARSE_READ_PROMOTE_BUDGET_BYTES
 "$PY" -B -m pytest -q -rs onload_tests/test_lab*.py onload_tests/test_{exact_reads,scoped_reads,packed_reads}.py
@@ -100,6 +101,50 @@ done
 `lab_review` 只接受同输入、设备、输出、预热、计时方式、库和诊断开关的结果。首读、重复读、连续回放分开。返回 77 代表能力缺失或路径证据不全，1 为失败。遇到失败先保存该组信息，隔离失败原因后用新目录重测，其余可用组继续。禁止剔除慢轮、隐藏失败或把 mapped 回退记作成功。`physical_urma_verified` 默认 null，必须在对照台账中单独关联物理证据。
 
 ## 4　逐项改变变量
+
+### 优先定位本机 Get，验证持有租约的收益和代价
+
+先读[本轮实现与结果](lab-lease.md)、[慢调用分段](lab-get-wait.md)、[栈采样](lab-wait-tool.md)。要独立回答三个问题。A 已有数据时单次 Get 是否仍超过 3 ms，等待的具体条件与最长分段是什么。租约复用、同预算副本和调整批次各省了多少调用、时间和内存。容量收紧、换版和结束后旧对象能否按时回收。以下结论必须用 Lab 现场数据重建，不能沿用 x86 VM 的时间。
+
+1. 旧 Lab 诊断的 3.011 ms 是每步 14 批的累计差值。分别取 SDK 单次、单步总和、原生 Client access、实际 A 请求数和重试。每次 **先证实 A 本机命中**，同一 trace ID 的 `remoteObjects=0`、SHM 描述、字节数、对象数和成功状态要匹配。A 创建、A 副本、B 独占三类分开，不能以 placement 参数充当物理路径。
+2. 先跑 `--ipc configured` 记录当前配置。B089 或支持该参数的历史客户端，再做 `shared/exclusive` 两组。独占仅改变 A reader。核验实参、Worker 独占连接日志和 UDS 收包栈，检查未回退、连接上限和线程数。旧库或 BRPC 不支持时按 77 记录，保留 configured 组。不要在同一对照中改变 Worker、诊断、批宽、内存或算子。下例只在支持且资源足够的独立 B089 集群运行。
+
+```bash
+RUN="$PRIVATE/ipc-screen"
+mkdir "$RUN"
+for ipc in shared exclusive; do
+  run_lab "pairs-$ipc" lab-pairs local --ipc "$ipc" --sequence second --warmup 2 --iterations 64
+  run_lab "page-$ipc" page local --ipc "$ipc" --sequence second --warmup 2 --iterations 64 \
+    --window-bytes 1347840 --acquire 28 --submit 28
+done
+"$PY" -B -m onload_tests.lab_review "$RUN"/* --out "$PRIVATE/ipc-screen.json"
+```
+
+3. 固定 36 页 SDK 窗口、28 页一批，先检查本机，再跑预置副本和远端。`page` 无缓存，`page-copy` 持有自有字节，`lease` 保留 SDK 原始读租约。原 Lab `lab-pins` 和 `lab-width` 另作对照。首轮加 `--diagnose --verify-reclaim`，性能轮撤掉两个选项，保持输入、显存预热和策略不变。确认 `lab_review` 的 workload 一致，仅匹配相同诊断方式的回放。
+
+```bash
+RUN="$PRIVATE/lease-audit"
+mkdir "$RUN"
+AUDIT=(--sequence decode --steps 128 --diagnose --verify-reclaim)
+WIDE=(--window-bytes 1347840 --acquire 28 --submit 28 --cache-entries 512)
+for where in local replica remote; do
+  run_lab "$where-lab-pins" lab-pins "$where" "${AUDIT[@]}"
+  run_lab "$where-page" page "$where" "${AUDIT[@]}" "${WIDE[@]}"
+  for pages in 8 16 28 32; do
+    for hits in 1 2; do
+      limits=(--cache-bytes "$((37440 * pages))" --admission-hits "$hits")
+      run_lab "$where-lease-$pages-$hits" lease "$where" "${AUDIT[@]}" "${WIDE[@]}" \
+        "${limits[@]}" --lease-reserve-bytes 149760
+      run_lab "$where-copy-$pages-$hits" page-copy "$where" "${AUDIT[@]}" "${WIDE[@]}" "${limits[@]}"
+    done
+  done
+done
+"$PY" -B -m onload_tests.lab_review "$RUN"/* --out "$PRIVATE/lease-audit.json"
+```
+
+4. 记录 `cache`、`cache_after_close`、`before_close_window_bytes`、`peak_window_bytes`、`window_used`、`reclaim`、每步 `read_native_calls/keys`、`read_joined_refs`、`read_staged_cache_*` 和 `sdk.write_phase_reads`。分析表按读阶段和增量写阶段各自统计。用 `read_staged_cache_full_hit_batches / read_staged_cache_batches` 算整批免借读的比例，分母只包括成功完成缓存查找的非空批。若分母为零则写未适用，不能把页命中率或无读的空步当作整批免 Get。以 SDK 原生计数、A 请求和 COW 阶段补充交叉验证。固定第二步启用缓存时单列首次预热读和后续热读，零读时无需强行采等待栈。
+5. 128 步应产生 64 个历史版本与 32 个新版本。审计前抽样 6 个活键，退出后两个客户端应逐批检查 288 键、残留 0，私有页、待回收列表、窗口及缓存归零。旧库缺 size 接口时不能把审计缺失标记为通过。额外做多轮同进程请求开关、并发读和 COW、取消、延迟 completion、旧版本删除重试、trim 压力和未知完成隔离。授权变更、断连重建和进程退出在专用实例验证，先清理会话，禁止复用旧指针。用 `PageTransfer.trim_read_leases(0)` 区分空闲可回收与仍在途的字节。检查对象数、Worker 空间、共享段、PSS、RSS、高水位和退出后再次分配能力。持租约字节不能与 SDK 窗口重复相加。应用副本、Worker 副本、注册内存和索引要分别计费。
+6. 除上述同窗口比较，还要固定总 DRAM 预算，扣除副本与工作空间后比较 lease、page-copy、repeat、overlap、无缓存精准读。必要时在 residency 的 staged 策略设置 `HISPARSE_LAB_LEASE_BYTES`、`HISPARSE_LAB_LEASE_RESERVE_BYTES`、`HISPARSE_STAGED_CACHE_ENTRIES`、`HISPARSE_STAGED_CACHE_ADMISSION_HITS`、`HISPARSE_SCOPED_READS=1`、`HISPARSE_BATCH_ACQUIRE=1`，保持整页读和其他缓存关闭。改变热点漂移、冷热切换、请求数与尾页更新频率，分辨省流量与省整批调用的区别。若单批仍慢，先用第 5 节定位，再按证据优化。若只有热点数据获益，按可验证的预算及工作集选择，不全局默认开启。
 
 ### 本机 RPC、合批和精准读取
 
@@ -173,6 +218,37 @@ done
 - 比较本地内存配额下的低并发 pinned 与远端池较高并发。按实际剩余容量设置应用级上限，保留系统安全余量。横轴采用工作集/本地预算比、payload、miss 及并发，纵轴用 onload p50/p99、有效吞吐、排队和峰值 DRAM。容量实验单独建负载，不能把保留全量参考历史的本驱动当作容量证明。若达不到每请求 10 GiB 以上则标明实际规模和外推限制。合成回放不能写成真实模型 TTFT/TPOT。
 
 ## 5　分段剖析与多轮优化
+
+### 确认等待的条件和线程
+
+先对共享连接单独采集 futex，再重启回放对独占连接独立采 recvfrom。主线用 configured，按实际栈追加 recvmsg、poll、read 等。下例使用第 3 节的 C4 数组。每次改参数都使用新目录。先通过探针确定首次启动时间，`READY_DELAY` 为本次回放进入稳定阶段所需秒数。仅追踪自己启动的进程。进程若在采样中退出或 SDK 轨迹有丢样，用短窗口重做。
+
+```bash
+capture_lab_wait() {
+  local ipc="$1" syscall="$2" trial="$3"
+  local d="$PRIVATE/wait-$trial" pid status=0
+  mkdir "$d"
+  "${C4[@]}" --arm lab-pairs --placement local --config "$DS_BASE" \
+    --owner-id "$B_ID" --consumer-id "$A_ID" --sequence second --warmup 8 \
+    --iterations 1024 --ipc "$ipc" --diagnose --out "$d/client" >"$d/replay.log" 2>&1 &
+  pid=$!
+  sleep "${READY_DELAY:?}"
+  "$PY" -B -m onload_tests.lab_wait capture --pid "$pid" --syscall "$syscall" \
+    --duration 1.5 --stack-bytes 16384 --out "$d/capture" || status=$?
+  wait "$pid" || return $?
+  if (( status != 0 )); then return "$status"; fi
+  "$PY" -B -m onload_tests.lab_wait analyze --capture "$d/capture" \
+    --client "$d/client/client.jsonl" --out "$d/review"
+}
+capture_lab_wait shared futex shared-01
+capture_lab_wait exclusive recvfrom exclusive-01
+```
+
+- 在相同单调时钟内按 TID 对齐 syscall enter/exit、栈、返回码和 SDK 完整时间窗。分清 WAIT、WAKE、超时、EAGAIN，保留总数、完整数、丢样、栈覆盖率、超过 3 ms 的完整调用数和等待时间占比。`77 INCOMPLETE` 表示证据不足。DWARF 原始栈可能含内存内容，禁止放入交付文本。Arm 用 tracepoint 名，禁止照搬 x86 编号。
+- 共享连接核对 `GetReqPb / RecvConnReply / Queue::Poll`，独占连接核对 `DecodeHdrLen / Recv32` 与首帧。若符号不全或路径不同，用现场二进制 build-id 和本机符号复核，不能强判。分别采调用线程、同一进程接收线程和 A Worker，确认哪个线程投递或唤醒。按 trace ID 还原 CLIENT_START/SEND、SERVER_RECV/EXEC_START/EXEC_END/SEND、CLIENT_RECV/END。分离服务端开始前、执行、响应队列、两端收发余量和唤醒后排队。余量未细分前不能归给网卡。按同键、同批位置配对邻近快慢样本。无探针轮独立验收。
+- 若热租约使常规读变少，继续对未命中页、最新行、写回元数据和对象删除单独排名。若冷批本机等待仍占主导，尝试读批宽与异步提交分离、减少回复排队和线程跨 NUMA 唤醒，观察调用是否转移到其它线程或写阶段。用故障和冷热点变化反证，不用循环等待掩盖 CPU 消耗。
+
+### 系统热点与迭代
 
 对 A 应用、A Worker、B Worker、必要时 Master 分开采集，同一轮仅一种主要采样器。按 [lab-profile](lab-profile.md) 运行 proc、stat、record、BPF 和可用的 Arm SPE。先由探针检查 PMU 和权限，不修改系统全局设置。以下用主线程 SDK 慢调用关联为例，确保 `PID` 是目标应用本身的宿主机进程号，进程在采集期间仍存活。若样本只涵盖启动或退出，延长回放并在新的目录重采。
 

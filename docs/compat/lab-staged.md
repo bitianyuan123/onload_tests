@@ -2,6 +2,8 @@
 
 [现场任务](lab-staged-field.md) · [Lab 环境复用](lab-environment.md) · [SDK 与 URMA](lab-rpc.md) · [GPU 搬运](lab-h2d.md) · [系统采样](lab-profile.md) · [29 组回放结果](lab-staged-cpu.csv) · [慢调用配对样本](lab-staged-events.json)
 
+**最新结果**　[本机 Get 与有界读租约](lab-lease.md) 记录了后续实现和 48 组新对照。[93 个慢批](lab-get-wait.md)与[独立回放的用户栈](lab-wait-tool.md)定位到共享连接的回包等待。原实验和 837 项回归保留为历史基线。分支差异见 [RH2D 读缓存](lab-rh2d-cache.md)。
+
 ## 结论与适用范围
 
 **历史实验没有验收 URMA。** Lab 的两端启动模板明确传入 `--enable_urma=false`。远端 owner、远程 Get、加载了 liburma 都不能单独证明 URMA 数据传输。历史 D 组约 3 ms 的数据来自一步内 14 批的累计差额。开发机本轮在仅本机命中的组中也观察到单次 SDK 调用超过 3 ms，部分慢样本中客户端大部分时间在等唤醒。两组证据的机器和计时边界不同。
@@ -15,7 +17,7 @@
 | 组件 | 本次使用方式 |
 |---|---|
 | [hisparse-lab 45fe4a1](https://gitcode.com/weixin_43325008/hisparse-lab/tree/45fe4a1ccdae192987f0ef3e867b910e5b80cce5) | 只读。直接加载 HS-083 的 Sequence、HS-084 的私有合批、HS-086 的租约缓存、C4 布局和参考 attention。原始上游基线、优化提交和逐轮证据见[源码与历史对照](r9-lab-review.md) |
-| `onload_tests/codex/hisparse-lab-staged` | 从 `51c8583` 分出。代码提交 `ac69cab`。外置适配器复用源码与样本，不复制原仓历史现场资料。优化、驱动和补丁只发布到这个分支 |
+| `onload_tests/codex/hisparse-lab-staged` | 从 `51c8583` 分出。初版代码 `ac69cab`，租约版 `320e65f`，整批命中观测 `df3da25`。外置适配器复用源码与样本，不复制原仓历史现场资料。优化、驱动和补丁只发布到这个分支 |
 | [vLLM 31c9d6c](https://github.com/bitianyuan123/vllm/tree/31c9d6cc8950172e767c019109c39cbb39944166) | 在内存加载 `external_source.py`。调整 `plan_export` 导入与 `gather_scoped` 的测试注入点，保留 SourceLayer 有效位、所有权和释放。实际调用使用 Lab 的 C4 子类。无调度器、完整服务或模型推理 |
 | 原 Lab DS `153e3f2` | `--lab-client` 可用旧 KVClient 的对象 API 和本分支的页适配器跑整页组。按历史接口核对，开发机以 B089 客户端验证适配层。未加载现场旧 wheel，不能冒称原样复测 |
 | [DS B089](https://github.com/bitianyuan123/yuanrong-datasystem/tree/0d7f0353c8870fad21423f55273389f60b22f1d4) / [主线](https://github.com/bitianyuan123/yuanrong-datasystem/tree/adc5e55691079823cca0fc8b9b4f92bd64ba5ce4) | 使用 R9 已有的按对象合并区间、作用域批读与 owner 提示。两份 Worker 补丁位于 [patches](../../patches)，按需应用，不改变线协议。原始 Lab 版本不具备这些接口 |

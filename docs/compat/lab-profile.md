@@ -1,5 +1,7 @@
 # HiSparse Lab 中转路径的系统剖析
 
+[有界读租约实现与本机对照](lab-lease.md) · [现场任务](lab-staged-field.md)
+
 `onload_tests.lab_profile` 在本机对指定进程做一次有时限的诊断。它复用 `system_observe` 的线程和压力采样逻辑，增加 perf、Arm SPE 与 BPF 的独立采集入口。先用应用分段找出慢批，再在相同输入的独立轮次运行下列工具。采样进程、perf.data、符号和进程标识只留在现场受控目录。普通无采样轮次决定是否接受优化。
 
 ## 1　按进程定位

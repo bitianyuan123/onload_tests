@@ -1,5 +1,7 @@
 # HiSparse Lab 的本机 RPC、远端取数和 URMA 验证
 
+[有界读租约实现与本机对照](lab-lease.md) · [现场任务](lab-staged-field.md)
+
 本实验仅讨论 staged。A 是运行推理代码和本地 Worker 的机器，B 是远端内存对象的 owner。原始证据见 [HS-089 分解记录](https://gitcode.com/weixin_43325008/hisparse-lab/blob/45fe4a1ccdae192987f0ef3e867b910e5b80cce5/docs/experiments/2026-12-19-c4-acquire-breakdown.md) 与[原实现评审](r9-lab-review.md)。以下区分 Lab 原始结果、R9 已有能力和本分支新增实验。本文不指定地址、网口、软件栈或机器版本。
 
 ## 3 ms 的含义
