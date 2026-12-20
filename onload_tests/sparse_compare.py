@@ -15,7 +15,12 @@ METRICS = ("onload_p99_ms", "steady_itl_p99_ms", "steady_batch_p99_ms", "tokens_
            "steady_batch_tokens_per_s", "cpu_ms_per_token", "publish_ns", "selected_bytes",
            "write_indexed_objects", "write_indexed_bytes", "write_chunk_count", "write_chunk_table_bytes",
            "write_chunk_base64_bytes", "write_record_bytes", "write_metadata_ns", "write_checksum_ns",
-           "sparse_steady_pages", "read_native_calls", "read_native_keys", "read_native_ns",
+           "sparse_steady_pages", "steady_all_hot", "read_native_calls", "read_native_keys", "read_native_ns",
+           "read_staged_cache_batches", "read_staged_cache_full_hit_batches", "read_staged_cache_hits",
+           "read_staged_cache_misses", "read_staged_cache_hit_bytes", "write_lease_base_pages", "write_lease_base_bytes",
+           "owner_lease_batches", "owner_lease_full_hit_batches", "owner_lease_hits", "owner_lease_hit_bytes",
+           "owner_coalesced_groups", "owner_read_groups", "steady_read_staged_cache_batches",
+           "steady_read_staged_cache_full_hit_batches", "steady_owner_lease_batches", "steady_owner_lease_full_hit_batches",
            "read_checksum_ns", "materialized_bytes", "read_sparse_plan_ns", "read_sparse_pages",
            "read_sparse_ranges", "read_sparse_bytes", "read_sparse_saved_bytes", "read_sparse_pack_bytes",
            "read_sparse_raw_cold_bytes", "read_sparse_planned_bytes", "read_verified_bytes", "read_exact_bytes",
@@ -72,8 +77,14 @@ def compare(page, sparse, auto, exact=None):
                                 "no measured memory write confirmation")
                         if mode == "exact":
                             field = "owner_exact_bytes" if arm == "required" else "read_exact_bytes"
-                            require(row.get(field) and row.get("planned_read_amplification") == 1,
-                                    "missing exact byte evidence")
+                            prefix = "owner_lease_" if arm == "required" else "read_staged_cache_"
+                            raw = "owner_raw_cold_bytes" if arm == "required" else "read_sparse_raw_cold_bytes"
+                            if (row.get("steady_all_hot") and not row.get(raw)
+                                    and 0 < row.get(prefix + "batches", 0) == row.get(prefix + "full_hit_batches")):
+                                reasons.add("all_hot_no_steady_cold_evidence")
+                            else:
+                                require(row.get(field) and row.get("planned_read_amplification") == 1,
+                                        "missing exact byte evidence")
                     else:
                         require(row.get("write_indexed_objects") and row.get("write_chunk_base64_bytes"),
                                 "no measured index in control or candidate")

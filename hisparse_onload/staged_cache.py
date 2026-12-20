@@ -1,4 +1,4 @@
-"""Bounded, detached copies of immutable staged selections. No borrowed SDK windows."""
+"""Choose a single staged cache policy and retain detached copies of immutable selections."""
 
 import os
 import weakref
@@ -9,21 +9,49 @@ from threading import Lock
 from time import perf_counter_ns
 
 
-def tuning(mode, host_cache, history):
+def tuning(transfer):
+    lease_bytes = int(os.getenv("HISPARSE_STAGED_LEASE_BYTES", "0"))
+    reserve = int(os.getenv("HISPARSE_STAGED_LEASE_RESERVE_BYTES", "0"))
+    ranges = int(os.getenv("HISPARSE_STAGED_RANGE_CACHE_BYTES", "0"))
     acquire = int(os.getenv("HISPARSE_STAGED_ACQUIRE_PAGES", "0"))
     submit = int(os.getenv("HISPARSE_STAGED_SUBMIT_PAGES", "0"))
     budget = int(os.getenv("HISPARSE_STAGED_CACHE_BYTES", "0"))
     entries = int(os.getenv("HISPARSE_STAGED_CACHE_ENTRIES", "512"))
     threshold = int(os.getenv("HISPARSE_STAGED_CACHE_ADMISSION_HITS", "1"))
-    if threshold not in (1, 2) or (threshold == 2 and not budget):
+    if threshold not in (1, 2) or (threshold == 2 and not (budget or lease_bytes)):
         raise ValueError("second-touch admission requires a staged selection cache")
     if not (0 <= acquire <= 10000 and 0 <= submit <= (acquire or 10000)):
         raise ValueError("invalid staged acquire/submit widths")
     if not (0 <= budget < 1 << 63 and 1 <= entries <= 1 << 20):
         raise ValueError("invalid staged selection cache limits")
-    if (acquire or submit or budget) and (mode != "staged" or host_cache is not None or history is not None):
+    if reserve and not lease_bytes:
+        raise ValueError("lease reserve requires retained SDK reads")
+    if sum(bool(n) for n in (budget, lease_bytes, ranges)) > 1:
+        raise ValueError("choose one staged cache strategy")
+    if (acquire or submit or lease_bytes or ranges) and not transfer.batch_acquire:
+        raise ValueError("staged widths, leases and range reuse require batch acquire")
+    if (acquire or submit or budget or lease_bytes or ranges) and (
+            transfer.rh2d_mode != "staged" or transfer.host_cache is not None or transfer.range_history is not None):
         raise ValueError("staged tuning requires staged reads without host cache or worker promotion")
-    return acquire, submit, budget, entries, threshold
+    cache = None
+    if lease_bytes:
+        from .lease_cache import LeaseCache
+
+        if transfer.read_policy.mode != "page":
+            raise ValueError("retained SDK leases require staged whole pages")
+        cache = LeaseCache(transfer.store, lease_bytes, entries, reserve, threshold, transfer.profile,
+                           transfer._release_read)
+    elif ranges:
+        from .range_cache import RangeCache
+
+        if transfer.read_policy.mode != "exact":
+            raise ValueError("range reuse requires exact reads")
+        cache = RangeCache(ranges, entries, transfer.profile)
+    elif budget:
+        cache = SelectionCache(budget, entries, transfer.profile, threshold)
+    if cache is not None:
+        cache.check(transfer.store)
+    return acquire, submit, cache
 
 
 @dataclass(slots=True)
@@ -178,6 +206,8 @@ class SelectionCache:
                     self._admit(*ticket, lease.view)
             if self.profile:
                 with self.lock:
+                    self.counts["batches"] += int(bool(leases))
+                    self.counts["full_hit_batches"] += int(bool(leases) and not missing)
                     self.counts["lookup_ns"] += lookup_ns
                     self.counts["hits"] += len(leases) - len(missing)
                     self.counts["misses"] += len(missing)

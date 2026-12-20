@@ -41,7 +41,7 @@ class CacheGroups(unittest.TestCase):
         self.addCleanup(cache.close)
         with patch.dict(os.environ, HISPARSE_CACHE_BATCH="1"):
             transfer = PageTransfer(source, host_cache=cache, profile=True, group_lookahead=False)
-        loans = [Mock() for _ in range(n)]
+        loans = [Mock(release=Mock(return_value=None)) for _ in range(n)]
         layout = RowLayout.linear(4, 1)
         items = [(Ref(str(i)), SimpleNamespace(is_cuda=True), layout, layout, [(0, 0)]) for i in range(n)]
         return transfer, loans, items

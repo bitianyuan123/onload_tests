@@ -24,6 +24,20 @@ class TestPortableProbe(MooncakeFixture):
         self.args = dict(mode="staged", steps=6, warmup=2, seed=7, objects=2, page_rows=8, row_bytes=576,
                          ranges=2, cold_groups=2)
 
+    def test_all_hot_owner_requires_full_coverage_and_no_cold_read(self):
+        tx = dict(read_owner_batches=3, read_owner_batch_pages=6)
+        rail = dict(device_gather_objects=6, device_gather_calls=3, owner_lease_batches=3,
+                    owner_lease_full_hit_batches=3, owner_lease_hits=6, owner_lease_hit_bytes=576,
+                    owner_cached_pages=6, owner_local_metadata_hits=6,
+                    owner_cached_bytes=65536, owner_logical_bytes=65536)
+        self.assertTrue(probe.owner_all_hot(tx, {"rail_0": rail}, 6))
+        for change in (dict(owner_lease_full_hit_batches=2), dict(owner_policy_mismatches=1)):
+            self.assertFalse(probe.owner_all_hot(tx, {"rail_0": dict(rail, **change)}, 6))
+        for change in (dict(owner_native_keys=1), dict(owner_local_metadata_hits=5),
+                       dict(owner_lease_hit_bytes=0)):
+            with self.assertRaises(ValueError):
+                probe.owner_all_hot(tx, {"rail_0": dict(rail, **change)}, 6)
+
     def test_shared_readers_keep_logical_bytes_and_reduce_physical_bytes(self):
         opts = dict(self.args, page_rows=16, fanout=2)
         runs = []

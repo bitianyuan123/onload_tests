@@ -10,6 +10,7 @@ from threading import Lock
 from time import perf_counter_ns
 
 from .host_cache import HostPageCache
+from .lease_cache import LeaseCache
 from .layout import compile_spans, merge_adjacent_spans
 from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_cached_batch, gather_cached_rows, gather_rows, write_blocks
 from .providers import open_multirail_provider, resolve_device_read_provider
@@ -17,7 +18,7 @@ from .async_seal import commit_confirmed
 from .private_tail import PrivateTail, TailPool, append_tail
 from .routing import request_scope
 from .sparse_reads import RangeHistory, ReadPolicy, acquire_staged
-from .staged_cache import SelectionCache, tuning
+from .staged_cache import tuning
 
 
 class _RH2DUnavailable(NotImplementedError):
@@ -269,13 +270,10 @@ class PageTransfer:
         self.batch_cache = os.getenv("HISPARSE_CACHE_BATCH") == "1"
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
         self.pack_reads = os.getenv("HISPARSE_PACK_READS") == "1"
-        self.acquire_pages, self.submit_pages, budget, entries, threshold = tuning(
-            self.rh2d_mode, host_cache, self.range_history)
-        if (self.acquire_pages or self.submit_pages) and not self.batch_acquire:
-            raise ValueError("staged widths require batch acquire")
-        self.staged_cache = SelectionCache(budget, entries, self.profile, threshold) if budget else None
-        if self.staged_cache is not None:
-            self.staged_cache.check(store)
+        self.acquire_pages, self.submit_pages, self.staged_cache = tuning(self)
+        self.lease_cache = self.staged_cache if isinstance(self.staged_cache, LeaseCache) else None
+        if self.lease_cache is not None:
+            self._binding_users, self._binding_lock = Counter(), Lock()
         self.cache_overlap = (host_cache is not None and os.getenv("HISPARSE_CACHE_OVERLAP") == "1"
                               and not self.group_lookahead)
         eligible = host_cache is None or (self.cache_overlap and host_cache.fill_path == "copy")
@@ -427,7 +425,8 @@ class PageTransfer:
     @staticmethod
     def _release_read(lease):
         try:
-            lease.release()
+            if lease.release() is not None:
+                raise DrainError("unexpected SDK lease release status")
         except BaseException as exc:
             _quarantined.append(lease)
             raise DrainError("source read lease release was not confirmed") from exc
@@ -454,10 +453,38 @@ class PageTransfer:
 
     def discard_ref(self, ref, discard):
         """Retire one immutable version and drain its accepted fills before owner deletion."""
+        if self.lease_cache is not None:
+            self.lease_cache.clear(self.store, ref)
         with self.host_cache.retire_ref(self.store, ref) if self.host_cache is not None else nullcontext():
             discard(ref)
-        if self.staged_cache is not None:
+        if self.staged_cache is not None and self.lease_cache is None:
             self.staged_cache.clear(self.store, ref)
+
+    def retain_read_cache(self, refs):
+        """Return a release callback for public versions shared by live prefix bindings."""
+        if self.lease_cache is None:
+            return None
+        keys = tuple(dict.fromkeys((self.store, ref) for ref in refs))
+        with self._binding_lock:
+            self._binding_users.update(keys)
+
+        def release():
+            nonlocal keys
+            with self._binding_lock:
+                for key in keys:
+                    if self._binding_users[key] == 1:
+                        self.lease_cache.clear(*key)
+                for key in keys:
+                    self._binding_users[key] -= 1
+                    if not self._binding_users[key]:
+                        del self._binding_users[key]
+                keys = ()
+
+        return release
+
+    def trim_read_leases(self, target_bytes=0):
+        """Drop idle pins on memory pressure and return bytes still charged to retained leases."""
+        return self.lease_cache.trim(target_bytes) if self.lease_cache is not None else 0
 
     def clear_staged_cache(self):
         if self.staged_cache is not None:
@@ -1010,6 +1037,30 @@ class PageTransfer:
                 },
             )
 
+    def _begin_cached_copy(self, reader, base_ref, op_id):
+        base = self.lease_cache.borrow(reader, base_ref)
+        if base is None:
+            return None, None
+        with ExitStack() as failure:
+            try:
+                self.lease_cache.make_space(base_ref.size)
+                try:
+                    write = self.store.begin_write(op_id, base_ref.size)
+                except BufferError as exc:
+                    if getattr(exc, "window_reservation_failed", False) is True:
+                        return None, bytes(base.view)
+                    raise
+                failure.callback(self.store.abort, write)
+                write.view[:] = base.view
+            finally:
+                self._release_read(base)
+            if self.profile:
+                with self._lock:
+                    self._counts["write_lease_base_pages"] += 1
+                    self._counts["write_lease_base_bytes"] += base_ref.size
+            failure.pop_all()
+        return write, None
+
     def write(
         self,
         op_id,
@@ -1029,12 +1080,14 @@ class PageTransfer:
     ):
         """Submit on the caller's stream. An executor owns wait and commit until its future resolves."""
         started = perf_counter_ns() if self.profile else 0
-        original = None
+        write = original = None
         base_read_ns = 0
         if base_store is not None and base_ref is None:
             raise ValueError("base_store requires base_ref")
         reader = self.store if base_store is None else base_store
         if self.tail_pool and tail_valid is not None:
+            if self.lease_cache is not None and base_ref is not None and not isinstance(base_ref, PrivateTail):
+                self.lease_cache.make_space(size)
             tail = append_tail(self, src_tensor, src_layout, dst_layout, pairs, size, tail_valid, tail_exclusive,
                                base_ref, reader, stream, executor, started, defer_seal)
             if tail is not None:
@@ -1052,11 +1105,19 @@ class PageTransfer:
                     with self._lock:
                         self._counts["write_tail_flush_bytes"] += size
             else:
-                with reader.acquire_read(base_ref) as base:
-                    original = bytes(base.view)
+                if self.lease_cache is not None:
+                    write, original = self._begin_cached_copy(reader, base_ref, op_id)
+                if write is None and original is None:
+                    if self.lease_cache is not None:
+                        self.lease_cache.make_space(size)
+                    with reader.acquire_read(base_ref) as base:
+                        original = bytes(base.view)
                 if self.profile:
                     base_read_ns = perf_counter_ns() - started
-        write = self.store.begin_write(op_id, size)
+        if write is None:
+            if self.lease_cache is not None:
+                self.lease_cache.make_space(size)
+            write = self.store.begin_write(op_id, size)
         try:
             if original is not None:
                 write.view[:] = original

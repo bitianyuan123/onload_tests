@@ -54,6 +54,41 @@ def _plan_bytes(store, group, requests):
     return total, scratch
 
 
+def _oversized_hits(resolved, groups, ranges, policy, pinned, budget):
+    from .sparse_reads import choose_ranges
+
+    limit = min(store.window_bytes for store, _ in resolved)
+    if budget is not None:
+        limit = min(limit, budget)
+    if pinned > limit:
+        return True
+    if pinned + 2 * sum(ref.size for _, group in groups for _, ref in group) <= limit:
+        return False
+    total = pinned
+    for store, group in groups:
+        union, _ = _cold_ranges(group, ranges)
+        requests = [(ref, choose_ranges(store, ref, union[ref.key], policy)) for _, ref in group]
+        planned, scratch = _plan_bytes(store, group, requests)
+        total += planned + scratch
+        if total > limit:
+            return True
+    return False
+
+
+def _merge_sessions(groups):
+    merged = []
+    for store, group in groups:
+        for first, batch in merged:
+            compatible = _optional_method(first, "shares_read_session")
+            if (compatible and compatible(store) is True
+                    and _optional_method(first, "acquire_scoped_sparse_reads")):
+                batch.extend(group)
+                break
+        else:
+            merged.append((store, group))
+    return merged
+
+
 def _confirm_release(release):
     if release() is not None:
         raise DrainError("release was not confirmed")
@@ -96,8 +131,14 @@ class DataSystemPoolEndpoint:
 
     def acquire_verified_sources(self, identities, *, cache=None, admission_hits=2,
                                  source_ranges=None, read_policy=None, max_source_bytes=None, owner_grant=None,
-                                 integrity=None):
+                                 integrity=None, lease_cache=None, coalesce_scopes=True):
         """Resolve all grants before accessing bytes. Cache hits still require an active scope."""
+        if type(coalesce_scopes) is not bool:
+            raise ValueError("invalid scope aggregation flag")
+        if lease_cache is not None:
+            if cache is not None or (read_policy and read_policy.mode not in ("page", "exact")):
+                raise ValueError("owner leases require page or exact reads without a copy cache")
+            generation = lease_cache.begin(self._metadata)
         groups, admissions = {}, set()
         hits = hit_bytes = fills = 0
         stats = dict(owner_native_calls=0, owner_native_keys=0, owner_materialized_bytes=0,
@@ -123,7 +164,22 @@ class DataSystemPoolEndpoint:
             if integrity is not None and any(_integrity(store) != integrity for store, _ in resolved):
                 raise ValueError("owner SDK integrity policy differs from the authenticated request")
             sources = [None] * len(resolved)
+            hot_pins = set()
+            hit_physical = 0
             for index, (store, ref) in enumerate(resolved):
+                if lease_cache is not None:
+                    spans = source_ranges[index] if exact else ((0, ref.size),)
+                    loan = lease_cache.find(permits[index].identity, spans)
+                    if loan is not None:
+                        cleanup.callback(loan.release)
+                        source = _PinnedSource(self, loan, loan.pin.mapping)
+                        source.shared_plan = loan.pin
+                        sources[index] = source
+                        hits += 1
+                        hit_bytes += ref.size
+                        hit_physical += len(loan.view)
+                        hot_pins.add(loan.pin)
+                        continue
                 if cache is not None and ref.size <= cache.capacity_bytes:
                     guard = None if permits else store.acquire_cached_read_guard(ref)
                     try:
@@ -144,12 +200,31 @@ class DataSystemPoolEndpoint:
                     if admit and not exact:
                         admissions.add(index)
                 groups.setdefault(id(store), (store, []))[1].append((index, ref))
+            pinned = sum(pin.size for pin in hot_pins)
+            if pinned and exact and _oversized_hits(resolved, groups.values(), source_ranges, read_policy,
+                                                   pinned, max_source_bytes):
+                # A warm superset must not make a valid, smaller cold plan exceed its budget.
+                for source in sources:
+                    if source is not None:
+                        source.release()
+                sources = [None] * len(resolved)
+                groups.clear()
+                for i, (store, ref) in enumerate(resolved):
+                    groups.setdefault(id(store), (store, []))[1].append((i, ref))
+                hot_pins.clear()
+                pinned = hits = hit_bytes = hit_physical = 0
+            domains = list(groups.values())
+            if coalesce_scopes and len(domains) > 1 and (not read_policy or read_policy.mode in ("page", "exact")):
+                domains = _merge_sessions(domains)
+            if max_source_bytes is not None and pinned > max_source_bytes:
+                raise BufferError("owner hot view exceeds source budget")
             cold_bytes = sum(ref.size for _, ref in resolved) - hit_bytes
             extra_budget = max_source_bytes - cold_bytes if max_source_bytes is not None else 0
             extra_spans = 0
             if source_ranges and read_policy is not None and read_policy.share_ranges:
                 extra_spans = max(0, _MAX_SPANS - sum(map(len, source_ranges))) // max(len(groups), 1)
-            for store, group in groups.values():
+            for store, group in domains:
+                scoped = any(resolved[i][0] is not store for i, _ in group)
                 union, raw = _cold_ranges(group, source_ranges)
                 stats["owner_raw_cold_bytes"] += raw
                 if getattr(store, "integrity_mode", "strict") == "sample":
@@ -159,12 +234,18 @@ class DataSystemPoolEndpoint:
                     available = getattr(store, "window_bytes", cold_bytes) - getattr(store, "window_used", 0)
                     slack = min(extra_budget, available - cold_bytes)
                     requests = _owner_requests(store, group, source_ranges, read_policy, admissions, slack,
-                                               stats, extra_spans, union)
+                                               stats, extra_spans, union, resolved)
                 planned, scratch = _plan_bytes(store, group, requests)
                 stats["owner_planned_bytes"] += planned
-                if max_source_bytes is not None and stats["owner_planned_bytes"] + scratch > max_source_bytes:
+                if max_source_bytes is not None and pinned + stats["owner_planned_bytes"] + scratch > max_source_bytes:
                     raise BufferError("owner source window exceeded")
-                if requests is not None:
+                if lease_cache is not None:
+                    lease_cache.make_space(store, planned + scratch)
+                if scoped:
+                    leases, counts = store.acquire_scoped_sparse_reads(
+                        (resolved[index][0], ref, requests[pos][1] if requests else ((0, ref.size),))
+                        for pos, (index, ref) in enumerate(group))
+                elif requests is not None:
                     leases, counts = store.acquire_sparse_reads(requests)
                 elif measured := _optional_method(store, "acquire_reads_with_stats"):
                     leases, counts = measured([ref for _, ref in group])
@@ -197,7 +278,7 @@ class DataSystemPoolEndpoint:
                         fills += ref.size
                     source = _PinnedSource(self, lease, mapping)
                     if exact and len(group) > 1:
-                        source.shared_plan = (id(store), ref)
+                        source.shared_plan = (id(resolved[index][0]), ref)
                     sources[index] = source
             if ((exact or integrity and integrity != ["strict"]) and
                     (stats["owner_unmeasured_integrity_groups"] or
@@ -209,12 +290,23 @@ class DataSystemPoolEndpoint:
                     permit.check()
                     source._permit = permit
                 stats["owner_resolve_ns"] += perf_counter_ns() - started
+            if lease_cache is not None:
+                offered = set()
+                for source, permit in zip(sources, permits):
+                    entry = permit.identity
+                    if entry not in offered and source.shared_plan not in hot_pins:
+                        source._read = lease_cache.offer(entry, source._read, source.mapping, generation)
+                        offered.add(entry)
+                lease_cache.record(len(resolved), hits, hit_physical)
+                stats.update(owner_lease_batches=1, owner_lease_full_hit_batches=int(hits == len(resolved)),
+                             owner_lease_hits=hits, owner_lease_hit_bytes=hit_physical)
+            stats["owner_coalesced_groups"] = len(groups) - len(domains)
             cleanup.pop_all()
-        return sources, dict(stats, owner_read_groups=len(groups), owner_cached_pages=hits,
+        return sources, dict(stats, owner_read_groups=len(domains), owner_cached_pages=hits,
                              owner_cached_bytes=hit_bytes, owner_copy_bytes=fills)
 
 
-def _owner_requests(store, group, ranges, policy, admissions, slack, stats, extra_spans, union):
+def _owner_requests(store, group, ranges, policy, admissions, slack, stats, extra_spans, union, resolved):
     from .sparse_reads import choose_ranges, share_ranges
 
     stats["owner_sparse_policy_pages"] += len(group)
@@ -232,7 +324,8 @@ def _owner_requests(store, group, ranges, policy, admissions, slack, stats, extr
     shared = {}
     for index, ref in group:
         full = ((0, ref.size),)
-        block = granularity(ref)
+        scope = resolved[index][0]
+        block = scope.sparse_read_granularity(ref)
         if not block:
             sample = _optional_method(store, "is_sampled") if exact else None
             if exact and (sample is None or not sample(ref)):
@@ -245,7 +338,7 @@ def _owner_requests(store, group, ranges, policy, admissions, slack, stats, extr
             selected = shared.get(ref.key)
             if selected is None:
                 selected = union[ref.key] if block == 1 else choose_ranges(
-                    store, ref, union[ref.key], policy, granularity=block)
+                    scope, ref, union[ref.key], policy, granularity=block)
                 shared[ref.key] = selected
         else:
             selected = choose_ranges(store, ref, ranges[index], policy, admit=index in admissions, granularity=block)

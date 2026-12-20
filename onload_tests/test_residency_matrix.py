@@ -43,6 +43,24 @@ class TestHistory(unittest.TestCase):
                     self.assertGreater(info["selected_onload_bytes"], 0)
             self.assertEqual((len(traces), len(misses)), (1, 1))
 
+    @patch.dict(os.environ, HISPARSE_STAGED_LEASE_BYTES="4096", HISPARSE_SCOPED_READS="1")
+    def test_cache_phase_counters_count_batches_separately_from_page_hits(self):
+        spec = ReplaySpec(requests=2, steps=6, layers=2, context_rows=8, topk=2, hot_rows=2,
+                          pattern="controlled", miss_count=2)
+        d = TimedReplay(KVShape(8, 1, 4), context_rows=8, layers=2, hot_rows=2,
+                        warmup_steps=1, store=fixture_store(8192))
+        try:
+            run_replay(spec, d, max_active=2, batch_size=2)
+        finally:
+            d.close()
+        info = d.stats()
+        phases = info["cache_phases"]
+        self.assertEqual(info["sdk_current_window_bytes"], 0)
+        self.assertEqual(phases["initial"]["read_staged_cache_misses"], 4)
+        self.assertEqual(phases["later"]["read_staged_cache_batches"], 10)
+        self.assertEqual(phases["later"]["read_staged_cache_full_hit_batches"], 10)
+        self.assertEqual(phases["later"]["read_staged_cache_hits"], 20)
+
     def test_real_local_owner_must_remain_exclusive(self):
         client = PlacementKV()
         opts = dict(store=fixture_store(8192, client=client), owner_id="b", consumer_id="b",

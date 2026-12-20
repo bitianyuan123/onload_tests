@@ -79,9 +79,11 @@ def _assess(p, result, group, cv_limit):
             env = p["policies"].get(arm, {}).get("env", {})
             if env.get("HISPARSE_READ_POLICY"):
                 prefix = "owner_sparse_" if arm == "required" else "read_sparse_"
-                if not row.get(prefix + "pages") or not row.get("sparse_steady_pages"):
+                if row.get("steady_all_hot"):
+                    reasons.add("all_hot_no_steady_cold_evidence")
+                elif not row.get(prefix + "pages") or not row.get("sparse_steady_pages"):
                     reasons.add("no_verified_sparse_read")
-                if env.get("HISPARSE_PACKED_INTERVALS"):
+                if env.get("HISPARSE_PACKED_INTERVALS") and not row.get("steady_all_hot"):
                     field = "owner_sparse_contiguous_bytes" if arm == "required" else "sparse_contiguous_bytes"
                     split = row.get("owner_sparse_split_bytes" if arm == "required" else "sparse_split_bytes", 0)
                     if not (row.get(field) or split) or row.get(prefix + "pack_bytes", 0) != split:

@@ -14,7 +14,7 @@ from uuid import uuid4
 import numpy as np
 
 from hisparse_onload import MissingRows, PageSchema, PageTransfer, RowLayout, ShardLayout, admit_prefix, negotiate, open_store
-from .residency_counters import STAGED_GAUGES, staged_all_hot
+from .residency_counters import STAGED_GAUGES, owner_all_hot, staged_all_hot
 
 
 _quarantine = []
@@ -198,8 +198,9 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
             planned = owner_count("owner_planned_bytes")
         else:
             raw = planned = materialized = None
+        all_hot = (staged_all_hot(route, read_pages) if mode == "staged"
+                   else owner_all_hot(route, evidence["rails"], read_pages))
         if tx.read_policy.mode == "exact" and getattr(reader, "integrity_mode", None) == "standard":
-            all_hot = mode == "staged" and staged_all_hot(route, read_pages)
             if all_hot:
                 raw = planned = 0
             if (not raw and not all_hot) or planned != raw or materialized is None or materialized > planned:
@@ -239,7 +240,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                            row_bytes=row_bytes, page_rows=page_rows, pattern=pattern, cold_groups=cold_groups),
                 publication_ns=publication, publication=writes, admission_ns=admit_ns, admission=admission_delta,
                 unique_source_bytes=unique, cold_group_bytes=raw, planned_source_bytes=planned,
-                measured_source_bytes=materialized,
+                measured_source_bytes=materialized, all_hot_no_steady_cold_evidence=all_hot,
                 source_amplification=None if materialized is None else materialized / unique,
                 release_ns=release_ns, purge_ns=purge_ns,
                 group_refs=group_refs, prepared_range_keys=admission.prepared_keys,

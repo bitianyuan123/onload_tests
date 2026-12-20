@@ -85,6 +85,45 @@ class MatchedTests(unittest.TestCase):
         reasons, _ = matched._assess(p, result, "strategy", 5)
         self.assertIn("inconsistent_unsealed_end_state", reasons)
 
+    def test_exact_all_hot_evidence_is_distinct_from_steady_cold_reads(self):
+        from .field_archive import run_summary
+
+        policy = dict(env=dict(HISPARSE_READ_POLICY=3, HISPARSE_INTEGRITY_MODE=1,
+                               HISPARSE_PACKED_INTERVALS=1, HISPARSE_REQUIRE_OWNER_LEASES=1))
+        p = dict(matched.plan("smoke", group="strategy", diagnostic=True, policies={"required": policy},
+                             workload=dict(decode_writeback=False, requests=1, layers=1, steps=4, max_active=1,
+                                           batch_size=1, topk=1, pattern="controlled", miss_count=1),
+                             rounds=1), trial_id="a" * 32)
+        sample, _ = _capture(p, "r1", "required")
+        data = sample["data"]
+        data["transfer"].update(read_owner_batches=4, read_owner_batch_pages=4, read_rh2d_selected_bytes=1024)
+        later = data["cache_phases"]["later"]
+        later.update(owner_lease_batches=3, owner_lease_full_hit_batches=3, owner_lease_hits=3,
+                     owner_lease_hit_bytes=768, device_gather_calls=3, device_gather_objects=3, read_rh2d_pages=3)
+        rail = dict(device_gather_calls=4, device_gather_objects=4, owner_logical_bytes=16384,
+                    owner_resolve_keys=4, owner_local_metadata_hits=4, owner_cached_pages=3, owner_cached_bytes=12288,
+                    owner_lease_batches=4, owner_lease_full_hit_batches=3, owner_lease_hits=3, owner_lease_hit_bytes=768,
+                    owner_raw_cold_bytes=256, owner_planned_bytes=256, owner_read_groups=1, owner_materialized_bytes=256,
+                    owner_native_calls=1, owner_native_keys=1, owner_sparse_policy_pages=1, owner_sparse_pages=1,
+                    owner_sparse_capable_pages=1, owner_sparse_bytes=256, owner_sparse_saved_bytes=3840,
+                    owner_exact_bytes=256, owner_sparse_ranges=1)
+        data.update(device_gather_limit=8, rail_profile=dict(rail_0=rail))
+        row = matrix.validate(sample, p, "r1", "required")
+        self.assertEqual(row["steady_all_hot"], 1)
+        self.assertEqual(row["steady_owner_lease_full_hit_batches"], 3)
+        self.assertEqual(row["owner_native_calls"], 1)
+        self.assertEqual(run_summary(sample)["phases"]["later"]["owner_lease_hits"], 3)
+        reasons, _ = matched._assess(p, {"trials": {"required": [row]}}, "strategy", 5)
+        self.assertIn("all_hot_no_steady_cold_evidence", reasons)
+        self.assertNotIn("no_verified_packed_read", reasons)
+        later["owner_native_calls"] = 1
+        with self.assertRaisesRegex(ValueError, "steady cold"):
+            matrix.validate(sample, p, "r1", "required")
+        later.pop("owner_native_calls")
+        later["owner_lease_batches"] = 2
+        with self.assertRaisesRegex(ValueError, "steady"):
+            matrix.validate(sample, p, "r1", "required")
+
     def test_compare_real_matrix_schema_and_reject_config_drift(self):
         p = dict(matched.plan("smoke", workload=dict(decode_writeback=False, requests=1, layers=1,
                       steps=4, max_active=1, batch_size=1, topk=1, pattern="controlled", miss_count=1),

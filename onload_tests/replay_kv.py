@@ -20,7 +20,7 @@ from hisparse_onload.ops import _quarantined
 from hisparse_onload.private_tail import PrivateTail
 from .replay_lifecycle import ReplayLifecycle
 from .replay_workload import _quantiles
-from .residency_counters import GATHER
+from .residency_counters import GATHER, OWNER_PHASE, STAGED_PHASE
 
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
@@ -540,8 +540,9 @@ class ReplayKV:
         counters = self.transfer.stats()
         if self.transfer.device_gather_limit:
             for rail in self.store.device_read_stats().values():
-                for key in ("owner_sparse_pages", "owner_sparse_bytes", "owner_sparse_saved_bytes"):
-                    counters[key] = counters.get(key, 0) + rail.get(key, 0)
+                for key in OWNER_PHASE:
+                    if key in rail:
+                        counters[key] = counters.get(key, 0) + rail[key]
         return counters
 
     def _transfer_counters(self):
@@ -732,10 +733,12 @@ class ReplayKV:
             tally["shard_demands"] += pages * len(self.layouts)
             after = self._phase_counters()
             for key in ("host_cache_hit_pages", "host_cache_hit_selected_bytes", "read_host_cache_pages",
-                        "read_host_cache_selected_bytes", "read_rh2d_pages", "owner_sparse_pages",
-                        "owner_sparse_bytes", "owner_sparse_saved_bytes", "read_sparse_pages",
+                        "read_host_cache_selected_bytes", "read_rh2d_pages", "read_sparse_pages",
                         "read_sparse_bytes", "read_sparse_saved_bytes"):
                 tally[key] += after.get(key, 0) - phase_before.get(key, 0)
+            for key in OWNER_PHASE if self.direct else STAGED_PHASE:
+                if key in after:
+                    tally[key] += after[key] - phase_before.get(key, 0)
             if misses:
                 self.phase_latencies[phase].append(onload_ns)
         self.counts["onload_ns"] += onload_ns

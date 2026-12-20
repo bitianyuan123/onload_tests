@@ -22,7 +22,7 @@ class _Scope:
     revoked: bool = False
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _Entry:
     scope: _Scope
     ref: object
@@ -37,6 +37,10 @@ class _Permit:
         self._entry = entry
         self._guard = None
         self._lock = Lock()
+
+    @property
+    def identity(self):
+        return self._entry
 
     def acquire(self):
         entry = self._entry
@@ -76,6 +80,23 @@ class OwnerMetadata:
         self._last = {}
         self._index = {}
         self._closed = False
+        self._lease_caches = set()
+
+    def attach_cache(self, cache):
+        with self._changed:
+            if self._closed:
+                raise PermissionError("owner metadata closed")
+            self._lease_caches.add(cache)
+
+    def detach_cache(self, cache):
+        with self._changed:
+            self._lease_caches.discard(cache)
+
+    def _release_idle(self, entries):
+        with self._changed:
+            caches = tuple(self._lease_caches)
+        for cache in caches:
+            cache.retire(entries)
 
     def _scope(self, token, *, draining=False):
         if self._closed or type(token) is not OwnerScope:
@@ -193,6 +214,8 @@ class OwnerMetadata:
             for entry in entries.values():
                 entry.revoked = True
             self._drain(lambda: not any(entry.active for entry in entries.values()), timeout_s)
+        self._release_idle(entries.values())
+        with self._changed:
             if not self._closed and not scope.revoked:
                 self._remove(scope, [k for k, v in entries.items() if scope.entries[k] is v])
 
@@ -202,6 +225,9 @@ class OwnerMetadata:
             scope = self._scope(token, draining=True)
             scope.revoked = True
             self._drain(lambda: not scope.active, timeout_s)
+            entries = tuple(scope.entries.values())
+        self._release_idle(entries)
+        with self._changed:
             if self._scopes.get(token.scope_id) is scope:
                 self._remove(scope, [k for k, v in scope.entries.items() if v is not None])
                 del self._scopes[token.scope_id]
@@ -211,6 +237,10 @@ class OwnerMetadata:
         with self._changed:
             self._closed = True
             self._drain(lambda: not any(s.active for s in self._scopes.values()), timeout_s)
+            caches = tuple(self._lease_caches)
+        for cache in caches:
+            cache.close()
+        with self._changed:
             self._index.clear()
             for scope in self._scopes.values():
                 scope.entries.clear()

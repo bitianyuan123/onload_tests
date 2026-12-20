@@ -223,8 +223,9 @@ def run_summary(run):
     phases = {k: numbers(v, "batch_layers request_layers selected_rows hbm_miss_rows selected_bytes "
                             "shard_demands sampled_demand_objects already_on_a_objects host_cache_hit_pages "
                             "host_cache_hit_selected_bytes read_host_cache_pages read_host_cache_selected_bytes "
-                            "owner_sparse_pages owner_sparse_bytes owner_sparse_saved_bytes read_sparse_pages "
-                            "read_sparse_bytes read_sparse_saved_bytes read_rh2d_pages process_onload_cpu_ns main_thread_onload_cpu_ns miss_batch_samples")
+                            "read_sparse_pages read_sparse_bytes read_sparse_saved_bytes read_rh2d_pages "
+                            "process_onload_cpu_ns main_thread_onload_cpu_ns miss_batch_samples "
+                            + " ".join((*counters.STAGED_PHASE, *counters.OWNER_PHASE)))
               for k, v in (data.get("cache_phases") or {}).items() if k in ("initial", "later", "mixed_steps")}
     reg = cache.get("registration") or {}
     rails = {}

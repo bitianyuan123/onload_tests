@@ -224,6 +224,125 @@ class DeviceGatherTests(unittest.TestCase):
             self.kv.read_intervals = lambda requests: Result(read(requests))
         return ref
 
+    def enable_leases(self, refs, **options):
+        self.service.close()
+        self.table = OwnerMetadata()
+        self.allowed = set(refs)
+        self.owner_scopes = (self.table.install("owner", 1, self.owner, refs, is_live=self.allowed.__contains__),)
+        endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=self.table, bind_registered_group=self.bind)
+        self.service = OwnerGatherService(endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=32,
+                                          max_src_sge=4, queue_depth=2, max_source_bytes=2048,
+                                          source_lease_bytes=512, admission_hits=1, **options)
+
+    def test_leased_owner_bytes_do_not_bypass_grants_or_duplicate_bindings(self):
+        from .residency_counters import metrics
+
+        ref = self.exact(packed=True)
+        self.enable_leases([ref])
+        for _ in range(3):
+            self.dst.fill_(255)
+            self.tx.gather_batch([self.sparse_item(ref, [(0, 0), (32, 1)]),
+                                  self.sparse_item(ref, [(32, 2), (48, 3)])])
+            self.assertEqual(bytes(self.dst[:64]), self.payload[:16]+self.payload[512:528]*2+self.payload[768:784])
+        self.assertEqual(self.owner.window_used, 48)
+        self.assertEqual(self.log.count("bind"), 3)
+        self.assertEqual(self.total("owner_native_calls"), 1)
+        self.assertEqual(self.total("owner_lease_batches"), 3)
+        self.assertEqual(self.total("owner_lease_hits"), 4)
+        self.assertEqual(self.total("owner_lease_hit_bytes"), 192)
+        self.assertEqual(self.total("owner_lease_full_hit_batches"), 2)
+        self.assertEqual(self.total("owner_local_metadata_hits"), 6)
+        self.assertEqual(self.service.lease_stats()["entries"], 1)
+        metrics(dict(device_gather_limit=4, rail_profile=self.provider.stats(), transfer=self.tx.stats()),
+                dict(HISPARSE_READ_POLICY=3, HISPARSE_INTEGRITY_MODE=1, HISPARSE_REQUIRE_OWNER_LEASES=1))
+        self.allowed.clear()
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.sparse_item(ref, [(0, 0)])])
+        self.assertEqual(self.log.count("bind"), 3)
+        self.table.revoke(self.owner_scopes[0])
+        self.assertEqual(self.owner.window_used, 0)
+        self.service.close()
+        self.table.close()
+
+    def test_mixed_cold_and_hot_compact_plans_keep_independent_sge_offsets(self):
+        ref = self.exact(packed=True)
+        self.enable_leases([ref])
+        self.tx.gather_batch([self.sparse_item(ref, [(4, 0), (8, 1)])])
+        for _ in range(2):
+            self.dst.fill_(255)
+            self.tx.gather_batch([self.sparse_item(ref, [(8, 0)]), self.sparse_item(ref, [(32, 1)])])
+            self.assertEqual(bytes(self.dst[:32]), self.payload[128:144]+self.payload[512:528])
+        self.assertEqual(self.total("owner_materialized_bytes"), 48)
+        self.assertEqual(self.total("owner_lease_hits"), 3)
+        self.assertEqual(self.total("owner_lease_full_hit_batches"), 1)
+        self.assertEqual(self.total("owner_native_calls"), 2)
+        self.assertEqual(self.service.lease_stats()["entries"], 2)
+        self.assertEqual(self.service.trim_read_leases(), 0)
+        self.assertEqual(self.owner.window_used, 0)
+        self.table.close()
+        self.service.close()
+
+    def test_compact_warm_superset_cannot_break_a_smaller_legal_cold_plan(self):
+        ref = self.exact(packed=True)
+        self.enable_leases([ref])
+        self.tx.gather_batch([self.sparse_item(ref, [(4, 0), (8, 1), (32, 2)])])
+        self.service._budget = 16
+        self.tx.gather_batch([self.sparse_item(ref, [(8, 0)])])
+        self.assertEqual(bytes(self.dst[:16]), self.payload[128:144])
+        self.assertEqual(self.total("owner_native_calls"), 2)
+        self.assertEqual(self.total("owner_materialized_bytes"), 64)
+        self.table.close()
+        self.service.close()
+
+    def test_cross_step_exact_plan_count_is_bounded(self):
+        ref = self.exact(packed=True)
+        self.enable_leases([ref])
+        for row in range(10):
+            self.tx.gather_batch([self.sparse_item(ref, [(row, 0)])])
+            self.assertEqual(bytes(self.dst[:16]), self.payload[row*16:row*16+16])
+            self.assertLessEqual(self.service.lease_stats()["entries"], 4)
+        self.assertEqual(self.owner.window_used, 64)
+        self.table.discard(self.owner_scopes[0], [ref])
+        self.assertEqual(self.owner.window_used, 0)
+        self.service.close()
+        self.table.close()
+
+    def test_strict_indexed_owner_hits_use_the_verified_compact_mapping(self):
+        ref = self.exact("strict", packed=True)
+        self.enable_leases([ref])
+        for row in (33, 40):
+            self.tx.gather_batch([self.sparse_item(ref, [(row, 0)])])
+            self.assertEqual(bytes(self.dst[:16]), self.payload[row*16:row*16+16])
+        self.assertEqual(self.total("owner_verified_bytes"), 256)
+        self.assertEqual(self.total("owner_lease_hits"), 1)
+        self.assertEqual(self.owner.window_used, 256)
+        self.service.close()
+        self.assertEqual(self.owner.window_used, 0)
+        self.table.close()
+
+    def test_bad_reuse_receipt_is_not_counted_as_verified(self):
+        self.enable_leases(self.refs)
+        self.response_hook = lambda r: dict(r, reuse=dict(r["reuse"], owner_lease_full_hit_batches=1))
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 0))
+        self.assertNotIn("release", self.log)
+        self.service.close()
+        self.table.close()
+
+    def test_failed_cq_keeps_warm_owner_bytes_and_permit_quarantined(self):
+        self.enable_leases(self.refs)
+        self.tx.gather(*self.item(0, 0, nrows=2))
+        self.fail_cq = True
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.item(0, 0, nrows=2))
+        self.assertEqual(self.service.trim_read_leases(), 16)
+        self.assertEqual(self.service.lease_stats()["active_borrows"], 1)
+        with self.assertRaises(TimeoutError):
+            self.table.revoke(self.owner_scopes[0])
+        with self.assertRaises(DrainError):
+            self.service.close()
+        self.assertEqual(self.owner.window_used, 16)
+
     def test_exact_union_and_fanout_use_one_packed_plan_without_page_budget(self):
         ref = self.exact(packed=True, window=48, budget=48, source_cache_bytes=1024)
         self.assertIsNone(self.service._cache)

@@ -42,11 +42,80 @@ class Experiments(TestCase):
         for change in invalid:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 plan(arms=["staged"], policies=dict(staged=dict(env=dict(env, **change))))
-        for arm in ("ds-local", "required"):
-            with self.assertRaises(ValueError):
-                plan(arms=[arm], policies={arm: dict(env=env)})
+        plan(arms=["ds-local"], policies={"ds-local": dict(env=env)})
+        with self.assertRaises(ValueError):
+            plan(arms=["required"], policies={"required": dict(env=env)})
         with self.assertRaises(ValueError):
             plan(arms=["staged"], policies=dict(staged=dict(env=env, host_cache_bytes=65536)))
+
+    def test_lease_scope_policy_and_range_cache_gates(self):
+        def make(arm, values):
+            return plan("smoke", arms=[arm], policies={arm: dict(env=values)})
+
+        lease = dict(HISPARSE_STAGED_LEASE_BYTES=8192, HISPARSE_STAGED_LEASE_RESERVE_BYTES=4096)
+        ranges = dict(HISPARSE_STAGED_RANGE_CACHE_BYTES=2048, HISPARSE_READ_POLICY=3,
+                      HISPARSE_PACKED_INTERVALS=1, HISPARSE_INTEGRITY_MODE=1, HISPARSE_SCOPED_READS=1)
+        owner = dict(HISPARSE_REQUIRE_OWNER_LEASES=1)
+        for arm in ("ds-local", "staged"):
+            make(arm, lease)
+            make(arm, ranges)
+            for bad in (dict(lease, **ranges), dict(lease, HISPARSE_STAGED_LEASE_BYTES=0),
+                        dict(ranges, HISPARSE_BATCH_ACQUIRE=0), dict(ranges, HISPARSE_INTEGRITY_MODE=2),
+                        dict(ranges, HISPARSE_STAGED_CACHE_ADMISSION_HITS=2), owner):
+                with self.subTest(arm=arm, env=bad), self.assertRaises(ValueError):
+                    make(arm, bad)
+        make("required", owner)
+        for bad in (ranges, lease, dict(HISPARSE_REQUIRE_OWNER_LEASES=2),
+                    dict(owner, HISPARSE_DIRECT_DEPTH=2, HISPARSE_DIRECT_CONCURRENT=1)):
+            with self.assertRaises(ValueError):
+                make("required", bad)
+
+    def test_cold_batch_and_compact_lease_evidence(self):
+        env = dict(HISPARSE_REQUIRE_OWNER_LEASES=1, HISPARSE_READ_POLICY=3, HISPARSE_INTEGRITY_MODE=1)
+        record = dict(device_gather_calls=2, device_gather_objects=4, owner_logical_bytes=256,
+                      owner_resolve_keys=4, owner_local_metadata_hits=4, owner_cached_pages=2, owner_cached_bytes=128,
+                      owner_lease_hits=2, owner_lease_hit_bytes=16, owner_lease_batches=2,
+                      owner_lease_full_hit_batches=1, owner_read_groups=1, owner_coalesced_groups=1,
+                      owner_native_calls=1, owner_native_keys=2, owner_raw_cold_bytes=16, owner_planned_bytes=16,
+                      owner_materialized_bytes=16, owner_exact_bytes=16, owner_sparse_policy_pages=2,
+                      owner_sparse_capable_pages=2, owner_sparse_pages=2, owner_sparse_ranges=2,
+                      owner_sparse_bytes=16, owner_sparse_saved_bytes=112)
+        tx = dict(read_owner_batches=2, read_owner_batch_pages=4, read_rh2d_pages=4, read_rh2d_selected_bytes=32)
+
+        def check(**changes):
+            return metrics(dict(transfer=tx, device_gather_limit=2,
+                                rail_profile=dict(rail_0=dict(record, **changes), rail_1={})), env)
+
+        self.assertEqual(check()["owner_coalesced_groups"], 1)
+        for bad in (dict(owner_lease_batches=1), dict(owner_lease_hits=3), dict(owner_lease_hit_bytes=129),
+                    dict(owner_local_metadata_hits=3, owner_resolve_calls=1), dict(owner_lease_full_hit_batches=2),
+                    dict(owner_lease_hit_bytes=0), dict(owner_lease_batches=True), dict(owner_coalesced_groups=2)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(**bad)
+        with self.assertRaises(ValueError):
+            metrics(dict(transfer={}), env)
+        record = dict(device_gather_calls=2, device_gather_objects=4, owner_logical_bytes=256,
+                      owner_resolve_keys=4, owner_local_metadata_hits=4, owner_cached_pages=4, owner_cached_bytes=256,
+                      owner_lease_hits=4, owner_lease_hit_bytes=32, owner_lease_batches=2, owner_lease_full_hit_batches=2)
+        self.assertEqual(check()["planned_read_amplification"], 0)
+        with self.assertRaises(ValueError):
+            check(owner_native_calls=1)
+
+    def test_staged_batches_and_cow_counters(self):
+        env = dict(HISPARSE_STAGED_LEASE_BYTES=8192)
+        tx = dict(read_staged_cache_capacity_bytes=8192, read_staged_cache_batches=2,
+                  read_staged_cache_hits=3, read_staged_cache_hit_bytes=12288,
+                  read_staged_cache_misses=1, read_staged_cache_full_hit_batches=1,
+                  write_lease_base_bytes=4096, write_lease_base_pages=1)
+        row = metrics(dict(transfer=tx), env)
+        self.assertEqual(row["write_lease_base_pages"], 1)
+        self.assertEqual(row["write_lease_base_bytes"], 4096)
+        self.assertEqual(row["read_staged_cache_full_hit_batches"], 1)
+        for bad in (dict(read_staged_cache_full_hit_batches=2), dict(read_staged_cache_peak_bytes=8193),
+                    dict(read_staged_cache_capacity_bytes=4096), dict(read_staged_cache_batches=0),
+                    dict(read_staged_acquire_batches=4), dict(read_staged_acquire_pages=3)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                metrics(dict(transfer=dict(tx, **bad)), env)
 
     def test_exact_accounting_requires_proven_full_cache_coverage(self):
         tx = dict(read_sparse_policy_pages=2, read_sparse_capable_pages=2, read_sparse_logical_bytes=128,

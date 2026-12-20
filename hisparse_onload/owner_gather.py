@@ -9,6 +9,7 @@ from .host_cache import HostPageCache
 from .host_cache_transport import _HostWrites
 from .multirail import MultiRailProvider, _Gather, _optional_method
 from .ops import DrainError, _quarantined
+from .owner_leases import OwnerLeaseCache
 from .rail_plan import WriteRequest, plan_writes
 from .registered_transport import (
     BindRejected, BindUnsupported, _MAX_SPANS, _OWNER_BYTES, _OWNER_SPARSE, _confirm_release, _integrity,
@@ -22,6 +23,8 @@ _STAGES = ("owner_check_ns", "owner_claim_ns", "owner_acquire_ns", "owner_bind_n
            "owner_transfer_ns", "owner_release_ns")
 _COUNTS = ("posted_bytes", "completed_bytes", "posted_wrs", "completed_wrs", "posted_sges",
            "cq_batches", "cq_errors", "post_batch_calls")
+_REUSE = ("owner_coalesced_groups", "owner_lease_batches", "owner_lease_full_hit_batches",
+          "owner_lease_hits", "owner_lease_hit_bytes")
 _READ = ("owner_read_groups", "owner_cached_pages", "owner_cached_bytes", "owner_copy_bytes",
          "owner_resolve_ns", "owner_resolve_keys", "owner_local_metadata_hits", "owner_resolve_calls",
          "owner_native_calls", "owner_native_keys", "owner_materialized_bytes",
@@ -116,7 +119,9 @@ class OwnerGatherService:
 
     def __init__(self, endpoint, rails, *, claim, max_wr_bytes, max_src_sge, queue_depth,
                  max_source_bytes, timeout_s=30.0, batch_limit=64, source_cache_bytes=0, admission_hits=2,
-                 read_policy=None, integrity_mode=None, integrity_sample_bps=None):
+                 read_policy=None, integrity_mode=None, integrity_sample_bps=None,
+                 source_lease_bytes=0, source_lease_entries=512, source_lease_reserve_bytes=0,
+                 coalesce_scopes=True):
         if (type(max_source_bytes) is not int or max_source_bytes < 1 or not callable(claim)
                 or type(batch_limit) is not int or not 1 <= batch_limit <= 64):
             raise ValueError("invalid owner gather limits or grant verifier")
@@ -136,16 +141,32 @@ class OwnerGatherService:
         self._failed = False
         if type(source_cache_bytes) is not int or source_cache_bytes < 0 or type(admission_hits) is not int or admission_hits < 1:
             raise ValueError("invalid owner cache capacity or threshold")
+        if (type(coalesce_scopes) is not bool or type(source_lease_bytes) is not int or source_lease_bytes < 0
+                or (not source_lease_bytes and (source_lease_reserve_bytes or source_lease_entries != 512))
+                or (source_lease_bytes and (source_cache_bytes or self._policy.mode not in ("page", "exact")))):
+            raise ValueError("invalid owner lease configuration")
+        self._coalesce = coalesce_scopes
+        self._leases = (OwnerLeaseCache(getattr(endpoint, "_metadata", None), source_lease_bytes,
+                                        entries=source_lease_entries, reserve_bytes=source_lease_reserve_bytes,
+                                        admission_hits=admission_hits) if source_lease_bytes else None)
         self._cache = (HostPageCache(source_cache_bytes, pin_memory=False)
                        if source_cache_bytes and self._policy.mode != "exact" else None)
         self._admission_hits = admission_hits
         self._closed = False
+
+    def lease_stats(self):
+        return self._leases.stats() if self._leases is not None else {}
+
+    def trim_read_leases(self, target_bytes=0):
+        return self._leases.trim(target_bytes) if self._leases is not None else 0
 
     def close(self):
         with self._lock:
             if self._failed:
                 raise DrainError("owner mappings still quarantined")
             self._closed = True
+            if self._leases is not None:
+                self._leases.close()
             if self._cache is not None:
                 self._cache.close()
 
@@ -184,11 +205,16 @@ class OwnerGatherService:
             claimed = perf_counter_ns()
             source_ranges = [tuple((src, length) for src, _, length in spans)
                              for _, _, _, spans, _ in request["entries"]]
+            opts = {}
+            if self._leases is not None:
+                opts["lease_cache"] = self._leases
+            if not self._coalesce:
+                opts["coalesce_scopes"] = False
             sources, reads = self._endpoint.acquire_verified_sources(
                 identities, cache=self._cache, admission_hits=self._admission_hits,
                 source_ranges=source_ranges, read_policy=self._policy, max_source_bytes=self._budget,
-                owner_grant=grant, integrity=_integrity(self._scheduler))
-            if reads["owner_sparse_pages"]:
+                owner_grant=grant, integrity=_integrity(self._scheduler), **opts)
+            if any(source.mapping is not None for source in sources):
                 plans = [(names, _compact_writes(writes, src.mapping) if src.mapping is not None else writes)
                          for src, (names, writes) in zip(sources, plans, strict=True)]
             acquired = perf_counter_ns()
@@ -240,9 +266,10 @@ class OwnerGatherService:
         report = counts.stats()
         packed = reads.pop("owner_sparse_contiguous_bytes", 0)
         accounting = {key: reads.pop(key) for key in _OWNER_BYTES}
+        reuse = {key: reads.pop(key, 0) for key in _REUSE}
         return dict(version=self._contract["version"], call=request["call"], packed_bytes=packed,
                     integrity=_integrity(self._scheduler), read_policy=self._policy.signature(),
-                    objects=len(sources), reads=reads, zeros=zeros, accounting=accounting,
+                    objects=len(sources), reads=reads, zeros=zeros, accounting=accounting, reuse=reuse,
                     rails={name: report[f"rail_{self._scheduler.rails.index(name)}"] for name in rails},
                     segments_ns=[checked - started, claimed - checked, acquired - claimed,
                                  bind_ns, transfer_ns, release_ns])
@@ -264,6 +291,19 @@ def _receipt(result, request, expected):
         raise DrainError("invalid owner gather receipt")
     reads = result["reads"]
     cold = n - reads["owner_cached_pages"]
+    if "reuse" in result:
+        reuse = result["reuse"]
+        if (not isinstance(reuse, dict) or reuse.keys() != set(_REUSE)
+                or any(type(v) is not int or v < 0 for v in reuse.values())
+                or reuse["owner_coalesced_groups"] > cold - reads["owner_read_groups"]
+                or reuse["owner_lease_batches"] not in (0, 1)
+                or reuse["owner_lease_full_hit_batches"] != int(cold == 0) * reuse["owner_lease_batches"]
+                or reuse["owner_lease_hits"] != reads["owner_cached_pages"] * reuse["owner_lease_batches"]
+                or not reuse["owner_lease_hits"] <= reuse["owner_lease_hit_bytes"] <= reads["owner_cached_bytes"]
+                or bool(reuse["owner_lease_hits"]) != bool(reuse["owner_lease_hit_bytes"])
+                or (reuse["owner_lease_batches"] and (reads["owner_local_metadata_hits"] != n
+                                                      or reads["owner_copy_bytes"]))):
+            raise DrainError("invalid owner lease accounting")
     sparse = reads["owner_sparse_pages"]
     ranges = reads["owner_sparse_ranges"]
     compact = reads["owner_sparse_bytes"]
@@ -384,6 +424,8 @@ class DeviceGatherClient:
                                    owner_sparse_contiguous_bytes=result.get("packed_bytes", 0),
                                    **result["reads"], owner_zero_length_cqes=result["zeros"],
                                    owner_logical_bytes=sum(e[1] for e in entries))
+            if "reuse" in result:
+                counters[first].update(result["reuse"])
             if result.get("accounting") is not None:
                 counters[first].update(result["accounting"])
             else:

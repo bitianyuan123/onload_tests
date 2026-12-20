@@ -376,8 +376,15 @@ class TestStagedPack(unittest.TestCase):
                     lease.release()
                 self.quota.release(3)
 
+    def test_unconfirmed_release_status_is_quarantined(self):
+        lease = SimpleNamespace(release=Mock(return_value=False))
+        with self.assertRaises(DrainError):
+            self.transfer._release_read(lease)
+        lease.release.assert_called_once_with()
+        self.assertEqual(self.holds, [lease])
+
     def test_release_failure_attempts_every_sibling_once(self):
-        leases = [SimpleNamespace(view=memoryview(b"abcd"), release=Mock()) for _ in self.refs]
+        leases = [SimpleNamespace(view=memoryview(b"abcd"), release=Mock(return_value=None)) for _ in self.refs]
         leases[1].release.side_effect = RuntimeError("unpin failed")
         with (patch.object(self.store, "acquire_reads", return_value=leases), self.assertRaises(DrainError)):
             self.transfer.gather_batch(self.items(), stream=self.stream)

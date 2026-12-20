@@ -124,11 +124,25 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         budget = env.get("HISPARSE_STAGED_CACHE_BYTES", 0)
         entries = env.get("HISPARSE_STAGED_CACHE_ENTRIES", 512)
         threshold = env.get("HISPARSE_STAGED_CACHE_ADMISSION_HITS", 1)
-        require(threshold in (1, 2) and (threshold == 1 or budget), "invalid staged admission threshold")
+        retained = env.get("HISPARSE_STAGED_LEASE_BYTES", 0)
+        reserve = env.get("HISPARSE_STAGED_LEASE_RESERVE_BYTES", 0)
+        require(not reserve or retained, "a working reserve requires retained pages")
+        require(threshold in (1, 2) and (threshold == 1 or budget or retained), "invalid staged admission threshold")
         require(acquire <= 10000 and submit <= (acquire or 10000)
                 and budget < 1 << 63 and 1 <= entries <= 1 << 20, "invalid staged batch or cache limit")
-        if acquire or submit or budget or entries != 512:
-            require(arm == "staged" and not opts["host_cache_bytes"] and not env.get("HISPARSE_READ_PROMOTE_RANGES")
+        ranges = env.get("HISPARSE_STAGED_RANGE_CACHE_BYTES", 0)
+        if retained:
+            require(max(retained, reserve) < 1 << 63 and not (policy or budget or ranges)
+                    and env.get("HISPARSE_BATCH_ACQUIRE", 1), "retained leases require whole-page staged reads")
+        if ranges:
+            require(ranges < 1 << 63 and policy == 3 and integrity == 1 and env.get("HISPARSE_PACKED_INTERVALS")
+                    and not budget and threshold == 1 and env.get("HISPARSE_BATCH_ACQUIRE", 1),
+                    "range reuse requires exact standard packed staged reads")
+        if env.get("HISPARSE_REQUIRE_OWNER_LEASES"):
+            require(arm == "required" and env.get("HISPARSE_DIRECT_DEPTH", 1) == 1,
+                    "owner leases require required mode and batch device gather")
+        if acquire or submit or budget or ranges or retained or entries != 512:
+            require(arm in ("ds-local", "staged") and not opts["host_cache_bytes"] and not env.get("HISPARSE_READ_PROMOTE_RANGES")
                     and (not (acquire or submit) or env.get("HISPARSE_BATCH_ACQUIRE", 1)),
                     "staged tuning requires a separate strategy without host cache or worker promotion")
         overlap = env.get("HISPARSE_CACHE_OVERLAP")
@@ -139,7 +153,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                     "overlap requires cache capacity and disabled group lookahead")
         if env.get("HISPARSE_SCOPED_READS"):
             require(arm != "required" and env.get("HISPARSE_BATCH_ACQUIRE", 1)
-                    and (not policy or (arm == "staged" and not opts["host_cache_bytes"]
+                    and (not policy or (arm in ("ds-local", "staged") and not opts["host_cache_bytes"]
                                         and not env.get("HISPARSE_READ_PROMOTE_RANGES")))
                     and (not opts["host_cache_bytes"] or (overlap and opts["host_cache_fill"] != "dualreg")),
                     "scoped reads need staged batch acquire and compatible cache")
@@ -353,6 +367,8 @@ def validate(run, p, phase, arm):
         require(transfer.get("read_selected_bytes", 0) == data["selected_onload_bytes"]
                 and transfer.get("read_pages", 0) == data["issued_shards"] and not transfer.get("read_rh2d_fallback_pages"),
                 "unaccounted payload or fallback")
+        require(not any(transfer.get("read_staged_cache_" + k) for k in ("used_bytes", "entries", "retired_entries", "releasing_bytes", "quarantined_bytes")),
+                "staged cache not drained after release")
         life = data.get("lifecycle", {})
         require(not life.get("pending_histories") and not life.get("pending_retirements"), "unretired scope")
         if arm == "ds-local":
@@ -390,7 +406,25 @@ def validate(run, p, phase, arm):
     if arm in ARMS[2:]:
         result.update(counters.metrics(data, opts["env"]))
         key = "owner_sparse_pages" if arm == "required" else "read_sparse_pages"
-        result["sparse_steady_pages"] = data["cache_phases"]["later"].get(key, 0)
+        later = data["cache_phases"]["later"]
+        result["sparse_steady_pages"] = later.get(key, 0)
+        phase_keys = counters.OWNER_PHASE if arm == "required" else counters.STAGED_PHASE
+        for field in phase_keys:
+            value = later.get(field, 0)
+            require(0 <= value <= result.get(field, 0), "invalid steady cache counters")
+            result["steady_" + field] = value
+        prefix = "owner_lease_" if arm == "required" else "read_staged_cache_"
+        batches, full = later.get(prefix + "batches", 0), later.get(prefix + "full_hit_batches", 0)
+        require(full <= min(batches, later.get(prefix + "hits", 0)), "invalid steady fully cached batch count")
+        if arm == "required" and result.get("owner_lease_batches"):
+            require(batches == later.get("device_gather_calls", 0)
+                    and later.get("device_gather_objects", 0) == later.get("read_rh2d_pages", 0),
+                    "incomplete steady owner lease coverage")
+        if batches:
+            cold = ("owner_read_groups", "owner_native_calls", "owner_native_keys", "owner_materialized_bytes") \
+                if arm == "required" else ("read_staged_cache_misses",)
+            require((full == batches) == (not any(later.get(k) for k in cold)), "invalid steady cold reads")
+        result["steady_all_hot"] = int(0 < batches == full)
         require(0 <= result["sparse_steady_pages"] <= result.get(key, 0), "invalid steady sparse count")
     if growing:
         result["decode_writeback_ms_per_token"] = data["decode_writeback_ns"] / count / 1e6
@@ -447,7 +481,8 @@ def compare(directory):
         metrics = validate(run, p, phase, arm)
         proof, r, d = run["provenance"], run["replay"], run["data"]
         shared.add((r["trace_id"], r["batch_schedule_id"], proof["residency_environment_id"],
-                    tuple(sorted(k for k in metrics if k.startswith(("steady_", "decode_active_")))),
+                    tuple(sorted(k for k in metrics if k.startswith(("steady_", "decode_active_"))
+                                 and k not in counters.STEADY_CACHE)),
                     metrics.get("steady_active_tokens"), metrics.get("steady_batch_samples"), metrics.get("steady_batch_tokens"),
                     run["gpu"], run["torch"], _hash(run["source_layouts"]), metrics["samples"], d["residency_timings"]["shadow_miss_rows"]))
         if arm != "hbm":
@@ -485,6 +520,8 @@ def compare(directory):
                                     relative_pct=100 * median(changes) / base if base else None)
             deltas[f"{a}->{b}"] = pair
     notes = ["Physical transport and per-port attribution require independent site counters."]
+    if any(row.get("steady_all_hot") for group in rows.values() for row in group):
+        notes.append("All steady lookup batches were cache hits in at least one trial. Verify cold reads separately.")
     if p["workload"].get("decode_writeback"):
         notes.append("Growing history with synthetic new KV. Direct mode reads unpublished private tails locally.")
     if "required" in p["arms"] and not next(iter(shared))[-1]:
