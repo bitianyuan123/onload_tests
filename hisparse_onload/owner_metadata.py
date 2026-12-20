@@ -1,8 +1,10 @@
-"""Process-local grants for one authenticated owner connection. Never deserialize handles."""
+"""Process-local grants for one authenticated owner connection. Wire IDs are not grants."""
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from math import isfinite
+import os
+from secrets import randbits
 from threading import Condition, Lock
 
 
@@ -29,6 +31,59 @@ class _Entry:
     version: object
     active: int = 0
     revoked: bool = False
+
+
+class _HandleIndex:
+    """Allocate non-recycled IDs across sessions, with a fresh start after process restart."""
+
+    _lock = Lock()
+    _epoch = object()
+    _next = None
+
+    def __init__(self):
+        self.epoch = self._epoch
+        self.by_entry = {}
+        self.by_number = {}
+
+    @classmethod
+    def _after_fork(cls):
+        cls._lock = Lock()
+        cls._epoch = object()
+        cls._next = None
+
+    @classmethod
+    def _reserve(cls, n):
+        with cls._lock:
+            if cls._next is None:
+                cls._next = 1 + randbits(62)
+            start = cls._next
+            if start + n > 1 << 63:
+                raise OverflowError("owner object handle space exhausted")
+            cls._next += n
+            return start
+
+    def describe(self, entries):
+        missing = dict.fromkeys(e for e in entries if e not in self.by_entry)
+        if missing:
+            for number, entry in enumerate(missing, self._reserve(len(missing))):
+                self.by_entry[entry] = number
+                self.by_number[number] = entry
+        return tuple(self.by_entry[e] for e in entries)
+
+    def remove(self, entry):
+        number = self.by_entry.pop(entry, None)
+        if number is not None:
+            del self.by_number[number]
+
+    def lookup(self, number):
+        entry = self.by_number.get(number) if type(number) is int and 0 < number < 1 << 63 else None
+        if entry is None or entry.revoked or entry.scope.revoked:
+            raise PermissionError("unknown or revoked owner object handle")
+        return entry
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_HandleIndex._after_fork)
 
 
 class _Permit:
@@ -79,6 +134,7 @@ class OwnerMetadata:
         self._scopes = {}
         self._last = {}
         self._index = {}
+        self._handles = None
         self._closed = False
         self._lease_caches = set()
 
@@ -156,18 +212,58 @@ class OwnerMetadata:
                 if self._closed or scope.revoked:
                     self._changed.notify_all()
 
-    def acquire(self, tokens, identities):
+    def describe(self, token, refs):
+        """Issue IDs for already installed, live versions within one trusted scope."""
+        refs = tuple(refs)
+        _, permits = self.acquire((token,), ((r.key, r.size, r.digest) for r in refs))
+        with ExitStack() as release:
+            for permit in permits:
+                release.callback(permit.release)
+            entries = [p.identity for p in permits]
+            with self._changed:
+                self._scope(token)
+                if any(e.revoked or e.ref != r for e, r in zip(entries, refs)):
+                    raise PermissionError("unknown or mismatched owner object")
+                if self._handles is None:
+                    self._handles = _HandleIndex()
+                return self._handle_index().describe(entries)
+
+    def _handle_index(self):
+        if self._closed or self._handles is None or self._handles.epoch is not _HandleIndex._epoch:
+            raise PermissionError("no active owner object handles in this session")
+        return self._handles
+
+    def expand(self, handles):
+        """Expand wire IDs for planning only. Acquire must still authorize the same IDs."""
+        handles = tuple(handles)
+        with self._changed:
+            index = self._handle_index()
+            refs = (index.lookup(number).ref for number in handles)
+            return [(ref.key, ref.size, ref.digest) for ref in refs]
+
+    def acquire(self, tokens, identities, *, handles=None):
         """Resolve the complete batch under one lock, then validate local rights outside it."""
         tokens, identities = tuple(tokens), tuple(identities)
         if not tokens:
             raise PermissionError("missing authenticated owner scopes")
+        if handles is not None:
+            handles = tuple(handles)
+            if len(handles) != len(identities):
+                raise PermissionError("owner handle count mismatch")
         permits = []
         resolved = []
         with self._changed:
             allowed = {self._scope(token).token for token in tokens}
-            for key, size, digest in identities:
-                candidates = self._index.get(key, {})
-                entry = next((v for k, v in candidates.items() if k in allowed and not v.revoked), None)
+            index = self._handle_index() if handles is not None else None
+            for position, (key, size, digest) in enumerate(identities):
+                if index is not None:
+                    entry = index.lookup(handles[position])
+                    if (entry.scope.token not in allowed or type(key) is not str or entry.ref.key != key
+                            or type(size) is not int or type(digest) is not str):
+                        raise PermissionError("owner handle outside authorized scope")
+                else:
+                    candidates = self._index.get(key, {})
+                    entry = next((v for k, v in candidates.items() if k in allowed and not v.revoked), None)
                 if entry is None or (entry.ref.size, entry.ref.digest) != (size, digest):
                     raise PermissionError("source outside authorized object versions")
                 permits.append(_Permit(self, entry))
@@ -185,6 +281,8 @@ class OwnerMetadata:
 
     def _remove(self, scope, keys):
         for key in keys:
+            if self._handles is not None:
+                self._handles.remove(scope.entries[key])
             indexed = self._index[key]
             del indexed[scope.token]
             if not indexed:
@@ -242,6 +340,7 @@ class OwnerMetadata:
             cache.close()
         with self._changed:
             self._index.clear()
+            self._handles = None
             for scope in self._scopes.values():
                 scope.entries.clear()
             self._scopes.clear()

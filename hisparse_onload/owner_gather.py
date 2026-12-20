@@ -1,6 +1,8 @@
 """One authenticated owner call for a disjoint set of reads into one live device view."""
 
 from collections import Counter
+from hashlib import blake2s
+from inspect import getattr_static
 from threading import Lock
 from time import monotonic, perf_counter_ns
 from uuid import uuid4
@@ -9,6 +11,7 @@ from .host_cache import HostPageCache
 from .host_cache_transport import _HostWrites
 from .multirail import MultiRailProvider, _Gather, _optional_method
 from .ops import DrainError, _quarantined
+from .owner_handles import OwnerHandleTable
 from .owner_leases import OwnerLeaseCache
 from .rail_plan import WriteRequest, plan_writes
 from .registered_transport import (
@@ -31,8 +34,21 @@ _READ = ("owner_read_groups", "owner_cached_pages", "owner_cached_bytes", "owner
          "owner_native_ns", "owner_checksum_ns", "owner_unmeasured_groups", *_OWNER_SPARSE)
 
 
-def _contract(provider, read_policy):
+def _binding_tag(handles, entries):
+    tag = blake2s(digest_size=16)
+    for number, (key, size, digest, *_) in zip(handles, entries, strict=True):
+        tag.update(number.to_bytes(8, "little"))
+        tag.update(size.to_bytes(8, "little"))
+        for field in (key.encode(), digest.encode()):
+            tag.update(len(field).to_bytes(8, "little"))
+            tag.update(field)
+    return tag.hexdigest()
+
+
+def _contract(provider, read_policy, *, handles=False):
     integrity = _integrity(provider)
+    if handles:
+        return {"version": 3, "integrity": integrity, "read_policy": read_policy}
     if integrity == ["strict"] and read_policy[0] != "exact":
         return {"version": 1}
     return {"version": 2, "integrity": integrity, "read_policy": read_policy}
@@ -137,6 +153,8 @@ class OwnerGatherService:
                                             completion_timeout_s=timeout_s, grouped_post=endpoint.post_chain > 1,
                                             integrity_mode=integrity_mode, integrity_sample_bps=integrity_sample_bps)
         self._contract = _contract(self._scheduler, self._policy.signature())
+        self._metadata = getattr(endpoint, "_metadata", None)
+        self._handles = _contract(self._scheduler, self._policy.signature(), handles=True)
         self._lock = Lock()
         self._failed = False
         if type(source_cache_bytes) is not int or source_cache_bytes < 0 or type(admission_hits) is not int or admission_hits < 1:
@@ -153,6 +171,22 @@ class OwnerGatherService:
                        if source_cache_bytes and self._policy.mode != "exact" else None)
         self._admission_hits = admission_hits
         self._closed = False
+
+    def describe(self, token, refs):
+        """Issue handle bindings through the trusted admission path only."""
+        if self._metadata is None or self._failed or self._closed:
+            raise PermissionError("owner metadata unavailable")
+        refs = tuple(refs)
+        numbers = self._metadata.describe(token, refs)
+        return tuple((number, ref.key, ref.size, ref.digest) for number, ref in zip(numbers, refs, strict=True))
+
+    def prime_read_leases(self, token, refs):
+        """Reserve a bounded hot set on B without making it visible to a new grant."""
+        with self._lock:
+            if self._leases is None or self._closed or self._failed:
+                raise PermissionError("owner lease cache unavailable")
+            return self._endpoint.prime_read_leases(self._leases, token, refs, max_source_bytes=self._budget,
+                                                    coalesce_scopes=self._coalesce)
 
     def lease_stats(self):
         return self._leases.stats() if self._leases is not None else {}
@@ -173,12 +207,24 @@ class OwnerGatherService:
     def gather_device_batch(self, request):
         started = perf_counter_ns()
         deadline = monotonic() + self._scheduler.timeout
-        if not isinstance(request, dict) or not _matches(request, self._contract):
+        compact = isinstance(request, dict) and request.get("version") == 3
+        if not isinstance(request, dict) or not _matches(request, self._handles if compact else self._contract):
             raise ValueError("incompatible owner protocol, integrity or read policy")
         if (not isinstance(request.get("call"), str) or len(request["call"]) != 32
                 or not isinstance(request.get("grant"), str) or not request["grant"]):
             raise ValueError("invalid authenticated device grant")
         entries, bound = request["entries"], request["destination_bytes"]
+        handles = None
+        if compact:
+            if self._metadata is None or not isinstance(entries, list) or not 1 <= len(entries) <= self._limit:
+                raise PermissionError("compact requests require local owner metadata and bounded entries")
+            if any(not isinstance(e, (tuple, list)) or len(e) != 3 for e in entries):
+                raise ValueError("invalid compact gather entry")
+            handles = [e[0] for e in entries]
+            resolved = self._metadata.expand(handles)
+            if request.get("binding_tag") != _binding_tag(handles, resolved):
+                raise PermissionError("compact object binding mismatch")
+            entries = [(*identity, spans, rails) for identity, (_, spans, rails) in zip(resolved, entries, strict=True)]
         plans, regions, expected = _plan(self._scheduler, entries, bound, self._limit)
         identities = [(key, size, digest) for key, size, digest, _, _ in entries]
         if self._policy.mode != "exact" and sum(size for _, size, _ in identities) > self._budget:
@@ -188,11 +234,11 @@ class OwnerGatherService:
         try:
             if self._failed or self._closed or monotonic() >= deadline:
                 raise DrainError("owner session unavailable")
-            return self._execute(request, identities, plans, regions, tuple(expected), started, deadline)
+            return self._execute(request, entries, identities, plans, regions, tuple(expected), started, deadline, handles)
         finally:
             self._lock.release()
 
-    def _execute(self, request, identities, plans, regions, rails, started, deadline):
+    def _execute(self, request, entries, identities, plans, regions, rails, started, deadline, handles):
         checked = perf_counter_ns()
         grant = group = None
         sources = []
@@ -204,8 +250,8 @@ class OwnerGatherService:
                                 destination_bytes=request["destination_bytes"], regions=regions)
             claimed = perf_counter_ns()
             source_ranges = [tuple((src, length) for src, _, length in spans)
-                             for _, _, _, spans, _ in request["entries"]]
-            opts = {}
+                             for _, _, _, spans, _ in entries]
+            opts = {} if handles is None else dict(owner_handles=handles)
             if self._leases is not None:
                 opts["lease_cache"] = self._leases
             if not self._coalesce:
@@ -267,7 +313,8 @@ class OwnerGatherService:
         packed = reads.pop("owner_sparse_contiguous_bytes", 0)
         accounting = {key: reads.pop(key) for key in _OWNER_BYTES}
         reuse = {key: reads.pop(key, 0) for key in _REUSE}
-        return dict(version=self._contract["version"], call=request["call"], packed_bytes=packed,
+        return dict(version=request["version"], call=request["call"], packed_bytes=packed,
+                    **({"handles": handles} if handles is not None else {}),
                     integrity=_integrity(self._scheduler), read_policy=self._policy.signature(),
                     objects=len(sources), reads=reads, zeros=zeros, accounting=accounting, reuse=reuse,
                     rails={name: report[f"rail_{self._scheduler.rails.index(name)}"] for name in rails},
@@ -275,7 +322,7 @@ class OwnerGatherService:
                                  bind_ns, transfer_ns, release_ns])
 
 
-def _receipt(result, request, expected):
+def _receipt(result, request, expected, handles=None):
     n = len(request["entries"])
     logical = sum(e[1] for e in request["entries"])
     if (not isinstance(result, dict) or type(result.get("version")) is not int or result["version"] != request["version"]
@@ -290,6 +337,11 @@ def _receipt(result, request, expected):
             or not isinstance(result.get("rails"), dict) or result["rails"].keys() != expected.keys()):
         raise DrainError("invalid owner gather receipt")
     reads = result["reads"]
+    if request["version"] == 3:
+        returned = result.get("handles")
+        if (not handles or not isinstance(returned, list) or returned != handles or
+                any(type(i) is not int for i in returned) or reads["owner_local_metadata_hits"] != n):
+            raise DrainError("invalid owner handle receipt")
     cold = n - reads["owner_cached_pages"]
     if "reuse" in result:
         reuse = result["reuse"]
@@ -312,12 +364,12 @@ def _receipt(result, request, expected):
     capable = reads["owner_sparse_capable_pages"]
     fallback = reads["owner_sparse_fallback_pages"]
     contract = {"version": request["version"]}
-    if request["version"] == 2:
+    if request["version"] in (2, 3):
         contract.update(read_policy=request["read_policy"], integrity=request["integrity"])
     if not _matches(result, contract):
         raise DrainError("owner integrity or read policy mismatch")
     accounting = result.get("accounting")
-    if accounting is not None or request["version"] == 2:
+    if accounting is not None or request["version"] in (2, 3):
         if (not isinstance(accounting, dict) or accounting.keys() != set(_OWNER_BYTES)
                 or any(type(v) is not int or v < 0 for v in accounting.values())
                 or not (int(cold > 0) <= accounting["owner_raw_cold_bytes"] <= accounting["owner_planned_bytes"]
@@ -332,10 +384,10 @@ def _receipt(result, request, expected):
                 or (accounting["owner_sampled_pages"] and result.get("integrity", ["strict"])[0] != "sample")
                 or (accounting["owner_exact_bytes"] and result.get("integrity", ["strict"])[0] == "strict")):
             raise DrainError("invalid owner byte accounting")
-        if request["version"] == 2 and (accounting["owner_unmeasured_integrity_groups"] or
+        if request["version"] in (2, 3) and (accounting["owner_unmeasured_integrity_groups"] or
                 accounting["owner_verified_bytes"] + accounting["owner_exact_bytes"] != reads["owner_materialized_bytes"]):
             raise DrainError("invalid owner byte accounting")
-    exact = request["version"] == 2 and request["read_policy"][0] == "exact"
+    exact = request["version"] in (2, 3) and request["read_policy"][0] == "exact"
     if exact and (policy != cold or reads["owner_materialized_bytes"] > accounting["owner_planned_bytes"]):
         raise DrainError("owner exact read exceeded the requested coverage")
     if (not int(cold > 0) <= reads["owner_read_groups"] <= cold
@@ -371,7 +423,11 @@ class DeviceGatherClient:
         if not isinstance(self.policy, ReadPolicy):
             raise TypeError("expected device ReadPolicy")
         self._expected_policy = self.policy.signature()
-        self._contract = _contract(provider, self._expected_policy)
+        handles = getattr_static(provider.transport, "owner_handles", None)
+        self.handles = getattr(provider.transport, "owner_handles") if handles is not None else None
+        if self.handles is not None and not isinstance(self.handles, OwnerHandleTable):
+            raise TypeError("expected an explicit consumer owner handle table")
+        self._contract = _contract(provider, self._expected_policy, handles=self.handles is not None)
         self._export = _optional_method(provider.transport, "export_device_batch")
         self._call = _optional_method(provider.transport, "gather_device_batch")
         if self._export is None or self._call is None:
@@ -381,15 +437,23 @@ class DeviceGatherClient:
 
     def gather(self, items, destination, stream):
         provider = self._provider
+        request_id = current_request()
+        snapshot = self.handles.snapshot(request_id) if self.handles is not None else None
         entries = []
         for key, size, digest, spans in items:
             routes = provider._routes(sum(row[2] for row in spans), current_request())
             entries.append((key, size, digest, spans, tuple(provider.rails[i] for i in routes)))
         _, regions, expected = _plan(provider, entries, len(destination), provider.device_gather_limit)
+        handles = None
         call_id = uuid4().hex
+        queued = perf_counter_ns() if provider._profile else 0
         with self._lock:
             if self._failed:
                 raise DrainError("device gather session quarantined")
+            acquired = perf_counter_ns() if provider._profile else 0
+            if snapshot is not None:
+                handles = self.handles.lookup(request_id, entries, snapshot=snapshot)
+                binding_tag = _binding_tag(handles, entries)
             target = None
             try:
                 start = perf_counter_ns()
@@ -400,13 +464,18 @@ class DeviceGatherClient:
                 if not isinstance(target.descriptor, str) or not target.descriptor or monotonic() >= deadline:
                     raise DrainError("invalid or expired export")
                 exported = perf_counter_ns()
-                if request["version"] == 2:
+                if handles is not None:
+                    wire = [(number, entry[3], entry[4]) for number, entry in zip(handles, entries, strict=True)]
+                    result = self._call(dict(request, entries=wire, binding_tag=binding_tag,
+                                             integrity=request["integrity"].copy(),
+                                             read_policy=request["read_policy"].copy()))
+                elif request["version"] == 2:
                     result = self._call(dict(request, integrity=request["integrity"].copy(),
                                              read_policy=request["read_policy"].copy()))
                 else:
                     result = self._call(request)
                 replied = perf_counter_ns()
-                _receipt(result, request, expected)
+                _receipt(result, request, expected, handles)
                 remaining = deadline - monotonic()
                 if remaining <= 0 or target.wait_visible(timeout_s=remaining) is not None or monotonic() >= deadline:
                     raise DrainError("missing consumer visibility")
@@ -424,6 +493,12 @@ class DeviceGatherClient:
                                    owner_sparse_contiguous_bytes=result.get("packed_bytes", 0),
                                    **result["reads"], owner_zero_length_cqes=result["zeros"],
                                    owner_logical_bytes=sum(e[1] for e in entries))
+            if handles is not None:
+                counters[first].update(owner_handle_lookup_ns=start - acquired,
+                                       owner_handle_queue_ns=acquired - queued, owner_handle_batches=1, owner_handle_objects=len(handles),
+                                       owner_handle_bytes=8 * len(handles),
+                                       owner_identity_bytes=sum(len(e[0].encode()) + len(e[2].encode()) + 8
+                                                                for e in entries))
             if "reuse" in result:
                 counters[first].update(result["reuse"])
             if result.get("accounting") is not None:

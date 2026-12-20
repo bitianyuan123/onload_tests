@@ -184,6 +184,105 @@ class OwnerLeaseCache:
     def offer(self, entry, lease, mapping, generation):
         return _Return(self, entry, lease, mapping, generation)
 
+    def _defer(self, entry):
+        if self.recent is None or entry in self.recent:
+            return False
+        self.recent[entry] = None
+        if len(self.recent) > self.limit:
+            self.recent.popitem(last=False)
+        return True
+
+    def _retain(self, entry, pin):
+        if self.recent is not None:
+            self.recent.pop(entry, None)
+        self.pages[pin] = entry
+        self.plans.setdefault(entry, []).append(pin)
+        self.used += pin.size
+        self.peak = max(self.peak, self.used)
+        self.counts["admissions"] += 1
+
+    def prime(self, permits, generation, max_source_bytes):
+        """Spend only idle capacity. The first of two touches does not fetch an object."""
+        entries = dict.fromkeys(p.identity for p in permits)
+        store = permits[0].identity.scope.store
+        if (not callable(getattr(store, "shares_read_session", None)) or not store.shares_read_session(store)
+                or any(entry.scope.store is not store for entry in entries)
+                or not callable(getattr(store, "acquire_reads_with_stats", None))):
+            raise ValueError("owner priming requires one measured local SDK reader")
+        stats = dict(requested=len(permits), unique=len(entries), hits=0, deferred=0, skipped=0,
+                     admitted=0, admitted_bytes=0, native_calls=0, native_keys=0, materialized_bytes=0,
+                     verified_bytes=0, native_ns=0, checksum_ns=0)
+        selected = []
+        available = store.window_bytes - store.window_used
+        with self.lock:
+            self._check_drain()
+            budget = min(max_source_bytes, self.budget - self.used - self._releasing)
+            reserve = self.reserve
+            for entry in entries:
+                plans = self.plans.get(entry, ())
+                if any(pin.mapping is None for pin in plans):
+                    stats["hits"] += 1
+                    continue
+                size = entry.ref.size
+                if (self.closed or generation != self.generation or len(plans) >= self._MAX_PLANS
+                        or len(selected) + len(self.pages) >= self.limit
+                        or size > budget or size + max(reserve, size) > available):
+                    continue
+                if not plans and self._defer(entry):
+                    stats["deferred"] += 1
+                    continue
+                selected.append(entry)
+                reserve = max(reserve, size)
+                budget -= size
+                available -= size
+        if selected:
+            self._prime_batch(store, selected, permits, generation, reserve, stats)
+        stats["skipped"] = len(entries) - stats["hits"] - stats["deferred"] - stats["admitted"]
+        return stats
+
+    def _prime_batch(self, store, selected, permits, generation, reserve, stats):
+        try:
+            leases, measured = store.acquire_reads_with_stats([entry.ref for entry in selected])
+        except BufferError as exc:
+            if getattr(exc, "window_reservation_failed", False) is True:
+                return
+            raise
+        pins = []
+        try:
+            for i, lease in enumerate(leases):
+                entry = selected[min(i, len(selected) - 1)]
+                pins.append((entry, _Pin(lease, None, entry.ref.size)))
+            if len(pins) != len(selected) or any(
+                not pin.lease.view.readonly or not pin.lease.view.c_contiguous or pin.lease.view.nbytes != pin.size
+                for _, pin in pins
+            ):
+                raise ValueError("invalid owner prime batch")
+            for key in ("native_calls", "native_keys", "materialized_bytes", "verified_bytes", "native_ns", "checksum_ns"):
+                stats[key] = measured[key]
+            if measured["verified_bytes"] != measured["materialized_bytes"] or measured["exact_bytes"]:
+                raise ValueError("incomplete owner prime verification")
+            for permit in permits:
+                permit.check()
+            with self._drain, self.lock:
+                self._check_drain()
+                if self.closed or generation != self.generation or store.window_used + reserve > store.window_bytes:
+                    return
+                for i, (entry, pin) in enumerate(pins):
+                    plans = self.plans.get(entry, ())
+                    if (entry.revoked or entry.scope.revoked or len(plans) >= self._MAX_PLANS
+                            or any(p.mapping is None for p in plans) or len(self.pages) >= self.limit
+                            or self.used + pin.size > self.budget):
+                        continue
+                    self._retain(entry, pin)
+                    pins[i] = (entry, None)
+                    stats["admitted"] += 1
+                    stats["admitted_bytes"] += pin.size
+        finally:
+            with ExitStack() as cleanup:
+                for entry, pin in pins:
+                    if pin is not None:
+                        cleanup.callback(self._release, entry, pin)
+
     def admit(self, entry, pin, generation):
         store = entry.scope.store
         cap = min(self.budget, store.window_bytes - max(self.reserve, pin.size))
@@ -204,24 +303,15 @@ class OwnerLeaseCache:
                             return False
                         self._remove(victim, cleanup)
                         self.counts["evictions"] += 1
-                elif self.recent is not None:
-                    if entry not in self.recent:
-                        self.recent[entry] = None
-                        if len(self.recent) > self.limit:
-                            self.recent.popitem(last=False)
-                        return False
-                    del self.recent[entry]
+                elif self._defer(entry):
+                    return False
                 self._shrink(cap - pin.size, self.limit - 1, cleanup)
                 if self.used + pin.size > cap or len(self.pages) >= self.limit:
                     return False
             with self.lock:
                 if self._uncertain:
                     return False
-                self.pages[pin] = entry
-                self.plans.setdefault(entry, []).append(pin)
-                self.used += pin.size
-                self.peak = max(self.peak, self.used)
-                self.counts["admissions"] += 1
+                self._retain(entry, pin)
                 return True
 
     def trim(self, target_bytes=0):

@@ -141,6 +141,9 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         if env.get("HISPARSE_REQUIRE_OWNER_LEASES"):
             require(arm == "required" and env.get("HISPARSE_DIRECT_DEPTH", 1) == 1,
                     "owner leases require required mode and batch device gather")
+        if env.get("HISPARSE_REQUIRE_OWNER_HANDLES"):
+            require(arm == "required" and env.get("HISPARSE_DIRECT_DEPTH", 1) == 1,
+                    "owner handles require required mode and batch device gather")
         if acquire or submit or budget or ranges or retained or entries != 512:
             require(arm in ("ds-local", "staged") and not opts["host_cache_bytes"] and not env.get("HISPARSE_READ_PROMOTE_RANGES")
                     and (not (acquire or submit) or env.get("HISPARSE_BATCH_ACQUIRE", 1)),
@@ -420,6 +423,12 @@ def validate(run, p, phase, arm):
             require(batches == later.get("device_gather_calls", 0)
                     and later.get("device_gather_objects", 0) == later.get("read_rh2d_pages", 0),
                     "incomplete steady owner lease coverage")
+        if arm == "required":
+            require_handles = opts["env"].get("HISPARSE_REQUIRE_OWNER_HANDLES")
+            if require_handles:
+                require(later.get("device_gather_objects", 0) == later.get("read_rh2d_pages", 0),
+                        "incomplete steady owner handle coverage")
+            counters.check_owner_handles(later, require_handles and later.get("read_rh2d_pages", 0) > 0)
         if batches:
             cold = ("owner_read_groups", "owner_native_calls", "owner_native_keys", "owner_materialized_bytes") \
                 if arm == "required" else ("read_staged_cache_misses",)

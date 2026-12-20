@@ -18,7 +18,7 @@ STAGED_GAUGES = _names("read_staged_cache_", "used_bytes peak_bytes capacity_byt
 STAGED = STAGED_GAUGES + _names("read_staged_cache_", "batches full_hit_batches hits misses hit_bytes fill_bytes deferred_bytes evictions lookup_ns copy_ns admissions admitted_bytes pressure_events map_hits partial_hits bypass_pages cold_bytes assemble_ns")
 STAGED += _names("read_staged_", "acquire_batches acquire_pages submit_batches submit_pages")
 STAGED += ("write_lease_base_pages", "write_lease_base_bytes")
-TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_LEASES REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
+TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_LEASES REQUIRE_OWNER_METADATA REQUIRE_OWNER_HANDLES PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
 WRITE = _names("write_", """confirm_bytes confirm_calls confirm_ns indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
 metadata_prepare_ns queue_ns task_ns native_batch_calls native_fallback_groups
@@ -30,19 +30,20 @@ wait_ns scatter_available_batches scatter_missing_batches planned_batches planne
 runs_2_batches runs_3_4_batches runs_5p_batches reject_ns""")
 STAGED_PHASE = _names("read_staged_cache_", "batches full_hit_batches hits misses hit_bytes partial_hits")
 OWNER_LEASE = _names("owner_lease_", "batches full_hit_batches hits hit_bytes")
-OWNER_PHASE = OWNER_LEASE + tuple("""owner_coalesced_groups owner_read_groups owner_native_calls owner_native_keys
+OWNER_HANDLES = _names("owner_", "handle_batches handle_objects handle_bytes identity_bytes")
+OWNER_PHASE = OWNER_LEASE + OWNER_HANDLES + tuple("""owner_coalesced_groups owner_read_groups owner_native_calls owner_native_keys
 owner_materialized_bytes device_gather_calls device_gather_objects owner_sparse_pages owner_sparse_bytes
 owner_sparse_saved_bytes""".split())
 STEADY_CACHE = frozenset("steady_" + key for key in (*STAGED_PHASE, *OWNER_PHASE, "all_hot"))
 CACHE = STAGED + _names("cache_", """ordered_groups range_check_ns mixed_groups group_hot_pages group_cold_pages
 hot_wait_ns cold_service_ns hot_deferred_groups""")
-GATHER = OWNER_LEASE + ("owner_coalesced_groups",) + _names("owner_sparse_", _SPARSE_FIELDS) + tuple("""device_gather_calls device_gather_objects owner_read_groups owner_logical_bytes
+GATHER = OWNER_LEASE + OWNER_HANDLES + ("owner_coalesced_groups",) + _names("owner_sparse_", _SPARSE_FIELDS) + tuple("""device_gather_calls device_gather_objects owner_read_groups owner_logical_bytes
 owner_cached_pages owner_cached_bytes owner_copy_bytes owner_sparse_contiguous_bytes
 owner_policy_mismatches owner_resolve_ns owner_resolve_keys owner_local_metadata_hits owner_resolve_calls
 owner_raw_cold_bytes owner_planned_bytes owner_verified_bytes owner_exact_bytes owner_unmeasured_integrity_groups
 owner_sparse_split_plans owner_sparse_split_bytes owner_sampled_pages
 owner_native_calls owner_native_keys owner_materialized_bytes owner_native_ns owner_checksum_ns owner_unmeasured_groups
-device_export_ns device_rpc_ns owner_check_ns owner_claim_ns owner_acquire_ns owner_bind_ns
+device_export_ns device_rpc_ns owner_handle_lookup_ns owner_handle_queue_ns owner_check_ns owner_claim_ns owner_acquire_ns owner_bind_ns
 owner_transfer_ns owner_release_ns owner_zero_length_cqes post_batch_calls""".split())
 RESOLVE = tuple("""resolve_calls resolve_keys resolve_unique_keys resolve_hits resolve_ns retain_snapshot_calls
 resolve_manifest_hits resolve_manifest_fetch_keys resolve_manifest_fetch_calls resolve_manifest_get_keys resolve_manifest_get_calls
@@ -65,6 +66,20 @@ def staged_all_hot(tx, pages):
             and tx.get("read_staged_cache_capacity_bytes", 0) > 0
             and 0 < requested == hit_bytes and not tx.get("read_sparse_raw_cold_bytes")
             and not tx.get("read_sparse_planned_bytes"))
+
+
+def check_owner_handles(owner, required=False):
+    values = tuple(owner.get(key, 0) for key in OWNER_HANDLES)
+    if any(type(value) is not int or value < 0 for value in values):
+        raise ValueError("invalid owner handle counters")
+    if not required and not any(values):
+        return
+    batches, objects, size, identity = values
+    calls, pages = owner.get("device_gather_calls", 0), owner.get("device_gather_objects", 0)
+    if not (0 < batches <= objects <= pages and 0 <= calls - batches <= pages - objects
+            and (batches == calls) == (objects == pages) and (not required or batches == calls)
+            and size == 8 * objects and identity >= 10 * objects):
+        raise ValueError("missing or inconsistent owner handle coverage")
 
 
 def _check_owner_leases(owner, required):
@@ -125,6 +140,14 @@ def metrics(data, env):
     rails = data.get("rail_profile", {})
     owner = {key: sum(rail.get(key, 0) for rail in rails.values()) for key in GATHER}
     require_leases = env.get("HISPARSE_REQUIRE_OWNER_LEASES")
+    require_handles = env.get("HISPARSE_REQUIRE_OWNER_HANDLES")
+    if (require_handles or owner["owner_handle_batches"]) and not limit:
+        raise ValueError("owner handles require authenticated device gather")
+    for rail in rails.values():
+        check_owner_handles(rail)
+    check_owner_handles(owner, require_handles)
+    if owner["owner_handle_objects"] > owner["owner_local_metadata_hits"]:
+        raise ValueError("owner handle lookup lacks local metadata coverage")
     if require_leases and not limit:
         raise ValueError("owner lease verification requires authenticated device gather")
     if any(type(rail.get(key, 0)) is not int or rail.get(key, 0) < 0

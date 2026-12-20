@@ -133,7 +133,7 @@ class MultiRailProvider:
 
     @property
     def supports_request_affinity(self):
-        return len(self.rails) > 1
+        return len(self.rails) > 1 or (self._batch_client is not None and self._batch_client.handles is not None)
 
     def _allocate_ids(self, count):
         with self._changed:

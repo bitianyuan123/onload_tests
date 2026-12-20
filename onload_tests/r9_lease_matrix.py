@@ -8,7 +8,7 @@ from .residency_matrix import plan
 
 PROFILES = ("page-split", "page-batch", "page-copy", "page-lease", "page-second",
             "page-standard", "exact-split", "exact-batch", "exact-selection",
-            "exact-union", "exact-owner", "exact-combined", "exact-strict")
+            "exact-union", "exact-owner", "exact-handles", "exact-primed", "exact-combined", "exact-strict")
 
 
 def settings(profile, *, budget=8 << 20, reserve=1 << 20, width=28, tail=0):
@@ -20,7 +20,8 @@ def settings(profile, *, budget=8 << 20, reserve=1 << 20, width=28, tail=0):
     grouped = not profile.endswith("-split")
     threshold = 2 if profile == "page-second" else 1
     whole = profile in ("page-lease", "page-second")
-    retained = whole or profile in ("exact-owner", "exact-combined")
+    handles = profile in ("exact-handles", "exact-primed")
+    retained = whole or handles or profile in ("exact-owner", "exact-combined")
     common = dict(HISPARSE_READ_POLICY=3 if exact else 0, HISPARSE_INTEGRITY_MODE=int(standard),
                   HISPARSE_PACKED_INTERVALS=int(exact),
                   HISPARSE_SPARSE_CHUNK_BYTES=256 if profile == "exact-strict" else 0)
@@ -37,13 +38,16 @@ def settings(profile, *, budget=8 << 20, reserve=1 << 20, width=28, tail=0):
         staged["HISPARSE_STAGED_RANGE_CACHE_BYTES"] = budget
     direct = dict(common, HISPARSE_REQUIRE_OWNER_METADATA=1, HISPARSE_DIRECT_DEPTH=1,
                   HISPARSE_REQUIRE_OWNER_LEASES=int(retained))
+    if handles:
+        direct["HISPARSE_REQUIRE_OWNER_HANDLES"] = 1
     policies = {k: {"env": dict(staged)} for k in ("ds-local", "staged")}
     policies["required"] = {"env": direct}
     service = dict(source_cache_bytes=0, source_lease_bytes=budget if retained else 0,
                    source_lease_reserve_bytes=reserve if retained else 0,
                    admission_hits=threshold, coalesce_scopes=grouped)
     return policies, dict(env={k: str(v) for k, v in common.items() if k != "HISPARSE_PRIVATE_TAIL_BYTES"},
-                          service=service, integrity_mode="standard" if standard else "strict")
+                          service=service, prime=profile == "exact-primed",
+                          integrity_mode="standard" if standard else "strict")
 
 
 def main():

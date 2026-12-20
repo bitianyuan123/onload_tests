@@ -61,6 +61,15 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(report["runtime"]["local_copy"], "vllm")
         self.assertEqual(report["ids"]["residency_environment_id"], "f" * 64)
 
+    def test_owner_handle_counters_preserve_only_aggregate_sizes(self):
+        values = dict(owner_handle_batches=2, owner_handle_objects=8, owner_handle_bytes=64,
+                      owner_identity_bytes=2136)
+        raw = dict(values, owner_handles=[1234], owner_object_keys=["private-object"])
+        self.run["data"].update(cache_phases=dict(later=raw), rail_profile=dict(rail_0=raw))
+        summary = archive.run_summary(self.run)
+        self.assertEqual(summary["phases"]["later"], values)
+        self.assertEqual(summary["rails"]["device"]["rail_0"], values)
+
     def test_falsely_labelled_route_rejected(self):
         self.run["mode"] = "required"
         self.run_path.write_text(json.dumps(self.run))

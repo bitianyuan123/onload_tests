@@ -11,6 +11,7 @@ from hisparse_onload import DrainError, PageTransfer, RowLayout
 from hisparse_onload.multirail import MultiRailProvider, RailLimits
 from hisparse_onload.owner_gather import OwnerGatherService
 from hisparse_onload.owner_metadata import OwnerMetadata
+from hisparse_onload.owner_handles import OwnerHandleTable
 from hisparse_onload.registered_transport import DataSystemPoolEndpoint, RegisteredRailTransport
 from hisparse_onload.sparse_reads import ReadPolicy
 from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
@@ -233,6 +234,118 @@ class DeviceGatherTests(unittest.TestCase):
         self.service = OwnerGatherService(endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=32,
                                           max_src_sge=4, queue_depth=2, max_source_bytes=2048,
                                           source_lease_bytes=512, admission_hits=1, **options)
+
+    def install_handles(self, refs, *, rails=("first", "second")):
+        self.handles = OwnerHandleTable(max_entries=16)
+        self.records = self.service.describe(self.owner_scopes[0], refs)
+        self.local = self.handles.install("decode", 1, self.records)
+        self.wire = []
+        def rpc(message):
+            self.wire.append(json.loads(json.dumps(message)))
+            return self.rpc(message)
+
+        self.endpoint.gather_device_batch = rpc
+        self.transport = RegisteredRailTransport(self.endpoint, self, owner_handles=self.handles)
+        self.provider = MultiRailProvider(self.transport, rails, stripe_threshold_bytes=8, max_wr_bytes=32,
+                                          max_src_sge=4, queue_depth=2, profile=True, device_gather_limit=4)
+        self.consumer = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True,
+                                               rh2d_mode="required", device_read_provider=self.provider)
+        self.tx = PageTransfer(self.consumer, profile=True)
+
+    def test_handle_gather_one_rail_cold_warm_and_revocation(self):
+        from .residency_counters import metrics
+        ref = self.exact(packed=True)
+        self.enable_leases([ref])
+        self.install_handles([ref], rails=("first",))
+        for _ in range(2):
+            self.tx.gather_batch([self.sparse_item(ref, [(0, 0), (32, 1)])], request_id="decode")
+            self.assertEqual(bytes(self.dst[:32]), self.payload[:16] + self.payload[512:528])
+        self.assertEqual(len(self.wire), 2)
+        for w in self.wire:
+            self.assertEqual(w["version"], 3)
+            self.assertEqual(w["entries"][0][0], self.records[0][0])
+            self.assertNotIn(ref.key, json.dumps(w))
+            self.assertNotIn(ref.digest, json.dumps(w))
+        self.assertEqual(self.total("owner_handle_objects"), 2)
+        self.assertEqual(self.total("owner_lease_full_hit_batches"), 1)
+        self.assertEqual(self.total("owner_native_calls"), 1)
+        self.assertEqual(self.total("owner_handle_bytes"), 16)
+        self.assertEqual(self.total("owner_identity_bytes"), (len(ref.key) + len(ref.digest) + 8) * 2)
+        metrics(dict(device_gather_limit=4, rail_profile=self.provider.stats(), transfer=self.tx.stats()),
+                dict(HISPARSE_REQUIRE_OWNER_HANDLES=1, HISPARSE_REQUIRE_OWNER_LEASES=1,
+                     HISPARSE_READ_POLICY=3, HISPARSE_INTEGRITY_MODE=1))
+        self.table.revoke(self.owner_scopes[0])
+        with self.assertRaises(PermissionError):
+            self.service.gather_device_batch(self.wire[0])
+        self.assertEqual(self.log.count("bind"), 2)
+        self.assertEqual(self.owner.window_used, 0)
+
+    def test_primed_handles_skip_worker_for_changing_exact_spans(self):
+        ref = self.exact(packed=True)
+        self.enable_leases([ref])
+        self.service.close()
+        endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=self.table, bind_registered_group=self.bind)
+        self.service = OwnerGatherService(endpoint, tuple(self.limits), claim=self.claim, max_wr_bytes=32,
+                                          max_src_sge=4, queue_depth=2, max_source_bytes=2048,
+                                          source_lease_bytes=1024, admission_hits=1)
+        self.install_handles([ref])
+        primed = self.service.prime_read_leases(self.owner_scopes[0], [ref])
+        self.assertEqual(primed["admitted_bytes"], ref.size)
+        for r in range(4):
+            self.dst.fill_(255)
+            self.tx.gather_batch([self.sparse_item(ref, [(r, 0), (r + 32, 1)])], request_id="decode")
+            start = r * 16
+            self.assertEqual(bytes(self.dst[:32]), self.payload[start:start+16]+self.payload[start+512:start+528])
+            self.assertTrue((self.dst[32:] == 255).all())
+        self.assertFalse(self.intervals)
+        self.assertEqual(self.total("owner_native_calls"), 0)
+        self.assertEqual(self.total("owner_copy_bytes"), 0)
+        self.assertEqual(self.total("posted_bytes"), 128)
+        self.assertEqual(self.total("owner_lease_full_hit_batches"), 4)
+        self.assertEqual(self.log.count("rpc"), 4)
+        self.assertEqual(self.service.trim_read_leases(), 0)
+        self.table.close()
+        self.assertFalse(self.owner.window_used)
+
+    def test_same_grant_swapped_handle_mapping_rejected_before_bind(self):
+        self.enable_leases(self.refs)
+        self.install_handles(self.refs)
+        a, b = self.records[:2]
+        self.handles.revoke("decode", self.local)
+        self.handles.install("decode", 2, [(b[0], *a[1:]), (a[0], *b[1:])])
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.item(1, 1)], request_id="decode")
+        self.assertNotIn("bind", self.log)
+        self.table.close()
+
+    def test_v3_mismatched_or_missing_handle_receipt_blocks_visibility(self):
+        self.enable_leases(self.refs)
+        self.install_handles(self.refs)
+        self.response_hook = lambda r: dict(r, handles=list(reversed(r["handles"])))
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0), self.item(1, 1)], request_id="decode")
+        self.assertNotIn("visible", self.log)
+        self.assertNotIn("release", self.log)
+        self.table.close()
+
+    def test_v3_foreign_request_and_revoked_generation_never_bind(self):
+        self.enable_leases(self.refs)
+        self.install_handles(self.refs)
+        other = self.table.install("another", 2, self.owner, self.refs, is_live=self.allowed.__contains__)
+        self.owner_scopes = (other,)
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(0, 0)], request_id="decode")
+        self.assertNotIn("bind", self.log)
+        self.table.close()
+
+    def test_missing_local_handle_never_exports_or_downgrades(self):
+        self.enable_leases(self.refs)
+        self.install_handles(self.refs[:1])
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(1, 0)], request_id="decode")
+        self.assertNotIn("export", self.log)
+        self.assertFalse(self.wire)
+        self.table.close()
 
     def test_leased_owner_bytes_do_not_bypass_grants_or_duplicate_bindings(self):
         from .residency_counters import metrics

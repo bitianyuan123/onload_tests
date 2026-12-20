@@ -151,6 +151,37 @@ class TestMatrix(unittest.TestCase):
                                     read_rh2d_pages=info["issued_shards"] if arm == "required" else 0)
         return row
 
+    def test_hot_handle_coverage_is_required_in_steady_phase(self):
+        from .r9_lease_matrix import settings
+
+        policies, _ = settings("exact-primed")
+        p = m.plan("smoke", arms=["required"], policies=policies, rounds=1)
+        row = self.mock_capture(p, "check", "required")
+        data = row["data"]
+        pages = data["issued_shards"]
+        data["transfer"].update(read_owner_batches=pages, read_owner_batch_pages=pages)
+        later = data["cache_phases"]["later"]
+        n = later["shard_demands"]
+
+        def hot(count):
+            return dict(device_gather_calls=count, device_gather_objects=count, owner_lease_batches=count,
+                        owner_lease_hits=count, owner_lease_hit_bytes=count * 32, owner_lease_full_hit_batches=count,
+                        owner_handle_batches=count, owner_handle_objects=count, owner_handle_bytes=count * 8,
+                        owner_identity_bytes=count * 260)
+
+        rail = dict(hot(pages), owner_logical_bytes=pages * 32, owner_cached_bytes=pages * 32,
+                    owner_cached_pages=pages, owner_resolve_keys=pages, owner_local_metadata_hits=pages)
+        data.update(device_gather_limit=1, rail_profile=dict(rail_0=rail))
+        later.update(hot(n), read_rh2d_pages=n)
+        metrics = m.validate(row, p, "check", "required")
+        self.assertEqual(metrics["steady_all_hot"], 1)
+        self.assertEqual(metrics["steady_owner_handle_objects"], n)
+        self.assertEqual(metrics["steady_owner_handle_bytes"], n * 8)
+        self.assertEqual(metrics["steady_owner_identity_bytes"], n * 260)
+        del later["owner_handle_bytes"]
+        with self.assertRaisesRegex(ValueError, "handle"):
+            m.validate(row, p, "check", "required")
+
     @patch.dict(os.environ, HISPARSE_PROFILE="1", HISPARSE_PRIVATE_TAIL_BYTES="65536")
     def test_incremental_comparison_requires_all_check_rows_and_distinct_seal_timings(self):
         policies = {k: dict(env=dict(HISPARSE_PRIVATE_TAIL_BYTES=65536)) for k in ("ds-local", "staged")}

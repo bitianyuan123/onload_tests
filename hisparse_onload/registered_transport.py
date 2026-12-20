@@ -1,6 +1,7 @@
 """Bind a DataSystem owner service to allocation-scoped, registered WRITE queues."""
 
 from contextlib import ExitStack
+from itertools import islice
 from threading import Lock
 from time import monotonic, perf_counter_ns
 
@@ -54,25 +55,53 @@ def _plan_bytes(store, group, requests):
     return total, scratch
 
 
-def _oversized_hits(resolved, groups, ranges, policy, pinned, budget):
+def _excess_hits(resolved, groups, ranges, policy, pinned, budget, sources):
     from .sparse_reads import choose_ranges
 
     limit = min(store.window_bytes for store, _ in resolved)
     if budget is not None:
         limit = min(limit, budget)
-    if pinned > limit:
-        return True
     if pinned + 2 * sum(ref.size for _, group in groups for _, ref in group) <= limit:
-        return False
-    total = pinned
-    for store, group in groups:
-        union, _ = _cold_ranges(group, ranges)
-        requests = [(ref, choose_ranges(store, ref, union[ref.key], policy)) for _, ref in group]
-        planned, scratch = _plan_bytes(store, group, requests)
-        total += planned + scratch
-        if total > limit:
-            return True
-    return False
+        return ()
+
+    def charge(store, ref, indices):
+        spans = choose_ranges(store, ref, [s for i in indices for s in ranges[i]], policy)
+        return sum(_plan_bytes(store, (), [(ref, spans)]))
+
+    by_object = {}
+    for i, (store, ref) in enumerate(resolved):
+        hot, cold = by_object.setdefault((id(store), ref.key), ([], []))
+        (hot if sources[i] is not None else cold).append(i)
+    excess = pinned - limit
+    candidates = []
+    for hot, cold in by_object.values():
+        store, ref = resolved[(cold or hot)[0]]
+        cost = charge(store, ref, cold) if cold else 0
+        excess += cost
+        if hot:
+            views = {sources[i].shared_plan for i in hot}
+            candidates.append((cost + sum(pin.size for pin in views), hot, cold))
+    if excess <= 0:
+        return ()
+
+    # Only replace a retained superset when a fresh exact union would save space.
+    savings = []
+    for cost, hot, cold in candidates:
+        store, ref = resolved[hot[0]]
+        try:
+            saved = cost - charge(store, ref, hot + cold)
+        except NotImplementedError:
+            continue
+        if saved > 0:
+            savings.append((saved, hot))
+    victims = []
+    for saved, hot in sorted(savings, reverse=True):
+        victims.extend(hot)
+        excess -= saved
+        if excess <= 0:
+            return victims
+    # Per-object scratch is conservative. Let the normal cold planner validate the grouped budget.
+    return [i for i, source in enumerate(sources) if source is not None]
 
 
 def _merge_sessions(groups):
@@ -129,9 +158,30 @@ class DataSystemPoolEndpoint:
         # The owner SDK pins the local immutable buffer and verifies the bytes under its window budget.
         return _PinnedSource(self, store.acquire_read(ref))
 
+    def prime_read_leases(self, lease_cache, token, refs, *, max_source_bytes, coalesce_scopes=True):
+        """Warm a trusted local scope before demand. A single token always represents one reader."""
+        from .owner_leases import OwnerLeaseCache
+
+        if self._metadata is None or not isinstance(lease_cache, OwnerLeaseCache):
+            raise PermissionError("priming requires an authenticated owner lease cache")
+        if type(coalesce_scopes) is not bool or type(max_source_bytes) is not int or max_source_bytes <= 0:
+            raise ValueError("invalid owner priming limits")
+        generation = lease_cache.begin(self._metadata)
+        refs = tuple(islice(refs, 65))
+        if not 1 <= len(refs) <= 64:
+            raise ValueError("prime between one and 64 owner references")
+        identities = [(ref.key, ref.size, ref.digest) for ref in refs]
+        resolved, permits = self._metadata.acquire((token,), identities)
+        with ExitStack() as cleanup:
+            for permit in permits:
+                cleanup.callback(permit.release)
+            if any(ref != authorized for ref, (_, authorized) in zip(refs, resolved, strict=True)):
+                raise PermissionError("owner prime reference mismatch")
+            return lease_cache.prime(permits, generation, max_source_bytes)
+
     def acquire_verified_sources(self, identities, *, cache=None, admission_hits=2,
                                  source_ranges=None, read_policy=None, max_source_bytes=None, owner_grant=None,
-                                 integrity=None, lease_cache=None, coalesce_scopes=True):
+                                 integrity=None, lease_cache=None, coalesce_scopes=True, owner_handles=None):
         """Resolve all grants before accessing bytes. Cache hits still require an active scope."""
         if type(coalesce_scopes) is not bool:
             raise ValueError("invalid scope aggregation flag")
@@ -148,8 +198,14 @@ class DataSystemPoolEndpoint:
         with ExitStack() as cleanup:
             started = perf_counter_ns()
             permits = []
+            if owner_handles is not None and self._metadata is None:
+                raise PermissionError("owner handles require authenticated metadata")
             if self._metadata is not None:
-                resolved, permits = self._metadata.acquire(getattr(owner_grant, "owner_scopes", ()), identities)
+                tokens = getattr(owner_grant, "owner_scopes", ())
+                if owner_handles is None:
+                    resolved, permits = self._metadata.acquire(tokens, identities)
+                else:
+                    resolved, permits = self._metadata.acquire(tokens, identities, handles=owner_handles)
                 for permit in permits:
                     cleanup.callback(permit.release)
             else:
@@ -201,18 +257,21 @@ class DataSystemPoolEndpoint:
                         admissions.add(index)
                 groups.setdefault(id(store), (store, []))[1].append((index, ref))
             pinned = sum(pin.size for pin in hot_pins)
-            if pinned and exact and _oversized_hits(resolved, groups.values(), source_ranges, read_policy,
-                                                   pinned, max_source_bytes):
-                # A warm superset must not make a valid, smaller cold plan exceed its budget.
-                for source in sources:
-                    if source is not None:
-                        source.release()
-                sources = [None] * len(resolved)
-                groups.clear()
-                for i, (store, ref) in enumerate(resolved):
+            if pinned and exact:
+                victims = _excess_hits(resolved, groups.values(), source_ranges, read_policy,
+                                       pinned, max_source_bytes, sources)
+                for i in victims:
+                    store, ref = resolved[i]
+                    pin = sources[i].shared_plan
+                    if pin in hot_pins:
+                        hot_pins.remove(pin)
+                        pinned -= pin.size
+                    hits -= 1
+                    hit_bytes -= ref.size
+                    hit_physical -= pin.size
+                    sources[i].release()
+                    sources[i] = None
                     groups.setdefault(id(store), (store, []))[1].append((i, ref))
-                hot_pins.clear()
-                pinned = hits = hit_bytes = hit_physical = 0
             domains = list(groups.values())
             if coalesce_scopes and len(domains) > 1 and (not read_policy or read_policy.mode in ("page", "exact")):
                 domains = _merge_sessions(domains)
@@ -599,8 +658,9 @@ class _PoolGroup:
 class RegisteredRailTransport:
     """Instantiate on A with an authenticated owner proxy and a local allocation exporter."""
 
-    def __init__(self, owner_endpoint, export_destination):
+    def __init__(self, owner_endpoint, export_destination, *, owner_handles=None):
         self._owner = owner_endpoint
+        self.owner_handles = owner_handles
         self.fill_host_slot = _optional_method(owner_endpoint, "fill_host_slot")
         self.gather_device_batch = _optional_method(owner_endpoint, "gather_device_batch")
         self.export_device_batch = _optional_method(export_destination, "export_device_batch")

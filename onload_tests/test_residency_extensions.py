@@ -56,16 +56,20 @@ class Experiments(TestCase):
         ranges = dict(HISPARSE_STAGED_RANGE_CACHE_BYTES=2048, HISPARSE_READ_POLICY=3,
                       HISPARSE_PACKED_INTERVALS=1, HISPARSE_INTEGRITY_MODE=1, HISPARSE_SCOPED_READS=1)
         owner = dict(HISPARSE_REQUIRE_OWNER_LEASES=1)
+        handles = dict(HISPARSE_REQUIRE_OWNER_HANDLES=1)
         for arm in ("ds-local", "staged"):
             make(arm, lease)
             make(arm, ranges)
             for bad in (dict(lease, **ranges), dict(lease, HISPARSE_STAGED_LEASE_BYTES=0),
                         dict(ranges, HISPARSE_BATCH_ACQUIRE=0), dict(ranges, HISPARSE_INTEGRITY_MODE=2),
-                        dict(ranges, HISPARSE_STAGED_CACHE_ADMISSION_HITS=2), owner):
+                        dict(ranges, HISPARSE_STAGED_CACHE_ADMISSION_HITS=2), owner, handles):
                 with self.subTest(arm=arm, env=bad), self.assertRaises(ValueError):
                     make(arm, bad)
         make("required", owner)
+        make("required", handles)
         for bad in (ranges, lease, dict(HISPARSE_REQUIRE_OWNER_LEASES=2),
+                    dict(HISPARSE_REQUIRE_OWNER_HANDLES=2),
+                    dict(handles, HISPARSE_DIRECT_DEPTH=2, HISPARSE_DIRECT_CONCURRENT=1),
                     dict(owner, HISPARSE_DIRECT_DEPTH=2, HISPARSE_DIRECT_CONCURRENT=1)):
             with self.assertRaises(ValueError):
                 make("required", bad)
@@ -100,6 +104,30 @@ class Experiments(TestCase):
         self.assertEqual(check()["planned_read_amplification"], 0)
         with self.assertRaises(ValueError):
             check(owner_native_calls=1)
+
+    def test_owner_handles_reject_partial_coverage_and_malformed_counts(self):
+        tx = dict(read_owner_batches=2, read_owner_batch_pages=4, read_rh2d_pages=4, read_rh2d_selected_bytes=32)
+        rail = dict(device_gather_calls=2, device_gather_objects=4, owner_logical_bytes=128,
+                    owner_resolve_keys=4, owner_local_metadata_hits=4, owner_read_groups=2,
+                    owner_handle_batches=2, owner_handle_objects=4, owner_handle_bytes=32, owner_identity_bytes=1072)
+        env = dict(HISPARSE_REQUIRE_OWNER_HANDLES=1)
+
+        def check(options, **changes):
+            return metrics(dict(transfer=tx, device_gather_limit=2,
+                                rail_profile=dict(rail_0=dict(rail, **changes), rail_1={})), options)
+
+        self.assertEqual(check(env)["owner_identity_bytes"], 1072)
+        partial = dict(owner_handle_batches=1, owner_handle_objects=2, owner_handle_bytes=16, owner_identity_bytes=536)
+        self.assertEqual(check({}, **partial)["owner_handle_objects"], 2)
+        for bad in (partial, dict(owner_handle_batches=1), dict(owner_handle_objects=3),
+                    dict(owner_handle_bytes=32.0), dict(owner_handle_bytes=24), dict(owner_identity_bytes=39),
+                    dict(owner_identity_bytes=-1), dict(owner_handle_batches=True),
+                    dict(owner_local_metadata_hits=3, owner_resolve_calls=1),
+                    dict(owner_handle_batches=0, owner_handle_objects=0, owner_handle_bytes=0, owner_identity_bytes=0)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "handle"):
+                check(env, **bad)
+        with self.assertRaisesRegex(ValueError, "handle"):
+            metrics(dict(transfer={}), env)
 
     def test_staged_batches_and_cow_counters(self):
         env = dict(HISPARSE_STAGED_LEASE_BYTES=8192)
