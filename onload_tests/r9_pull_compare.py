@@ -16,6 +16,10 @@ ROUTES = {
     "pull-gpu": ("required", "pull", False),
     "write-cache": ("required", "owner", True),
     "pull-cache": ("required", "pull", True),
+    "packed-rows": ("staged", "packed", False),
+    "pull-host-rows": ("staged", "pull", False),
+    "write-rows": ("required", "owner", True),
+    "pull-gpu-rows": ("required", "pull", True),
 }
 
 
@@ -27,9 +31,11 @@ def review(rows):
     for name, row in rows.items():
         mode, intervals, hybrid = ROUTES[name]
         cap = row["capabilities"]
+        cached_rows = name.endswith("-rows")
+        host_fill = "rows" if cached_rows else "dualreg" if hybrid else "none"
         if (row["status"] != "verified" or row["cleanup"] != "purged" or row["all_hit_unchanged"] is not True
                 or (cap["device"], cap["backend"], cap["route"], cap["intervals"], cap["host_fill"])
-                != ("cuda", "datasystem", mode, intervals, "dualreg" if hybrid else "none")):
+                != ("cuda", "datasystem", mode, intervals, host_fill)):
             raise ValueError(f"{name} failed route or cleanup checks")
         if any(row[k] != first[k] for k in ("trace", "output_sha256", "selected_bytes",
                                             "unique_source_bytes", "group_refs")):
@@ -51,11 +57,33 @@ def review(rows):
         lane = "pull_gpu" if mode == "required" else "pull_staged"
         fg = tx.get(lane + "_bytes", 0) if intervals == "pull" else None
         bg = tx.get("pull_fill_bytes", 0)
-        if not hybrid and (bg or tx.get("read_host_cache_pages")):
+        if not hybrid and (bg or (not cached_rows and tx.get("read_host_cache_pages"))):
             raise ValueError("unexpected host cache traffic")
+        expected = (row["unique_source_bytes"] if mode == "staged" else
+                    row["selected_bytes"] - tx.get("read_host_cache_selected_bytes", 0))
+        metrics = {}
+        if cached_rows:
+            from .portable_onload_probe import row_accounting
+
+            trace = row["trace"]
+            pages = n * trace["objects"] * trace["fanout"]
+            metrics = row_accounting(tx, row["selected_bytes"], row["unique_source_bytes"],
+                                     trace["row_bytes"], pages, n)
+            if metrics != row.get("row_cache"):
+                raise ValueError("incorrect row cache summary")
+            if mode == "staged":
+                expected = metrics["cold_unique_bytes"]
+                if (row["cold_group_bytes"] != expected or row["planned_source_bytes"] != expected
+                        or (intervals == "packed" and row["measured_source_bytes"] != expected)):
+                    raise ValueError("unexpected cold staged row traffic")
+            elif (metrics["fill_bytes"] != bg or not row["admission"]["transfer"].get("pull_prepared_objects")
+                  or tx.get("read_rh2d_pages", 0) != pages - tx.get("read_host_cache_pages", 0)):
+                raise ValueError("missing hybrid row traffic evidence")
+            if intervals == "pull" and tx.get("pull_unique_bytes", 0) != metrics["cold_unique_bytes"]:
+                raise ValueError("unexpected cold row union")
+        elif row.get("row_cache") is not None or tx.get("row_requests"):
+            raise ValueError("row cache active in reference arm")
         if intervals == "pull":
-            expected = (row["unique_source_bytes"] if mode == "staged" else
-                        row["selected_bytes"] - tx.get("read_host_cache_selected_bytes", 0))
             if (fg != expected or sdk.get("read_native_calls") or
                     not row["admission"]["transfer"].get("pull_prepared_objects")):
                 raise ValueError("unaccounted READ data")
@@ -69,10 +97,12 @@ def review(rows):
         arms[name] = dict(wall_ns=stats["wall_ns"], thread_cpu_ns=stats["thread_cpu_ns"],
                           first_ns=row["steps"]["first"]["wall_ns"], admission_ns=row["admission_ns"],
                           release_ns=row["release_ns"], teardown_ns=row["teardown_ns"],
+                          cache_drain_ns=row.get("cache_drain_ns"),
                           sdk_materialized=row["measured_source_bytes"], foreground_read_bytes=fg,
                           background_read_bytes=bg, combined_read_bytes=None if fg is None else fg + bg,
                           local_hits=tx.get("read_host_cache_pages", 0), owner_batches=tx.get("read_owner_batches", 0),
-                          counters={k: v for k, v in tx.items() if k.startswith("pull_")})
+                          counters={k: v for k, v in tx.items() if k.startswith(("pull_", "row_"))},
+                          **({"row_cache": metrics} if cached_rows else {}))
     return dict(status="SOFTWARE_CHECK_ONLY", trace=first["trace"], output_sha256=first["output_sha256"],
                 selected=first["selected_bytes"], unique=first["unique_source_bytes"], order=list(rows),
                 arms=arms, physical_transport_verified=False)
@@ -84,7 +114,7 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
-    parser.add_argument("--pattern", choices=("mixed", "hot", "cold"), default="mixed")
+    parser.add_argument("--pattern", choices=("mixed", "hot", "cold", "sticky"), default="mixed")
     for key, default in (("warmup", 0), ("steps", 16), ("seed", 917), ("objects", 4), ("ranges", 3),
                          ("fanout", 2), ("row-bytes", 576), ("page-rows", 64), ("cold-groups", 4)):
         parser.add_argument("--" + key, type=int, default=default)
@@ -92,6 +122,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if len(dict(args.arm)) != len(args.arm) or any(name not in ROUTES for name, _ in args.arm):
         parser.error("each arm once from " + ", ".join(ROUTES))
+    if args.pattern == "sticky" and args.ranges < 2:
+        parser.error("sticky requires at least two selected rows")
     gate = Budget(args.budget_seconds, args.deadline_unix)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     rows = {}

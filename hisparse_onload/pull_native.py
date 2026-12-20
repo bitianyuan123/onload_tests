@@ -67,6 +67,10 @@ class NativePullBinder:
         if self._closed or self._live(self._generation) is not True:
             raise PermissionError("expired READ connection")
 
+    def check_live(self):
+        with self._lock:
+            self._check()
+
     def _fail(self, resources, message, error):
         self._unsafe = True
         _quarantined.append((self, resources))

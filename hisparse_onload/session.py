@@ -59,6 +59,8 @@ def negotiate(transfer, device, *, require_packed=False, require_direct=False, r
     backend = getattr(store, "_hisparse_backend", "custom")
     placement = {"datasystem": "fixed-writer", "mooncake": "directory-replica"}.get(backend, "external")
     fill = getattr(store, "_hisparse_host_fill", getattr(transfer.host_cache, "fill_path", "none"))
+    if getattr(transfer, "row_cache", None) is not None:
+        fill = "rows"
     return ReadCapabilities(backend, device, mode, placement, durable, intervals, transfer.device_gather_limit,
                             fill, store.window_bytes)
 
@@ -187,7 +189,7 @@ def admit_layers(transfer, layers, prefixes, *, device, group_refs=True, warm_ra
     layers = tuple(layers)
     with ExitStack() as refs:
         keys, held = _retain_layers(refs, transfer.store, [src for src, _ in layers], prefixes, grouped=group_refs)
-        if getattr(transfer, "pull", None) is not None and held:
+        if held and (getattr(transfer, "pull", None) is not None or getattr(transfer, "row_cache", None) is not None):
             release = transfer.retain_read_cache(ref for page in held.values() for ref in page.values())
             refs.callback(release)
         bound = {}

@@ -66,6 +66,10 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     """Open a session; host-only metadata and whole-page clients need no device provider."""
     backend = config.get("backend", "datasystem")
     pull_config = config.get("read_transport") if not host_only else None
+    rows = None if host_only else config.get("row_cache")
+    if rows is not None and (not isinstance(rows, dict) or backend != "datasystem"
+                             or "host_cache" in config or config.get("durable", False)):
+        raise ValueError("row_cache requires a dedicated volatile DataSystem session")
     if pull_config is not None and (backend != "datasystem" or not isinstance(pull_config, dict)
                                     or set(pull_config) - {"provider", "foreground", "options"}):
         raise ValueError("expected a DataSystem read_transport configuration")
@@ -105,12 +109,16 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     if fill_path not in ("copy", "dualreg"):
         raise ValueError("host_cache.fill_path must be copy or dualreg")
     background = cache_options is not None and cache_options.get("background_read") is not None
+    row_background = rows is not None and rows.get("background_read") is not None
+    if rows is not None and (mode == "auto" or row_background != (mode == "required")
+                             or (row_background and pull_config is None)):
+        raise ValueError("row cache requires explicit staged or hybrid RH2D + background READ")
     pull_foreground = pull_config is not None and pull_config.get("foreground", "read") == "read"
     if pull_config is not None:
         if (mode == "auto" or config.get("durable", False)
                 or pull_config.get("foreground", "read") not in ("read", "write")
                 or (pull_foreground and provider is not None)
-                or (not pull_foreground and not background)
+                or (not pull_foreground and not (background or row_background))
                 or (cache_options is not None and not background)):
             raise ValueError("READ requires one explicit cold path and volatile immutable sources")
     if background and (mode != "required" or pull_config is None or fill_path != "dualreg"
@@ -223,6 +231,9 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
         store._hisparse_pull_foreground = pull_foreground
     store._hisparse_backend = backend
     store._hisparse_host_fill = fill_path if cache_options is not None else "none"
+    if rows is not None:
+        store._hisparse_row_cache = dict(rows)
+        store._hisparse_host_fill = "rows"
     return _configure_host_cache(store, cache_options, mode, fill_path, profile)
 
 
@@ -265,7 +276,7 @@ class _CachedRead:
 
 class PageTransfer:
     def __init__(self, store, *, mapped=None, profile=None, host_cache=None, admission_hits=2,
-                 allow_required_hits=False, group_lookahead=True, read_policy=None):
+                 allow_required_hits=False, group_lookahead=True, read_policy=None, row_cache=None):
         self.store = store
         self.rh2d_mode = _read_mode(getattr(store, "rh2d_mode", "staged"))
         configured = getattr(store, "_hisparse_host_cache_settings", None)
@@ -273,6 +284,11 @@ class PageTransfer:
             if host_cache is not None:
                 raise ValueError("configure the host cache once per reader session")
             host_cache, admission_hits, allow_required_hits, group_lookahead = configured
+        settings = vars(store).get("_hisparse_row_cache") if hasattr(store, "__dict__") else None
+        if settings is not None:
+            if row_cache is not None:
+                raise ValueError("configure row_cache once per session")
+            row_cache = settings
         self._scope_binding = False
         self.pull = vars(store).get("_hisparse_pull") if hasattr(store, "__dict__") else None
         self.pull_foreground = self.pull is not None and getattr(store, "_hisparse_pull_foreground", False) is True
@@ -345,12 +361,18 @@ class PageTransfer:
             if self.rh2d_mode == "required" and (not self.device_gather_limit or
                     getattr(store, "device_read_policy", None) != self.read_policy.signature()):
                 raise ValueError("exact RH2D requires a matching device gather policy")
-        if self.rh2d_mode == "required" and host_cache is None and not self.pull_foreground:
+        if self.rh2d_mode == "required" and host_cache is None and row_cache is None and not self.pull_foreground:
             from .direct_pipeline import configured_pipeline
 
             self.direct_pipeline = configured_pipeline(store)
         self._counts = Counter()
         self._lock = Lock()
+        self.row_cache = None
+        if row_cache is not None:
+            from .row_cache import RowCache
+            self.row_cache = RowCache(self, **row_cache)
+            self.scoped_reads = False
+            self.allow_required_hits = self.rh2d_mode == "required"
 
     @staticmethod
     def _device_limit(store):
@@ -390,6 +412,8 @@ class PageTransfer:
             result = dict(self._counts)
         if self.pull is not None:
             result.update(self.pull.stats())
+        if self.row_cache is not None:
+            result.update(self.row_cache.stats())
         if self.staged_cache is not None:
             result.update(self.staged_cache.stats())
         if self.tail_pool:
@@ -408,7 +432,7 @@ class PageTransfer:
 
     def gather(self, ref, dst_tensor, src_layout, dst_layout, pairs, *, stream=None, request_id=None):
         item = (ref, dst_tensor, src_layout, dst_layout, pairs)
-        if self.pull is not None:
+        if self.pull is not None or self.row_cache is not None:
             return self.gather_batch([item], stream=stream, request_id=request_id)
         if self.host_cache is not None:
             self._cached_chunk([item], stream, request_id)
@@ -509,6 +533,8 @@ class PageTransfer:
 
     def discard_ref(self, ref, discard):
         """Retire one immutable version and drain its accepted fills before owner deletion."""
+        if self.row_cache is not None:
+            self.row_cache.discard(self.store, {ref})
         if self.lease_cache is not None:
             self.lease_cache.clear(self.store, ref)
         with self.host_cache.retire_ref(self.store, ref) if self.host_cache is not None else nullcontext():
@@ -524,6 +550,10 @@ class PageTransfer:
 
     def retain_read_cache(self, refs):
         """Return a release callback for public versions shared by live prefix bindings."""
+        if self.row_cache is not None:
+            refs = tuple(refs)
+            release = self.pull.retain(self.store, refs) if self.pull is not None else None
+            return self.row_cache.retain(self.store, refs, release)
         if self.pull is not None:
             refs = tuple(refs)
             release_grants = self.pull.retain(self.store, refs)
@@ -562,6 +592,8 @@ class PageTransfer:
             self.staged_cache.clear()
 
     def discard_host_cache(self):
+        if self.row_cache is not None:
+            self.row_cache.discard(self.store)
         if self.staged_cache is not None:
             self.staged_cache.clear(self.store)
         if self.host_cache is not None:
@@ -570,6 +602,8 @@ class PageTransfer:
             self.pull.discard(self.store)
 
     def close_reads(self):
+        if self.row_cache is not None:
+            self.row_cache.close()
         if self.host_cache is not None:
             self.host_cache.close()
         if self.pull is not None:
@@ -799,6 +833,8 @@ class PageTransfer:
 
     def gather_batch(self, items, *, stream=None, request_id=None):
         """Copy ordered (reference, destination, source layout, destination layout, pairs) entries."""
+        if self.row_cache is not None:
+            return self.row_cache.gather(self, items, stream, request_id)
         if self.background:
             with self.host_cache.foreground():
                 self._gather_cached(items, stream, request_id)

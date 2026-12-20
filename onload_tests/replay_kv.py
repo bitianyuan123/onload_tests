@@ -825,7 +825,8 @@ class ReplayKV:
         if state.scope is None:
             del self.requests[request_id]
             return
-        if self.cache is not None or self.transfer.staged_cache is not None or self.transfer.pull is not None:
+        if (self.cache is not None or self.transfer.staged_cache is not None or self.transfer.pull is not None
+                or self.transfer.row_cache is not None):
             try:
                 self.transfer.for_store(state.scope.store).discard_host_cache()
             except BaseException:
@@ -894,7 +895,8 @@ class ReplayKV:
         finally:
             if self.publish_pool is not None:
                 self.publish_pool.shutdown(wait=True)
-            if self.transfer is not None and self.transfer.pull is not None and not self.cache_quarantined:
+            if (self.transfer is not None and not self.cache_quarantined
+                    and (self.transfer.pull is not None or self.transfer.row_cache is not None)):
                 self.transfer.close_reads()
             elif self.cache is not None and not self.cache_quarantined:
                 self.cache.close()
@@ -921,13 +923,14 @@ class ReplayKV:
         sdk = {}
         if self.store is not None:
             sdk = {k: n - self.sdk_start.get(k, 0) for k, n in self.store.profile_snapshot().items()}
-        if self.direct and self.cache is None and c["issued_shards"] and (
+        row_cache = getattr(self.transfer, "row_cache", None)
+        if self.direct and self.cache is None and row_cache is None and c["issued_shards"] and (
             sdk.get("commits", 0) == 0 or sdk.get("materializations", 0)
             or transfer.get("read_rh2d_pages", 0) + transfer.get("read_tail_pages", 0) != c["issued_shards"]
             or transfer.get("read_selected_bytes", 0) != selected_bytes
         ):
             raise AssertionError("required RH2D needs profiled zero materializations and exact direct pages/bytes")
-        if self.cache is not None and self.direct:
+        if (self.cache is not None or row_cache is not None) and self.direct:
             hits = transfer.get("read_host_cache_pages", 0)
             if (hits + transfer.get("read_rh2d_pages", 0) + transfer.get("read_tail_pages", 0) != c["issued_shards"]
                     or transfer.get("read_selected_bytes", 0) != selected_bytes
@@ -940,7 +943,8 @@ class ReplayKV:
             self.local_pinned and self.local_copy == "packed"
         ) else 0
         return {
-            **stats, "host_cache": self.cache.stats() if self.cache is not None else None, "cache_phases": phases,
+            **stats, "row_cache": row_cache.stats() if row_cache is not None else None,
+            "host_cache": self.cache.stats() if self.cache is not None else None, "cache_phases": phases,
             "publish_workers": self.publish_workers, "close_batch_size": self.close_batch_size,
             "local_copy": self.local_copy if self.local_pinned else None,
             "batch_layer_onload_ns": {kind: {"samples": len(samples), "quantiles": _quantiles(samples)}

@@ -70,6 +70,10 @@ class Loopback:
         imports = ReadPoolImports(self.import_region, **opts)
         self.tx = PullTransport(self, imports, self.bind, staging=staging, demand_prepare=demand)
 
+    def check_live(self):
+        if not self.live or self.client.closed or self.client.failed:
+            raise PermissionError("expired loopback session")
+
     def exchange(self, request):
         self.counters[request["op"]] += 1
         return json.loads(json.dumps(self.server(json.loads(json.dumps(request)))))

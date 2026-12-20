@@ -152,6 +152,7 @@ class PullTransport:
                 raise ValueError("empty staging slab")
         self.control, self.imports, self.bind = control, imports, bind
         self.staging = staging
+        self._row_slab = None
         self.capacity = session_capacity
         self.demand_prepare = demand_prepare
         self.foreground = _Lane("staged" if staging is not None else "gpu", self)
@@ -215,6 +216,38 @@ class PullTransport:
             raise
         finally:
             held.close()
+
+    def bind_row_slab(self, slab):
+        with self.foreground.lock, self.background.lock, self._safe():
+            if self._row_slab is not None:
+                raise BufferError("only one row directory may own a READ slab")
+            if self.staging is not None and self.staging is not slab:
+                raise PermissionError("unexpected READ slab")
+            self._row_check = getattr(self.bind, "check_live", None) or getattr(self.control, "check_live", None)
+            if not callable(self._row_check):
+                raise ValueError("row READ requires a local connection check on every hit")
+            self._row_check()
+            self._row_slab = slab
+
+    def validate_rows(self, pages):
+        with self._safe():
+            self._row_check()
+            for page in pages:
+                scope, version = self._versions.get(page.ref, (None, None))
+                if scope is not page.scope or version != page.version:
+                    raise PermissionError("inactive or stale row grant")
+
+    def read_rows(self, slab, parts, *, background=False, request_id=None):
+        lane = self.background if background else self.foreground
+        if slab is not self._row_slab or background != (self.staging is None):
+            raise PermissionError("row READ requires its own registered slab and lane")
+        refs = tuple(dict.fromkeys(r[0] for r in parts))
+        with lane.lock, self._safe(), (request_scope(request_id) if request_id is not None else nullcontext()):
+            self._check_versions(refs)
+            count = sum(lane.read(parts, slab))
+            if count != sum(r[3] for r in parts):
+                raise ops.DrainError("short row READ")
+            self._check_versions(refs)
 
     def _install(self, store, fresh):
         if not fresh:
@@ -306,7 +339,7 @@ class PullTransport:
                         self.bind.close()
                     self.imports.close()
                     self.control.close()
-                    self.staging = None
+                    self._row_slab = self.staging = None
                 except BaseException as exc:
                     self._poison()
                     raise ops.DrainError("READ teardown unconfirmed") from exc
@@ -360,6 +393,8 @@ class PullTransport:
                    for n in self.foreground.read(rows, target, cuda)), {}
 
     def _staged(self, segments, union, unique, stream):
+        if self._row_slab is not None:
+            raise BufferError("row slots cannot also be used as transient staging")
         slab = self.staging
         if unique > len(ops._bytes(slab, True)):
             raise BufferError("exact READ batch exceeds staging slab")

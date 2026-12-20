@@ -4,7 +4,6 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import asdict
 from hashlib import sha256
-from math import gcd
 import json
 from pathlib import Path
 import sys
@@ -18,6 +17,9 @@ from .residency_counters import STAGED_GAUGES, owner_all_hot, staged_all_hot
 
 
 _quarantine = []
+_ROW_GAUGES = {"row_capacity_bytes", "row_used_bytes", "row_peak_bytes", "row_entries", "row_pending_bytes",
+               "row_slots", "row_live_slots", "row_history_entries", "row_resident_pages", "row_resident",
+               "row_protected", "row_slot_bytes", "row_slab_bytes", "row_scratch_slots", "row_inflight", "row_resident_slot_bytes"}
 
 
 def _stats(values):
@@ -38,16 +40,20 @@ def _delta(after, before):
         if isinstance(value, dict):
             changes[key] = _delta(value, before.get(key, {}))
         elif type(value) is int:
-            changes[key] = value if key in STAGED_GAUGES else value - before.get(key, 0)
+            changes[key] = value if key in STAGED_GAUGES or key in _ROW_GAUGES else value - before.get(key, 0)
     return changes
 
 
 def _settings(config, other, mode, device, hybrid=False):
     if mode not in ("staged", "required") or device not in ("cpu", "cuda"):
         raise ValueError("select staged or required and cpu or cuda")
-    if hybrid and (mode != "required" or not config.get("host_cache", {}).get("background_read")):
+    rows = config.get("row_cache")
+    pages = config.get("host_cache")
+    if rows is not None and (not isinstance(rows, dict) or pages is not None):
+        raise ValueError("select one host cache")
+    if hybrid and (mode != "required" or not (pages or rows or {}).get("background_read")):
         raise ValueError("hybrid replay requires explicit background READ")
-    if mode == "required" and (device != "cuda" or (config.get("host_cache") is not None and not hybrid)):
+    if mode == "required" and (device != "cuda" or ((pages is not None or rows is not None) and not hybrid)):
         raise ValueError("strict required needs a CUDA destination without host caching")
     if config.get("rh2d_mode", mode) != mode:
         raise ValueError("configured route differs from requested route")
@@ -77,19 +83,60 @@ def _payload(seed, page, rows, width):
 
 
 def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout=1):
+    sticky = pattern == "sticky"
     hot = pattern == "hot" or (pattern == "mixed" and step % 2 == 0)
     position = 0 if hot else step if pattern == "cold" else step // 2
-    group = 0 if hot else int(pattern == "mixed") + position % cold_groups
+    group = 0 if hot or sticky else int(pattern == "mixed") + position % cold_groups
     expected = np.full((objects * fanout * ranges * 2 + 1, width), 255, np.uint8)
     misses = []
-    for i in range(objects * fanout):
-        page = group * objects + i // fanout
+    fixed = max(1, ranges // 2)
+    for obj in range(objects):
+        page = group * objects + obj
         payload = _payload(seed, page, rows, width)
-        pairs = [((seed + page + position + 2 * (j + i % fanout)) % rows, 1 + 2 * (i * ranges + j)) for j in range(ranges)]
-        for row, slot in pairs:
-            expected[slot] = payload[row]
-        misses.append(MissingRows(page * fanout + i % fanout, "kv", pairs))
-    return "hot" if hot else "cold", misses, expected.ravel()
+        if sticky:
+            rng = np.random.default_rng([seed, page, abs(step), int(step < 0)])
+            slide = int(rng.integers(rows - fixed))
+        for replica in range(fanout):
+            i = obj * fanout + replica
+            pairs = []
+            for j in range(ranges):
+                if sticky:
+                    offset = j if j < fixed else fixed + (slide + j - fixed + replica) % (rows - fixed)
+                else:
+                    offset = position + 2 * (j + replica)
+                row = (seed + page + offset) % rows
+                slot = 1 + 2 * (i * ranges + j)
+                pairs.append((row, slot))
+                expected[slot] = payload[row]
+            misses.append(MissingRows(page * fanout + replica, "kv", pairs))
+    return "sticky" if sticky else "hot" if hot else "cold", misses, expected.ravel()
+
+
+def row_accounting(route, selected, unique, width, pages, steps):
+    def count(key):
+        value = route.get(key, 0)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"invalid row cache counter {key}")
+        return value
+
+    requests, hits = count("row_requests"), count("row_hits")
+    distinct, shared_hits = count("row_unique"), count("row_unique_hits")
+    batches, full = count("row_batches"), count("row_full_hit_batches")
+    page_hits = count("read_host_cache_pages")
+    if (not 0 < distinct <= requests or not 0 <= shared_hits <= min(distinct, hits)
+            or requests - hits < distinct - shared_hits or not 0 <= full <= batches == steps
+            or requests * width != selected or distinct * width != unique
+            or count("row_selected_bytes") != selected or count("row_unique_bytes") != unique
+            or count("row_hit_bytes") != hits * width or count("row_unique_hit_bytes") != shared_hits * width
+            or count("read_host_cache_selected_bytes") != hits * width
+            or not full * (pages // steps) <= page_hits <= pages - (steps - full)
+            or not page_hits * (requests // pages) <= hits <= requests - (pages - page_hits)
+            or (hits == requests) != (shared_hits == distinct)):
+        raise ValueError("inconsistent per-row hit evidence")
+    return dict(consumer_hit_ratio=hits / requests, unique_hit_ratio=shared_hits / distinct,
+                full_batch_hit_ratio=full / batches, full_page_item_hit_ratio=page_hits / pages,
+                cold_selected_bytes=selected - hits * width, cold_unique_bytes=unique - shared_hits * width,
+                fill_bytes=count("row_fill_bytes"), evictions=count("row_evictions"))
 
 
 def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10, seed=1, objects=4,
@@ -98,9 +145,10 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
     _settings(config, writer_config, mode, device, hybrid)
     if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups, fanout))
             or type(seed) is not int or seed < 0 or type(warmup) is not int or warmup < 0
-            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed")):
+            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed", "sticky")
+            or (pattern == "sticky" and ranges < 2)):
         raise ValueError("invalid trace dimensions or seed")
-    count = objects * (1 if pattern == "hot" else cold_groups + int(pattern == "mixed"))
+    count = objects * (1 if pattern in ("hot", "sticky") else cold_groups + int(pattern == "mixed"))
     page = page_rows * row_bytes
     if any(cfg["window_bytes"] < page for cfg in (config, writer_config or config)):
         raise ValueError("each SDK window must fit one object")
@@ -149,11 +197,16 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         if len(admission) != len(handles) or any(admission.reference(i, "kv") != refs[i // fanout]
                                                  for i in range(len(handles))):
             raise RuntimeError("incomplete or mismatched admission")
-        samples, digest = [], sha256()
+        row_cache = getattr(tx, "row_cache", None)
+        if ((row_cache is not None) != (config.get("row_cache") is not None)
+                or (caps.host_fill == "rows") != (row_cache is not None)):
+            raise RuntimeError("configured row cache does not match negotiated route")
+        cache = row_cache if row_cache is not None else tx.host_cache
+        samples, digest, unique = [], sha256(), 0
         for step in range(-warmup, steps):
             if step == 0:
-                if tx.host_cache is not None:
-                    tx.host_cache.wait_prefetch()
+                if cache is not None:
+                    cache.wait_prefetch()
                 before = _counters(tx)
                 last = before
             label, misses, expected = _plan(step, seed, objects, ranges, pattern, page_rows, row_bytes, cold_groups, fanout)
@@ -172,6 +225,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 raise AssertionError(f"payload or guard mismatch at step {step}")
             if step >= 0:
                 digest.update(actual)
+                unique += row_bytes * len({(m.page // fanout, src) for m in misses for src, _ in m.pairs})
                 if step_records is not None:
                     now = _counters(tx)
                     step_records.append(dict(step=step, group=label, wall_ns=wall, call_ns=returned - started,
@@ -180,26 +234,32 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 stats = _delta(tx.stats(), prior)
                 submit = stats.get("gather_submit_ns", 0) + stats.get("host_cache_submit_ns", 0)
                 samples.append((label, returned - started, cpu, wall, None if stats.get("read_owner_batches") else submit))
-        if tx.host_cache is not None:
-            tx.host_cache.wait_prefetch()
-        evidence = _delta(_counters(tx), before)
+        drain_ns = 0
+        if cache is not None:
+            start = perf_counter_ns()
+            cache.wait_prefetch()
+            drain_ns = perf_counter_ns() - start
+        end = _counters(tx)
+        evidence = _delta(end, before)
         route = evidence["transfer"]
         read_pages = steps * objects * fanout
         selected = read_pages * ranges * row_bytes
-        local_hits = route.get("read_host_cache_pages", 0) if hybrid else 0
+        caching = hybrid or row_cache is not None
+        local_hits = route.get("read_host_cache_pages", 0) if caching else 0
         if (route.get("read_pages") != read_pages or route.get("read_selected_bytes") != selected
                 or route.get("read_rh2d_fallback_pages") or route.get("read_rh2d_pages", 0) !=
                 (read_pages - local_hits if mode == "required" else 0)):
             raise RuntimeError("incomplete transfer accounting or route fallback")
-        # Each consumer shifts the stride-two selection by one row of the same cycle.
-        unique_rows = min(page_rows // gcd(page_rows, 2), ranges + fanout - 1)
-        unique = steps * objects * unique_rows * row_bytes
+        row_metrics = None
+        if row_cache is not None:
+            row_metrics = row_accounting(route, selected, unique, row_bytes, read_pages, steps)
         if tx.pull_foreground:
             lane = "pull_staged" if mode == "staged" else "pull_gpu"
             raw = planned = route.get("pull_unique_bytes", 0)
             materialized = None  # Admission pinning and B SDK counters belong to the owner.
-            target = selected - (route.get("read_host_cache_selected_bytes", 0) if hybrid else 0)
-            if (route.get("pull_selected_bytes", 0) != target or (not hybrid and raw != unique)
+            target = selected - (route.get("read_host_cache_selected_bytes", 0) if caching else 0)
+            if (route.get("pull_selected_bytes", 0) != target or (not caching and raw != unique)
+                    or (row_metrics is not None and raw != row_metrics["cold_unique_bytes"])
                     or route.get(lane + "_bytes", 0) != (target if mode == "required" else raw)
                     or route.get(lane + "_completions", 0) != route.get(lane + "_wrs", 0)
                     or route.get("pull_prepare_calls") or route.get("pull_demand_prepare_calls")
@@ -220,8 +280,11 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
             raw = planned = materialized = None
         all_hot = (staged_all_hot(route, read_pages) if mode == "staged"
                    else local_hits == read_pages or owner_all_hot(route, evidence["rails"], read_pages - local_hits))
-        if hybrid and local_hits == read_pages and not tx.pull_foreground:
+        if caching and local_hits == read_pages and not tx.pull_foreground:
+            if raw or planned or materialized or route.get("read_owner_batches") or evidence["sdk"].get("read_native_calls"):
+                raise RuntimeError("local-only trace issued cold reads")
             raw = planned = materialized = 0
+            all_hot = True
         if tx.pull_foreground:
             all_hot = local_hits == read_pages
         elif tx.read_policy.mode == "exact" and getattr(reader, "integrity_mode", None) == "standard":
@@ -229,13 +292,15 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 raw = planned = 0
             if (not raw and not all_hot) or planned != raw or materialized is None or materialized > planned:
                 raise RuntimeError("missing or inconsistent exact source accounting")
+        if row_metrics is not None and mode == "staged" and raw != row_metrics["cold_unique_bytes"]:
+            raise RuntimeError("row cache did not read exactly the cold source rows")
         unchanged = tx.stats()
         admission.gather([], {"kv": dst})
         fence()
         if not np.array_equal(visible(), expected) or unchanged != tx.stats():
             raise AssertionError("all-hit step submitted a transfer or changed a slot")
         timing = {}
-        for group in ("all", "hot", "cold"):
+        for group in ("all", "hot", "cold", "sticky"):
             rows = [s for s in samples if group == "all" or s[0] == group]
             if rows:
                 metrics = ("call_ns", "thread_cpu_ns", "wall_ns", "submit_accounted_ns")
@@ -274,7 +339,9 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 release_ns=release_ns, teardown_ns=teardown_ns, purge_ns=purge_ns,
                 group_refs=group_refs, prepared_range_keys=admission.prepared_keys,
                 selected_bytes=selected, output_sha256=digest.hexdigest(), steps=timing, evidence=evidence,
-                all_hit_unchanged=True, physical_transport_verified=False)
+                all_hit_unchanged=True, physical_transport_verified=False, cache_drain_ns=drain_ns,
+                **({"row_cache": row_metrics} if row_metrics is not None else {}),
+                **({"after_last_step": _delta(end, last)} if step_records is not None else {}))
 
 
 def main():
@@ -287,7 +354,7 @@ def main():
     parser.add_argument("--hybrid", action="store_true", help="allow explicit background READ with required cold misses")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--mode", choices=("staged", "required"), required=True)
-    parser.add_argument("--pattern", choices=("hot", "cold", "mixed"), default="mixed")
+    parser.add_argument("--pattern", choices=("hot", "cold", "mixed", "sticky"), default="mixed")
     for name, default in (("steps", 100), ("warmup", 10), ("seed", 1), ("objects", 4), ("ranges", 2), ("fanout", 1),
                           ("row-bytes", 576), ("page-rows", 64), ("cold-groups", 4)):
         parser.add_argument("--" + name, type=int, default=default)
