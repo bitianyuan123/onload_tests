@@ -1,6 +1,8 @@
 # HiSparse on DataSystem
 
-**hisparse-lab 本轮交付**　[读放大与直接传输](docs/compat/lab-metadata-registered-reads.md) · [12 组 B089 回放](docs/compat/lab-direct-loopback.jsonl) · [当前现场 Agent 任务](docs/compat/lab-direct-field.md)
+**hisparse-lab Worker 验收**　[现场结果复核](docs/compat/lab-archive-01.md) · [多步回载与异步封页](docs/compat/lab-worker-pipeline.md) · [开发机数据](docs/compat/lab-worker-validation.json) · [现场执行与迭代任务](docs/compat/lab-direct-field.md)
+
+**hisparse-lab 初版协议**　[读放大与直接传输](docs/compat/lab-metadata-registered-reads.md) · [12 组 B089 回放](docs/compat/lab-direct-loopback.jsonl)
 
 **hisparse-lab 独立分支**　[本机 Get 与读租约](docs/compat/lab-lease.md) · [等待栈](docs/compat/lab-wait-tool.md) · [RH2D 对照](docs/compat/lab-rh2d-cache.md) · [审阅与实测](docs/compat/lab-staged.md) · [原始基线和系统剖析](docs/compat/lab-staged-field.md) · [复用 Lab 环境](docs/compat/lab-environment.md) · [SDK 与 URMA](docs/compat/lab-rpc.md) · [GPU 搬运](docs/compat/lab-h2d.md) · [系统剖析](docs/compat/lab-profile.md)
 

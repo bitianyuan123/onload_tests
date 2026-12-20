@@ -1,5 +1,7 @@
 # HiSparse 单边批量 READ、聚合 WRITE 与读放大
 
+> 本文保留初版协议与设计依据。当前执行请用[Worker 多步回放与流水设计](lab-worker-pipeline.md)和[现场任务](lab-direct-field.md)。协议 v2 增加 CTP/RTP 协商、紧凑表和双槽窗口。现场首先选择 CTP 与 arena。初版单缓冲与旧基线命令只用于历史复盘。
+
 **设计结论**　在远端不可变 KV 已驻留、地址受保护、权限仍有效的时间段内，可以让推理进程直接发起单边 READ。每层先在本地求真实缺行，再执行一次或多次批量提交，检查完成和可见性后交给 GPU。稳态读不需要逐页 Worker RPC，不需要远端 CPU 按请求打包。读授权应随整组已封存页一起取得。迁移、续期、写回和回收另走控制路径。
 
 **交付边界**　[Lab 代码 6fe6c8f](https://github.com/bitianyuan123/onload_tests/commit/6fe6c8fec89ba67e6bd79ae8d41d7eeee45c0459) 在原独立分支 `e06c7d9` 基础上实现了两条 staged 直填路径，使用 R9 的 DataSystem B089 兼容版 `0d7f0353c` 或主线兼容版 `adc5e5569` SDK。第 2 节解释读放大，第 3 节给出实装接口，第 4 节给出 UMDK 依据，第 5 节描述通用分布式扩展，第 7 节给出 B089 实验。硬件验收按[现场任务](lab-direct-field.md)执行。
