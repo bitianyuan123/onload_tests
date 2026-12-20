@@ -1,5 +1,7 @@
 # R9 · B 发起 WRITE 与 A 发起 READ
 
+> 本文保留此前基线。当前融合分支已接通主动 READ 换入与后台回填，参见[最新设计与验证边界](r9-pull-design.md)和[当前现场执行任务](r9-pull-field.md)。沿用本文工具时使用新任务固定的提交。
+
 [两级聚合与多源接口](r9-urma-aggregation.md) · [现场任务](r9-lease-field.md) · [双 Worker 记录](r9-metadata-events.jsonl) · [精确读取](r9-exact-reads.md) · [租约与冷读合批](r9-leases.md) · [UB 环境](rh2d-environment.md)
 
 ## 需求分析

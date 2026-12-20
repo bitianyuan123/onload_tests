@@ -1,0 +1,8 @@
+{"case": "old", "median_thread_ns": 6584, "physical_transport_verified": false, "sges": 2, "submissions_per_run": 256, "thread_ns": [7714, 7399, 6505, 6560, 6494, 6598, 6584], "wrs": 1}
+{"case": "old", "median_thread_ns": 14388, "physical_transport_verified": false, "sges": 8, "submissions_per_run": 256, "thread_ns": [14268, 14210, 14335, 14388, 15582, 17750, 14939], "wrs": 4}
+{"case": "old", "median_thread_ns": 46376, "physical_transport_verified": false, "sges": 32, "submissions_per_run": 256, "thread_ns": [46519, 46387, 46244, 46347, 46402, 46376, 46376], "wrs": 16}
+{"case": "old", "median_thread_ns": 89852, "physical_transport_verified": false, "sges": 64, "submissions_per_run": 256, "thread_ns": [89672, 90019, 89618, 89721, 90070, 90063, 89852], "wrs": 32}
+{"case": "new", "median_thread_ns": 5087, "physical_transport_verified": false, "sges": 2, "submissions_per_run": 256, "thread_ns": [5081, 5159, 5077, 5155, 5163, 5081, 5087], "wrs": 1}
+{"case": "new", "median_thread_ns": 10198, "physical_transport_verified": false, "sges": 8, "submissions_per_run": 256, "thread_ns": [10198, 10225, 10257, 10162, 10181, 10180, 10306], "wrs": 4}
+{"case": "new", "median_thread_ns": 30754, "physical_transport_verified": false, "sges": 32, "submissions_per_run": 256, "thread_ns": [30815, 30744, 30723, 30801, 30653, 30846, 30754], "wrs": 16}
+{"case": "new", "median_thread_ns": 56826, "physical_transport_verified": false, "sges": 64, "submissions_per_run": 256, "thread_ns": [56844, 57786, 60258, 56743, 56826, 56556, 56653], "wrs": 32}
