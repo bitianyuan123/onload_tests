@@ -160,6 +160,26 @@ static void random_batches(void)
         assert(run(ranges, n, depth, 1 + rnd(32), 1 + rnd(64), 1 + rnd(13)) == 0);
         assert(stats[HSO_LAB_PEAK] <= depth);
         verify(ranges, n);
+
+        uint32_t rows[96 * 4];
+        pos = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            hso_lab_range *r = &ranges[i];
+            rows[4*i] = r->source_index;
+            rows[4*i + 1] = (uint32_t)r->src_offset;
+            rows[4*i + 2] = pos;
+            rows[4*i + 3] = (uint32_t)r->length;
+            r->dst_offset = pos;
+            pos += (uint32_t)r->length;
+        }
+        setup(t & 1, t % 3 ? NONE : ZERO_LEN);
+        assert(hso_lab_transfer_compact(&lane, read_op, sources, 2, &dest, rows, n,
+                                        depth, 16, 8, 6, 500, stats) == 0);
+        verify(ranges, n);
+        setup(t & 1, NONE);
+        ++rows[(n-1)*4+2];
+        assert(hso_lab_transfer_compact(&lane, read_op, sources, 2, &dest, rows, n,
+                                        depth, 16, 8, 6, 500, stats) == -EINVAL && !posts);
     }
 }
 
@@ -229,6 +249,6 @@ int main(void)
     ++s.seg.ubva.uasid;
     assert(run(ranges, 3, 8, 1, 8, 1) == -EXDEV && !posts);
     random_batches();
-    puts("lab_batch: READ scatter, WRITE gather, OOO, prefix drain, CQE faults, 300 mixed plans passed");
+    puts("lab_batch: READ scatter, WRITE gather, OOO, prefix drain, CQE faults, 300 paired generic/compact plans passed");
     return 0;
 }

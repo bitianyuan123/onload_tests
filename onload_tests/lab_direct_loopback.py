@@ -1,7 +1,7 @@
 """CPU dev test: real isolated DataSystem workers, TLS, mock provider and CPU scatter."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import ipaddress
 import json
 import os
@@ -29,7 +29,8 @@ def replay(cfg, config, a):
         template = lab.arguments(["--lab-root", str(a.lab_root), "--vllm-root", str(a.vllm_root),
                                   "--arm", "exact", "--out", "."])
         switches = lab._options(template)
-        switches.update(HISPARSE_PACKED_INTERVALS="0")
+        switches.update(HISPARSE_PACKED_INTERVALS="0",
+                        HISPARSE_PRIVATE_TAIL_BYTES=str(37440 if a.tail == "private" else 0))
         with (patch("hisparse_onload.lab_direct.open_direct", session),
               patch("hisparse_onload.lab_ranges.C4Consumer", _CPUConsumer),
               settings(switches), torch.inference_mode(), lab.source_tree(a.lab_root, a.vllm_root) as source):
@@ -37,7 +38,15 @@ def replay(cfg, config, a):
             resolver = lab.Resolver(None, True)
             work = seq.Sequence({"probe": {"fixture": fixture}}, (lab.ops, None, None, layer),
                                 resolver, decode, "cpu", {})
-            result, rows, _ = lab._arm(a, seq, work, resolver, pairs, pins)
+            if a.worker:
+                from .lab_worker import bridge, check_worker
+                context = bridge(a, work, layer, resolver)
+            else:
+                context = nullcontext(None)
+            with context as worker:
+                result, rows, _ = lab._arm(a, seq, work, resolver, pairs, pins, worker=worker)
+            if worker:
+                check_worker(dict(result, worker=worker.evidence, device="cpu", arm=a.arm), rows)
         lab._check_direct_lifetime(result)
         for row in rows:
             lab._check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
@@ -50,6 +59,8 @@ def replay(cfg, config, a):
             return {k: metrics.get(k, 0) for k in fields}
 
         return dict(op=a.arm.removeprefix("urma-"), policy=a.direct_policy, source=cfg["source"],
+                    worker=worker.evidence if worker else None,
+                    pipeline=a.pipeline, tail=a.tail, tail_commits=result.get("tail_write", {}).get("commits"),
                     digest=result["output_sha256"], metrics=select(result["totals"]), reclaim=result["reclaim"],
                     sdk=result["sdk_reads"], copies=result["direct_after_close"]["direct_source_copy_bytes"],
                     step2=select(rows[1]["metrics"]), transport="mock_urma", gpu="cpu", steps=a.steps)
@@ -59,7 +70,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("config", "lab-root", "vllm-root", "owner-id", "consumer-id"):
         parser.add_argument("--" + field, required=True)
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--pipeline", choices=("sync", "event", "tiled"), default="sync")
+    parser.add_argument("--tail", choices=("commit", "private"), default="commit")
+    parser.add_argument("--seal-every", type=int, default=0)
+    parser.add_argument("--steps", type=int, default=128)
+    parser.add_argument("--site-shape", action="store_true", help="CTP, 6 SGE, arena, exact and adaptive")
     args = parser.parse_args(argv)
+    if not 2 <= args.steps <= 128 or not 0 <= args.seal_every <= 32 or args.seal_every and args.tail != "private":
+        parser.error("expected 2..128 steps and 0..32 writes per private snapshot")
     config = json.loads(Path(args.config).read_text())
     if (not all(ipaddress.ip_address(config[k]["host"]).is_loopback for k in ("local", "owner"))
             or config["local"] == config["owner"] or args.owner_id == args.consumer_id
@@ -67,14 +86,19 @@ def main(argv=None):
         parser.error("use a disposable two-worker loopback DataSystem deployment")
     flags = ["--lab-root", args.lab_root, "--vllm-root", args.vllm_root, "--placement", "remote",
              "--config", args.config, "--owner-id", args.owner_id, "--consumer-id", args.consumer_id,
-             "--sequence", "decode", "--steps", "128", "--verify-reclaim", "--out", ".", "--diagnose"]
+             "--sequence", "decode", "--steps", str(args.steps), "--verify-reclaim", "--out", ".", "--diagnose",
+             "--pipeline", args.pipeline, "--tail", args.tail, "--seal-every", str(args.seal_every)]
+    if args.worker:
+        flags.append("--worker")
     reference = None
     with TemporaryDirectory() as tmp:
         cfg = setup_mock(Path(tmp), os.environ["HISPARSE_UMDK_INCLUDE_DIR"])
         cfg.update(owner_id=args.owner_id, max_pages=96, depth=64, chain=16, cq_batch=16, max_sge=13)
-        for source in ("borrow", "arena"):
+        if args.site_shape:
+            cfg.update(tp_type="ctp", max_sge=6)
+        for source in (("arena",) if args.site_shape else ("borrow", "arena")):
             cfg.update(source=source)
-            for policy in ("exact", "adaptive", "scale-span"):
+            for policy in (("exact", "adaptive") if args.site_shape else ("exact", "adaptive", "scale-span")):
                 for mode in ("read", "write"):
                     case = lab.arguments([*flags, "--arm", "urma-" + mode, "--direct-policy", policy])
                     record = replay(cfg, config, case)

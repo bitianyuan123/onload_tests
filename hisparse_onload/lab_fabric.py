@@ -4,6 +4,7 @@ import ctypes as C
 from dataclasses import dataclass
 from mmap import PAGESIZE
 import secrets
+from time import perf_counter_ns
 
 import numpy as np
 
@@ -11,8 +12,9 @@ from .ops import DrainError, _quarantined
 from .urma_host_cache import _Segment, _WIRE
 
 
-COUNTERS = ("wr_count", "sge_count", "post_calls", "poll_calls", "empty_polls", "cqe_count",
-            "completion_batches", "bytes", "peak_inflight", "zero_length_cqes", "post_ns", "poll_ns")
+NATIVE_COUNTERS = ("wr_count", "sge_count", "post_calls", "poll_calls", "empty_polls", "cqe_count",
+                   "completion_batches", "bytes", "peak_inflight", "zero_length_cqes", "post_ns", "poll_ns")
+COUNTERS = NATIVE_COUNTERS + ("marshal_ns", "native_ns", "write_unpack_ns")
 LIMITS = dict(depth=(64, 4096), chain=(16, 32), cq_batch=(16, 64), max_sge=(6, 13),
               timeout_ms=(5000, 120000))
 LOCAL, READ, WRITE = 0, 1, 2
@@ -41,7 +43,7 @@ def _load(path):
     lib = C.CDLL(path)
     ptr, u32, u64 = C.c_void_p, C.c_uint32, C.c_uint64
     lib.hso_lab_open.argtypes = [C.c_char_p, u32, u32, u32, C.POINTER(ptr), ptr]
-    lib.hso_lab_connect.argtypes = [ptr, ptr]
+    lib.hso_lab_connect_tp.argtypes = [ptr, ptr, u32]
     lib.hso_lab_lane.argtypes = [ptr]
     lib.hso_lab_lane.restype = ptr
     lib.hso_lab_close.argtypes = [ptr]
@@ -50,6 +52,9 @@ def _load(path):
     lib.hso_lab_release_segment.argtypes = [ptr, C.c_int]
     lib.hso_lab_transfer.argtypes = [ptr, u32, C.POINTER(_Slice), u32, C.POINTER(_Slice), C.POINTER(_Range),
                                      u32, u32, u32, u32, u32, u32, C.POINTER(u64)]
+    compact_args = list(lib.hso_lab_transfer.argtypes)
+    compact_args[5] = ptr
+    lib.hso_lab_transfer_compact.argtypes = compact_args
     lib.hso_urma_coherent_cpu_acquire.argtypes = []
     lib.hso_urma_coherent_cpu_acquire.restype = None
     return lib
@@ -90,6 +95,10 @@ class Endpoint:
         if hasattr(self.lib, "hso_lab_mock_only") != _test_provider:
             raise RuntimeError("test and hardware libraries must be kept separate")
         self.options = options(config)
+        self.tp_type = config.get("tp_type", "rtp")
+        self.compact = config.get("compact_io", True)
+        if self.tp_type not in ("rtp", "ctp") or type(self.compact) is not bool:
+            raise ValueError("invalid endpoint transport or compact_io")
         self.ctx, self.live, self.lane = C.c_void_p(), 0, None
         info = C.create_string_buffer(128)
         eid = config["eid_index"]
@@ -107,7 +116,7 @@ class Endpoint:
         data = bytes.fromhex(peer)
         if len(data) != 128 or self.lane:
             raise ValueError("invalid peer connection")
-        rc = self.lib.hso_lab_connect(self.ctx, C.create_string_buffer(data))
+        rc = self.lib.hso_lab_connect_tp(self.ctx, C.create_string_buffer(data), int(self.tp_type == "ctp"))
         self.lane = self.lib.hso_lab_lane(self.ctx) if not rc else None
         if not self.lane:
             raise OSError(f"URMA peer import failed ({rc})")
@@ -143,18 +152,35 @@ class Endpoint:
             raise OSError(f"URMA segment registration or import failed ({rc})")
         return region
 
-    def transfer(self, read, sources, destination, ranges):
-        src = (_Slice * len(sources))(*((b.region.handle, b.offset, b.size) for b in sources))
-        dst = _Slice(destination.handle, 0, destination.size)
-        pieces = (_Range * len(ranges))(*((off, out, n, i, 0) for i, off, out, n in ranges))
-        stats = (C.c_uint64 * len(COUNTERS))()
-        rc = self.lib.hso_lab_transfer(self.lane, int(read), src, len(src), C.byref(dst), pieces,
-                                       len(pieces), *self.options.values(), stats)
+    def transfer(self, read, sources, destination, ranges, *, offset=0, capacity=None):
+        start = perf_counter_ns()
+        capacity = destination.size - offset if capacity is None else capacity
+        if offset < 0 or capacity <= 0 or offset + capacity > destination.size:
+            raise ValueError("invalid destination slice")
+        dst = _Slice(destination.handle, offset, capacity)
+        if self.compact:
+            src = (_Slice * len(sources))(*[b.native for b in sources])
+            # Keep a private snapshot across ctypes' GIL release and the validation/post boundary.
+            rows = np.array(ranges, dtype=np.uint32, order="C", copy=True)
+            if rows.ndim != 2 or rows.shape[1] != 4:
+                raise ValueError("expected four columns per range")
+            submit, pieces, count = self.lib.hso_lab_transfer_compact, rows.ctypes.data, len(rows)
+        else:
+            src = (_Slice * len(sources))(*((b.region.handle, b.offset, b.size) for b in sources))
+            submit = self.lib.hso_lab_transfer
+            pieces = (_Range * len(ranges))(*((off, out, n, i, 0) for i, off, out, n in ranges))
+            count = len(pieces)
+        stats = (C.c_uint64 * len(NATIVE_COUNTERS))()
+        native = perf_counter_ns()
+        rc = submit(self.lane, int(read), src, len(src), C.byref(dst), pieces,
+                    count, *self.options.values(), stats)
+        finished = perf_counter_ns()
         if rc > 0:
             raise DrainError(f"URMA completion or acceptance unknown ({rc})")
         if rc < 0:
             raise OSError(f"URMA request failed ({rc})")
-        return dict(zip(COUNTERS, stats))
+        return dict(zip(NATIVE_COUNTERS, stats), marshal_ns=native - start, native_ns=finished - native,
+                    write_unpack_ns=0)
 
     def visible(self):
         self.lib.hso_urma_coherent_cpu_acquire()

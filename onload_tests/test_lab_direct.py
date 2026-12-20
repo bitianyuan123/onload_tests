@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from uuid import uuid4
 
+import numpy as np
+
 from hisparse_onload import DrainError
 from hisparse_onload import lab_control as ctl
 from hisparse_onload.lab_direct import DirectSession, Owner, PITCH, serve_session, settings
@@ -88,7 +90,8 @@ class ControlTest(unittest.TestCase):
 
     def test_credit_validation(self):
         for bad in ({"source": "auto"}, {"chain": 33}, {"chain": 4, "depth": 3},
-                    {"max_sge": 14}, {"max_pages": -2}, {"slab_bytes": 1}):
+                    {"max_sge": 14}, {"max_pages": -2}, {"slab_bytes": 1},
+                    {"tp_type": "auto"}, {"compact_io": 1}):
             with self.assertRaises(ValueError):
                 settings(bad)
 
@@ -136,6 +139,71 @@ class NativeLab(unittest.TestCase):
                     self.assertLess(result["direct_post_calls"], result["direct_wr_count"])
                     self.assertEqual((b.window_used, kv.objects), (0, {}))
 
+
+    def test_two_windows_and_compact_rows(self):
+        for mode in ("read", "write"):
+            for compact in (False, True):
+                with self.subTest(mode=mode, compact=compact):
+                    ns = "lab-" + uuid4().hex
+                    kv = KV()
+                    a, b = store(kv, ns), store(kv, ns)
+                    req = a.private_request()
+                    values = [bytes([n]) * PITCH for n in (3, 7)]
+                    refs = [req.put(str(i), x) for i, x in enumerate(values)]
+                    cfg = dict(self.cfg, source="arena", tp_type="ctp", compact_io=compact)
+                    with connected(cfg, ns, lambda _: b, mode) as s:
+                        s.prepare([(req.store._source_scope, x) for x in refs])
+                        half = s.config["slab_bytes"] // 2
+                        spans = np.array([[0, 0, 0, 8], [1, 2048, 8, 16]], dtype=np.uint32)
+                        for offset, cap in ((-1, half), (2*half, 1), (half, half+1), (0, 0), (0, 23)):
+                            self.assertRaises(ValueError, s.transfer, refs, spans, offset=offset, capacity=cap)
+                        for broken in (spans.astype(np.int64), spans[:, ::-1], spans[:, :3].copy()):
+                            self.assertRaises(ValueError, s.transfer, refs, broken)
+                        first = s.transfer(refs, spans, capacity=half)
+                        self.assertEqual(bytes(first), values[0][:8] + values[1][:16])
+                        for operation, args in ((s.retire, [refs[0]]), (s.prepare, [[]]), (s.close, [])):
+                            self.assertRaises(DrainError, operation, *args)
+                        self.assertRaises(DrainError, s.transfer, refs, spans, offset=half-1, capacity=half)
+                        second = s.transfer(refs[::-1], spans, offset=half, capacity=half)
+                        self.assertEqual(bytes(second), values[1][:8] + values[0][:16])
+                        self.assertEqual(s.slab[:24], first)
+                        self.assertEqual(s.slab[half:half+24], second)
+                        s.release_buffer(half)
+                        self.assertRaises(RuntimeError, s.release_buffer, half)
+                        self.assertRaises(DrainError, s.transfer, refs, spans)
+                        s.release_buffer()
+                        self.assertEqual(s.stats()["direct_peak_slots"], 2)
+                        self.assertGreater(s.stats()["direct_marshal_ns"], 0)
+                        self.assertGreater(s.stats()["direct_native_ns"], 0)
+                        self.assertEqual(s.stats()["direct_write_requests"], 2 if mode == "write" else 0)
+                        if mode == "write":
+                            self.assertGreater(s.stats()["direct_write_unpack_ns"], 0)
+                            self.assertGreater(s.stats()["direct_write_encode_ns"], 0)
+                            self.assertGreater(s.stats()["direct_write_rpc_ns"], 0)
+                    req.close()
+                    self.assertEqual((b.window_used, kv.objects), (0, {}))
+
+    def test_native_validation_precedes_first_post(self):
+        for mode in ("read", "write"):
+            ns = "lab-" + uuid4().hex
+            kv = KV()
+            a, b = store(kv, ns), store(kv, ns)
+            req = a.private_request()
+            ref = req.put("immutable", bytes([42]) * PITCH)
+            with connected(self.cfg, ns, lambda _: b, mode) as s:
+                s.prepare([(req.store._source_scope, ref)])
+                for invalid in ((1, 0, 8, 8), (0, PITCH, 8, 8), (0, 64, 9, 8), (0, 64, 7, 8),
+                                (0, 0, 8, 0)):
+                    spans = np.array([(0, 0, 0, 8), invalid], dtype=np.uint32)
+                    self.assertRaises(OSError if mode == "read" else ctl.Rejected, s.transfer, [ref], spans)
+                    self.assertFalse(s.active)
+                    self.assertEqual(bytes(s.slab[:32]), bytes(32))
+                if mode == "write":
+                    for bad in (b"W", b"W" + bytes(16), b"W" + bytes(20)):
+                        self.assertRaises(ctl.Rejected, s._request, bad)
+                self.assertEqual(s.transfer([ref], [(0, 0, 0, 4)]), bytes([42]) * 4)
+                s.release_buffer()
+            req.close()
 
     def test_single_issuer_limits_replacement_and_release(self):
         ns = "lab-" + uuid4().hex

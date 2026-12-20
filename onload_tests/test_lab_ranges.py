@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from hisparse_onload import DrainError, PageTransfer
@@ -59,14 +60,14 @@ class _MemoryEndpoint:
         assert self.regions[wire].size == size
         return self.regions[wire]
 
-    def transfer(self, read, sources, destination, ranges):
-        out = memoryview(destination.data)
+    def transfer(self, read, sources, destination, ranges, *, offset=0, capacity=None):
+        out = memoryview(destination.data)[offset:][:capacity]
         for i, offset, dst, n in ranges:
             source = sources[i]
             start = source.offset + offset
             out[dst:dst + n] = source.region.data[start:start + n]
         stats = dict.fromkeys(COUNTERS, 0)
-        stats.update(bytes=sum(r[3] for r in ranges), wr_count=len(ranges), cqe_count=len(ranges))
+        stats.update(bytes=sum(int(r[3]) for r in ranges), wr_count=len(ranges), cqe_count=len(ranges))
         return stats
 
     def connect(self, peer):
@@ -242,7 +243,7 @@ class DirectRangeTest(unittest.TestCase):
                 self.assertEqual(plan.useful, exact.payload)
                 self.assertLessEqual((plan.payload - plan.useful) * 10000, bps * plan.useful)
                 if not bps:
-                    self.assertEqual(plan.ranges, exact.ranges)
+                    np.testing.assert_array_equal(plan.ranges, exact.ranges)
                 compact = b"".join(data[s:s+n] for _, s, _, n in plan.ranges)
                 for start, target, n in plan.scatter:
                     scale = target >= 36864

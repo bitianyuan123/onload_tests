@@ -24,7 +24,8 @@ from .staged_c4_sweep import settings
 
 _MEMORY = ("hbm", "pinned", "mapped", "native")
 _DIRECT = ("urma-read", "urma-write")
-_DS = _DIRECT + ("lab-rows", "lab-pairs", "lab-pins", "lab-width", "page", "lease", "page-copy", "exact", "repeat", "overlap", "registered")
+_RESIDENT = _DIRECT + ("local-direct",)
+_DS = _RESIDENT + ("lab-rows", "lab-pairs", "lab-pins", "lab-width", "page", "lease", "page-copy", "exact", "repeat", "overlap", "registered")
 _PITCH = 37440
 
 
@@ -32,6 +33,18 @@ def _options(a):
     exact = a.arm in ("exact", "repeat", "overlap")
     direct = a.arm in _DIRECT
     lab = a.arm.startswith("lab-")
+    resident = a.arm in _RESIDENT
+    if (a.pipeline != "sync" and not resident) or not 1 <= a.tile_pages <= 65:
+        raise ProbeError("pipeline requires a resident arm and 1..65 pages per tile")
+    if a.tail == "private" and (not resident or a.sequence != "decode"):
+        raise ProbeError("private tails require a resident decode replay")
+    if not 0 <= a.seal_every <= 32 or a.seal_every and a.tail != "private":
+        raise ProbeError("use --tail private with --seal-every 0..32")
+    if a.arm == "local-direct":
+        if a.placement not in ("fixture", "local") or a.direct_config:
+            raise ProbeError("local leases require local placement without an URMA config")
+        if a.window_bytes < 66 * _PITCH:
+            raise ProbeError("local-direct needs --window-bytes >= 2471040 for 64 history pages and write reserve")
     if not 0 <= a.overread_bps <= 10000 or (a.overread_bps != 500 and a.direct_policy != "adaptive"):
         raise ProbeError("use --overread-bps 0..10000 with the adaptive policy")
     if direct:
@@ -41,7 +54,7 @@ def _options(a):
             raise Unsupported("direct URMA replay requires a CUDA consumer")
         if (a.acquire, a.submit) != (2, 2):
             raise ProbeError("configure URMA queue/chain limits in --direct-config, not SDK read widths")
-    elif a.direct_config or a.direct_policy != "exact":
+    elif a.direct_config or not resident and a.direct_policy != "exact":
         raise ProbeError("direct options require an URMA replay arm")
     mapped = a.arm == "mapped" or a.mapped
     if not 1 <= a.iterations <= 100000 or not 0 <= a.warmup <= 10000 or not 1 <= a.steps <= 128:
@@ -54,7 +67,7 @@ def _options(a):
         raise Unsupported("selected path requires CUDA")
     if a.arm == "native" and not a.resolver_lib:
         raise Unsupported("native Lab copy requires its CUDA resolver")
-    if a.mapped and not direct and a.arm not in ("page", "lease", "page-copy", "exact", "repeat", "overlap", "registered"):
+    if a.mapped and not resident and a.arm not in ("page", "lease", "page-copy", "exact", "repeat", "overlap", "registered"):
         raise ProbeError("use the mapped arm for the pinned comparison")
     if a.lease_reserve_bytes and a.arm != "lease":
         raise ProbeError("retained-window reserve requires --arm lease")
@@ -82,19 +95,19 @@ def _options(a):
             raise ProbeError("HS-090 requires step two and a supported acquisition/submission pair")
     elif lab and (a.acquire, a.submit) != (2, 2):
         raise ProbeError("Lab controls require --acquire 2 --submit 2")
-    return dict(HISPARSE_READ_POLICY="exact" if exact or direct else "page",
-                HISPARSE_INTEGRITY_MODE="standard" if exact or direct or a.standard else "strict",
+    return dict(HISPARSE_READ_POLICY="exact" if exact or resident else "page",
+                HISPARSE_INTEGRITY_MODE="standard" if exact or resident or a.standard else "strict",
                 HISPARSE_PACKED_INTERVALS=str(int(exact)), HISPARSE_SCOPED_READS=str(int(not lab)),
-                HISPARSE_PACK_READS=str(int(a.device == "cuda" and not lab and not direct)),
+                HISPARSE_PACK_READS=str(int(a.device == "cuda" and not lab and not resident)),
                 HISPARSE_MAP_HOST="0", HISPARSE_BATCH_ACQUIRE="1",
-                HISPARSE_STAGED_ACQUIRE_PAGES=str(0 if lab or direct or a.arm == "registered" else a.acquire),
-                HISPARSE_STAGED_SUBMIT_PAGES=str(0 if lab or direct or a.arm == "registered" else a.submit),
+                HISPARSE_STAGED_ACQUIRE_PAGES=str(0 if lab or resident or a.arm == "registered" else a.acquire),
+                HISPARSE_STAGED_SUBMIT_PAGES=str(0 if lab or resident or a.arm == "registered" else a.submit),
                 HISPARSE_LAB_MAPPED_GATHER=str(int(mapped)), HISPARSE_STAGED_CACHE_ADMISSION_HITS=str(a.admission_hits),
                 HISPARSE_STAGED_CACHE_BYTES=str(a.cache_bytes if a.arm in ("repeat", "page-copy") else 0),
                 HISPARSE_LAB_LEASE_BYTES=str(a.cache_bytes if a.arm == "lease" else 0),
                 HISPARSE_LAB_LEASE_RESERVE_BYTES=str(a.lease_reserve_bytes),
                 HISPARSE_LAB_RANGE_CACHE_BYTES=str(a.cache_bytes if a.arm == "overlap" else 0),
-                HISPARSE_STAGED_CACHE_ENTRIES=str(a.cache_entries), HISPARSE_PRIVATE_TAIL_BYTES="0", HISPARSE_ASYNC_SEAL_DEPTH="0",
+                HISPARSE_STAGED_CACHE_ENTRIES=str(a.cache_entries), HISPARSE_PRIVATE_TAIL_BYTES=str(_PITCH if a.tail == "private" else 0), HISPARSE_ASYNC_SEAL_DEPTH="0",
                 HISPARSE_READ_PROMOTE_RANGES="0", HISPARSE_READ_PROMOTE_BUDGET_BYTES="0",
                 HISPARSE_SPARSE_CHUNK_BYTES="0", HISPARSE_CHUNK_INDEX_MAX_BPS="0")
 
@@ -183,6 +196,10 @@ class Reader:
     def __init__(self, a, work, pairs, pins):
         self.a, self.work, self.handles = a, work, None
         self.reclaim_keys = []
+        self.tail = None
+        if a.tail == "private":
+            from .lab_tail import SnapshotWriter
+            self.tail = SnapshotWriter(a.seal_every)
         self.direct = None
         self.store = _store(a)
         self.tx = ops.PageTransfer(self.store, mapped=False, profile=True)
@@ -197,38 +214,60 @@ class Reader:
                                                 submit_pages=a.submit, submitted_pages=self.copies)
         elif a.arm in ("lab-pairs", "lab-pins"):
             self.source.private_batch = partial(pairs.gather, self.store, merge=True, cache=self.handles)
-        elif a.arm not in _DIRECT + ("registered", "lab-rows") and not self.tx.scoped_reads:
+        elif a.arm not in _RESIDENT + ("registered", "lab-rows") and not self.tx.scoped_reads:
             raise Unsupported("SDK lacks cross-scope acquisition for this policy")
 
     def prepare_direct(self):
         from hisparse_onload.lab_direct import open_direct
-        from hisparse_onload.lab_ranges import C4Consumer, DirectGather
+        from hisparse_onload.lab_local import HostConsumer, LocalSession
+        from hisparse_onload.lab_ranges import C4Consumer, DirectGather, planner_backend
 
         opened = perf_counter_ns()
+        local = self.a.arm == "local-direct"
+
+        def consumer():
+            if local and self.work.hot.device.type == "cpu":
+                return HostConsumer()
+            instance = C4Consumer(self.work.hot.device, self.a.mapped)
+            if self.a.diagnose and hasattr(instance, "measure"):
+                instance.measure()
+            return instance
+
         try:
-            consumer = C4Consumer(self.work.hot.device, self.a.mapped)
+            first = consumer()
+            second = consumer() if self.a.pipeline != "sync" else None
+            session = (LocalSession(self.store, self.work.hot.device) if local else
+                       open_direct(self.a.direct_config, self.store, self.a.arm.removeprefix("urma-")))
         except NotImplementedError as exc:
             raise Unsupported(str(exc)) from exc
-        mode = self.a.arm.removeprefix("urma-")
-        session = open_direct(self.a.direct_config, self.store, mode)
-        self.direct = DirectGather(self.store, session, consumer, self.a.direct_policy, self.a.overread_bps)
+        self.direct = DirectGather(self.store, session, first, self.a.direct_policy, self.a.overread_bps,
+                                   pipeline=self.a.pipeline, tile_pages=self.a.tile_pages, second=second)
         self.source.private_batch = self.direct.gather
         prepared = perf_counter_ns()
         self.direct.prepare(self.source.pages.values())
         finished = perf_counter_ns()
-        fields = ("source", "max_pages", "slab_bytes", "chain", "depth", "cq_batch", "max_sge", "timeout_ms")
+        fields = ("source", "max_pages", "slab_bytes", "chain", "depth", "cq_batch", "max_sge", "timeout_ms",
+                  "tp_type", "compact_io", "version")
         return dict(direct_open_ns=prepared - opened, direct_prepare_ns=finished - prepared,
-                    direct_options=dict(overread_bps=self.a.overread_bps, **{k: session.config[k] for k in fields}),
+                    direct_options=dict(overread_bps=self.a.overread_bps, planner=planner_backend(),
+                                        slow_scatter=os.getenv("HISPARSE_LAB_SLOW_SCATTER") == "1",
+                                        **{k: session.config[k] for k in fields if k in session.config}),
                     direct_policy=self.a.direct_policy, direct_initial=session.stats())
 
     def mirror(self, start, count):
         if self.handles and start >= 4096 and 65 in self.source.pages:
             self.handles.invalidate(self.source.pages[65].ref)
-        if self.direct and 65 in self.source.pages:
+        if self.direct and not self.tail and 65 in self.source.pages:
             self.direct.retire(self.source.pages[65])
-        self.source.mirror(self.work.full.squeeze(2), [(start, 64 + start, count)])
+        if hasattr(self, "worker_mirror"):
+            self.worker_mirror(start, count)
+        else:
+            self.source.mirror(self.work.full.squeeze(2), [(start, 64 + start, count)])
         if self.direct:
-            self.direct.prepare([self.source.pages[65]])
+            if self.tail:
+                self.tail.append(self.source.pages[65], start - 4095)
+            else:
+                self.direct.prepare([self.source.pages[65]])
 
     def snapshot(self):
         values = self.tx.stats()
@@ -246,8 +285,11 @@ class Reader:
         if self.a.verify_reclaim:
             for index in blocks:
                 page = self.source.pages[index]
-                scope, ref = page.transfer.store, page.ref
-                self.reclaim_keys.extend((ref.key, scope._key("intent", ref.op_id), scope._key("receipt", ref.op_id)))
+                self.track_ref(page.transfer.store, page.ref)
+
+    def track_ref(self, scope, ref):
+        if self.a.verify_reclaim:
+            self.reclaim_keys.extend((ref.key, scope._key("intent", ref.op_id), scope._key("receipt", ref.op_id)))
 
     def check_live_keys(self):
         if not self.a.verify_reclaim:
@@ -282,6 +324,15 @@ class Reader:
                 self.handles.discard(ref)
 
     def close(self):
+        if self.tail:
+            try:
+                self.tail.close()
+            finally:
+                self._close_pages()
+        else:
+            self._close_pages()
+
+    def _close_pages(self):
         self.reset_handles()
         if self.direct:
             self.direct.close()
@@ -301,7 +352,12 @@ def _copy(work, reader, arm, group, blocks, extra):
     if not group:
         return
     if reader:
-        reader.source.gather_misses(work.hot, blocks, group)
+        start = perf_counter_ns()
+        if hasattr(reader, "worker_copy"):
+            reader.worker_copy(group)
+        else:
+            reader.source.gather_misses(work.hot, blocks, group)
+        extra["framework_gather_ns"] += perf_counter_ns() - start
         return
     if arm == "mapped":
         ticket = gather_cached_batch([(work.host, work.hot, work.layout, work.layout, group)])
@@ -314,6 +370,8 @@ def _copy(work, reader, arm, group, blocks, extra):
 
 
 def _decode(work, query, full):
+    if hasattr(work, "worker_decode"):
+        return work.worker_decode(query, full)
     work.decode(query=query, compressed_kv_cache=work.full if full else work.cache,
                 extra_sparse_indices=(work.top if full else work.output).view(1, 1, 512), **work.args)
 
@@ -361,7 +419,9 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if a.arm != "hbm":
         _copy(work, reader, a.arm, latest, blocks, extra)
         if native:
+            before_copy = perf_counter_ns()
             work.bound.copy()
+            extra["native_copy_submit_ns"] = perf_counter_ns() - before_copy
         else:
             _copy(work, reader, a.arm, rows, blocks, extra)
     if events:
@@ -373,9 +433,13 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if events:
         events[3].record()
     work.sync()
+    if reader and reader.direct:
+        reader.direct.drain()
     end = perf_counter_ns()
     cpu = thread_time_ns() - cpu
     totals = _delta(before, reader.snapshot()) if reader else {}
+    if "framework_gather_ns" in extra and reader.direct:
+        extra["framework_outside_direct_ns"] = extra["framework_gather_ns"] - totals.get("read_ns", 0)
     totals.update(extra)
     if not torch.equal(out, baseline[step]) or not torch.isfinite(out).all():
         raise ProbeError("attention output differs from full history")
@@ -441,7 +505,7 @@ def _classify(rows, samples):
                 sdk_per_call_ns=_latency(walls) if walls else None)
 
 
-def _arm(a, seq, work, resolver, pairs, pins):
+def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
     import torch
 
     from hisparse_onload.lab_rpc import ClientTrace
@@ -457,21 +521,24 @@ def _arm(a, seq, work, resolver, pairs, pins):
     summary = {}
     with ExitStack() as cleanup:
         if work.bound:
-            cleanup.callback(work.bound.binding.close)
+            cleanup.callback(lambda: work.bound.binding.close())
         if reader:
             cleanup.callback(reader.close)
         try:
+            if worker:
+                worker.attach(reader)
             work.reset()
             summary["history_ns"] = _mirror(work, reader, a.arm, 0, 4096)
             if reader:
                 reader.track_versions(range(1, 65))
                 summary["history_metrics"] = reader.snapshot()
-                refs = (list(reader.source.pages.values()) if a.arm in _DIRECT else
+                refs = (list(reader.source.pages.values()) if a.arm in _RESIDENT else
                         [reader.source.pages[p+1] for p in work.refs[1]["pages"]])
                 summary["placement_sample_pages"] = len(refs)
                 summary["a_replicas_initial"] = _placement(a, refs, True)
-                if a.arm in _DIRECT:
+                if a.arm in _RESIDENT:
                     summary.update(reader.prepare_direct())
+                    summary["direct_setup_profile"] = _delta(summary["history_metrics"], reader.snapshot())
                 if a.placement == "replica":
                     for page in refs:
                         page.transfer.store.acquire_read(page.ref).release()
@@ -487,6 +554,8 @@ def _arm(a, seq, work, resolver, pairs, pins):
                 _decode(work, work.queries[step-1:step], True)
                 baseline[step] = work.args["out"].clone()
             work.sync()
+            start_snapshot = reader.snapshot() if reader else {}
+            sequence_begin = perf_counter_ns()
             with trace if trace else nullcontext():
                 for iteration, step in enumerate(indices):
                     if a.sequence == "second":
@@ -497,15 +566,19 @@ def _arm(a, seq, work, resolver, pairs, pins):
                     elapsed = 0
                     incremental = reader and reader.direct and step % 4 == 0
                     if incremental:
-                        old = reader.direct.session.stats()
+                        old = reader.snapshot()
                     write_begin = perf_counter_ns()
+                    if reader and reader.tail:
+                        reader.tail.check()
+                        elapsed = perf_counter_ns() - write_begin
                     if step % 4 == 0:
-                        elapsed = _mirror(work, reader, a.arm, 4095 + step // 4, 1)
-                        if reader:
+                        elapsed += _mirror(work, reader, a.arm, 4095 + step // 4, 1)
+                        if reader and not reader.tail:
                             reader.track_versions((65,))
                     if incremental:
-                        update = _delta(old, reader.direct.session.stats())
-                    row = _step(work, resolver, reader, a, step, seq.BLOCKS, events, baseline)
+                        update = _delta(old, reader.snapshot())
+                    step_fn = worker.step if worker else _step
+                    row = step_fn(work, resolver, reader, a, step, seq.BLOCKS, events, baseline)
                     if incremental:
                         row["direct_update"] = update
                     if a.arm == "lab-width":
@@ -516,10 +589,15 @@ def _arm(a, seq, work, resolver, pairs, pins):
                     row.update(ordinal=iteration, write_begin_ns=write_begin, incremental_write_ns=elapsed,
                                warmup=a.sequence == "second" and iteration < a.warmup)
                     rows.append(row)
+            if reader and reader.tail:
+                summary["tail_write"] = reader.tail.finish(reader.track_ref)
+            summary["sequence_wall_ns"] = perf_counter_ns() - sequence_begin
             if reader:
+                summary["write_profile"] = {k: v for k, v in _delta(start_snapshot, reader.snapshot()).items()
+                                            if k.startswith(("write_", "commit"))}
                 reader.check_live_keys()
                 if reader.direct:
-                    refs = list(reader.source.pages.values())
+                    refs = [p for k, p in reader.source.pages.items() if k != 65 or not reader.tail]
                     summary["direct_final"] = reader.direct.session.stats()
                 summary.update(a_replicas_final=_placement(a, refs), window_bytes=reader.store.window_bytes,
                                peak_window_bytes=reader.store.peak_window_bytes)
@@ -552,18 +630,26 @@ def _arm(a, seq, work, resolver, pairs, pins):
         samples = []
     measured = [row for row in rows if not row["warmup"]]
     summary.update(_summarize(measured))
+    summary["critical_path_ns"] = sum(r["wall_ns"] + r["incremental_write_ns"] for r in measured) + (
+        summary.get("tail_write", {}).get("drain_ns", 0))
     if a.sequence == "decode" and len(measured) > 1:
         summary["later_steps"] = _summarize(measured[1:])
     totals = summary["totals"]
+    if reader and reader.direct and a.pipeline != "sync" and a.device == "cuda":
+        if totals.get("direct_slot_completions", 0) != totals.get("direct_transfers"):
+            raise ProbeError("unconfirmed GPU slot recycling")
     if a.mapped or a.arm == "mapped":
-        summary["mapped_confirmed"] = (totals.get("read_lab_mapped_payload_bytes", 0) == summary["selected_bytes"]
+        summary["mapped_confirmed"] = (totals.get("read_lab_mapped_payload_bytes", 0) == summary["selected_bytes"] - totals.get("read_tail_pages", 0) * 584
                                        and not totals.get("read_lab_mapped_fallback_batches"))
     return summary, rows, samples
 
 
 def _check_direct(arm, totals, policy=None, overread_bps=0):
     batches, wrs = totals.get("direct_transfers", 0), totals.get("direct_wr_count", 0)
-    if (batches <= 0 or wrs <= 0 or totals.get("direct_cqe_count") != wrs
+    local = arm == "local-direct"
+    if local and (wrs or totals.get("direct_control_calls") or totals.get("direct_local_copy_bytes") != totals.get("direct_bytes")):
+        raise ProbeError("local lease path or copy evidence missing")
+    if (batches <= 0 or (not local and (wrs <= 0 or totals.get("direct_cqe_count") != wrs))
             or totals.get("direct_bytes", 0) <= 0 or totals["direct_bytes"] != totals.get("read_direct_planned_bytes")
             or batches != totals.get("read_submits") or totals.get("read_native_calls") or totals.get("materializations")
             or totals.get("direct_prepare_calls") or totals.get("direct_retire_calls")):
@@ -585,8 +671,9 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
 def _check_direct_lifetime(summary):
     before = summary.get("direct_initial", {})
     closed = summary.get("direct_after_close", {})
+    local = summary.get("direct_options", {}).get("source") == "local-lease"
     if (before.get("direct_entries") != 64 or before.get("direct_prepare_calls") != 1
-            or closed.get("direct_registrations") != 1 or closed.get("direct_entries") != 0
+            or (not local and closed.get("direct_registrations") != 1) or closed.get("direct_entries") != 0
             or closed.get("direct_closed") != 1 or summary.get("sdk_reads")):
         raise ProbeError("incomplete direct preparation, isolation or release evidence")
 
@@ -608,13 +695,21 @@ def run(a):
         inputs.pop("window_pages")
         if len(work.refs[1]["pairs"]) != 108 or len(work.refs[1]["pages"]) != 28:
             raise ProbeError("unexpected HS-023 trace")
-        result, rows, traces = _arm(a, seq, work, adapter, pairs, pins)
+        if a.worker:
+            from .lab_worker import bridge
+            context = bridge(a, work, layer, adapter)
+        else:
+            context = nullcontext(None)
+        with context as worker:
+            result, rows, traces = _arm(a, seq, work, adapter, pairs, pins, worker=worker)
+        result.update(worker=worker.evidence if worker else None, pipeline=a.pipeline, tile_pages=a.tile_pages,
+                      tail_mode=a.tail, seal_every=a.seal_every)
         if a.arm in ("exact", "repeat", "overlap"):
             m = result["totals"]
             if (not m.get("read_sparse_pages") or m.get("read_sparse_fallback_pages")
                     or m.get("read_sparse_planned_bytes", 0) != m.get("read_sparse_raw_cold_bytes", 0)):
                 raise ProbeError("missing exact coverage or unexpected full-page fallback")
-        if a.arm in _DIRECT:
+        if a.arm in _RESIDENT:
             for row in rows:
                 _check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
             _check_direct_lifetime(result)
@@ -632,6 +727,9 @@ def run(a):
                       pack_reuse_bytes=int(os.getenv("HISPARSE_PACK_REUSE_BYTES", 0)),
                       native_libraries={k: sha256(lib.read_bytes()).hexdigest() for k, lib in (
                           ("resolve", a.resolver_lib), ("attention", a.attention_lib)) if lib})
+        if worker:
+            from .lab_worker import check_worker
+            check_worker(result, rows)
         return result, rows, traces
 
 
@@ -644,6 +742,11 @@ def arguments(argv=None):
     p.add_argument("--sequence", choices=("second", "decode"), default="second")
     p.add_argument("--placement", choices=("fixture", "local", "replica", "remote"), default="fixture")
     p.add_argument("--config", type=Path)
+    p.add_argument("--worker", action="store_true", help="run the Lab Worker and patched V4 decode method")
+    p.add_argument("--pipeline", choices=("sync", "event", "tiled"), default="sync")
+    p.add_argument("--tile-pages", type=int, default=8)
+    p.add_argument("--tail", choices=("commit", "private"), default="commit")
+    p.add_argument("--seal-every", type=int, default=0)
     p.add_argument("--direct-config", type=Path, help="private jetty and owner-service settings")
     p.add_argument("--direct-policy", choices=("exact", "scale-span", "adaptive"), default="exact")
     p.add_argument("--overread-bps", type=int, default=500, help="adaptive scale padding budget in basis points")

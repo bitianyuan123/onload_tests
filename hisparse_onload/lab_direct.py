@@ -7,16 +7,20 @@ import mmap
 from pathlib import Path
 import re
 import socket
+import struct
 import sys
 from threading import get_ident
 from time import perf_counter_ns
 
+import numpy as np
+
 from . import lab_control as control
-from .lab_fabric import COUNTERS, Endpoint, LOCAL, READ, WRITE, options, pinned_slab
+from .lab_fabric import COUNTERS, Endpoint, LOCAL, READ, WRITE, _Slice, options, pinned_slab
 from .ops import DrainError, _quarantined
 
 PITCH = 37440
 _ZERO_PAGE = bytes(PITCH)
+_WRITE_WINDOW = struct.Struct("!cIIII")
 
 
 def settings(cfg):
@@ -29,16 +33,41 @@ def settings(cfg):
         raise ValueError("invalid pinned host slab budget or alignment")
     if source not in ("borrow", "arena"):
         raise ValueError("source must be borrow or arena")
-    return dict(version=1, source=source, max_pages=pages, slab_bytes=size, **options(cfg))
+    tp_type, compact = cfg.get("tp_type", "rtp"), cfg.get("compact_io", True)
+    if tp_type not in ("rtp", "ctp") or type(compact) is not bool:
+        raise ValueError("invalid endpoint transport or compact_io")
+    return dict(version=2, source=source, max_pages=pages, slab_bytes=size, tp_type=tp_type,
+                compact_io=compact, **options(cfg))
 
 
 def _aligned(n):
     return (n + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
 
 
-def _validate(sources, ranges, capacity):
+def _window(total, offset, capacity):
+    if type(offset) is not int or not 0 <= offset < total:
+        raise ValueError("invalid slab offset")
+    if capacity is None:
+        return total - offset
+    if type(capacity) is not int or not 0 < capacity <= total - offset:
+        raise ValueError("invalid slab capacity")
+    return capacity
+
+
+def _validate(sources, ranges, capacity, compact=False):
+    if isinstance(ranges, np.ndarray) and (type(ranges) is not np.ndarray or ranges.ndim != 2
+            or ranges.shape[1] != 4 or ranges.dtype != np.uint32 or not ranges.flags.c_contiguous):
+        raise ValueError("expected contiguous uint32 range rows")
     if not 0 < len(ranges) <= control.MAX_RANGES or not 0 < len(sources) <= 4096:
         raise ValueError("invalid source or range count")
+    if isinstance(ranges, np.ndarray):
+        if compact:
+            # All rows and per-source bounds are checked by hso_lab_transfer_compact before any post.
+            size = int(ranges[-1, 2]) + int(ranges[-1, 3])
+            if not 0 < size <= capacity:
+                raise ValueError("invalid compact range size")
+            return ranges, size
+        ranges = ranges.tolist()
     pos = 0
     for i, off, dst, n in ranges:
         if (type(i) is not int or type(off) is not int or type(dst) is not int or type(n) is not int
@@ -46,7 +75,34 @@ def _validate(sources, ranges, capacity):
                 or dst != pos or not 0 <= off <= sources[i].size - n):
             raise ValueError("invalid compact range or source bounds")
         pos += n
-    return pos
+    return ranges, pos
+
+
+def _write_request(sources, ranges, offset, capacity, windowed):
+    tickets = [s.ticket for s in sources]
+    if not windowed:
+        return control.write_request(tickets, ranges)
+    header = _WRITE_WINDOW.pack(b"W", 0, len(tickets), offset, capacity)
+    return header + np.asarray(tickets, dtype=">u8").tobytes() + np.asarray(ranges, dtype=">u4").tobytes()
+
+
+def _unpack_write(payload, total):
+    if len(payload) < 5:
+        raise ValueError("truncated WRITE header")
+    if payload[1:5] != bytes(4):
+        tickets, ranges = control.unpack_write(payload)
+        return tickets, ranges, 0, total
+    if len(payload) < _WRITE_WINDOW.size:
+        raise ValueError("truncated WRITE window")
+    _, _, n, offset, capacity = _WRITE_WINDOW.unpack_from(payload)
+    _window(total, offset, capacity)
+    start = _WRITE_WINDOW.size + n * 8
+    count, tail = divmod(len(payload) - start, 16)
+    if not 0 < n <= 4096 or not 0 < count <= control.MAX_RANGES or tail:
+        raise ValueError("invalid WRITE window request")
+    tickets = np.frombuffer(payload, ">u8", n, _WRITE_WINDOW.size).tolist()
+    rows = np.frombuffer(payload, ">u4", offset=start).astype(np.uint32).reshape(count, 4)
+    return tickets, rows, offset, capacity
 
 
 def _confirmed(stats, size):
@@ -62,6 +118,10 @@ class Binding:
     offset: int
     size: int
     lease: object = None
+
+    def __post_init__(self):
+        handle = getattr(self.region, "handle", None)
+        self.native = _Slice(handle, self.offset, self.size) if handle else None
 
 
 class Owner:
@@ -164,10 +224,13 @@ class Owner:
     def write(self, payload):
         if self.read:
             raise PermissionError("WRITE on a READ session")
-        tickets, ranges = control.unpack_write(payload)
+        started = perf_counter_ns()
+        tickets, ranges, offset, capacity = _unpack_write(payload, self.destination.size)
         sources = [self.pages[ticket][0] for ticket in tickets]
-        size = _validate(sources, ranges, self.destination.size)
-        stats = self.endpoint.transfer(False, sources, self.destination, ranges)
+        ranges, size = _validate(sources, ranges, capacity, getattr(self.endpoint, "compact", False))
+        unpacked = perf_counter_ns()
+        stats = self.endpoint.transfer(False, sources, self.destination, ranges, offset=offset, capacity=capacity)
+        stats["write_unpack_ns"] = unpacked - started
         _confirmed(stats, size)
         return stats
 
@@ -238,7 +301,7 @@ def serve_session(sock, cfg, make_store, endpoint_factory=Endpoint):
 
 
 class DirectSession:
-    """One issuing thread. Only a completed GPU consumer can return the shared slot."""
+    """One issuing thread, up to two disjoint slots. Release each after its GPU event."""
 
     def __init__(self, cfg, namespace, mode, channel, endpoint, slab):
         self.config, self.endpoint, self.channel = settings(cfg), endpoint, channel
@@ -248,7 +311,8 @@ class DirectSession:
                               write_requests=0, prepare_calls=0, metadata_hits=0, transfer_ns=0,
                               registrations=0, retire_calls=0, source_copy_bytes=0)
         self.read = mode == "read"
-        self.active = self.closed = self.fault = False
+        self.active = {}
+        self.closed = self.fault = False
         self.destination = None
         if mode not in ("read", "write"):
             raise ValueError("invalid transfer mode")
@@ -300,10 +364,10 @@ class DirectSession:
         finally:
             self.counts["control_ns"] += perf_counter_ns() - start
 
-    def _idle(self):
+    def _idle(self, *, allow_active=False):
         if self.thread != get_ident():
             raise RuntimeError("URMA session requires a single issuer")
-        if self.closed or self.fault or self.active:
+        if self.closed or self.fault or (self.active and not allow_active):
             raise DrainError("Lab session closed, quarantined or awaiting GPU completion")
 
     def prepare(self, pages):
@@ -340,19 +404,30 @@ class DirectSession:
         self.counts["owner_registrations"] = (1 if self.config["source"] == "arena"
                                                else self.counts["prepared_pages"])
 
-    def transfer(self, refs, ranges):
-        self._idle()
+    def transfer(self, refs, ranges, *, offset=0, capacity=None):
+        self._idle(allow_active=True)
         started = perf_counter_ns()
+        capacity = _window(self.destination.size, offset, capacity)
+        if len(self.active) >= 2 or any(offset < end and base < offset + capacity
+                                        for base, end in self.active.items()):
+            raise DrainError("destination reserved by an unfinished GPU consumer")
         sources = [self.table[ref] for ref in refs]
-        size = _validate(sources, ranges, self.destination.size)
+        compact = getattr(self.endpoint, "compact", False)
+        ranges, size = _validate(sources, ranges, capacity, compact)
         self.counts["metadata_hits"] += len(sources)
         self.counts["lookup_ns"] += perf_counter_ns() - started
         try:
             if self.read:
-                stats = self.endpoint.transfer(True, sources, self.destination, ranges)
+                stats = self.endpoint.transfer(True, sources, self.destination, ranges, offset=offset,
+                                               capacity=capacity)
             else:
                 self.counts["write_requests"] += 1
-                stats = self._request(control.write_request([s.ticket for s in sources], ranges))
+                encode = perf_counter_ns()
+                payload = _write_request(sources, ranges, offset, capacity, compact or capacity != self.destination.size)
+                rpc = perf_counter_ns()
+                stats = self._request(payload)
+                self.counts["write_encode_ns"] += rpc - encode
+                self.counts["write_rpc_ns"] += perf_counter_ns() - rpc
             _confirmed(stats, size)
             self.endpoint.visible()
         except (control.Rejected, OSError):
@@ -360,16 +435,17 @@ class DirectSession:
         except BaseException:
             self._poison()
             raise
-        self.active = True
+        self.active[offset] = offset + capacity
+        self.counts["peak_slots"] = max(len(self.active), self.counts["peak_slots"])
         self.counts["peak_inflight"] = max(stats.pop("peak_inflight"), self.counts["peak_inflight"])
         self.counts.update(stats)
         self.counts.update(transfers=1, transfer_ns=perf_counter_ns() - started)
-        return self.slab[:size]
+        return self.slab[offset:offset + size]
 
-    def release_buffer(self):
-        if not self.active or self.thread != get_ident():
-            raise RuntimeError("no consumable buffer on this thread")
-        self.active = False
+    def release_buffer(self, offset=0):
+        if type(offset) is not int or offset not in self.active or self.thread != get_ident():
+            raise RuntimeError("no consumable buffer at this offset on this thread")
+        del self.active[offset]
 
     def _drop(self, binding):
         if binding.region and binding.region is not self.arena:

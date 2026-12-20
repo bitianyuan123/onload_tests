@@ -128,12 +128,18 @@ int hso_lab_open(const char *device, uint32_t eid_index, uint32_t depth, uint32_
 
 int hso_lab_connect(void *handle, const uint8_t *peer_info)
 {
+    return hso_lab_connect_tp(handle, peer_info, 0);
+}
+
+int hso_lab_connect_tp(void *handle, const uint8_t *peer_info, uint32_t use_ctp)
+{
     endpoint *e = handle;
-    if (!e || !peer_info || e->closing || e->lane.peer)
+    if (!e || !peer_info || e->closing || e->lane.peer || use_ctp > 1)
         return -EINVAL;
     if (memcmp(peer_info, version, sizeof(version)))
         return -EPROTO;
-    urma_rjetty_t peer = {.trans_mode = URMA_TM_RM, .type = URMA_JETTY, .tp_type = URMA_RTP};
+    urma_rjetty_t peer = {.trans_mode = URMA_TM_RM, .type = URMA_JETTY,
+                           .tp_type = use_ctp ? URMA_CTP : URMA_RTP};
     uint32_t fields[3];
     memcpy(peer.jetty_id.eid.raw, peer_info + 8, URMA_EID_SIZE);
     memcpy(fields, peer_info + 24, sizeof(fields));

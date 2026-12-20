@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 
-from .lab_staged import _DIRECT, _check_direct, _check_direct_lifetime, _classify, _summarize
+from .lab_staged import _DIRECT, _RESIDENT, _check_direct, _check_direct_lifetime, _classify, _summarize
 from .owner_hint_bench import _latency
 
 
@@ -53,6 +53,9 @@ def _direct_report(rows, summary):
     timings = {k: _latency([r["metrics"].get(k, 0) for r in rows])
                for k in ("read_direct_plan_ns", "read_direct_visible_ns", "direct_control_ns", "direct_lookup_ns",
                          "direct_transfer_ns", "direct_post_ns", "direct_poll_ns", "read_direct_descriptors_ns",
+                         "direct_local_copy_ns", "direct_write_encode_ns", "direct_write_rpc_ns",
+                         "direct_marshal_ns", "direct_native_ns", "direct_write_unpack_ns", "direct_slot_wait_ns",
+                         "direct_scatter_gpu_ns", "read_scatter_gpu_ns", "read_tile_split_ns",
                          "gather_submit_ns", "gather_drain_release_ns") if k in totals}
     update = Counter()
     for row in rows:
@@ -76,10 +79,23 @@ def inspect(path, bpf=None):
     if s["status"] != "VERIFIED" or s.get("trace_dropped") or s.get("mapped_confirmed") is False:
         raise ValueError("incomplete path or activation evidence")
     rows = _load(path / "steps.jsonl")
+    if s.get("worker") is not None:
+        from .lab_worker import check_worker
+        check_worker(s, rows)
+    tail = s.get("tail_write", {})
+    writes = len(rows) // 4 if s["sequence"] == "decode" else 0
+    if s.get("tail_mode") == "private":
+        every = s["seal_every"] or 32
+        commits = (writes + every - 1) // every
+        if (tail.get("commits") != commits or tail.get("acknowledged") != writes
+                or tail.get("rows") != writes or tail.get("frozen_bytes") != commits * 37440):
+            raise ValueError("incomplete private tail acknowledgement")
+    elif tail:
+        raise ValueError("unexpected private writes")
     if s.get("window_used") or s.get("cache_after_close", {}).get("read_staged_cache_used_bytes"):
         raise ValueError("unreleased SDK window or cache")
     if "reclaim" in s:
-        versions = 64 + (len(rows) // 4 if s["sequence"] == "decode" else 0)
+        versions = 64 + tail.get("commits", writes)
         audit = s["reclaim"]
         if (audit["remaining"] or audit["versions"] != versions or audit["keys"] != versions * 3
                 or audit.get("clients", audit.get("endpoints")) != 2
@@ -96,15 +112,28 @@ def inspect(path, bpf=None):
             measured.append(row)
     if not measured or any(s[k] != v for k, v in _summarize(measured).items()):
         raise ValueError("stale or corrupt summary")
-    if s["arm"] in _DIRECT:
+    if s["arm"] in _RESIDENT:
         _check_direct_lifetime(s)
-        if (s["placement"] != "remote" or s.get("direct_policy") not in ("exact", "scale-span", "adaptive")
-                or any(s.get("a_replicas_" + phase) != 0 for phase in ("initial", "ready", "final"))):
-            raise ValueError("missing registered remote placement or setup evidence")
+        if s.get("pipeline", "sync") != "sync" and s["device"] == "cuda" and any(
+                row["metrics"].get("direct_slot_completions", 0) != row["metrics"].get("direct_transfers")
+                for row in rows):
+            raise ValueError("missing GPU completion evidence")
+        if s.get("direct_policy") not in ("exact", "scale-span", "adaptive"):
+            raise ValueError("unexpected resident read policy")
+        if s["arm"] in _DIRECT:
+            if (s["placement"] != "remote" or any(s.get("a_replicas_" + phase) != 0
+                                                   for phase in ("initial", "ready", "final"))):
+                raise ValueError("missing registered remote placement or setup evidence")
+        elif (s["placement"] not in ("local", "fixture") or s["direct_options"].get("source") != "local-lease"
+              or s["direct_after_close"].get("direct_local_lease_bytes") != 0):
+            raise ValueError("local lease or cleanup mismatch")
         for row in rows:
             _check_direct(s["arm"], row["metrics"], s["direct_policy"], s["direct_options"]["overread_bps"])
     signature = {k: s[k] for k in ("lab", "vllm", "device", "sequence", "timing", "diagnostic", "inputs",
                                     "resolver", "attention", "native_libraries", "warmup", "output_sha256")}
+    worker = s.get("worker")
+    if worker:
+        signature["worker"] = {k: worker[k] for k in ("worker_revision", "decode_sha256", "worker_manifest_sha256")}
     signature["trace"] = [(r["step"], r["misses"], r["newest"], r["pages"]) for r in measured]
     fingerprint = sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
     data = {k: s[k] for k in ("arm", "placement", "client", "export", "env", "pack_reuse_bytes",
@@ -112,14 +141,29 @@ def inspect(path, bpf=None):
     for k in ("acquire", "submit", "ipc_requested", "reclaim", "before_close_window_bytes", "cache", "cache_after_close", "a_replicas_initial", "a_replicas_ready", "a_replicas_final", "mapped_confirmed", "peak_window_bytes"):
         if k in s:
             data[k] = s[k]
-    if s["arm"] in _DIRECT:
+    if s["arm"] in _RESIDENT:
         for key in ("direct_policy", "direct_options", "direct_open_ns", "direct_prepare_ns", "direct_initial",
                     "direct_final", "direct_after_close"):
             data[key] = s[key]
     main = measured[1:] if s["sequence"] == "decode" and len(measured) > 1 else measured
     data.update(first=rows[0]["onload_ns"], active=_summarize(main),
                 p99_exploratory=len(main) < 1000, physical_urma_verified=None)
-    if s["arm"] in _DIRECT:
+    data.update({k: s[k] for k in ("worker", "pipeline", "tile_pages", "tail_mode", "seal_every",
+                                   "tail_write", "critical_path_ns", "sequence_wall_ns",
+                                   "write_profile", "direct_setup_profile") if k in s})
+    critical = sum(r["incremental_write_ns"] + r["wall_ns"] for r in measured) + tail.get("drain_ns", 0)
+    if s.get("critical_path_ns", critical) != critical:
+        raise ValueError("missing write or tail drain accounting")
+    data["step_including_write_ns"] = _latency([r["wall_ns"] + r["incremental_write_ns"] for r in main])
+    data["phase_ns"] = {k: _latency([r["metrics"].get(k, 0) for r in main])
+                        for k in ("read_native_ns", "acquire_ns", "read_ns", "read_checksum_ns",
+                                  "attention_submit_ns", "attention_validate_ns", "framework_gather_ns",
+                                  "framework_outside_direct_ns", "native_copy_submit_ns",
+                                  "stream_resolve_ns", "stream_onload_ns", "stream_attention_ns",
+                                  "gather_submit_ns", "gather_drain_release_ns", "read_scatter_gpu_ns",
+                                  "direct_scatter_gpu_ns", "read_lab_mapped_ns", "read_plan_ns")
+                        if k in data["active"]["totals"]}
+    if s["arm"] in _RESIDENT:
         data["direct_active"] = _direct_report(main, data["active"])
     if s["diagnostic"] and s["route"] == "staged":
         trace = path / "client.jsonl"

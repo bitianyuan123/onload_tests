@@ -20,6 +20,7 @@ typedef struct {
     const hso_urma_lane *lane;
     const hso_urma_slice *sources, *dst;
     const hso_lab_range *ranges;
+    const uint32_t *compact;
     uint32_t count, index, sge_limit, max_wrs;
     uint64_t consumed, serial;
     bool read;
@@ -59,12 +60,20 @@ static int check_slice(const hso_urma_lane *lane, const hso_urma_slice *slice, u
     return 0;
 }
 
+static inline hso_lab_range range_at(const plan *p, uint32_t index)
+{
+    if (!p->compact)
+        return p->ranges[index];
+    const uint32_t *r = p->compact + (size_t)index * 4;
+    return (hso_lab_range){r[1], r[2], r[3], r[0], 0};
+}
+
 static int validate(plan *p, uint32_t source_count)
 {
     const hso_urma_lane *lane = p->lane;
     if (!lane || !lane->send || !lane->send->urma_ctx || !lane->peer || !lane->cq ||
         !lane->max_write_bytes || !lane->max_src_sge || !p->dst || !p->sources ||
-        !source_count || !p->ranges || !p->count)
+        !source_count || (!p->ranges && !p->compact) || !p->count)
         return -EINVAL;
     const urma_jfs_cfg_t *sq = &lane->send->jetty_cfg.jfs_cfg;
     if (lane->send->urma_ctx != lane->peer->urma_ctx || lane->send->urma_ctx != lane->cq->urma_ctx ||
@@ -76,12 +85,16 @@ static int validate(plan *p, uint32_t source_count)
     if (rc)
         return rc;
     uint64_t next_dst = 0, max_wrs = 0;
+    uint32_t previous = UINT32_MAX;
     for (uint32_t i = 0; i < p->count; ++i) {
-        const hso_lab_range *r = &p->ranges[i];
-        if (r->source_index >= source_count || r->reserved || !r->length || r->dst_offset < next_dst)
+        hso_lab_range row = range_at(p, i);
+        const hso_lab_range *r = &row;
+        if (r->source_index >= source_count || r->reserved || !r->length || r->dst_offset < next_dst ||
+            (p->compact && r->dst_offset != next_dst))
             return -EINVAL;
         const hso_urma_slice *source = &p->sources[r->source_index];
-        if (!i || r->source_index != r[-1].source_index) {
+        if (r->source_index != previous) {
+            previous = r->source_index;
             rc = check_slice(lane, source, p->read ? URMA_ACCESS_READ : 0);
             if (rc)
                 return rc;
@@ -112,7 +125,8 @@ static void build_wr(plan *p, uint32_t slot, urma_jfs_wr_t *wr,
 {
     uint32_t bytes = 0, n = 0;
     while (p->index < p->count && bytes < p->lane->max_write_bytes) {
-        const hso_lab_range *r = &p->ranges[p->index];
+        hso_lab_range row = range_at(p, p->index);
+        const hso_lab_range *r = &row;
         const hso_urma_slice *source = &p->sources[r->source_index];
         uint64_t src = base(source) + r->src_offset + p->consumed;
         uint64_t dst = base(p->dst) + r->dst_offset + p->consumed;
@@ -229,11 +243,11 @@ static int poll_batch(const hso_urma_lane *lane, uint32_t limit, uint64_t deadli
     return error;
 }
 
-int hso_lab_transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_slice *sources,
-                     uint32_t source_count, const hso_urma_slice *destination,
-                     const hso_lab_range *ranges, uint32_t count, uint32_t depth,
-                     uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
-                     uint64_t *stats)
+static int transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_slice *sources,
+                    uint32_t source_count, const hso_urma_slice *destination,
+                    const hso_lab_range *ranges, const uint32_t *compact, uint32_t count, uint32_t depth,
+                    uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
+                    uint64_t *stats)
 {
     if (!stats)
         return -EINVAL;
@@ -241,7 +255,7 @@ int hso_lab_transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma
     if (read_op > 1 || !depth || depth > MAX_DEPTH || !chain || chain > HSO_URMA_CHAIN_MAX ||
         !cq_batch || cq_batch > HSO_URMA_CQ_MAX || !max_sge || max_sge > WRITE_SGES || !timeout_ms)
         return -EINVAL;
-    plan p = {.lane = lane, .sources = sources, .dst = destination, .ranges = ranges,
+    plan p = {.lane = lane, .sources = sources, .dst = destination, .ranges = ranges, .compact = compact,
               .count = count, .sge_limit = min_u32(max_sge, read_op ? READ_SGES : WRITE_SGES),
               .read = read_op != 0};
     int error = validate(&p, source_count);
@@ -277,4 +291,26 @@ int hso_lab_transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma
     if (!error && monotonic_ns() >= deadline)
         return -ETIMEDOUT;
     return error;
+}
+
+int hso_lab_transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_slice *sources,
+                     uint32_t source_count, const hso_urma_slice *destination,
+                     const hso_lab_range *ranges, uint32_t count, uint32_t depth,
+                     uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
+                     uint64_t *stats)
+{
+    return transfer(lane, read_op, sources, source_count, destination, ranges, NULL, count, depth,
+                    chain, cq_batch, max_sge, timeout_ms, stats);
+}
+
+int hso_lab_transfer_compact(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_slice *sources,
+                             uint32_t source_count, const hso_urma_slice *destination,
+                             const uint32_t *rows, uint32_t count, uint32_t depth,
+                             uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
+                             uint64_t *stats)
+{
+    if (count > 65536 || source_count > 4096)
+        return -E2BIG;
+    return transfer(lane, read_op, sources, source_count, destination, NULL, rows, count, depth,
+                    chain, cq_batch, max_sge, timeout_ms, stats);
 }

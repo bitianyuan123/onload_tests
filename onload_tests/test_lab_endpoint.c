@@ -19,7 +19,7 @@ static urma_jfc_t cq[2];
 static urma_jfr_t rq[2];
 static urma_jetty_t jetty[2];
 static urma_target_jetty_t peer[2];
-static uint32_t next_token;
+static uint32_t next_token, ctp_imports;
 
 urma_status_t urma_init(urma_init_attr_t *cfg)
 {
@@ -89,7 +89,8 @@ urma_jetty_t *urma_create_jetty(urma_context_t *c, urma_jetty_cfg_t *cfg)
 }
 urma_target_jetty_t *urma_import_jetty(urma_context_t *c, urma_rjetty_t *cfg, urma_token_t *token)
 {
-    assert(cfg->tp_type == URMA_RTP && cfg->type == URMA_JETTY && token && !token->token);
+    assert((cfg->tp_type == URMA_RTP || cfg->tp_type == URMA_CTP) && cfg->type == URMA_JETTY && token && !token->token);
+    ctp_imports += cfg->tp_type == URMA_CTP;
     ++live;
     urma_target_jetty_t *o = &peer[c->eid_index];
     o->urma_ctx = c;
@@ -202,6 +203,12 @@ int main(void)
     assert(hso_lab_close(A) == -EIO && !hso_lab_lane(A));
     fail_destroy = false;
     assert(!hso_lab_close(A) && !hso_lab_close(B) && !live && inits == stops && imports == 2);
+    assert(!ctp_imports);
+    assert(!hso_lab_open("mock", 0, 64, 6, &A, a));
+    assert(!hso_lab_open("mock", 1, 64, 6, &B, b));
+    assert(hso_lab_connect_tp(A, b, 2) == -EINVAL);
+    assert(!hso_lab_connect_tp(A, b, 1) && !hso_lab_connect_tp(B, a, 1));
+    assert(ctp_imports == 2 && !hso_lab_close(A) && !hso_lab_close(B));
     external = true;
     assert(!hso_lab_open("mock", 0, 64, 1, &A, a) && !hso_lab_close(A));
     assert(!live && inits == stops + 1);
