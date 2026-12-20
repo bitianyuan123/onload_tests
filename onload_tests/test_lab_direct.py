@@ -17,7 +17,7 @@ import numpy as np
 
 from hisparse_onload import DrainError
 from hisparse_onload import lab_control as ctl
-from hisparse_onload.lab_direct import DirectSession, Owner, PITCH, serve_session, settings
+from hisparse_onload.lab_direct import DirectSession, Owner, PITCH, _write_request, serve_session, settings
 from hisparse_onload.lab_fabric import Endpoint
 from hisparse_onload.testing import NativeKVFixture, load_test_sdk
 from .lab_direct_probe import probe
@@ -91,9 +91,13 @@ class ControlTest(unittest.TestCase):
     def test_credit_validation(self):
         for bad in ({"source": "auto"}, {"chain": 33}, {"chain": 4, "depth": 3},
                     {"max_sge": 14}, {"max_pages": -2}, {"slab_bytes": 1},
-                    {"tp_type": "auto"}, {"compact_io": 1}):
+                    {"tp_type": "auto"}, {"compact_io": 1}, {"binding_cache_entries": -1},
+                    {"binding_cache_entries": 17}, {"binding_cache_entries": True}):
             with self.assertRaises(ValueError):
                 settings(bad)
+
+    def test_cache_is_session_local(self):
+        self.assertEqual(settings({"binding_cache_entries": 0}), settings({"binding_cache_entries": 16}))
 
     def test_key_and_scope(self):
         kv = KV()
@@ -182,6 +186,82 @@ class NativeLab(unittest.TestCase):
                             self.assertGreater(s.stats()["direct_write_rpc_ns"], 0)
                     req.close()
                     self.assertEqual((b.window_used, kv.objects), (0, {}))
+
+    def test_ordered_binding_reuse_and_retirement(self):
+        for mode in ("read", "write"):
+            for source in ("arena", "borrow"):
+                with self.subTest(mode=mode, source=source):
+                    ns = "lab-" + uuid4().hex
+                    kv = KV()
+                    a, b = store(kv, ns), store(kv, ns)
+                    req = a.private_request()
+                    p = bytes(range(256)) * (PITCH // 256 + 1)
+                    x, y = (req.put(str(i), bytes([i]) + p[:PITCH-1]) for i in (1, 2))
+                    scope = req.store._source_scope
+                    cfg = dict(self.cfg, source=source, binding_cache_entries=2)
+                    with connected(cfg, ns, lambda _: b, mode) as s:
+                        s.prepare([(scope, x), (scope, y)])
+                        spans = np.array([(0, 0, 0, 1), (1, 0, 1, 1)], dtype=np.uint32)
+                        order = [x, y]
+                        self.assertEqual(s.transfer(order, spans), b"\x01\x02")
+                        s.release_buffer()
+                        old = _write_request([s.table[x], s.table[y]], spans, 0, 2, True)
+                        first = s.batches.entries[0][1]
+                        field = "native" if mode == "read" else "ticket_bytes"
+                        packed = getattr(first, field)
+                        order.reverse()
+                        self.assertEqual(s.transfer(order, spans), b"\x02\x01")
+                        s.release_buffer()
+                        spans[0, 1] = 9
+                        self.assertEqual(s.transfer([x, y], spans), b"\x08\x02")
+                        s.release_buffer()
+                        self.assertIs(getattr(s.batches.entries[0][1], field), packed)
+                        self.assertEqual(s.stats()["direct_binding_cache_hits"], 1)
+                        self.assertEqual(s.transfer([y], [(0, 0, 0, 1)]), b"\x02")
+                        s.release_buffer()
+                        self.assertEqual(s.stats()["direct_binding_cache_evictions"], 1)
+                        s.retire(x)
+                        self.assertEqual(s.stats()["direct_binding_cache_invalidations"], 1)
+                        self.assertRaises(KeyError, s.transfer, [x, y], spans)
+                        self.assertEqual(s.transfer([y], [(0, 0, 0, 1)]), b"\x02")
+                        s.release_buffer()
+                        self.assertEqual(s.stats()["direct_binding_cache_hits"], 2)
+                        s.prepare([(scope, x)])
+                        if mode == "write":
+                            self.assertRaises(ctl.Rejected, s._request, old)
+                        self.assertEqual(s.transfer([x, y], spans), b"\x08\x02")
+                        s.release_buffer()
+                        self.assertIsNot(s.batches.entries[0][1], first)
+                    stats = s.stats()
+                    self.assertEqual(stats["direct_binding_cache_entries"], 0)
+                    self.assertEqual(stats["direct_binding_cache_misses"], 4)
+                    for k in ("lookup_ns", "validate_ns", "prepare_rpc_ns", "install_ns", "marshal_ns"):
+                        self.assertGreater(stats["direct_" + k], 0)
+                    if mode == "read":
+                        self.assertLessEqual(stats["direct_native_validate_ns"], stats["direct_native_ns"])
+                    else:
+                        self.assertLessEqual(stats["direct_owner_native_validate_ns"], stats["direct_native_ns"])
+                        for k in ("binding_cache_hits", "binding_cache_misses", "binding_cache_invalidations"):
+                            self.assertEqual(stats["direct_owner_" + k], stats["direct_" + k])
+                        self.assertGreater(stats["direct_owner_lookup_ns"], 0)
+                    req.close()
+                    self.assertEqual((b.window_used, kv.objects), (0, {}))
+
+    def test_no_reuse(self):
+        ns = "lab-" + uuid4().hex
+        kv = KV()
+        a, b = store(kv, ns), store(kv, ns)
+        req = a.private_request()
+        ref = req.put("x", bytes(PITCH))
+        with connected(dict(self.cfg, binding_cache_entries=0), ns, lambda _: b, "write") as s:
+            s.prepare([(req.store._source_scope, ref)])
+            for _ in range(2):
+                self.assertEqual(s.transfer([ref], [(0, 0, 0, 4)]), bytes(4))
+                s.release_buffer()
+            self.assertFalse(s.batches.entries)
+        self.assertEqual(s.stats()["direct_binding_cache_hits"], 0)
+        self.assertEqual(s.stats()["direct_owner_binding_cache_misses"], 2)
+        req.close()
 
     def test_native_validation_precedes_first_post(self):
         for mode in ("read", "write"):

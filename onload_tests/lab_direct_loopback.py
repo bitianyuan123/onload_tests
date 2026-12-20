@@ -50,7 +50,8 @@ def replay(cfg, config, a):
         lab._check_direct_lifetime(result)
         for row in rows:
             lab._check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
-        if result["a_replicas_final"] or result["reclaim"]["remaining"]:
+        lab_expected = 64 + int(a.tail == "commit" and a.steps >= 4) if a.placement == "local" else 0
+        if result["a_replicas_final"] != lab_expected or result["reclaim"]["remaining"]:
             raise RuntimeError("unexpected replica or remaining keys")
         fields = ("direct_transfers", "direct_bytes", "direct_wr_count", "direct_sge_count", "direct_cqe_count",
                   "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges")
@@ -58,7 +59,7 @@ def replay(cfg, config, a):
         def select(metrics):
             return {k: metrics.get(k, 0) for k in fields}
 
-        return dict(op=a.arm.removeprefix("urma-"), policy=a.direct_policy, source=cfg["source"],
+        return dict(placement=a.placement, op=a.arm.removeprefix("urma-"), policy=a.direct_policy, source=cfg["source"],
                     worker=worker.evidence if worker else None,
                     pipeline=a.pipeline, tail=a.tail, tail_commits=result.get("tail_write", {}).get("commits"),
                     digest=result["output_sha256"], metrics=select(result["totals"]), reclaim=result["reclaim"],
@@ -75,6 +76,7 @@ def main(argv=None):
     parser.add_argument("--tail", choices=("commit", "private"), default="commit")
     parser.add_argument("--seal-every", type=int, default=0)
     parser.add_argument("--steps", type=int, default=128)
+    parser.add_argument("--local-owner", action="store_true")
     parser.add_argument("--site-shape", action="store_true", help="CTP, 6 SGE, arena, exact and adaptive")
     args = parser.parse_args(argv)
     if not 2 <= args.steps <= 128 or not 0 <= args.seal_every <= 32 or args.seal_every and args.tail != "private":
@@ -84,7 +86,10 @@ def main(argv=None):
             or config["local"] == config["owner"] or args.owner_id == args.consumer_id
             or config.get("backend", "datasystem") != "datasystem"):
         parser.error("use a disposable two-worker loopback DataSystem deployment")
-    flags = ["--lab-root", args.lab_root, "--vllm-root", args.vllm_root, "--placement", "remote",
+    if args.local_owner:
+        config["owner"] = dict(config["local"])
+    placement = "local" if args.local_owner else "remote"
+    flags = ["--lab-root", args.lab_root, "--vllm-root", args.vllm_root, "--placement", placement,
              "--config", args.config, "--owner-id", args.owner_id, "--consumer-id", args.consumer_id,
              "--sequence", "decode", "--steps", str(args.steps), "--verify-reclaim", "--out", ".", "--diagnose",
              "--pipeline", args.pipeline, "--tail", args.tail, "--seal-every", str(args.seal_every)]
@@ -93,7 +98,7 @@ def main(argv=None):
     reference = None
     with TemporaryDirectory() as tmp:
         cfg = setup_mock(Path(tmp), os.environ["HISPARSE_UMDK_INCLUDE_DIR"])
-        cfg.update(owner_id=args.owner_id, max_pages=96, depth=64, chain=16, cq_batch=16, max_sge=13)
+        cfg.update(owner_id=args.consumer_id if args.local_owner else args.owner_id, max_pages=96, depth=64, chain=16, cq_batch=16, max_sge=13)
         if args.site_shape:
             cfg.update(tp_type="ctp", max_sge=6)
         for source in (("arena",) if args.site_shape else ("borrow", "arena")):

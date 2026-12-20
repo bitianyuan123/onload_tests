@@ -11,6 +11,13 @@ tracepoint:raw_syscalls:sys_exit /pid == $1 && @entered[tid]/ {
     if (args->id == @nr[tid]) {
         $ns = nsecs - @entered[tid];
         @calls[args->id] = count();
+        if (tid == $1) {
+            @main_calls[args->id] = count();
+            @main_sys_ns[args->id] = sum($ns);
+        } else {
+            @other_calls[args->id] = count();
+            @other_sys_ns[args->id] = sum($ns);
+        }
         @sys_ns[args->id] = sum($ns);
         @sys_max_ns[args->id] = max($ns);
         @sys_us = hist($ns / 1000);

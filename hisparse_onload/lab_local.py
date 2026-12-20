@@ -1,6 +1,7 @@
 """Shared-memory C4 reads with bounded, version-specific DataSystem leases."""
 
-from collections import Counter
+from collections import Counter, OrderedDict
+import os
 import ctypes
 from threading import get_ident
 from time import perf_counter_ns
@@ -27,7 +28,11 @@ class LocalSession:
 
         self.thread = get_ident()
         self.store = store
-        self.config = dict(source="local-lease", max_pages=store.window_bytes // C4.page_bytes,
+        self.limit = int(os.getenv("HISPARSE_LAB_LOCAL_BINDINGS", "0"))
+        if not 0 <= self.limit <= 64:
+            raise ValueError("expected 0..64 local binding entries")
+        self.batches = OrderedDict()
+        self.config = dict(binding_cache_entries=self.limit, source="local-lease", max_pages=store.window_bytes // C4.page_bytes,
                            slab_bytes=slab_bytes)
         self.slab = torch.empty(slab_bytes, dtype=torch.uint8, pin_memory=device.type == "cuda")
         self.dst = memoryview(self.slab.numpy())
@@ -74,10 +79,24 @@ class LocalSession:
         if not (0 <= offset < offset + capacity <= len(self.dst)) or any(
                 offset < end and base < offset + capacity for base, end in self.active.items()):
             raise BufferError("local slot overlap or out of bounds")
-        sources = [self.table[ref] for ref in refs]
+        key = tuple(refs)
+        if self.pack:
+            table = self.batches.get(key) if self.limit else None
+            if table is None:
+                table = np.fromiter((self.table[ref][1] for ref in key), dtype=np.uintp, count=len(key))
+                self.counts["binding_cache_misses"] += 1
+                if self.limit:
+                    self.batches[key] = table
+                    if len(self.batches) > self.limit:
+                        self.batches.popitem(last=False)
+                        self.counts["binding_cache_evictions"] += 1
+            else:
+                self.batches.move_to_end(key)
+                self.counts["binding_cache_hits"] += 1
+        else:
+            sources = [self.table[ref] for ref in key]
         ready = perf_counter_ns()
         if self.pack:
-            table = np.asarray([s[1] for s in sources], dtype=np.uintp)
             matrix = np.asarray(ranges)
             if matrix.ndim != 2 or matrix.shape[1] != 4 or matrix.dtype.kind not in "ui":
                 raise ValueError("invalid local spans")
@@ -111,6 +130,10 @@ class LocalSession:
 
     def retire(self, ref):
         self._check()
+        for key in tuple(self.batches):
+            if ref in key:
+                del self.batches[key]
+                self.counts["binding_cache_invalidations"] += 1
         self.table[ref][0].release()
         del self.table[ref]
         self.counts["retire_calls"] += 1

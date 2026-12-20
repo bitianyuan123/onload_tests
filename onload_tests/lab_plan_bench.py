@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from hisparse_onload.lab_ranges import C4, plan_c4, planner_backend
+from hisparse_onload.lab_ranges import C4, _compiled, _native_tiles, plan_c4, planner_backend, tiles
 
 _MAX_BYTES = 9 * C4.page_bytes
 
@@ -73,18 +73,56 @@ def run(batches, policy, rounds):
         yield result
 
 
+def compare_tiles(batches, policy, rounds, width):
+    """Compare two ways to split the same indexed batch, excluding lookup and GPU work."""
+    if _native_tiles is None:
+        raise RuntimeError("rebuild _hisparse_c4_plan with tile support")
+    results = defaultdict(list)
+    for _, groups in batches:
+        refs = [ref for ref, _ in groups]
+        indexed = [(i, pairs) for i, (_, pairs) in enumerate(groups)]
+        if len(set(refs)) != len(refs):
+            raise ValueError("expected unique replay pages")
+        for repeat in range(rounds + 1):
+            for fused in ((False, True) if repeat % 2 == 0 else (True, False)):
+                begin = perf_counter_ns()
+                plan = _compiled(refs, indexed, _MAX_BYTES, policy, 500, False, width if fused else 0)
+                parts = plan if fused else list(tiles(plan, width))
+                elapsed = perf_counter_ns() - begin
+                if repeat:
+                    results[fused].append(elapsed)
+                    continue
+                data = [(x.refs, x.payload, x.useful, x.selected, x.ranges.tobytes(), x.scatter.tobytes())
+                        for x in parts]
+                if not fused:
+                    reference = data
+                elif data != reference:
+                    raise AssertionError("fused C4 tile mismatch")
+    for fused, values in results.items():
+        yield dict(fused=fused, policy=policy, tile_pages=width, count=len(values),
+                   plan_and_split_ns=dict(zip(("p50", "p95", "p99"),
+                                              map(int, np.percentile(values, [50, 95, 99])))))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lab-root", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--tile-pages", type=int, help="also compare indexed native plans and splitting")
     args = parser.parse_args()
+    if args.tile_pages is not None and not 1 <= args.tile_pages <= 65:
+        parser.error("select 1..65 pages per tile")
     if args.rounds < 2:
         parser.error("use at least two rounds for alternating order")
     batches = inputs(args.lab_root)
-    print(json.dumps(dict(scope="CPU only, sequential destination slots, pageable descriptor copy",
-                          batch_count=len(batches), rounds=args.rounds,
-                          measurements=[row for policy in ("exact", "adaptive", "scale-span")
-                                        for row in run(batches, policy, args.rounds)])))
+    policies = ("exact", "adaptive", "scale-span")
+    result = dict(scope="CPU only, sequential destination slots, pageable descriptor copy",
+                  batch_count=len(batches), rounds=args.rounds,
+                  measurements=[row for policy in policies for row in run(batches, policy, args.rounds)])
+    if args.tile_pages:
+        result["indexed_plan_tiles"] = [row for policy in policies
+                                        for row in compare_tiles(batches, policy, args.rounds, args.tile_pages)]
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

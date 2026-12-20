@@ -24,8 +24,9 @@ def cases():
             for width in (2, 28):
                 result[f"{place}-{method}-{width}"] = (
                     method, place, "--standard", "--acquire", str(width), "--submit", str(width))
-    for name, arm in (("local", "local-direct"), ("read", "urma-read"), ("write", "urma-write")):
-        base = (arm, "local" if name == "local" else "remote")
+    for name, arm in (("local", "local-direct"), ("read", "urma-read"), ("write", "urma-write"),
+                      ("loop-read", "urma-read"), ("loop-write", "urma-write")):
+        base = (arm, "local" if name == "local" or name.startswith("loop-") else "remote")
         result[name] = base
         for policy in ("adaptive", "scale-span"):
             result[name + "-" + policy] = (*base, "--direct-policy", policy)
@@ -37,8 +38,8 @@ def cases():
     return result
 
 
-def plan(names, rounds):
-    known = cases()
+def plan(names, rounds, *, known=None):
+    known = cases() if known is None else known
     if not 1 <= rounds <= 100 or not names or len(names) != len(set(names)) or set(names) - known.keys():
         raise ValueError("select distinct listed cases and 1..100 rounds")
     return [[*names] if i % 2 == 0 else list(reversed(names)) for i in range(rounds)]
@@ -52,7 +53,7 @@ def args_for(a, name, out, env):
             "--iterations", str(a.iterations), "--arm", arm, "--tile-pages", str(a.tile_pages),
             "--lab-root", env["LAB"], "--vllm-root", env["VLLM"], "--out", str(out)]
     if a.fixture:
-        if place == "remote" or arm in ("mapped", "native") or "--mapped" in flags:
+        if arm.startswith("urma-") or place == "remote" or arm in ("mapped", "native") or "--mapped" in flags:
             raise ValueError("CPU fixture only supports host baselines and local SDK")
     else:
         args.extend(["--device", "cuda", "--resolver-lib", env["RESOLVER_LIB"],
@@ -61,7 +62,7 @@ def args_for(a, name, out, env):
             args.extend(["--config", env["DS_BASE"], "--consumer-id", env["A_ID"], "--owner-id", env["B_ID"],
                          "--placement", place])
         if arm.startswith("urma-"):
-            args.extend(["--direct-config", env["DIRECT_A"]])
+            args.extend(["--direct-config", env["DIRECT_LOOP" if place == "local" else "DIRECT_A"]])
     if place != "memory":
         args.extend(["--verify-reclaim", "--window-bytes", str(68 * 37440)])
     if a.diagnose:
@@ -152,9 +153,71 @@ def report(root, orders):
                 statistic="whole-run pairs; pooled nearest-rank p99 with paired cluster bootstrap", cases=series)
 
 
+def child_env(env):
+    settings = dict(env)
+    inherit = settings.get("HISPARSE_LAB_MULTI_OMP", "0")
+    if inherit not in ("0", "1"):
+        raise ValueError("HISPARSE_LAB_MULTI_OMP must be 0 or 1")
+    if inherit == "0":
+        settings.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    return settings
+
+
+_ABLATIONS = {
+    "shape": ("HISPARSE_LAB_HOIST_SHAPE", "0", "1"),
+    "planner": ("HISPARSE_LAB_PLAN", "python", "native"),
+    "tiles": ("HISPARSE_LAB_FUSED_TILES", "0", "1"),
+    "h2d": ("HISPARSE_LAB_FUSE_H2D", "0", "1"),
+    "local-bindings": ("HISPARSE_LAB_LOCAL_BINDINGS", "0", "8"),
+}
+
+
+def _variants(a):
+    if not a.ablate:
+        return {name: (name, {}) for name in a.cases}
+    if len(a.cases) != 1:
+        raise ValueError("a paired ablation requires a single case")
+    case = a.cases[0]
+    arm, _, *flags = cases()[case]
+    if arm not in ("local-direct", "urma-read", "urma-write"):
+        raise ValueError("select a resident C4 case")
+    if a.ablate == "local-bindings" and arm != "local-direct":
+        raise ValueError("local binding comparison requires local lease mode")
+    if a.ablate == "h2d" and (a.fixture or "--mapped" in flags):
+        raise ValueError("fused H2D requires a non-mapped CUDA case")
+    if a.ablate == "tiles" and "tiled" not in flags:
+        raise ValueError("select a tiled case to compare native splitting")
+    common = {"HISPARSE_LAB_PLAN": "native"} if a.ablate == "tiles" else {}
+    if a.ablate == "planner":
+        common["HISPARSE_LAB_FUSED_TILES"] = "0"
+    key, off, on = _ABLATIONS[a.ablate]
+    return {"control": (case, {**common, key: off}), "candidate": (case, {**common, key: on})}
+
+
+def _confirm_variant(run, switches):
+    if not switches:
+        return
+    if any(run["runtime"]["flags"].get(key) != value for key, value in switches.items()):
+        raise ValueError("ablation settings were not propagated")
+    if "HISPARSE_LAB_FUSED_TILES" in switches:
+        expected = switches["HISPARSE_LAB_FUSED_TILES"] == "1"
+        if bool(run["active"]["totals"].get("read_direct_native_tiles")) != expected:
+            raise ValueError("unexpected native splitting path")
+    if "HISPARSE_LAB_PLAN" in switches and run["direct_options"]["planner"] != switches["HISPARSE_LAB_PLAN"]:
+        raise ValueError("unexpected planning backend")
+    if "HISPARSE_LAB_LOCAL_BINDINGS" in switches:
+        if run["direct_options"]["binding_cache_entries"] != int(switches["HISPARSE_LAB_LOCAL_BINDINGS"]):
+            raise ValueError("unexpected local bindings configuration")
+        totals = run["active"]["totals"]
+        bindings = sum(totals.get("direct_binding_cache_" + k, 0) for k in ("hits", "misses"))
+        if not bindings or bindings != totals["direct_transfers"]:
+            raise ValueError("local native binding path was not exercised")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cases", nargs="+", required=True, choices=sorted(cases()))
+    p.add_argument("--ablate", choices=sorted(_ABLATIONS))
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--steps", type=int, default=128)
     p.add_argument("--iterations", type=int, default=1024)
@@ -166,17 +229,24 @@ def main(argv=None):
     for k in ("dry-run", "fixture", "diagnose", "fence"):
         p.add_argument("--" + k, action="store_true")
     a = p.parse_args(argv)
-    orders = plan(a.cases, a.rounds)
+    if len(set(a.cases)) != len(a.cases):
+        p.error("select distinct cases")
+    variants = _variants(a)
+    orders = plan(list(variants), a.rounds, known=variants if a.ablate else None)
+    paths = [case for case, _ in variants.values()]
     if any("--tail" in cases()[n] for n in a.cases) and a.sequence != "decode":
         p.error("select decode for tail variants")
-    manifest = dict(orders=orders, owner_sessions=sum(cases()[n][0].startswith("urma-") for n in a.cases)*a.rounds,
+    manifest = dict(orders=orders, owner_sessions=sum(cases()[n][0].startswith("urma-") for n in paths)*a.rounds,
                     fixture=a.fixture, sequence=a.sequence, policy=a.policy, steps=a.steps,
                     tile_pages=a.tile_pages, iterations=a.iterations, warmup=a.warmup, diagnose=a.diagnose,
-                    fence=a.fence, flags={name: cases()[name] for name in a.cases})
+                    fence=a.fence, flags={name: cases()[case] for name, (case, _) in variants.items()},
+                    ablate=a.ablate, variants=variants)
+    local = sum(n.startswith("loop-") for n in paths) * a.rounds
+    manifest.update(local_owner_sessions=local, remote_owner_sessions=manifest["owner_sessions"] - local)
     print(json.dumps(manifest), flush=True)
     if a.dry_run:
         return
-    env = dict(os.environ)
+    env = child_env(os.environ)
     for name in a.cases:
         args_for(a, name, a.out, env)
     a.out.mkdir(mode=0o700, exist_ok=False, parents=True)
@@ -185,9 +255,12 @@ def main(argv=None):
     for r, order in enumerate(orders):
         root = a.out / f"r{r:03d}"
         for name in order:
-            cmd = [sys.executable, "-B", "-m", "onload_tests.lab_staged", *args_for(a, name, root/name, env)]
-            subprocess.run(cmd, check=True, env=env)
+            case, overrides = variants[name]
+            cmd = [sys.executable, "-B", "-m", "onload_tests.lab_staged", *args_for(a, case, root/name, env)]
+            subprocess.run(cmd, check=True, env={**env, **overrides})
         data = lab_review.compare([root / name for name in order])
+        for name, run in zip(order, data["runs"], strict=True):
+            _confirm_variant(run, variants[name][1])
         (root / "comparison.json").write_text(json.dumps(data, allow_nan=False) + "\n")
     result = report(a.out, orders)
     (a.out / "paired.json").write_text(json.dumps(result, allow_nan=False, indent=2) + "\n")

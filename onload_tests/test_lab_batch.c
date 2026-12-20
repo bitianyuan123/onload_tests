@@ -178,8 +178,10 @@ static void random_batches(void)
         verify(ranges, n);
         setup(t & 1, NONE);
         ++rows[(n-1)*4+2];
-        assert(hso_lab_transfer_compact(&lane, read_op, sources, 2, &dest, rows, n,
-                                        depth, 16, 8, 6, 500, stats) == -EINVAL && !posts);
+        uint64_t validation = UINT64_MAX;
+        assert(hso_lab_transfer_compact_timed(&lane, read_op, sources, 2, &dest, rows, n, depth, 16,
+                                              8, 6, 500, stats, &validation) == -EINVAL && !posts);
+        assert(validation != UINT64_MAX);
     }
 }
 

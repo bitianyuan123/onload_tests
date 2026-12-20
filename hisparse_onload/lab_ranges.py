@@ -14,11 +14,13 @@ from .layout import RowLayout, Segment
 
 
 try:
-    from _hisparse_c4_plan import plan as _native_plan
+    import _hisparse_c4_plan as _extension
+    _native_plan = _extension.plan
+    _native_tiles = getattr(_extension, "plan_tiles", None)
 except ModuleNotFoundError as exc:
     if exc.name != "_hisparse_c4_plan":
         raise
-    _native_plan = None
+    _native_plan = _native_tiles = None
 
 
 def planner_backend():
@@ -46,11 +48,34 @@ class C4Plan:
     useful: int
 
 
+_POLICIES = ("exact", "scale-span", "adaptive")
+
+
+def _unpack(refs, encoded, slow):
+    wire, spans, payload, selected, useful = encoded
+    ranges = np.frombuffer(wire, dtype=np.uint32).reshape(-1, 4)
+    scatter = np.frombuffer(spans, dtype=np.int64).reshape(-1, 3)
+    return C4Plan(refs, ranges, scatter.tolist() if slow else scatter, payload, selected, useful)
+
+
+def _compiled(pages, indexed, capacity, policy, bps, slow, tile_pages=0):
+    if policy not in _POLICIES or not 0 <= bps <= 10000:
+        raise ValueError("invalid C4 range policy")
+    refs = list(pages)
+    try:
+        if not tile_pages:
+            return _unpack(refs, _native_plan(indexed, capacity, _POLICIES.index(policy), bps), slow)
+        parts = _native_tiles(indexed, capacity, _POLICIES.index(policy), bps, tile_pages)
+    except OverflowError as exc:
+        raise ValueError("C4 integer out of range") from exc
+    return [_unpack(refs[i:i + tile_pages], item, slow)
+            for i, item in zip(range(0, len(refs), tile_pages), parts, strict=True)]
+
+
 def plan_c4(groups, destination_bytes, policy, *, overread_bps=500):
     """Deduplicate source rows and preserve fan-out. Span addresses use byte offsets."""
-    policies = ("exact", "scale-span", "adaptive")
     overread_bps, destination_bytes = index(overread_bps), index(destination_bytes)
-    if policy not in policies or not 0 <= overread_bps <= 10000:
+    if policy not in _POLICIES or not 0 <= overread_bps <= 10000:
         raise ValueError("invalid C4 range policy")
     slow = environ.get("HISPARSE_LAB_SLOW_SCATTER") == "1"
     if planner_backend() == "native":
@@ -59,14 +84,7 @@ def plan_c4(groups, destination_bytes, policy, *, overread_bps=500):
             if ref.size != C4.page_bytes:
                 raise ValueError("wrong C4 object size")
             indexed.append((pages.setdefault(ref, len(pages)), pairs))
-        try:
-            wire, spans, payload, selected, useful = _native_plan(
-                indexed, destination_bytes, policies.index(policy), overread_bps)
-        except OverflowError as exc:
-            raise ValueError("C4 integer out of range") from exc
-        ranges = np.frombuffer(wire, dtype=np.uint32).reshape(-1, 4)
-        scatter = np.frombuffer(spans, dtype=np.int64).reshape(-1, 3)
-        return C4Plan(list(pages), ranges, scatter.tolist() if slow else scatter, payload, selected, useful)
+        return _compiled(pages, indexed, destination_bytes, policy, overread_bps, slow)
     by_ref, slots = {}, {}
     for ref, pairs in groups:
         if ref.size != C4.page_bytes:
@@ -165,6 +183,19 @@ class C4Consumer:
             self.payload = torch.empty(_MAX_ROWS * (576 + 512), dtype=torch.uint8, device=device)
         self.done = torch.cuda.Event(blocking=True)
         self.timing = None
+        self.window = self.window_words = None
+
+    def bind_slot(self, window):
+        if window is None:
+            self.window = self.window_words = None
+            return
+        import torch
+
+        if (self.mapped or window.device.type != "cpu" or window.dtype != torch.uint8
+                or window.ndim != 1 or not window.is_contiguous() or not window.is_pinned()
+                or window.data_ptr() % 8 or window.numel() % 8):
+            raise ValueError("expected an aligned pinned transfer slot")
+        self.window, self.window_words = window, window.numpy().view(np.int64)
 
     def measure(self):
         import torch
@@ -195,7 +226,16 @@ class C4Consumer:
             raise ValueError("wrong CUDA stream device")
         size = len(plan.scatter)
         start = perf_counter_ns()
-        self.host[:size] = plan.scatter
+        fused = self.window is not None
+        total = plan.payload + size * 24
+        if fused:
+            if (source.data_ptr() != self.window.data_ptr() or plan.payload % 8
+                    or total > min(self.window.numel(), self.payload.numel())):
+                raise ValueError("C4 payload and descriptors exceed their reserved slot")
+            self.window_words[plan.payload//8:total//8].reshape(size, 3)[:] = plan.scatter
+            source = self.window[:total]
+        else:
+            self.host[:size] = plan.scatter
         prepared = perf_counter_ns()
         with torch.cuda.device(dst.device), torch.cuda.stream(stream):
             if torch.cuda.is_current_stream_capturing():
@@ -203,16 +243,29 @@ class C4Consumer:
             try:
                 if self.timing:
                     self.timing[0].record(stream)
+                    entered = perf_counter_ns()
                 if self.mapped:
                     data, descriptors = source, self.plan
+                elif fused:
+                    data = self.payload[:total]
+                    descriptors = data[plan.payload:]
                 else:
                     data, descriptors = self.payload[:plan.payload], self.device_plan[:size]
+                if self.timing:
+                    viewed = perf_counter_ns()
+                if not self.mapped:
                     data.copy_(source, non_blocking=True)
-                    descriptors.copy_(self.plan[:size], non_blocking=True)
+                    if not fused:
+                        if self.timing:
+                            copied = perf_counter_ns()
+                        descriptors.copy_(self.plan[:size], non_blocking=True)
+                if self.timing:
+                    launch = perf_counter_ns()
                 status = self.kernel(data.data_ptr(), dst.data_ptr(), descriptors.data_ptr(), size, stream.cuda_stream)
                 if status:
                     raise RuntimeError(f"CUDA C4 scatter failed ({status})")
                 if self.timing:
+                    launched = perf_counter_ns()
                     self.timing[1].record(stream)
                 self.done.record(stream)
                 posted = perf_counter_ns()
@@ -227,7 +280,21 @@ class C4Consumer:
         counters = dict(gather_submit_ns=posted - prepared, gather_drain_release_ns=perf_counter_ns() - posted,
                         read_direct_descriptors_ns=prepared - start, read_direct_descriptor_bytes=24 * size,
                         read_direct_h2d_bytes=0 if self.mapped else plan.payload + size * 24,
-                        read_direct_h2d_calls=0 if self.mapped else 2)
+                        read_direct_h2d_calls=0 if self.mapped else (1 if fused else 2))
+        if fused:
+            counters["read_direct_fused_h2d_calls"] = 1
+        if self.timing:
+            counters.update(gather_context_ns=entered - prepared, gather_views_ns=viewed - entered,
+                            gather_event_record_ns=posted - launched)
+            if self.mapped:
+                counters["gather_mapped_launch_ns"] = launched - viewed
+            else:
+                counters["gather_kernel_launch_ns"] = launched - launch
+                if fused:
+                    counters["gather_fused_h2d_ns"] = launch - viewed
+                else:
+                    counters.update(gather_payload_h2d_ns=copied - viewed,
+                                    gather_descriptor_h2d_ns=launch - copied)
         if gpu_ns is not None:
             counters["read_scatter_gpu_ns"] = gpu_ns
         if self.mapped:
@@ -270,9 +337,23 @@ class DirectGather:
         self.pipeline, self.tile_pages = pipeline, tile_pages
         self.bindings, self.pending = {}, {}
         self.consumers, self.next_slot = (consumer, second), 0
+        self.trace = None
+        self.native = self.fused_tiles = None
+        self.slow = environ.get("HISPARSE_LAB_SLOW_SCATTER") == "1"
+        self.fuse_h2d = (environ.get("HISPARSE_LAB_FUSE_H2D") == "1"
+                         and hasattr(consumer, "bind_slot") and not consumer.mapped)
 
     def prepare(self, pages):
         self.drain()
+        if self.native is None:
+            self.native = planner_backend() == "native"
+            self.fused_tiles = (self.pipeline == "tiled" and self.native and _native_tiles is not None
+                                and environ.get("HISPARSE_LAB_FUSED_TILES", "1") == "1")
+        if self.fuse_h2d and self.consumer.window is None:
+            count = 1 if self.pipeline == "sync" else 2
+            capacity = self.session.config["slab_bytes"] // count
+            for i in range(count):
+                self.consumers[i].bind_slot(self.session.slab[i * capacity:(i + 1) * capacity])
         additions = {}
         try:
             for page in pages:
@@ -330,6 +411,10 @@ class DirectGather:
     def close(self):
         try:
             self.drain()
+            if self.fuse_h2d:
+                for consumer in self.consumers:
+                    if consumer is not None:
+                        consumer.bind_slot(None)
             self.session.close()
         except BaseException as exc:
             ops._quarantined.append(self)
@@ -368,6 +453,9 @@ class DirectGather:
             self.session.release_buffer(offset)
         if async_copy:
             self.next_slot ^= 1
+        if self.trace is not None:
+            self.trace.append(("direct_visible", begin, visible))
+            self.trace.append(("scatter_host", visible, perf_counter_ns()))
         counters.update(read_direct_visible_ns=visible - begin, read_submits=1, read_waits=1)
         return counters
 
@@ -380,36 +468,59 @@ class DirectGather:
         dst = reads[0][2][1]
         if dst.ndim != 1 or not dst.is_contiguous() or dst.dtype != torch.uint8:
             raise ValueError("expected a contiguous C4 byte view")
-        groups, tails = [], []
+        groups, tails, pages = [], [], {}
         tx = None
         for transfer, request, item in reads:
             ref, destination, src, target, pairs = item
-            if request is not None or dst is not destination or src != C4 or target != C4:
+            if (request is not None or dst is not destination
+                    or (src is not C4 and src != C4) or (target is not C4 and target != C4)):
                 raise ValueError("invalid Lab C4 layout")
             if isinstance(ref, PrivateTail) and transfer is ref and ref.transfer.store._parent is self.store:
                 tails.append((ref, item))
                 continue
-            if ref not in self.bindings or self.bindings[ref][0] is not transfer.store:
+            binding = self.bindings.get(ref)
+            if binding is None or binding[0] is not transfer.store:
                 raise ValueError("invalid or retired Lab C4 binding")
             tx = transfer
-            groups.append((ref, pairs))
-        for ref, item in tails:
-            ref.gather_batch([item], stream=stream)
+            groups.append((pages.setdefault(ref, len(pages)) if self.native else ref, pairs))
+        if groups:
+            if self.native:
+                plan = _compiled(pages, groups, dst.numel(), self.policy, self.overread_bps, self.slow,
+                                 self.tile_pages if self.fused_tiles else 0)
+            else:
+                plan = plan_c4(groups, dst.numel(), self.policy, overread_bps=self.overread_bps)
+        planned = perf_counter_ns()
+        if self.trace is not None:
+            self.trace.append(("c4_plan", started, planned))
+        if tails:
+            for ref, item in tails:
+                ref.gather_batch([item], stream=stream)
+            if self.trace is not None:
+                self.trace.append(("private_tail", planned, perf_counter_ns()))
         if not groups:
             return
-        plan = plan_c4(groups, dst.numel(), self.policy, overread_bps=self.overread_bps)
-        planned = perf_counter_ns()
         counters = Counter()
-        parts = tiles(plan, self.tile_pages) if self.pipeline == "tiled" else (plan,)
-        split = planned
+        split_tiles = self.pipeline == "tiled" and not self.fused_tiles
+        if self.fused_tiles:
+            parts = plan
+            counters["read_direct_native_tiles"] = len(parts)
+        else:
+            parts = tiles(plan, self.tile_pages) if split_tiles else (plan,)
+        split = perf_counter_ns() if split_tiles else 0
+        payload = useful = selected = ranges = page_count = 0
         for part in parts:
-            if self.pipeline == "tiled":
+            if split_tiles:
                 counters["read_tile_split_ns"] += perf_counter_ns() - split
             counters.update(self._copy(part, dst, stream))
-            if self.pipeline == "tiled":
+            payload += part.payload
+            useful += part.useful
+            selected += part.selected
+            ranges += len(part.ranges)
+            page_count += len(part.refs)
+            if split_tiles:
                 split = perf_counter_ns()
-        counters.update(read_direct_plan_ns=planned - started, read_direct_ranges=len(plan.ranges),
-                        read_direct_planned_bytes=plan.payload, read_direct_useful_bytes=plan.useful,
-                        read_direct_extra_bytes=plan.payload - plan.useful)
-        tx._record("read", started, len(plan.refs) * C4.page_bytes, plan.selected, "direct",
-                   counters, pages=len(plan.refs))
+        counters.update(read_direct_plan_ns=planned - started, read_direct_ranges=ranges,
+                        read_direct_planned_bytes=payload, read_direct_useful_bytes=useful,
+                        read_direct_extra_bytes=payload - useful)
+        tx._record("read", started, page_count * C4.page_bytes, selected, "direct",
+                   counters, pages=page_count)

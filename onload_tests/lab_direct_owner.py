@@ -23,11 +23,14 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--direct-config", required=True, type=Path)
     parser.add_argument("--sessions", type=int, default=1)
+    parser.add_argument("--local-owner", action="store_true", help="use the consumer node as DS owner for loopback")
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
     cfg = json.loads(args.direct_config.read_text())
     if args.sessions < 1 or not cfg["owner_id"] or config.get("backend", "datasystem") != "datasystem":
         parser.error("supply a positive session count and an isolated B worker")
+    if args.local_owner:
+        config["owner"] = dict(config["local"])
     settings(cfg)
     with socket.create_server((cfg["host"], cfg["port"]), backlog=1) as server:
         print("LISTENING", flush=True)

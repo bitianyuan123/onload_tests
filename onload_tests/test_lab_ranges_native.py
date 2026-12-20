@@ -89,3 +89,68 @@ class C4FastPlanTest(unittest.TestCase):
         self.assertEqual(result.selected, 513*584)
         self.assertEqual(result.payload, result.useful)
         self.assertIsInstance(plan(pages, "native", slow=True).scatter, list)
+
+    @unittest.skipUnless(ranges._native_tiles, "requires fused C4 planning")
+    def test_tiled_fanout_and_global_gap_budget(self):
+        groups = [(Ref(p), [(63, p*4), (0, p*4+1), (63, p*4+2), (p+2, p*4+3)]) for p in range(29)]
+        groups.extend([(Ref(2), [(0, 9), (63, 511)]), (Ref(3), []), (Ref(0), [(18, 512)])])
+        pages, indexed = {}, []
+        for ref, pairs in groups:
+            indexed.append((pages.setdefault(ref, len(pages)), pairs))
+        for policy in ("exact", "adaptive", "scale-span"):
+            for bps in (0, 87, 500, 10000):
+                full = plan(groups, "python", policy, bps)
+                for width in (1, 4, 8, 28, 29, 65):
+                    actual = ranges._compiled(pages, indexed, 9*37440, policy, bps, False, width)
+                    for tile, ref in zip(actual, ranges.tiles(full, width), strict=True):
+                        self.assertEqual((tile.refs, tile.payload, tile.selected, tile.useful),
+                                         (ref.refs, ref.payload, ref.selected, ref.useful))
+                        self.assertFalse(tile.ranges.flags.writeable)
+                        self.assertFalse(tile.scatter.flags.writeable)
+                        np.testing.assert_array_equal(tile.ranges, ref.ranges)
+                        np.testing.assert_array_equal(tile.scatter, ref.scatter)
+
+    @unittest.skipUnless(ranges._native_tiles, "requires fused C4 planning")
+    def test_tiled_validates_all_destinations_before_return(self):
+        for bad in ([], [(2, 3)], [(0, -1)], [(8, 513)], [(0, 2, 1)], [(24, 64)]):
+            with self.assertRaises(ValueError):
+                ranges._native_tiles([(0, [(3, 3)]), (1, bad)], 37440, 0, 0, 1)
+        with self.assertRaises(ValueError):
+            ranges._native_tiles([(0, [(3, 3)])], 37440, 0, 0, 0)
+
+    @unittest.skipUnless(ranges._native_tiles, "requires fused C4 planning")
+    def test_scratch_is_reentrant_and_outputs_stay_immutable(self):
+        outer = [(0, [(2, 7)]), (1, [(1, 0), (1, 8)])]
+        inner = [(0, [(63, 9)])]
+        expected = ranges._native_tiles(outer, 37440, 0, 0, 1)
+        inner_expected = ranges._native_plan(inner, 37440, 0, 0)
+
+        def nested():
+            yield outer[0]
+            self.assertEqual(ranges._native_plan(inner, 37440, 0, 0), inner_expected)
+            yield outer[1]
+
+        observed = ranges._native_tiles(nested(), 37440, 0, 0, 1)
+        self.assertEqual(ranges._native_plan(inner, 37440, 0, 0), inner_expected)
+        self.assertEqual(observed, expected)
+
+    @unittest.skipUnless(ranges._native_tiles, "requires fused C4 planning")
+    def test_two_interleaved_issuers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        barrier = Barrier(2, timeout=5)
+
+        def issue(row):
+            groups = [(0, [(row, 11)]), (1, [(row + 1, 12)])]
+
+            def interleave():
+                yield groups[0]
+                barrier.wait()
+                yield groups[1]
+
+            expected = ranges._native_tiles(groups, 37440, 0, 0, 1)
+            self.assertEqual(ranges._native_tiles(interleave(), 37440, 0, 0, 1), expected)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(issue, [21, 42]))

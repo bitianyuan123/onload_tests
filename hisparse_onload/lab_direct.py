@@ -2,6 +2,7 @@
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property
 import json
 import mmap
 from pathlib import Path
@@ -21,6 +22,8 @@ from .ops import DrainError, _quarantined
 PITCH = 37440
 _ZERO_PAGE = bytes(PITCH)
 _WRITE_WINDOW = struct.Struct("!cIIII")
+_OWNER_PROFILE = frozenset(("binding_cache_limit", "binding_cache_hits", "binding_cache_misses",
+                            "binding_cache_evictions", "binding_cache_invalidations", "lookup_ns", "validate_ns"))
 
 
 def settings(cfg):
@@ -33,6 +36,9 @@ def settings(cfg):
         raise ValueError("invalid pinned host slab budget or alignment")
     if source not in ("borrow", "arena"):
         raise ValueError("source must be borrow or arena")
+    entries = cfg.get("binding_cache_entries", 0)
+    if type(entries) is not int or not 0 <= entries <= 16:
+        raise ValueError("invalid local binding cache size")
     tp_type, compact = cfg.get("tp_type", "rtp"), cfg.get("compact_io", True)
     if tp_type not in ("rtp", "ctp") or type(compact) is not bool:
         raise ValueError("invalid endpoint transport or compact_io")
@@ -79,11 +85,12 @@ def _validate(sources, ranges, capacity, compact=False):
 
 
 def _write_request(sources, ranges, offset, capacity, windowed):
-    tickets = [s.ticket for s in sources]
     if not windowed:
-        return control.write_request(tickets, ranges)
-    header = _WRITE_WINDOW.pack(b"W", 0, len(tickets), offset, capacity)
-    return header + np.asarray(tickets, dtype=">u8").tobytes() + np.asarray(ranges, dtype=">u4").tobytes()
+        return control.write_request([s.ticket for s in sources], ranges)
+    header = _WRITE_WINDOW.pack(b"W", 0, len(sources), offset, capacity)
+    tickets = (sources.ticket_bytes if isinstance(sources, _BoundSources)
+               else np.asarray([s.ticket for s in sources], dtype=">u8").tobytes())
+    return header + tickets + np.asarray(ranges, dtype=">u4").tobytes()
 
 
 def _unpack_write(payload, total):
@@ -100,7 +107,7 @@ def _unpack_write(payload, total):
     count, tail = divmod(len(payload) - start, 16)
     if not 0 < n <= 4096 or not 0 < count <= control.MAX_RANGES or tail:
         raise ValueError("invalid WRITE window request")
-    tickets = np.frombuffer(payload, ">u8", n, _WRITE_WINDOW.size).tolist()
+    tickets = bytes(payload[_WRITE_WINDOW.size:start])
     rows = np.frombuffer(payload, ">u4", offset=start).astype(np.uint32).reshape(count, 4)
     return tickets, rows, offset, capacity
 
@@ -124,6 +131,57 @@ class Binding:
         self.native = _Slice(handle, self.offset, self.size) if handle else None
 
 
+class _BoundSources(tuple):
+    @cached_property
+    def native(self):
+        return (_Slice * len(self))(*(b.native for b in self))
+
+    @cached_property
+    def ticket_bytes(self):
+        return np.asarray([b.ticket for b in self], dtype=">u8").tobytes()
+
+
+class _BindingCache:
+    """Per-issuer MRU of complete ordered version sets. Ranges are always validated anew."""
+
+    def __init__(self, cfg):
+        self.limit = cfg.get("binding_cache_entries", 0) if cfg.get("compact_io", True) else 0
+        self.entries = []
+        self.hits = self.misses = self.evictions = self.invalidations = 0
+
+    def resolve(self, keys, table, *, owner=False):
+        wire = owner and isinstance(keys, bytes)
+        key = keys if wire else tuple(keys)
+        if not 0 < len(key) <= (4096 * 8 if wire else 4096):
+            raise ValueError("invalid number of source versions")
+        for i, (prior, batch) in enumerate(self.entries):
+            if prior == key:
+                if i:
+                    self.entries.insert(0, self.entries.pop(i))
+                self.hits += 1
+                return batch
+        if wire:
+            key_list = np.frombuffer(key, ">u8").tolist()
+        else:
+            key_list = key
+        values = [table[k][0] for k in key_list] if owner else [table[k] for k in key_list]
+        self.misses += 1
+        if not self.limit:
+            return values
+        batch = _BoundSources(values)
+        if len(self.entries) == self.limit:
+            self.entries.pop()
+            self.evictions += 1
+        self.entries.insert(0, (key, batch))
+        return batch
+
+    def retire(self, binding):
+        for i in range(len(self.entries) - 1, -1, -1):
+            if any(b is binding for b in self.entries[i][1]):
+                del self.entries[i]
+                self.invalidations += 1
+
+
 class Owner:
     """B retains immutable versions until the reader acknowledges local drain."""
 
@@ -135,20 +193,26 @@ class Owner:
         self.owner_id = cfg["owner_id"]
         self.sdk = sys.modules[type(store).__module__]
         self.pages, self.keys, self.sequence = {}, {}, 0
+        self.batches = _BindingCache(cfg)
         self.slots = list(reversed(range(self.config["max_pages"])))
         self.destination = self.arena = self.memory = None
-        self.closed = False
+        self.closed = self.report_close = False
+        self.lookup_ns = self.validate_ns = self.native_validate_ns = 0
 
     def start(self, hello):
         if hello["settings"] != self.config or hello["mode"] != ("read" if self.read else "write"):
             raise ValueError("Lab endpoint capabilities differ")
+        self.report_close = not self.read and hello.get("owner_profile") == 1
         self.endpoint.connect(hello["peer"])
         if not self.read:
             self.destination = self.endpoint.imported(hello["destination"], self.config["slab_bytes"], WRITE)
         if self.config["source"] == "arena":
             self.memory = mmap.mmap(-1, _aligned(len(self.slots) * PITCH))
             self.arena = self.endpoint.register(self.memory, READ if self.read else LOCAL)
-        return dict(peer=self.endpoint.info, arena=self.arena.wire if self.arena else None)
+        response = dict(peer=self.endpoint.info, arena=self.arena.wire if self.arena else None)
+        if self.report_close:
+            response["owner_profile"] = 1
+        return response
 
     def _open(self, records):
         if not 0 < len(records) <= len(self.slots):
@@ -213,6 +277,7 @@ class Owner:
 
     def retire(self, ticket):
         binding, key, slot = self.pages[ticket]
+        self.batches.retire(binding)
         if binding.lease is not None:
             binding.region.close()
             binding.lease.release()
@@ -226,10 +291,16 @@ class Owner:
             raise PermissionError("WRITE on a READ session")
         started = perf_counter_ns()
         tickets, ranges, offset, capacity = _unpack_write(payload, self.destination.size)
-        sources = [self.pages[ticket][0] for ticket in tickets]
+        lookup = perf_counter_ns()
+        sources = self.batches.resolve(tickets, self.pages, owner=True)
+        resolved = perf_counter_ns()
         ranges, size = _validate(sources, ranges, capacity, getattr(self.endpoint, "compact", False))
         unpacked = perf_counter_ns()
+        self.lookup_ns += resolved - lookup
+        self.validate_ns += unpacked - resolved
         stats = self.endpoint.transfer(False, sources, self.destination, ranges, offset=offset, capacity=capacity)
+        if getattr(self.endpoint, "validation", None) is not None:
+            self.native_validate_ns += self.endpoint.validation.value
         stats["write_unpack_ns"] = unpacked - started
         _confirmed(stats, size)
         return stats
@@ -260,8 +331,19 @@ class Owner:
             return {}
         if msg["op"] != "close":
             raise ValueError("unsupported control command")
+        response = dict(closed=True)
+        if self.report_close:
+            response["owner_profile"] = dict(binding_cache_limit=self.batches.limit,
+                                             binding_cache_hits=self.batches.hits,
+                                             binding_cache_misses=self.batches.misses,
+                                             binding_cache_evictions=self.batches.evictions,
+                                             binding_cache_invalidations=self.batches.invalidations,
+                                             lookup_ns=self.lookup_ns, validate_ns=self.validate_ns)
+            if getattr(self.endpoint, "validation", None) is not None:
+                response["owner_profile"]["native_validate_ns"] = self.native_validate_ns
         self.close()
-        return dict(closed=True, remaining=self.store.window_used)
+        response["remaining"] = self.store.window_used
+        return response
 
 
 def _namespace(value):
@@ -307,12 +389,13 @@ class DirectSession:
         self.config, self.endpoint, self.channel = settings(cfg), endpoint, channel
         self.thread = get_ident()
         self.table, self.slab, self.arena = {}, slab, None
+        self.batches = _BindingCache(cfg)
         self.counts = Counter(transfers=0, bytes=0, wr_count=0, cqe_count=0, control_calls=0,
                               write_requests=0, prepare_calls=0, metadata_hits=0, transfer_ns=0,
                               registrations=0, retire_calls=0, source_copy_bytes=0)
         self.read = mode == "read"
         self.active = {}
-        self.closed = self.fault = False
+        self.closed = self.fault = self.report_close = False
         self.destination = None
         if mode not in ("read", "write"):
             raise ValueError("invalid transfer mode")
@@ -322,7 +405,7 @@ class DirectSession:
             if self.destination.size != self.config["slab_bytes"]:
                 raise ValueError("wrong DMA slab size")
             self.counts["registrations"] += 1
-            hello = dict(settings=self.config, namespace=namespace, mode=mode,
+            hello = dict(settings=self.config, namespace=namespace, mode=mode, owner_profile=int(not self.read),
                          peer=endpoint.info, destination=self.destination.wire)
             try:
                 reply = self._request(control.encode(hello))
@@ -331,6 +414,8 @@ class DirectSession:
                 endpoint.close()
                 self.closed = True
                 raise
+            self.report_close = not self.read and reply.get("owner_profile") == 1
+            self.config = dict(self.config, binding_cache_entries=self.batches.limit)
             endpoint.connect(reply["peer"])
             if self.read and self.config["source"] == "arena":
                 self.arena = endpoint.imported(reply["arena"], _aligned(PITCH * self.config["max_pages"]), READ)
@@ -378,7 +463,10 @@ class DirectSession:
         if len(self.table) + len(additions) > self.config["max_pages"]:
             raise BufferError("Lab replica capacity exceeded")
         records = [[scope, ref.to_dict()] for ref, scope in additions.items()]
-        response = self._request(control.encode(dict(op="prepare", records=records)))
+        payload = control.encode(dict(op="prepare", records=records))
+        begin = perf_counter_ns()
+        response = self._request(payload)
+        received = perf_counter_ns()
         bindings = response["bindings"]
         used = {b.ticket for b in self.table.values()}
         offsets = {b.offset for b in self.table.values()}
@@ -398,7 +486,8 @@ class DirectSession:
                 region = self.endpoint.imported(wire, ref.size, READ)
                 self.counts["imports"] += 1
             self.table[ref] = Binding(ticket, region, offset, ref.size)
-        self.counts.update(prepare_calls=1, prepared_pages=len(additions))
+        self.counts.update(prepare_calls=1, prepared_pages=len(additions), prepare_rpc_ns=received-begin,
+                           install_ns=perf_counter_ns()-received)
         for name in ("owner_acquire_ns", "owner_install_ns", "source_copy_bytes"):
             self.counts[name] += response[name]
         self.counts["owner_registrations"] = (1 if self.config["source"] == "arena"
@@ -411,15 +500,20 @@ class DirectSession:
         if len(self.active) >= 2 or any(offset < end and base < offset + capacity
                                         for base, end in self.active.items()):
             raise DrainError("destination reserved by an unfinished GPU consumer")
-        sources = [self.table[ref] for ref in refs]
+        lookup = perf_counter_ns()
+        sources = self.batches.resolve(refs, self.table)
+        resolved = perf_counter_ns()
         compact = getattr(self.endpoint, "compact", False)
         ranges, size = _validate(sources, ranges, capacity, compact)
+        self.counts["validate_ns"] += (lookup - started) + (perf_counter_ns() - resolved)
         self.counts["metadata_hits"] += len(sources)
-        self.counts["lookup_ns"] += perf_counter_ns() - started
+        self.counts["lookup_ns"] += resolved - lookup
         try:
             if self.read:
                 stats = self.endpoint.transfer(True, sources, self.destination, ranges, offset=offset,
                                                capacity=capacity)
+                if getattr(self.endpoint, "validation", None) is not None:
+                    self.counts["native_validate_ns"] += self.endpoint.validation.value
             else:
                 self.counts["write_requests"] += 1
                 encode = perf_counter_ns()
@@ -454,6 +548,7 @@ class DirectSession:
     def retire(self, ref):
         self._idle()
         binding = self.table[ref]
+        self.batches.retire(binding)
         try:
             self._drop(binding)
             self._request(control.encode(dict(op="retire", ticket=binding.ticket)))
@@ -468,11 +563,18 @@ class DirectSession:
             return
         self._idle()
         try:
+            self.batches.entries.clear()
             for binding in self.table.values():
                 self._drop(binding)
             if self.arena:
                 self.arena.close()
             response = self._request(control.encode(dict(op="close")))
+            if self.report_close:
+                profile = response.pop("owner_profile", None)
+                if (type(profile) is not dict or profile.keys() - {"native_validate_ns"} != _OWNER_PROFILE
+                        or any(type(v) is not int or v < 0 for v in profile.values())):
+                    raise DrainError("invalid owner profile")
+                self.counts.update({"owner_" + k: v for k, v in profile.items()})
             if response != dict(closed=True, remaining=0):
                 raise DrainError("owner retained source bytes")
             self.table.clear()
@@ -489,6 +591,11 @@ class DirectSession:
     def stats(self):
         arena = self.config["source"] == "arena"
         return dict(direct_entries=len(self.table), direct_closed=int(self.closed),
+                    direct_binding_cache_limit=self.batches.limit,
+                    direct_binding_cache_entries=len(self.batches.entries),
+                    direct_binding_cache_hits=self.batches.hits, direct_binding_cache_misses=self.batches.misses,
+                    direct_binding_cache_evictions=self.batches.evictions,
+                    direct_binding_cache_invalidations=self.batches.invalidations,
                     direct_owner_lease_used_bytes=0 if arena else len(self.table) * PITCH,
                     direct_arena_capacity_bytes=_aligned(self.config["max_pages"] * PITCH) if arena else 0,
                     direct_slab_capacity_bytes=self.config["slab_bytes"],

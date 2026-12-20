@@ -48,8 +48,8 @@ def _options(a):
     if not 0 <= a.overread_bps <= 10000 or (a.overread_bps != 500 and a.direct_policy != "adaptive"):
         raise ProbeError("use --overread-bps 0..10000 with the adaptive policy")
     if direct:
-        if not a.direct_config or a.placement != "remote":
-            raise ProbeError("URMA replay requires --direct-config and remote DataSystem placement")
+        if not a.direct_config or a.placement not in ("local", "remote"):
+            raise ProbeError("URMA replay requires --direct-config with local or remote placement")
         if a.device != "cuda":
             raise Unsupported("direct URMA replay requires a CUDA consumer")
         if (a.acquire, a.submit) != (2, 2):
@@ -150,6 +150,10 @@ def _store(a):
     endpoints = [(config[k]["host"], config[k]["port"]) for k in ("local", "owner")]
     if endpoints[0] == endpoints[1]:
         raise ProbeError("expected different local and remote workers")
+    if a.arm in _DIRECT and a.direct_config is not None:
+        expected = a.consumer_id if a.placement == "local" else a.owner_id
+        if json.loads(a.direct_config.read_bytes()).get("owner_id") != expected:
+            raise ProbeError("URMA owner configuration does not match the requested placement")
     if a.placement == "local":
         config["owner"] = dict(config["local"])
     if a.ipc != "configured":
@@ -247,7 +251,7 @@ class Reader:
         self.direct.prepare(self.source.pages.values())
         finished = perf_counter_ns()
         fields = ("source", "max_pages", "slab_bytes", "chain", "depth", "cq_batch", "max_sge", "timeout_ms",
-                  "tp_type", "compact_io", "version")
+                  "tp_type", "compact_io", "version", "binding_cache_entries")
         return dict(direct_open_ns=prepared - opened, direct_prepare_ns=finished - prepared,
                     direct_options=dict(overread_bps=self.a.overread_bps, planner=planner_backend(),
                                         slow_scatter=os.getenv("HISPARSE_LAB_SLOW_SCATTER") == "1",
@@ -402,6 +406,9 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     extra = Counter()
     rows, latest = ref["pairs"], ref["latest"]
     native = a.arm == "native"
+    trace = None
+    if reader and reader.direct and a.diagnose:
+        trace = reader.direct.trace = []
     cpu = thread_time_ns()
     start = perf_counter_ns()
     if events:
@@ -441,6 +448,8 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if "framework_gather_ns" in extra and reader.direct:
         extra["framework_outside_direct_ns"] = extra["framework_gather_ns"] - totals.get("read_ns", 0)
     totals.update(extra)
+    if trace is not None:
+        reader.direct.trace = None
     if not torch.equal(out, baseline[step]) or not torch.isfinite(out).all():
         raise ProbeError("attention output differs from full history")
     if a.arm != "hbm":
@@ -457,6 +466,7 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
         for key, left, right in zip(("resolve", "onload", "attention"), events, events[1:]):
             totals["stream_" + key + "_ns"] = round(left.elapsed_time(right) * 1e6)
     return dict(step=step, start_ns=start, end_ns=end, wall_ns=end - start, thread_cpu_ns=cpu,
+                **({"subphases": trace} if trace is not None else {}),
                 resolve_submit_ns=resolved-start, plan_export_ns=exported-resolved, onload_ns=gathered-exported,
                 attention_and_drain_ns=end-gathered, misses=len(rows), newest=len(latest), pages=len(ref["pages"]),
                 output_sha256=digest(out), metrics=totals)
@@ -668,6 +678,20 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
         raise ProbeError("missing owner WRITE requests")
 
 
+def _check_gpu_submits(summary):
+    if summary["device"] != "cuda" or summary["arm"] not in _RESIDENT:
+        return
+    counts = summary["totals"]
+    mapped = summary.get("mapped_confirmed") is True
+    fused = summary.get("runtime", {}).get("fuse_h2d", False) and not mapped
+    batches = counts["direct_transfers"]
+    size = counts["direct_bytes"] + counts["read_direct_descriptor_bytes"]
+    if (counts.get("read_direct_h2d_calls", 0) != (0 if mapped else (1 if fused else 2) * batches)
+            or counts.get("read_direct_fused_h2d_calls", 0) != (batches if fused else 0)
+            or counts.get("read_direct_h2d_bytes", 0) != (0 if mapped else size)):
+        raise ProbeError("C4 submit count or payload/descriptor byte mismatch")
+
+
 def _check_direct_lifetime(summary):
     before = summary.get("direct_initial", {})
     closed = summary.get("direct_after_close", {})
@@ -678,9 +702,26 @@ def _check_direct_lifetime(summary):
         raise ProbeError("incomplete direct preparation, isolation or release evidence")
 
 
+def _runtime_profile(torch):
+    from threading import get_native_id
+
+    return dict(hoist_shape=os.getenv("HISPARSE_LAB_HOIST_SHAPE", "1") == "1",
+                fuse_h2d=os.getenv("HISPARSE_LAB_FUSE_H2D", "0") == "1",
+                threads=torch.get_num_threads(), interop_threads=torch.get_num_interop_threads(),
+                main_tid=get_native_id(), cpu_count=len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+                flags={name: os.getenv(name) for name in (
+                    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "HISPARSE_LAB_MULTI_OMP",
+                    "HISPARSE_LAB_HOIST_SHAPE", "HISPARSE_LAB_PLAN", "HISPARSE_LAB_SLOW_SCATTER",
+                    "HISPARSE_LAB_REUSE_ATTENTION", "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES",
+                    "HISPARSE_LAB_LOCAL_BINDINGS")})
+
+
 def run(a):
     import torch
 
+    if any(os.getenv(key, "0") not in {"0", "1"} for key in (
+            "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES", "HISPARSE_LAB_SLOW_SCATTER")):
+        raise ProbeError("Lab C4 switches require 0 or 1")
     if a.device == "cuda" and not torch.cuda.is_available():
         raise Unsupported("CUDA unavailable")
     switches = _options(a)
@@ -722,11 +763,13 @@ def run(a):
                       export=a.export if a.resolver_lib and a.arm not in ("native", "hbm") else None,
                       attention="lab_sm89" if a.attention_lib else "torch_reference",
                       route="staged" if a.arm in _DS else "memory", env=switches,
+                      runtime=_runtime_profile(torch),
                       physical_urma_verified=None, quantile="nearest_rank",
                       warmup=a.warmup if a.sequence == "second" else 0,
                       pack_reuse_bytes=int(os.getenv("HISPARSE_PACK_REUSE_BYTES", 0)),
                       native_libraries={k: sha256(lib.read_bytes()).hexdigest() for k, lib in (
                           ("resolve", a.resolver_lib), ("attention", a.attention_lib)) if lib})
+        _check_gpu_submits(result)
         if worker:
             from .lab_worker import check_worker
             check_worker(result, rows)

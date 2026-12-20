@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import os
 import runpy
 import subprocess
 import sys
@@ -56,10 +57,17 @@ def source_tree(lab_root, vllm_root):
     try:
         sys.path[:0] = [str(lab / "scripts"), str(lab / "standalone/hisparse-core/src")]
         _load(vllm / "plan_export.py", names[0])
+        hoist = os.getenv("HISPARSE_LAB_HOIST_SHAPE", "1")
+        if hoist not in ("1", "0"):
+            raise ProbeError("HISPARSE_LAB_HOIST_SHAPE must be 0 or 1")
+        bounds = (("        padding = []\n        for pair in pairs:",
+                   "        padding = []\n        hot_slots = destination.shape[0] * destination.shape[1]\n        for pair in pairs:"),
+                  ("if dst >= destination.shape[0] * destination.shape[1]:", "if dst >= hot_slots:"))
         source = _load(vllm / "external_source.py", names[1], (
             ("from vllm.v1.hisparse.plan_export import", "from _lab_host_plan import"),
             ("            gather_scoped(reads, stream=stream)",
-             '            getattr(self, "private_batch", gather_scoped)(reads, stream=stream)')))
+             '            getattr(self, "private_batch", gather_scoped)(reads, stream=stream)'),
+            *(bounds if hoist == "1" else ())))
         import hs083_sequence as seq
         import hs084_batch as pairs
         import hs086_cache as pins

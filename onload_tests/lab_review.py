@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 
-from .lab_staged import _DIRECT, _RESIDENT, _check_direct, _check_direct_lifetime, _classify, _summarize
+from .lab_staged import _DIRECT, _RESIDENT, _check_direct, _check_direct_lifetime, _check_gpu_submits, _classify, _summarize
 from .owner_hint_bench import _latency
 
 
@@ -54,7 +54,7 @@ def _direct_report(rows, summary):
                for k in ("read_direct_plan_ns", "read_direct_visible_ns", "direct_control_ns", "direct_lookup_ns",
                          "direct_transfer_ns", "direct_post_ns", "direct_poll_ns", "read_direct_descriptors_ns",
                          "direct_local_copy_ns", "direct_write_encode_ns", "direct_write_rpc_ns",
-                         "direct_marshal_ns", "direct_native_ns", "direct_write_unpack_ns", "direct_slot_wait_ns",
+                         "direct_validate_ns", "direct_native_validate_ns", "direct_marshal_ns", "direct_native_ns", "direct_write_unpack_ns", "direct_slot_wait_ns",
                          "direct_scatter_gpu_ns", "read_scatter_gpu_ns", "read_tile_split_ns",
                          "gather_submit_ns", "gather_drain_release_ns") if k in totals}
     update = Counter()
@@ -72,6 +72,15 @@ def _direct_report(rows, summary):
         if n in totals and totals.get(d):
             measures[key] = totals[n] / totals[d]
     return measures
+
+
+def _check_placement(s, writes):
+    expected = (0, 0, 0)
+    if s["placement"] == "local":
+        expected = (64, 64, 64 + int(writes > 0 and s.get("tail_mode", "commit") == "commit"))
+    actual = tuple(s.get("a_replicas_" + phase) for phase in ("initial", "ready", "final"))
+    if s["placement"] not in ("remote", "local") or actual != expected:
+        raise ValueError("missing registered placement or setup evidence")
 
 
 def inspect(path, bpf=None):
@@ -114,6 +123,7 @@ def inspect(path, bpf=None):
         raise ValueError("stale or corrupt summary")
     if s["arm"] in _RESIDENT:
         _check_direct_lifetime(s)
+        _check_gpu_submits(s)
         if s.get("pipeline", "sync") != "sync" and s["device"] == "cuda" and any(
                 row["metrics"].get("direct_slot_completions", 0) != row["metrics"].get("direct_transfers")
                 for row in rows):
@@ -121,9 +131,7 @@ def inspect(path, bpf=None):
         if s.get("direct_policy") not in ("exact", "scale-span", "adaptive"):
             raise ValueError("unexpected resident read policy")
         if s["arm"] in _DIRECT:
-            if (s["placement"] != "remote" or any(s.get("a_replicas_" + phase) != 0
-                                                   for phase in ("initial", "ready", "final"))):
-                raise ValueError("missing registered remote placement or setup evidence")
+            _check_placement(s, writes)
         elif (s["placement"] not in ("local", "fixture") or s["direct_options"].get("source") != "local-lease"
               or s["direct_after_close"].get("direct_local_lease_bytes") != 0):
             raise ValueError("local lease or cleanup mismatch")
@@ -148,7 +156,7 @@ def inspect(path, bpf=None):
     main = measured[1:] if s["sequence"] == "decode" and len(measured) > 1 else measured
     data.update(first=rows[0]["onload_ns"], active=_summarize(main),
                 p99_exploratory=len(main) < 1000, physical_urma_verified=None)
-    data.update({k: s[k] for k in ("worker", "pipeline", "tile_pages", "tail_mode", "seal_every",
+    data.update({k: s[k] for k in ("worker", "runtime", "pipeline", "tile_pages", "tail_mode", "seal_every",
                                    "tail_write", "critical_path_ns", "sequence_wall_ns",
                                    "write_profile", "direct_setup_profile") if k in s})
     critical = sum(r["incremental_write_ns"] + r["wall_ns"] for r in measured) + tail.get("drain_ns", 0)
@@ -157,6 +165,9 @@ def inspect(path, bpf=None):
     data["step_including_write_ns"] = _latency([r["wall_ns"] + r["incremental_write_ns"] for r in main])
     data["phase_ns"] = {k: _latency([r["metrics"].get(k, 0) for r in main])
                         for k in ("read_native_ns", "acquire_ns", "read_ns", "read_checksum_ns",
+                                  "gather_context_ns", "gather_views_ns", "gather_payload_h2d_ns",
+                                  "gather_descriptor_h2d_ns", "gather_fused_h2d_ns", "gather_kernel_launch_ns",
+                                  "gather_event_record_ns", "gather_mapped_launch_ns",
                                   "attention_submit_ns", "attention_validate_ns", "framework_gather_ns",
                                   "framework_outside_direct_ns", "native_copy_submit_ns",
                                   "stream_resolve_ns", "stream_onload_ns", "stream_attention_ns",

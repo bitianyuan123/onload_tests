@@ -34,6 +34,13 @@ int hso_lab_transfer_compact(const hso_urma_lane *lane, uint32_t read_op, const 
                              uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
                              uint64_t *stats);
 
+/* Optional validation time within the native call, before the first post. */
+int hso_lab_transfer_compact_timed(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_slice *sources,
+                                   uint32_t source_count, const hso_urma_slice *destination,
+                                   const uint32_t *rows, uint32_t count, uint32_t depth,
+                                   uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
+                                   uint64_t *stats, uint64_t *validate_ns);
+
 #ifdef __cplusplus
 }
 #endif

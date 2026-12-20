@@ -247,7 +247,7 @@ static int transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_
                     uint32_t source_count, const hso_urma_slice *destination,
                     const hso_lab_range *ranges, const uint32_t *compact, uint32_t count, uint32_t depth,
                     uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
-                    uint64_t *stats)
+                    uint64_t *stats, uint64_t *validate_ns)
 {
     if (!stats)
         return -EINVAL;
@@ -258,7 +258,10 @@ static int transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_
     plan p = {.lane = lane, .sources = sources, .dst = destination, .ranges = ranges, .compact = compact,
               .count = count, .sge_limit = min_u32(max_sge, read_op ? READ_SGES : WRITE_SGES),
               .read = read_op != 0};
+    uint64_t start = validate_ns ? monotonic_ns() : 0;
     int error = validate(&p, source_count);
+    if (validate_ns)
+        *validate_ns = monotonic_ns() - start;
     if (error)
         return error;
     if (lane->send->jetty_cfg.jfs_cfg.depth)
@@ -300,7 +303,7 @@ int hso_lab_transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma
                      uint64_t *stats)
 {
     return transfer(lane, read_op, sources, source_count, destination, ranges, NULL, count, depth,
-                    chain, cq_batch, max_sge, timeout_ms, stats);
+                    chain, cq_batch, max_sge, timeout_ms, stats, NULL);
 }
 
 int hso_lab_transfer_compact(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_slice *sources,
@@ -309,8 +312,18 @@ int hso_lab_transfer_compact(const hso_urma_lane *lane, uint32_t read_op, const 
                              uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
                              uint64_t *stats)
 {
+    return hso_lab_transfer_compact_timed(lane, read_op, sources, source_count, destination, rows, count,
+                                          depth, chain, cq_batch, max_sge, timeout_ms, stats, NULL);
+}
+
+int hso_lab_transfer_compact_timed(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_slice *sources,
+                                   uint32_t source_count, const hso_urma_slice *destination,
+                                   const uint32_t *rows, uint32_t count, uint32_t depth,
+                                   uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
+                                   uint64_t *stats, uint64_t *validate_ns)
+{
     if (count > 65536 || source_count > 4096)
         return -E2BIG;
     return transfer(lane, read_op, sources, source_count, destination, NULL, rows, count, depth,
-                    chain, cq_batch, max_sge, timeout_ms, stats);
+                    chain, cq_batch, max_sge, timeout_ms, stats, validate_ns);
 }

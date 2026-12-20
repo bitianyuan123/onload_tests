@@ -55,6 +55,8 @@ def _load(path):
     compact_args = list(lib.hso_lab_transfer.argtypes)
     compact_args[5] = ptr
     lib.hso_lab_transfer_compact.argtypes = compact_args
+    if hasattr(lib, "hso_lab_transfer_compact_timed"):
+        lib.hso_lab_transfer_compact_timed.argtypes = [*compact_args, C.POINTER(u64)]
     lib.hso_urma_coherent_cpu_acquire.argtypes = []
     lib.hso_urma_coherent_cpu_acquire.restype = None
     return lib
@@ -99,6 +101,16 @@ class Endpoint:
         self.compact = config.get("compact_io", True)
         if self.tp_type not in ("rtp", "ctp") or type(self.compact) is not bool:
             raise ValueError("invalid endpoint transport or compact_io")
+        self._stats = (C.c_uint64 * len(NATIVE_COUNTERS))()
+        self._args = (*self.options.values(), self._stats)
+        self._submit = self.lib.hso_lab_transfer
+        self.validation = None
+        if self.compact:
+            self._submit = self.lib.hso_lab_transfer_compact
+            if hasattr(self.lib, "hso_lab_transfer_compact_timed"):
+                self._submit = self.lib.hso_lab_transfer_compact_timed
+                self.validation = C.c_uint64()
+                self._args += (C.byref(self.validation),)
         self.ctx, self.live, self.lane = C.c_void_p(), 0, None
         info = C.create_string_buffer(128)
         eid = config["eid_index"]
@@ -159,27 +171,26 @@ class Endpoint:
             raise ValueError("invalid destination slice")
         dst = _Slice(destination.handle, offset, capacity)
         if self.compact:
-            src = (_Slice * len(sources))(*[b.native for b in sources])
+            src = getattr(sources, "native", None)
+            if src is None:
+                src = (_Slice * len(sources))(*[b.native for b in sources])
             # Keep a private snapshot across ctypes' GIL release and the validation/post boundary.
             rows = np.array(ranges, dtype=np.uint32, order="C", copy=True)
             if rows.ndim != 2 or rows.shape[1] != 4:
                 raise ValueError("expected four columns per range")
-            submit, pieces, count = self.lib.hso_lab_transfer_compact, rows.ctypes.data, len(rows)
+            pieces, count = rows.ctypes.data, len(rows)
         else:
             src = (_Slice * len(sources))(*((b.region.handle, b.offset, b.size) for b in sources))
-            submit = self.lib.hso_lab_transfer
             pieces = (_Range * len(ranges))(*((off, out, n, i, 0) for i, off, out, n in ranges))
             count = len(pieces)
-        stats = (C.c_uint64 * len(NATIVE_COUNTERS))()
         native = perf_counter_ns()
-        rc = submit(self.lane, int(read), src, len(src), C.byref(dst), pieces,
-                    count, *self.options.values(), stats)
+        rc = self._submit(self.lane, int(read), src, len(src), C.byref(dst), pieces, count, *self._args)
         finished = perf_counter_ns()
         if rc > 0:
             raise DrainError(f"URMA completion or acceptance unknown ({rc})")
         if rc < 0:
             raise OSError(f"URMA request failed ({rc})")
-        return dict(zip(NATIVE_COUNTERS, stats), marshal_ns=native - start, native_ns=finished - native,
+        return dict(zip(NATIVE_COUNTERS, self._stats), marshal_ns=native - start, native_ns=finished - native,
                     write_unpack_ns=0)
 
     def visible(self):

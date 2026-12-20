@@ -161,6 +161,19 @@ class DirectRangeTest(unittest.TestCase):
                 plan_c4([(replacement.ref, pairs)], len(dst), "exact")
         self.assertEqual(self.session.stats()["direct_transfers"], 0)
 
+    def test_phase_trace_and_slot_separation(self):
+        page = self.page()
+        self.gather.prepare([page])
+        dst = torch.zeros(C4.page_bytes, dtype=torch.uint8)
+        reads = [(page.transfer, None, (page.ref, dst, C4, C4, [(0, 1)]))]
+        self.assertIsNone(self.gather.trace)
+        self.gather.trace = []
+        self.gather.gather(reads, stream=None)
+        events = self.gather.trace
+        self.assertEqual([event[0] for event in events], ["c4_plan", "direct_visible", "scatter_host"])
+        times = [t for _, begin, end in events for t in (begin, end)]
+        self.assertEqual(times, sorted(times))
+
     def test_unknown_gpu_retains_registered_destination(self):
         page = self.page()
         self.gather.prepare([page])
@@ -266,3 +279,57 @@ class DirectRangeTest(unittest.TestCase):
             self.session.close()
         self.assertIn(page.ref, self.session.table)
         self.session.fault = False  # No WR was posted by this failing test double.
+
+
+class ConsumerSubmitTest(unittest.TestCase):
+    def test_fused_split_and_mapped_submission(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        from hisparse_onload.lab_ranges import C4Consumer
+
+        stream = SimpleNamespace(device=torch.device("cpu"), cuda_stream=9)
+        ref = Mock(size=C4.page_bytes)
+        plan = plan_c4([(ref, [(2, 3), (10, 7)])], C4.page_bytes, "exact")
+        total = plan.payload + 24 * len(plan.scatter)
+        slab = torch.full((total * 2,), 171, dtype=torch.uint8)
+        window = slab[total:]
+        source = window[:plan.payload]
+        source.fill_(19)
+        dst = torch.zeros(C4.page_bytes, dtype=torch.uint8)
+        with (patch.object(torch.Tensor, "is_pinned", return_value=True),
+              patch.object(torch.cuda, "device", return_value=nullcontext()),
+              patch.object(torch.cuda, "stream", return_value=nullcontext()),
+              patch.object(torch.cuda, "is_current_stream_capturing", return_value=False)):
+            for mode, calls in (("normal", 2), ("fused", 1), ("mapped", 0)):
+                c = C4Consumer.__new__(C4Consumer)
+                c.mapped = mode == "mapped"
+                c.device = stream.device
+                c.plan = torch.empty((32, 3), dtype=torch.int64)
+                c.host = c.plan.numpy()
+                c.device_plan = torch.empty_like(c.plan)
+                c.payload = torch.zeros(total, dtype=torch.uint8)
+                c.kernel, c.done, c.timing = Mock(return_value=0), Mock(), (Mock(), Mock())
+                c.bind_slot(None)
+                if mode == "fused":
+                    c.bind_slot(window[:-8])
+                    with self.assertRaises(ValueError):
+                        c.submit(source, dst, plan, stream)
+                    c.bind_slot(window)
+                    with self.assertRaises(ValueError):
+                        c.submit(slab[:plan.payload], dst, plan, stream)
+                    c.kernel.assert_not_called()
+                stats = c.submit(source, dst, plan, stream)
+                self.assertEqual(stats["read_direct_h2d_calls"], calls)
+                self.assertEqual(stats.get("read_direct_fused_h2d_calls", 0), int(calls == 1))
+                self.assertEqual(stats["read_direct_h2d_bytes"], total if calls else 0)
+                self.assertEqual(stats["gather_submit_ns"],
+                                 sum(v for k, v in stats.items() if k.startswith("gather_")
+                                     and k not in ("gather_submit_ns", "gather_drain_release_ns")))
+                data = source if not calls else c.payload[:plan.payload]
+                desc = {0: c.plan, 1: c.payload[plan.payload:].view(torch.int64).view(-1, 3),
+                        2: c.device_plan}[calls]
+                c.kernel.assert_called_once_with(data.data_ptr(), dst.data_ptr(), desc.data_ptr(), len(plan.scatter), 9)
+                np.testing.assert_array_equal(desc[:len(plan.scatter)].numpy(), plan.scatter)
+                self.assertTrue(data.eq(19).all())
+                self.assertTrue(slab[:total].eq(171).all())
+                c.bind_slot(None)

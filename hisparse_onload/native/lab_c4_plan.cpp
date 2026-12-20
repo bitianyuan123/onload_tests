@@ -6,6 +6,7 @@
 #include <memory>
 #include <new>
 #include <tuple>
+#include <utility>
 
 namespace {
 constexpr int kSlots = 513;
@@ -44,6 +45,7 @@ struct Planner {
     Range ranges[2 * kSlots];
     Span scatter[2 * kSlots];
     int pages = 0, count = 0, unique = 0, nr = 0, ns = 0, total = 0;
+    bool sorted = true;
 
     void add(int page, int src, int n)
     {
@@ -100,6 +102,7 @@ struct Planner {
                     return false;
                 }
                 dest[slot] = key + 1;
+                if (count && items[count - 1].key > key) sorted = false;
                 items[count] = {key, count, int(slot)};
                 ++count;
             }
@@ -142,48 +145,82 @@ struct Planner {
             add(page, base + items[begin].key % kRows * size, (items[end - 1].key - items[begin].key + 1) * size);
     }
 
-    PyObject *build(int policy, int bps)
+    PyObject *pack(int rows, int useful) const
     {
-        std::sort(items, items + count,
-                  [](Entry a, Entry b) { return std::tie(a.key, a.order) < std::tie(b.key, b.order); });
-        for (int i = 0; i < count; ++i) unique += !i || items[i - 1].key != items[i].key;
-        if (policy == Adaptive) selectGaps(bps);
+        return Py_BuildValue("(y#y#iii)", reinterpret_cast<const char *>(ranges), Py_ssize_t(nr * sizeof(Range)),
+                             reinterpret_cast<const char *>(scatter), Py_ssize_t(ns * sizeof(Span)), total,
+                             rows * (kValue + kScale), useful * (kValue + kScale));
+    }
+
+    PyObject *build(int policy, int bps, int tile)
+    {
+        if (!sorted)
+            std::sort(items, items + count,
+                      [](Entry a, Entry b) { return std::tie(a.key, a.order) < std::tie(b.key, b.order); });
         int visited = 0;
-        for (int i = 0; i < count;) {
-            int page = items[i].key / kRows, first = i++;
-            while (i < count && items[i].key / kRows == page) ++i;
-            plane(first, i, page, kValue, false);
-            plane(first, i, page, kScale, policy == ScaleSpan);
-            ++visited;
+        for (int i = 0; i < count; ++i) {
+            unique += !i || items[i - 1].key != items[i].key;
+            visited += !i || items[i - 1].key / kRows != items[i].key / kRows;
         }
         if (!count || visited != pages) {
             PyErr_SetString(PyExc_ValueError, "empty C4 request");
             return nullptr;
         }
-        return Py_BuildValue("(y#y#iii)", reinterpret_cast<const char *>(ranges), Py_ssize_t(nr * sizeof(Range)),
-                             reinterpret_cast<const char *>(scatter), Py_ssize_t(ns * sizeof(Span)), total,
-                             count * (kValue + kScale), unique * (kValue + kScale));
+        if (policy == Adaptive) selectGaps(bps);
+        Object parts(tile ? PyList_New(0) : nullptr);
+        if (tile && !parts) return nullptr;
+        int firstPage = 0, firstItem = 0, useful = 0;
+        for (int i = 0; i < count;) {
+            int page = items[i].key / kRows, first = i++;
+            ++useful;
+            while (i < count && items[i].key / kRows == page) {
+                useful += items[i - 1].key != items[i].key;
+                ++i;
+            }
+            plane(first, i, page - firstPage, kValue, false);
+            plane(first, i, page - firstPage, kScale, policy == ScaleSpan);
+            if (tile && (page + 1 - firstPage == tile || i == count)) {
+                Object part(pack(i - firstItem, useful));
+                if (!part || PyList_Append(parts.get(), part.get()) < 0) return nullptr;
+                firstPage = page + 1;
+                firstItem = i;
+                nr = ns = total = useful = 0;
+            }
+        }
+        return tile ? parts.release() : pack(count, unique);
     }
 };
 
+thread_local std::unique_ptr<Planner> idle;
+
+template <bool Tiled>
 PyObject *plan(PyObject *, PyObject *args)
 {
     PyObject *groups;
     long capacity;
-    int policy, bps;
-    if (!PyArg_ParseTuple(args, "Olii", &groups, &capacity, &policy, &bps)) return nullptr;
-    if (policy < Exact || policy > Adaptive || bps < 0 || bps > 10000) {
-        PyErr_SetString(PyExc_ValueError, "invalid C4 range policy");
+    int policy, bps, tile = 0;
+    if (!PyArg_ParseTuple(args, Tiled ? "Oliii" : "Olii", &groups, &capacity, &policy, &bps, &tile)) return nullptr;
+    if (policy < Exact || policy > Adaptive || bps < 0 || bps > 10000 || (Tiled && tile <= 0)) {
+        PyErr_SetString(PyExc_ValueError, "invalid C4 range policy or tile size");
         return nullptr;
     }
-    std::unique_ptr<Planner> worker(new (std::nothrow) Planner);
+    // PyIter_Next and __index__ can re-enter this module. Never lend an active workspace twice.
+    auto worker = std::move(idle);
+    if (worker)
+        new (worker.get()) Planner;
+    else
+        worker.reset(new (std::nothrow) Planner);
     if (!worker) return PyErr_NoMemory();
     if (!worker->load(groups, capacity)) return nullptr;
-    return worker->build(policy, bps);
+    PyObject *result = worker->build(policy, bps, tile);
+    idle = std::move(worker);
+    return result;
 }
 
-PyMethodDef methods[] = {{"plan", plan, METH_VARARGS, "Build a checked C4 transfer and scatter plan."},
-                         {nullptr, nullptr, 0, nullptr}};
+PyMethodDef methods[] = {
+    {"plan", plan<false>, METH_VARARGS, "Build a checked C4 transfer and scatter plan."},
+    {"plan_tiles", plan<true>, METH_VARARGS, "Build page tiles with one global overread budget."},
+    {nullptr, nullptr, 0, nullptr}};
 PyModuleDef module = {
     PyModuleDef_HEAD_INIT, "_hisparse_c4_plan", nullptr, -1, methods, nullptr, nullptr, nullptr, nullptr};
 } // namespace
