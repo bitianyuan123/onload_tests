@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 project(hisparse_copy LANGUAGES CXX)
 option(HISPARSE_WITH_CUDA "Build CUDA copy and host mapping backends" OFF)
-option(HISPARSE_WITH_URMA "Build the pool-side registered URMA WRITE data plane" OFF)
+option(HISPARSE_WITH_URMA "Build the registered URMA WRITE and READ data planes" OFF)
 add_library(hisparse_copy SHARED spans.cpp)
 target_compile_features(hisparse_copy PRIVATE cxx_std_17)
 if(HISPARSE_WITH_CUDA)

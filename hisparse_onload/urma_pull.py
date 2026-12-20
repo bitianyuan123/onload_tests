@@ -1,0 +1,231 @@
+"""Experimental A-initiated reads from one already leased immutable B extent."""
+
+from collections import Counter, deque
+from dataclasses import dataclass
+from heapq import heapreplace
+from math import isfinite
+from threading import Event, Lock
+from time import monotonic
+
+from .multirail import Completion, PostRejected
+from .ops import DrainError, _quarantined
+from .rail_plan import WriteRequest, _bounded_integer, _destination_order, _stripes, _work_requests
+
+
+@dataclass(frozen=True, slots=True)
+class ReadResult:
+    nbytes: int
+    wrs: int
+    sges: int
+    posts: int
+    completions: int
+    by_rail: dict
+
+
+def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold):
+    if not 1 <= len(spans) <= 4096:
+        raise ValueError("expected 1..4096 READ spans")
+    ordered, total = _destination_order(spans, source_bytes, destination_bytes)
+    if total > max_wr_bytes * 65536:
+        raise ValueError("READ plan exceeds WR budget")
+    # A READ has a contiguous remote source, dual to a WRITE's contiguous remote destination.
+    transposed = [(local, remote, size) for remote, local, size in ordered]
+    runs, _ = _destination_order(transposed, destination_bytes, source_bytes)
+    requests = tuple(_work_requests(0, runs, max_wr_bytes, max_dst_sge))
+    count = min(len(rails), total) if total >= threshold else 1
+    if count > 1:
+        requests = _balance(requests, count, total, runs, max_wr_bytes, max_dst_sge)
+    if len(requests) > 65536:
+        raise ValueError("READ plan exceeds WR budget")
+    return requests
+
+
+def _balance(requests, count, total, runs, max_wr_bytes, max_dst_sge):
+    # Preserve complete scatter lists whenever they already cover balanced byte stripes.
+    target = (total + count - 1) // count
+    if len(requests) >= count and max(w.nbytes for w in requests) <= target:
+        loads = [(0, i) for i in range(count)]
+        placed = []
+        for w in sorted(requests, key=lambda wr: -wr.nbytes):
+            load, i = loads[0]
+            if load + w.nbytes > target:
+                break
+            placed.append(WriteRequest(i, w.dst_offset, w.src_sges, w.nbytes))
+            heapreplace(loads, (load + w.nbytes, i))
+        else:
+            return tuple(placed)
+    return tuple(wr for rail, parts in _stripes(runs, total, range(count))
+                 for wr in _work_requests(rail, parts, max_wr_bytes, max_dst_sge))
+
+
+class RegisteredReadSession:
+    """Dedicated A queues and local destination. One serialized producer, no RPC fallback."""
+
+    def __init__(self, group, *, rails, source_bytes, destination_bytes, generation, is_live,
+                 wait_reusable, max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1,
+                 stripe_threshold_bytes=1, timeout_s=30.0):
+        self._rails = tuple(rails)
+        if (isinstance(rails, (str, bytes)) or not 1 <= len(self._rails) <= 256
+                or any(type(name) is not str or not name for name in self._rails)
+                or len(set(self._rails)) != len(self._rails)):
+            raise ValueError("expected distinct READ connections")
+        if getattr(group, "read_rails", None) != self._rails:
+            raise ValueError("expected a dedicated registered READ group on the same rails")
+        if not callable(is_live) or not callable(wait_reusable):
+            raise ValueError("local authorization and consumer fences are required")
+        if type(timeout_s) not in (int, float) or not isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("expected positive timeout")
+        self._source = _bounded_integer(source_bytes, "source_bytes", 1)
+        self._destination = _bounded_integer(destination_bytes, "destination_bytes", 1)
+        self._generation = _bounded_integer(generation, "generation", 1)
+        self._max_bytes = _bounded_integer(max_wr_bytes, "max_wr_bytes", 1)
+        self._depth = _bounded_integer(queue_depth, "queue_depth", 1)
+        self._max_sge = _bounded_integer(max_dst_sge, "max_dst_sge", 1)
+        self._chain = _bounded_integer(post_chain, "post_chain", 1)
+        self._threshold = _bounded_integer(stripe_threshold_bytes, "stripe_threshold_bytes", 1)
+        if self._max_sge > 6 or self._chain > 32 or self._max_bytes >= 1 << 32:
+            raise ValueError("READ limits exceed the native ABI")
+        self._live = is_live
+        self._reuse = wait_reusable
+        self._group = group
+        self._timeout = timeout_s
+        self._next = 1
+        self._lock = Lock()
+        self._stop = Event()
+        self._unsafe = self._closed = False
+
+    def _check(self):
+        if self._stop.is_set() or self._live(self._generation) is not True:
+            raise PermissionError("READ grant is no longer live")
+
+    @staticmethod
+    def _remaining(deadline):
+        left = deadline - monotonic()
+        if left <= 0:
+            raise TimeoutError("READ deadline expired")
+        return left
+
+    def _fence(self, deadline):
+        if self._reuse(timeout_s=self._remaining(deadline)) is not None:
+            raise DrainError("previous consumer still owns the destination")
+
+    def _quarantine(self):
+        self._stop.set()
+        self._unsafe = True
+        _quarantined.append(self)
+
+    def read(self, spans, *, generation):
+        if type(generation) is not int or generation != self._generation:
+            raise PermissionError("wrong READ generation")
+        with self._lock:
+            self._check()
+            deadline = monotonic() + self._timeout
+            requests = _plan(spans, self._source, self._destination, self._rails, self._max_bytes,
+                             self._max_sge, self._threshold)
+            if self._next + len(requests) > 1 << 64:
+                raise OverflowError("rotate exhausted READ session")
+            self._fence(deadline)
+            self._check()
+            try:
+                result = self._transfer(requests, deadline)
+            except BaseException as exc:
+                self._quarantine()
+                raise DrainError("READ could not be confirmed, retain both registrations and source lease") from exc
+            if isinstance(result, Exception):
+                raise result
+            self._check()
+            return result
+
+    def _transfer(self, requests, deadline):
+        waiting = {}
+        for wr in requests:
+            waiting.setdefault(self._rails[wr.rail], deque()).append(wr)
+        pending, credits, moved = {}, Counter(), Counter()
+        posts = completed = sges = 0
+        failure = None
+        while pending or (waiting and failure is None):
+            for rail in tuple(waiting):
+                queue = waiting[rail]
+                while queue and credits[rail] < self._depth and failure is None:
+                    if self._stop.is_set() or self._live(self._generation) is not True:
+                        failure = PermissionError("READ grant revoked during submission")
+                        break
+                    self._remaining(deadline)
+                    n = min(len(queue), self._chain, self._depth - credits[rail])
+                    batch = []
+                    for _ in range(n):
+                        wr = queue.popleft()
+                        batch.append((rail, self._next, wr.src_sges, wr.dst_offset))
+                        self._next += 1
+                    try:
+                        accepted, reason = self._group.post_chain(batch)
+                    except PostRejected as exc:
+                        accepted, reason = 0, str(exc)
+                    if (type(accepted) is not int or not 0 <= accepted <= n
+                            or (accepted == n and reason is not None)
+                            or (accepted < n and type(reason) is not str)):
+                        raise DrainError("unknown READ prefix")
+                    posts += 1
+                    credits[rail] += accepted
+                    for _, number, local, _ in batch[:accepted]:
+                        sges += len(local)
+                        pending[number] = rail, sum(length for _, length in local)
+                    if accepted < n:
+                        failure = PostRejected(reason)
+                if not queue:
+                    del waiting[rail]
+            if pending:
+                events = self._group.wait_completions(timeout_s=self._remaining(deadline))
+                if not events:
+                    raise DrainError("empty READ completion batch")
+                for event in events:
+                    if (not isinstance(event, Completion) or type(event.wr_id) is not int
+                            or type(event.status) is not int or event.status != 0
+                            or type(event.completed_bytes) is not int
+                            or pending.pop(event.wr_id, None) != (event.rail, event.completed_bytes)):
+                        raise DrainError("unexpected READ completion")
+                    completed += 1
+                    moved[event.rail] += event.completed_bytes
+                    credits[event.rail] -= 1
+        if completed and self._group.wait_visible(timeout_s=self._remaining(deadline)) is not None:
+            raise DrainError("READ data visibility unknown")
+        self._remaining(deadline)
+        return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, dict(moved))
+
+    def close(self):
+        self._stop.set()
+        with self._lock:
+            if self._unsafe:
+                raise DrainError("quarantined READ session requires external drain and revocation")
+            if self._closed:
+                return
+            try:
+                self._fence(monotonic() + self._timeout)
+                if self._group.release() is not None:
+                    raise DrainError("READ revocation unconfirmed")
+            except BaseException as exc:
+                self._quarantine()
+                raise DrainError("READ revocation failed") from exc
+            self._closed = True
+
+
+def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_live, wait_reusable,
+                      max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1, cq_batch=16, spin_polls=0,
+                      stats=None, stripe_threshold_bytes=1, timeout_s=30.0):
+    """Take ownership of one site registration, including on failed construction."""
+    from collections.abc import Mapping
+    from .urma_read_queue import open_registered_read_group
+
+    group = open_registered_read_group(
+        reg, source_bytes=source_bytes, rails=rails, read_library=read_library, post_chain=post_chain,
+        cq_batch=cq_batch, spin_polls=spin_polls, stats=stats)
+    try:
+        destination_bytes = reg["destination_bytes"] if isinstance(reg, Mapping) else reg.destination_bytes
+        return RegisteredReadSession(
+            group, rails=group.read_rails, source_bytes=source_bytes, destination_bytes=destination_bytes,
+            generation=generation, is_live=is_live, wait_reusable=wait_reusable, max_wr_bytes=max_wr_bytes,
+            queue_depth=queue_depth, max_dst_sge=max_dst_sge, post_chain=post_chain,
+            stripe_threshold_bytes=stripe_threshold_bytes, timeout_s=timeout_s)
+    except BaseException:
+        group.release()
+        raise

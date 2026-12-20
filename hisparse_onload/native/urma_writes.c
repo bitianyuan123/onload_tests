@@ -59,18 +59,19 @@ int hso_urma_validate_bindings(const hso_urma_binding *const *bindings, uint32_t
     return 0;
 }
 
-static int prepare_write(const hso_urma_lane *lane, const hso_urma_slice *source,
-                         const hso_urma_slice *destination, uint64_t dst_offset,
-                         const hso_urma_range *src_sges, uint32_t count, uint64_t wr_id,
-                         urma_jfs_wr_t *wr, urma_sge_t *sges, urma_sge_t *dst)
+static int prepare_rw(const hso_urma_lane *lane, const hso_urma_slice *local_slice,
+                      const hso_urma_slice *remote_slice, uint64_t remote_offset,
+                      const hso_urma_range *ranges, uint32_t count, uint64_t wr_id,
+                      urma_jfs_wr_t *wr, urma_sge_t *sges, urma_sge_t *single, bool read)
 {
     int ret = check_lane(lane);
     if (ret)
         return ret;
     const urma_jfs_cfg_t *jfs = &lane->send->jetty_cfg.jfs_cfg;
-    if (!src_sges || !count || !lane->max_write_bytes || !lane->max_src_sge)
+    if (!ranges || !count || !lane->max_write_bytes || !lane->max_src_sge)
         return -EINVAL;
-    if (count > HSO_URMA_MAX_SRC_SGE || count > lane->max_src_sge || (jfs->max_sge && count > jfs->max_sge))
+    if (count > (read ? HSO_URMA_MAX_READ_DST_SGE : HSO_URMA_MAX_SRC_SGE) ||
+        count > lane->max_src_sge || (jfs->max_sge && count > jfs->max_sge))
         return -E2BIG;
     if (jfs->trans_mode != lane->peer->trans_mode ||
         (jfs->trans_mode != URMA_TM_RM && jfs->trans_mode != URMA_TM_RC))
@@ -78,38 +79,41 @@ static int prepare_write(const hso_urma_lane *lane, const hso_urma_slice *source
     if (jfs->trans_mode == URMA_TM_RC && lane->send->remote_jetty != lane->peer)
         return -EXDEV;
     urma_context_t *ctx = lane->send->urma_ctx;
-    uint64_t src_base, dst_base;
-    ret = slice_base(source, ctx, &src_base);
+    uint64_t local_base, remote_base;
+    ret = slice_base(local_slice, ctx, &local_base);
     if (ret)
         return ret;
-    ret = slice_base(destination, ctx, &dst_base);
+    ret = slice_base(remote_slice, ctx, &remote_base);
     if (ret)
         return ret;
-    const urma_ubva_t *local = &source->segment->seg.ubva;
-    const urma_ubva_t *remote = &destination->segment->seg.ubva;
+    const urma_ubva_t *local = &local_slice->segment->seg.ubva;
+    const urma_ubva_t *remote = &remote_slice->segment->seg.ubva;
     if (local->uasid != ctx->uasid || memcmp(local->eid.raw, ctx->eid.raw, URMA_EID_SIZE) ||
         remote->uasid != lane->peer->id.uasid ||
         memcmp(remote->eid.raw, lane->peer->id.eid.raw, URMA_EID_SIZE))
         return -EXDEV;
-    uint32_t access = destination->segment->seg.attr.bs.access;
-    if (!(access & URMA_ACCESS_WRITE) || (access & URMA_ACCESS_LOCAL_ONLY))
+    uint32_t access = remote_slice->segment->seg.attr.bs.access;
+    if (!(access & (read ? URMA_ACCESS_READ : URMA_ACCESS_WRITE)) || (access & URMA_ACCESS_LOCAL_ONLY))
+        return -EACCES;
+    if (read && (access & (URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC)))
         return -EACCES;
     uint32_t bytes = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        uint64_t off = src_sges[i].offset, len = src_sges[i].length;
-        if (!len || off > source->size || len > source->size - off)
+        uint64_t off = ranges[i].offset, len = ranges[i].length;
+        if (!len || off > local_slice->size || len > local_slice->size - off)
             return -ERANGE;
         if (len > lane->max_write_bytes - bytes)
             return -E2BIG;
-        sges[i] = (urma_sge_t){.addr = src_base + off, .len = (uint32_t)len, .tseg = source->segment};
+        sges[i] = (urma_sge_t){.addr = local_base + off, .len = (uint32_t)len, .tseg = local_slice->segment};
         bytes += (uint32_t)len;
     }
-    if (dst_offset > destination->size || bytes > destination->size - dst_offset)
+    if (remote_offset > remote_slice->size || bytes > remote_slice->size - remote_offset)
         return -ERANGE;
-    *dst = (urma_sge_t){.addr = dst_base + dst_offset, .len = bytes, .tseg = destination->segment};
+    *single = (urma_sge_t){.addr = remote_base + remote_offset, .len = bytes, .tseg = remote_slice->segment};
     *wr = (urma_jfs_wr_t){
-        .opcode = URMA_OPC_WRITE, .tjetty = lane->peer, .user_ctx = wr_id,
-        .rw = {.src = {.sge = sges, .num_sge = count}, .dst = {.sge = dst, .num_sge = 1}},
+        .opcode = read ? URMA_OPC_READ : URMA_OPC_WRITE, .tjetty = lane->peer, .user_ctx = wr_id,
+        .rw = {.src = {.sge = read ? single : sges, .num_sge = read ? 1 : count},
+               .dst = {.sge = read ? sges : single, .num_sge = read ? count : 1}},
     };
     wr->flag.bs.complete_enable = URMA_COMPLETE_ENABLE;
     return 0;
@@ -126,7 +130,7 @@ int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
         return count ? -E2BIG : -EINVAL;
     urma_sge_t sges[count], dst;
     urma_jfs_wr_t wr;
-    int ret = prepare_write(lane, source, destination, dst_offset, src_sges, count, wr_id, &wr, sges, &dst);
+    int ret = prepare_rw(lane, source, destination, dst_offset, src_sges, count, wr_id, &wr, sges, &dst, false);
     if (ret)
         return ret;
     urma_jfs_wr_t *bad_wr = NULL;
@@ -134,6 +138,26 @@ int hso_urma_post_write(const hso_urma_lane *lane, const hso_urma_slice *source,
     if (provider_status)
         *provider_status = ret;
     return ret == URMA_SUCCESS && !bad_wr ? 0 : HSO_URMA_POST_UNKNOWN;
+}
+
+static int post_chain(const hso_urma_lane *lane, urma_jfs_wr_t *wrs, uint32_t count, uint32_t *accepted,
+                      int *provider_status)
+{
+    urma_jfs_wr_t *bad = NULL;
+    *provider_status = urma_post_jetty_send_wr(lane->send, wrs, &bad);
+    if (*provider_status == URMA_SUCCESS && !bad) {
+        *accepted = count;
+        return 0;
+    }
+    if (*provider_status != URMA_SUCCESS && bad) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (bad == &wrs[i]) {
+                *accepted = i;
+                return HSO_URMA_POST_PARTIAL;
+            }
+        }
+    }
+    return HSO_URMA_POST_UNKNOWN;
 }
 
 int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
@@ -156,8 +180,8 @@ int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
         const hso_urma_write *req = &writes[i];
         if (req->count > range_count - at)
             return -EINVAL;
-        int rc = prepare_write(lane, source, destination, req->dst_offset, src_sges + at,
-                               req->count, req->wr_id, &wrs[i], src + at, &dst[i]);
+        int rc = prepare_rw(lane, source, destination, req->dst_offset, src_sges + at,
+                            req->count, req->wr_id, &wrs[i], src + at, &dst[i], false);
         if (rc)
             return rc;
         if (i)
@@ -166,21 +190,55 @@ int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
     }
     if (at != range_count)
         return -EINVAL;
-    urma_jfs_wr_t *bad = NULL;
-    *provider_status = urma_post_jetty_send_wr(lane->send, wrs, &bad);
-    if (*provider_status == URMA_SUCCESS && !bad) {
-        *accepted = count;
-        return 0;
-    }
-    if (*provider_status != URMA_SUCCESS && bad) {
-        for (uint32_t i = 0; i < count; ++i) {
-            if (bad == &wrs[i]) {
-                *accepted = i;
-                return HSO_URMA_POST_PARTIAL;
+    return post_chain(lane, wrs, count, accepted, provider_status);
+}
+
+int hso_urma_post_read_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+                             const hso_urma_slice *destination, const hso_urma_read *reads, uint32_t count,
+                             const hso_urma_range *dst_sges, uint32_t range_count, uint32_t *accepted,
+                             int *provider_status)
+{
+    if (!accepted || !provider_status)
+        return -EINVAL;
+    *accepted = 0;
+    *provider_status = 0;
+    if (!reads || !dst_sges || !count || !range_count)
+        return -EINVAL;
+    if (count > HSO_URMA_CHAIN_MAX || range_count > HSO_URMA_CHAIN_SGES)
+        return -E2BIG;
+    urma_jfs_wr_t wrs[count];
+    urma_sge_t src[count], dst[range_count];
+    uint32_t at = 0;
+    uint64_t end = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const hso_urma_read *req = &reads[i];
+        if (req->count > range_count - at)
+            return -EINVAL;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (req->wr_id == reads[j].wr_id)
+                return -EINVAL;
+        }
+        int rc = prepare_rw(lane, destination, source, req->src_offset, dst_sges + at,
+                            req->count, req->wr_id, &wrs[i], dst + at, &src[i], true);
+        if (rc)
+            return rc;
+        if (i)
+            wrs[i - 1].next = &wrs[i];
+        for (uint32_t next = at + req->count; at < next; ++at) {
+            uint64_t lo = dst_sges[at].offset, hi = lo + dst_sges[at].length;
+            if (lo < end) {
+                for (uint32_t j = 0; j < at; ++j) {
+                    if (lo < dst_sges[j].offset + dst_sges[j].length && dst_sges[j].offset < hi)
+                        return -EINVAL;
+                }
             }
+            if (hi > end)
+                end = hi;
         }
     }
-    return HSO_URMA_POST_UNKNOWN;
+    if (at != range_count)
+        return -EINVAL;
+    return post_chain(lane, wrs, count, accepted, provider_status);
 }
 
 static int poll_bounded(const hso_urma_lane *lane, hso_urma_cqe *events, uint32_t capacity)

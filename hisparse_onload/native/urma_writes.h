@@ -41,6 +41,12 @@ typedef struct {
 } hso_urma_write;
 
 typedef struct {
+    uint64_t src_offset;
+    uint64_t wr_id;
+    uint32_t count;
+} hso_urma_read;
+
+typedef struct {
     const hso_urma_lane *lane;
     hso_urma_cqe *events;
     uint32_t count;
@@ -49,7 +55,7 @@ typedef struct {
 enum {
     HSO_URMA_POST_UNKNOWN = 1, HSO_URMA_POST_PARTIAL = 2, HSO_URMA_POLL_BATCH = 16,
     HSO_URMA_MAX_SRC_SGE = UINT8_MAX, HSO_URMA_CHAIN_MAX = 32, HSO_URMA_CHAIN_SGES = 256,
-    HSO_URMA_CQ_MAX = 64, HSO_URMA_SPIN_MAX = 64
+    HSO_URMA_CQ_MAX = 64, HSO_URMA_SPIN_MAX = 64, HSO_URMA_MAX_READ_DST_SGE = 6
 };
 
 /* 0: posted. Negative errno: rejected before post. Positive: acceptance unknown.
@@ -65,6 +71,13 @@ int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
                         const hso_urma_slice *destination, const hso_urma_write *writes, uint32_t count,
                         const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
                         int *provider_status);
+
+/* One contiguous imported source per READ. Split source gaps into separate WRs.
+ * The lane's two limits describe bytes per WR and local SGE count for this direction. */
+int hso_urma_post_read_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
+                             const hso_urma_slice *destination, const hso_urma_read *reads, uint32_t count,
+                             const hso_urma_range *dst_sges, uint32_t range_count, uint32_t *accepted,
+                             int *provider_status);
 
 /* Each queue owns space for capacity events. Stop spinning after any non-empty sweep. */
 int hso_urma_poll_many(hso_urma_poll_queue *queues, uint32_t count, uint32_t capacity,

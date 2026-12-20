@@ -18,19 +18,33 @@ static int zero_completion;
 
 static void execute_one(urma_jetty_t *send, urma_jfs_wr_t *wr)
 {
-    assert(wr->opcode == URMA_OPC_WRITE && wr->flag.bs.complete_enable);
-    assert(wr->rw.src.num_sge > 0 && wr->rw.dst.num_sge == 1);
+    const bool read = wr->opcode == URMA_OPC_READ;
+    assert((read || wr->opcode == URMA_OPC_WRITE) && wr->flag.bs.complete_enable);
+    const urma_sg_t *local = read ? &wr->rw.dst : &wr->rw.src;
+    const urma_sg_t *remote = read ? &wr->rw.src : &wr->rw.dst;
+    assert(local->num_sge > 0 && remote->num_sge == 1);
     assert(wr->tjetty->urma_ctx == send->urma_ctx);
-    urma_sge_t dst = wr->rw.dst.sge[0];
-    assert(dst.tseg->urma_ctx == send->urma_ctx && !dst.user_tseg);
-    uint32_t size = 0;
-    for (uint32_t i = 0; i < wr->rw.src.num_sge; ++i) {
-        urma_sge_t src = wr->rw.src.sge[i];
-        assert(src.tseg->urma_ctx == send->urma_ctx && !src.user_tseg && src.len <= dst.len - size);
-        memcpy((void *)(uintptr_t)(dst.addr + size), (void *)(uintptr_t)src.addr, src.len);
-        size += src.len;
+    urma_sge_t single = remote->sge[0];
+    assert(single.tseg->urma_ctx == send->urma_ctx && !single.user_tseg);
+    if (read) {
+        assert(local->num_sge <= HSO_URMA_MAX_READ_DST_SGE);
+        assert(single.tseg->seg.ubva.uasid == wr->tjetty->id.uasid);
     }
-    assert(size == dst.len && n_pending < 128);
+    uint32_t size = 0;
+    for (uint32_t i = 0; i < local->num_sge; ++i) {
+        urma_sge_t part = local->sge[i];
+        assert(part.tseg->urma_ctx == send->urma_ctx && !part.user_tseg && part.len <= single.len - size);
+        void *remote_addr = (void *)(uintptr_t)(single.addr + size);
+        void *local_addr = (void *)(uintptr_t)part.addr;
+        if (read) {
+            assert(part.tseg->seg.ubva.uasid == send->urma_ctx->uasid);
+            memcpy(local_addr, remote_addr, part.len);
+        } else {
+            memcpy(remote_addr, local_addr, part.len);
+        }
+        size += part.len;
+    }
+    assert(size == single.len && n_pending < 128);
     pending_cqs[n_pending] = send->jetty_cfg.jfs_cfg.jfc;
     pending[n_pending++] = (urma_cr_t){
         .user_ctx = wr->user_ctx, .local_id = send->jetty_id.id,
@@ -109,6 +123,28 @@ hso_urma_binding *test_queue_new(uint32_t id, uint8_t *src, uint8_t *dst, uint32
     q->destination = (hso_urma_slice){&q->dst_seg, 1, size - 2};
     q->lane = (hso_urma_lane){&q->send, &q->peer, &q->cq, size, 4};
     q->binding = (hso_urma_binding){&q->lane, &q->source, &q->destination, id};
+    return &q->binding;
+}
+
+hso_urma_binding *test_read_queue_new(uint32_t id, uint8_t *src, uint8_t *dst, uint32_t size)
+{
+    test_queue *q = (test_queue *)test_queue_new(id, src, dst, size);
+    q->src_seg.seg.ubva.uasid = q->peer.id.uasid;
+    q->src_seg.seg.attr.bs.access = URMA_ACCESS_READ;
+    q->dst_seg.seg.ubva.uasid = q->ctx.uasid;
+    q->dst_seg.seg.attr.bs.access = URMA_ACCESS_LOCAL_ONLY;
+    q->lane.max_src_sge = q->send.jetty_cfg.jfs_cfg.max_sge = HSO_URMA_MAX_READ_DST_SGE;
+    return &q->binding;
+}
+
+hso_urma_binding *test_read_lease(uint32_t id, uint8_t *src, uint8_t *dst, uint32_t size, uint32_t local_size)
+{
+    test_queue *q = (test_queue *)test_read_queue_new(id, src, dst, size);
+    q->source.offset = 0;
+    q->source.size = size;
+    q->dst_seg.seg.len = local_size;
+    q->destination.offset = 0;
+    q->destination.size = local_size;
     return &q->binding;
 }
 
@@ -244,6 +280,89 @@ int main(void)
     poll_error = 0;
     assert(hso_urma_poll_many(&q, 1, 32, 2, &sweeps) == 0 && sweeps == 3);
     puts("scoped URMA WRITE, SGE gather and batched CQE checks passed");
+
+    lose_post_reply = false;
+    n_posts = post_calls = 0;
+    memset(dst, 0xfa, sizeof(dst));
+    lane.max_src_sge = send.jetty_cfg.jfs_cfg.max_sge = 7;
+    source.seg.ubva.uasid = peer.id.uasid;
+    source.seg.attr.bs.access = URMA_ACCESS_READ;
+    dest.seg.ubva.uasid = ctx.uasid;
+    dest.seg.attr.bs.access = URMA_ACCESS_LOCAL_ONLY;
+    hso_urma_read reads[] = {{1, 91, 6}, {11, 92, 1}};
+    hso_urma_range scatter[] = {{14, 1}, {0, 1}, {4, 1}, {6, 1}, {8, 1}, {10, 1}, {12, 2}};
+#define READ_CHAIN(n, m) hso_urma_post_read_chain(&lane, &a, &b, reads, n, scatter, m, &accepted, &raw_status)
+    assert(READ_CHAIN(33, 7) == -E2BIG);
+    assert(READ_CHAIN(2, 257) == -E2BIG);
+    assert(READ_CHAIN(2, 6) == -EINVAL && READ_CHAIN(1, 7) == -EINVAL);
+    reads[0].count = 7;
+    assert(READ_CHAIN(1, 7) == -E2BIG);
+    reads[0].count = 6;
+    send.jetty_cfg.jfs_cfg.max_sge = 5;
+    assert(READ_CHAIN(2, 7) == -E2BIG);
+    lane.max_src_sge = send.jetty_cfg.jfs_cfg.max_sge = 6;
+    lane.max_write_bytes = 5;
+    assert(READ_CHAIN(2, 7) == -E2BIG);
+    lane.max_write_bytes = 16;
+    reads[1].src_offset = UINT64_MAX;
+    assert(READ_CHAIN(2, 7) == -ERANGE);
+    reads[1].src_offset = 15;
+    assert(READ_CHAIN(2, 7) == -ERANGE);
+    reads[1].src_offset = 11;
+    reads[1].wr_id = 91;
+    assert(READ_CHAIN(2, 7) == -EINVAL);
+    reads[1].wr_id = 92;
+    scatter[1].offset = 4;
+    assert(READ_CHAIN(2, 7) == -EINVAL);
+    scatter[1].offset = 0;
+    scatter[6].offset = 13;
+    assert(READ_CHAIN(2, 7) == -EINVAL);
+    scatter[6].offset = 16;
+    assert(READ_CHAIN(2, 7) == -ERANGE);
+    scatter[6].offset = 12;
+    scatter[6].length = 0;
+    assert(READ_CHAIN(2, 7) == -ERANGE);
+    scatter[6].length = 2;
+    source.seg.ubva.uasid++;
+    assert(READ_CHAIN(2, 7) == -EXDEV);
+    source.seg.ubva.uasid--;
+    dest.seg.ubva.uasid++;
+    assert(READ_CHAIN(2, 7) == -EXDEV);
+    dest.seg.ubva.uasid--;
+    source.seg.attr.bs.access = URMA_ACCESS_WRITE;
+    assert(READ_CHAIN(2, 7) == -EACCES);
+    source.seg.attr.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE;
+    assert(READ_CHAIN(2, 7) == -EACCES);
+    source.seg.attr.bs.access = URMA_ACCESS_READ | URMA_ACCESS_ATOMIC;
+    assert(READ_CHAIN(2, 7) == -EACCES);
+    source.seg.attr.bs.access = URMA_ACCESS_READ | URMA_ACCESS_LOCAL_ONLY;
+    assert(READ_CHAIN(2, 7) == -EACCES);
+    source.seg.attr.bs.access = URMA_ACCESS_READ;
+    assert(!accepted && !raw_status && !n_posts && !post_calls);
+
+    assert(READ_CHAIN(2, 7) == 0 && accepted == 2 && !raw_status && post_calls == 1);
+    memset(expected, 0xfa, sizeof(expected));
+    for (unsigned i = 0; i < 6; ++i)
+        expected[5 + scatter[i].offset] = src[4 + i];
+    memcpy(expected + 17, src + 14, 2);
+    assert(!memcmp(dst, expected, sizeof(dst)));
+    assert(hso_urma_poll(&lane, records, 32) == 2);
+    assert(records[0].wr_id == 92 && records[0].nbytes == 2 && records[0].is_send_wr);
+    assert(records[1].wr_id == 91 && records[1].nbytes == 6 && records[1].local_id == 42);
+    memset(dst, 0xfa, sizeof(dst));
+    reject_at = 0;
+    assert(READ_CHAIN(2, 7) == HSO_URMA_POST_PARTIAL && !accepted && raw_status == URMA_FAIL && !n_pending);
+    reject_at = 1;
+    assert(READ_CHAIN(2, 7) == HSO_URMA_POST_PARTIAL && accepted == 1 && raw_status == URMA_FAIL);
+    memset(expected + 17, 0xfa, 2);
+    assert(!memcmp(dst, expected, sizeof(dst)));
+    assert(hso_urma_poll(&lane, records, 32) == 1 && records[0].wr_id == 91);
+    reject_at = -1;
+    lose_post_reply = true;
+    assert(READ_CHAIN(2, 7) == HSO_URMA_POST_UNKNOWN && !accepted && raw_status == URMA_FAIL);
+    assert(hso_urma_poll(&lane, records, 32) == 2 && !n_pending);
+#undef READ_CHAIN
+    puts("scoped URMA READ, SGE scatter and partial post checks passed");
     return 0;
 }
 #endif
