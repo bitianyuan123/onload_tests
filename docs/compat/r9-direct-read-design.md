@@ -1,6 +1,6 @@
 # R9 · B 发起 WRITE 与 A 发起 READ
 
-[现场任务](r9-lease-field.md) · [双 Worker 记录](r9-metadata-events.jsonl) · [精确读取](r9-exact-reads.md) · [租约与冷读合批](r9-leases.md) · [UB 环境](rh2d-environment.md)
+[两级聚合与多源接口](r9-urma-aggregation.md) · [现场任务](r9-lease-field.md) · [双 Worker 记录](r9-metadata-events.jsonl) · [精确读取](r9-exact-reads.md) · [租约与冷读合批](r9-leases.md) · [UB 环境](rh2d-environment.md)
 
 ## 需求分析
 
@@ -8,7 +8,7 @@ A 是推理节点，B 是持有不可变历史 KV 的节点。目标是在本机
 
 | 数据路径 | 发起数据操作 | 实际目的 | 已掌握的证据 | 在 R9 中的用途 |
 |---|---|---|---|---|
-| B WRITE | B 的 Jetty 向导入的 A GPU 段发 WRITE | A GPU BAR1 映射对应的 HBM | 现场交付 v2，`10_urma/01_feasibility_and_architecture.md` 第 7 节及 `05_testing_and_results.md`，A 侧 CUDA 验证。具体 provider 和新协议还需重验 | `required` 的现有方向。保留 v1/v2，新增可选 v3 |
+| B WRITE | B 的 Jetty 向导入的 A GPU 段发 WRITE | A GPU BAR1 映射对应的 HBM | 现场交付 v2，`10_urma/01_feasibility_and_architecture.md` 第 7 节及 `05_testing_and_results.md`，A 侧 CUDA 验证。具体 provider 和新协议还需重验 | `required` 的现有方向。保留 v1–v3，跨对象聚合用可选 v4 |
 | 历史反向 READ | B 发 READ，远端源是 A GPU | B DRAM | 同一交付中的 rread | 验证了相反的数据流，无法据此认定 A 的 GPU 能当本地 READ 目的 |
 | A READ 主存 | A 发 READ，远端源是 B DRAM | A 注册主存 | 有通用主存 READ 先例。本轮只有 CPU 模拟与 C ABI 验证 | 独立探针。可进一步接双注册窗口，再 H2D |
 | A READ GPU | A 发 READ，远端源是 B DRAM | A 本地 GPU 映射 | 本轮只有调度、注册契约、C 提交及 mock。未证明设备、驱动、映射与消费流支持 | 独立实验，不允许自动替换 WRITE 或降级到主存 |
@@ -106,7 +106,7 @@ flowchart LR
 |---|---|---|
 | 逻辑页表、不可变版本、角色、布局、handle | A 请求表按对象记录，B 可信对象表按授权域记录。行索引由布局计算。可覆盖所有活跃对象，无需复制 KV 字节 | 新版本用新 key。提交后追加增量，退役旧 key 时撤旧授权。缺增量、会话重连或换主重新安装 |
 | 可选位置提示和 SDK ReadLease | A 路由提示只给候选 owner。B 可借住少量完整页或精确选区。长期 pin 会消耗窗口并阻止淘汰，未必新增同量 RSS | 窗口压力、trim、scope 退役、迁移。逻辑命中只说明身份存在 |
-| 物理只读段和目的注册 | 每条 READ 会话绑定一个不可变源 extent、指定连接和一个 A 目标。A 本机查代次和授权有效性，B 固定原对象与许可。按真实 MR 粒度和跨连接重复费用计费 | 撤销、过期、进程重启、拓扑或映射变化。必须排空与撤销 DMA 后才能复用原内存 |
+| 物理只读段和目的注册 | 每条 READ 会话绑定 1–64 个不可变只读源段、指定连接和一个 A 目标。A 本机查代次和授权有效性，B 固定原对象与许可。按真实 MR 粒度和跨连接重复费用计费 | 撤销、过期、进程重启、拓扑或映射变化。必须排空与撤销 DMA 后才能复用原内存 |
 
 **一致性选择。** 已实现的协议使用不可变对象、请求代次、顺序增量、局部许可和显式释放。公共前缀按整页发布，各请求保持独立逻辑引用、scope 与结束时间。未满尾页和分叉写用私有版本，封存后才替换页表。共享相同字节不传播其他请求的权限。整段 KV 的分布式读写锁会使长 decode 读者阻塞增长、迁移和无关层，慢消费者还会延长全局锁周期。仅在版本切换时同步，按不可变对象固定底层存储，更符合读多写新版本的访问模式。
 
@@ -120,7 +120,7 @@ flowchart LR
 | [OwnerHandleTable](../../hisparse_onload/owner_handles.py) | A 以与框架相同的非空 `request_id` 安装记录。`update` 必须紧跟 revision，删除需与旧记录完全匹配。旧代次、同批别名和超预算拒绝 | `snapshot` 固定本地 token 和 revision，排队后再 `lookup`。身份或版本不符时在导出目标前失败。已进入传输的批次仍由 B 许可和排空协议管理 |
 | [OwnerGatherService.prime_read_leases](../../hisparse_onload/owner_gather.py) | 可选，一次 1–64 个同域可信 ref，按历史热度选择。按 SDK 窗口、留白、字节和项数准入，已有整页优先，不主动驱逐其他项给预借腾位 | B 端完整只读视图可覆盖后续变化的行。单列 `admitted_bytes, native_calls, materialized_bytes, verified_bytes, deferred, skipped`。紧预算下允许放弃过大的命中，重新按精确冷批检查工作空间 |
 | [RegisteredRailTransport](../../hisparse_onload/registered_transport.py) | 显式传 `owner_handles=table` 才启用批量 v3。保留 `call, grant, destination_bytes, integrity, read_policy`，把每项身份缩成 `(number,spans,rails)` | 整批 `binding_tag` 对有序编号和原身份作 16 B 摘要，检测错配。它不替代鉴权或 KV 校验。B 本地展开、比对、重算计划，claim 后逐项验证授权、存活与版本，借源、绑定并提交 |
-| A 检查回执 | `call, handles, objects, rails, reads, accounting` 和目标字节一致，等待消费流可见性，释放目标 | 缺项或结果未知隔离，禁止把同批自动降到旧协议。未启用 v3 的站点沿用 v1/v2 |
+| A 检查回执 | `call, handles, objects, rails, reads, accounting` 和目标字节一致，等待消费流可见性，释放目标 | 缺项或结果未知隔离，禁止把同批自动降到旧协议。未启用聚合与短编号的站点沿用 v1/v2 |
 
 A 表按条数、活跃请求数和历史请求号数限制。默认最多 4096 个活跃请求、65536 个不同请求号，`max_entries` 由部署者指定。用完历史空间时轮换认证会话，避免丢弃代次水位后旧请求复活。B 表仍保留请求水位和当前请求的退役记录，按会话轮换并监控 RSS，不能无限累积。编号用 64 位整数无损传送，经过 JavaScript 等中间层需用无损编码。`owner_handle_bytes=8N` 只算逻辑编号，不含 tag、回执、JSON、grant 和 spans。必须实测编解码字节及 CPU。`owner_handle_lookup_ns` 含排队后查表与标签计算，`owner_handle_queue_ns` 只含等待 A 串行段的时间，B 的展开、标签检查和规划在 `owner_check_ns` 内。
 
@@ -146,7 +146,7 @@ stateDiagram-v2
 3. A 用 [open_read_session](../../hisparse_onload/urma_pull.py) 一次接管站点注册。`is_live(generation)` 是本地布尔检查，覆盖本次连接、授权截止时间和关闭状态。`wait_reusable(timeout_s=...)` 确认上一消费者已退出。`reg.confirm_drained` 在 CQ 完成后确认本地 DMA 可见性，GPU 另需正确的流排序和平台可见性保证。不能用空回调模拟硬件确认。
 4. `session.read([(remote_offset,local_offset,nbytes),...], generation=g)` 检查两端界限和不重叠，合并双端相邻段。单批最多 4096 段、65536 WR。重复源扇出先在上层去重再本地散写，当前探针不接受重叠源。按连接的共同能力下限选择 `max_wr_bytes, max_dst_sge, queue_depth`，先尝试保留完整 WR 平衡字节，必要时跨连接分条。每连接按信用提交，独占 CQ，按 WR ID、连接、状态、精确长度回收乱序完成。无完成时有限轮询后由 `wait_activity` 等待，须先布防再复查以免丢唤醒。
 5. 已知只接受前缀时，等已发部分完成并确认可见性，整批报错，不消费部分结果。未知接受、CQE 缺失、重复、失败或可见性不明则隔离会话和目标。当前 READ 对成功零长度 CQE 仍拒绝。`session.close()` 阻止新读、等待本地消费者、交给 `reg.release` 清理导入和目的注册并协调 B 撤销。B `revoke(generation)` 先确认硬件拒绝新访问及旧 DMA 排空，再退 SDK 租约和 permit，最后回收对象。重用地址前必须完成全部步骤。A 消失时需由 B 的站点控制器主动执行硬件撤销，单纯 TTL、进程退出或本地表删除无效。
-6. READ 使用与 WRITE 分离的显式入口。尚无透明的多对象 READ 推理 provider、统一跨节点续约和现场注册器。当前是单个已绑定源 extent 的可验证实现，多个独立目标不能重叠使用同一目的分配。只有硬件验证后才考虑合并成跨对象、跨授权域的设备批量计划。默认 `required` 不发起实验 READ。
+6. READ 使用与 WRITE 分离的显式入口。尚无透明的多对象 READ 推理 provider、统一跨节点续约和现场注册器。已支持显式传入同一授权会话内的多段只读绑定。每个 READ WR 只读一段，跨源使用 WR list，现场须联合管理各段代次与撤权。多个独立目标不能重叠使用同一目的分配。默认 `required` 不发起实验 READ。
 
 ## 详细设计与成本边界
 
