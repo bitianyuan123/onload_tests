@@ -36,6 +36,11 @@ class LabReplayTest(unittest.TestCase):
 
     def test_route_guards(self):
         for a in (self.args("page", "--placement", "local"),
+                  self.args("lease", "--window-bytes", "37440"),
+                  self.args("lease", "--cache-bytes", "37439"),
+                  self.args("page", "--lease-reserve-bytes", "37440"),
+                  self.args("exact", "--admission-hits", "2"),
+                  self.args("lease", "--ipc", "exclusive"),
                   self.args("lab-width", "--sequence", "decode"),
                   self.args("lab-width", "--acquire", "8", "--submit", "4"),
                   self.args("lab-pins", "--acquire", "28"), self.args("lab-pairs", "--standard"),
@@ -105,10 +110,14 @@ class LabReplayTest(unittest.TestCase):
                 "--diagnose", "--sequence", "decode", "--steps", "8"]
         with tempfile.TemporaryDirectory() as folder:
             paths = []
-            for arm in ("hbm", "pinned", "lab-rows", "lab-pairs", "lab-pins", "page", "exact", "repeat", "overlap"):
+            for arm in ("hbm", "pinned", "lab-rows", "lab-pairs", "lab-pins",
+                        "page", "lease", "page-copy", "exact", "repeat", "overlap"):
                 paths.append(Path(folder) / arm)
-                self.assertEqual(lab.main([*args, "--arm", arm, "--out", str(paths[-1])]), 0)
+                self.assertEqual(lab.main([*args, "--arm", arm, "--verify-reclaim", "--out", str(paths[-1])]), 0)
             results = lab_review.compare(paths)["runs"]
+            for row in results[-6:]:
+                self.assertEqual(row["reclaim"]["remaining"], 0)
+                self.assertEqual(row["reclaim"]["versions"], 66)
             self.assertLess(results[-1]["active"]["totals"]["materialized_bytes"],
                             results[-3]["active"]["totals"]["materialized_bytes"])
             args[args.index("decode")] = "second"

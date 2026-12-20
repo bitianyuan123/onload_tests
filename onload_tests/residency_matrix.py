@@ -124,17 +124,23 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         budget = env.get("HISPARSE_STAGED_CACHE_BYTES", 0)
         entries = env.get("HISPARSE_STAGED_CACHE_ENTRIES", 512)
         threshold = env.get("HISPARSE_STAGED_CACHE_ADMISSION_HITS", 1)
-        require(threshold in (1, 2) and (threshold == 1 or budget), "invalid staged admission threshold")
+        retained = env.get("HISPARSE_LAB_LEASE_BYTES", 0)
+        reserve = env.get("HISPARSE_LAB_LEASE_RESERVE_BYTES", 0)
+        require(not reserve or retained, "a working reserve requires retained pages")
+        require(threshold in (1, 2) and (threshold == 1 or budget or retained), "invalid staged admission threshold")
         require(acquire <= 10000 and submit <= (acquire or 10000)
                 and budget < 1 << 63 and 1 <= entries <= 1 << 20, "invalid staged batch or cache limit")
         ranges = env.get("HISPARSE_LAB_RANGE_CACHE_BYTES", 0)
+        if retained:
+            require(max(retained, reserve) < 1 << 63 and not (policy or budget or ranges)
+                    and env.get("HISPARSE_BATCH_ACQUIRE", 1), "retained leases require whole-page staged reads")
         if ranges:
             require(ranges < 1 << 63 and policy == 3 and integrity == 1 and env.get("HISPARSE_PACKED_INTERVALS")
                     and not budget and threshold == 1, "range reuse requires exact standard packed staged reads")
         if env.get("HISPARSE_LAB_MAPPED_GATHER"):
             require(arm == "staged" and env.get("HISPARSE_PACK_READS") and not env.get("HISPARSE_MAP_HOST")
                     and env.get("HISPARSE_BATCH_ACQUIRE", 1), "mapped gather requires packed staged reads")
-        if acquire or submit or budget or ranges or entries != 512:
+        if acquire or submit or budget or ranges or retained or entries != 512:
             require(arm == "staged" and not opts["host_cache_bytes"] and not env.get("HISPARSE_READ_PROMOTE_RANGES")
                     and (not (acquire or submit) or env.get("HISPARSE_BATCH_ACQUIRE", 1)),
                     "staged tuning requires a separate strategy without host cache or worker promotion")

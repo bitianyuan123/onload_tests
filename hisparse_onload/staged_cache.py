@@ -9,13 +9,13 @@ from threading import Lock
 from time import perf_counter_ns
 
 
-def tuning(mode, host_cache, history):
+def tuning(mode, host_cache, history, *, lease_bytes=0):
     acquire = int(os.getenv("HISPARSE_STAGED_ACQUIRE_PAGES", "0"))
     submit = int(os.getenv("HISPARSE_STAGED_SUBMIT_PAGES", "0"))
     budget = int(os.getenv("HISPARSE_STAGED_CACHE_BYTES", "0"))
     entries = int(os.getenv("HISPARSE_STAGED_CACHE_ENTRIES", "512"))
     threshold = int(os.getenv("HISPARSE_STAGED_CACHE_ADMISSION_HITS", "1"))
-    if threshold not in (1, 2) or (threshold == 2 and not budget):
+    if threshold not in (1, 2) or (threshold == 2 and not (budget or lease_bytes)):
         raise ValueError("second-touch admission requires a staged selection cache")
     if not (0 <= acquire <= 10000 and 0 <= submit <= (acquire or 10000)):
         raise ValueError("invalid staged acquire/submit widths")

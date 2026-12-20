@@ -53,6 +53,15 @@ def inspect(path, bpf=None):
     if s["status"] != "VERIFIED" or s.get("trace_dropped") or s.get("mapped_confirmed") is False:
         raise ValueError("incomplete path or activation evidence")
     rows = _load(path / "steps.jsonl")
+    if s.get("window_used") or s.get("cache_after_close", {}).get("read_staged_cache_used_bytes"):
+        raise ValueError("unreleased SDK window or cache")
+    if "reclaim" in s:
+        versions = 64 + (len(rows) // 4 if s["sequence"] == "decode" else 0)
+        audit = s["reclaim"]
+        if (audit["remaining"] or audit["versions"] != versions or audit["keys"] != versions * 3
+                or audit.get("clients", audit.get("endpoints")) != 2
+                or ("clients" in audit and audit.get("live_sample") != 6)):
+            raise ValueError("failed private version audit")
     measured = []
     for i, row in enumerate(rows):
         step = i + 1 if s["sequence"] == "decode" else 2
@@ -70,7 +79,7 @@ def inspect(path, bpf=None):
     fingerprint = sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
     data = {k: s[k] for k in ("arm", "placement", "client", "export", "env", "pack_reuse_bytes",
                               "history_ns", "release_ns", "samples", "selected_bytes")}
-    for k in ("acquire", "submit", "a_replicas_initial", "a_replicas_ready", "a_replicas_final", "mapped_confirmed", "peak_window_bytes"):
+    for k in ("acquire", "submit", "ipc_requested", "reclaim", "before_close_window_bytes", "cache", "cache_after_close", "a_replicas_initial", "a_replicas_ready", "a_replicas_final", "mapped_confirmed", "peak_window_bytes"):
         if k in s:
             data[k] = s[k]
     main = measured[1:] if s["sequence"] == "decode" and len(measured) > 1 else measured
@@ -87,7 +96,10 @@ def inspect(path, bpf=None):
         sums = Counter()
         for c in calls:
             sums[c["ordinal"]] += c["wall_ns"]
-        sdk = dict(calls=len(calls), bindings=Counter(c["binding"] or "unobserved" for c in calls),
+        write_reads = [c for c in all_calls if not c["warmup"] and c["stage"] == "write"]
+        sdk = dict(calls=len(calls), write_phase_reads=len(write_reads),
+                   write_phase_read_ns=sum(c["wall_ns"] for c in write_reads),
+                   bindings=Counter(c["binding"] or "unobserved" for c in calls),
                    above_3ms=sum(c["wall_ns"] > 3000000 for c in calls),
                    per_step_ns=_latency([sums[r["ordinal"]] for r in measured]))
         for k in ("wall_ns", "thread_cpu_ns", "binding_ns", "binding_cpu_ns"):

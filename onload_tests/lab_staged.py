@@ -23,7 +23,7 @@ from .staged_c4_sweep import settings
 
 
 _MEMORY = ("hbm", "pinned", "mapped", "native")
-_DS = ("lab-rows", "lab-pairs", "lab-pins", "lab-width", "page", "exact", "repeat", "overlap", "registered")
+_DS = ("lab-rows", "lab-pairs", "lab-pins", "lab-width", "page", "lease", "page-copy", "exact", "repeat", "overlap", "registered")
 _PITCH = 37440
 
 
@@ -41,9 +41,18 @@ def _options(a):
         raise Unsupported("selected path requires CUDA")
     if a.arm == "native" and not a.resolver_lib:
         raise Unsupported("native Lab copy requires its CUDA resolver")
-    if a.mapped and a.arm not in ("page", "exact", "repeat", "overlap", "registered"):
+    if a.mapped and a.arm not in ("page", "lease", "page-copy", "exact", "repeat", "overlap", "registered"):
         raise ProbeError("use the mapped arm for the pinned comparison")
-    if a.lab_client and (not a.config or not (lab or a.arm == "page")):
+    if a.lease_reserve_bytes and a.arm != "lease":
+        raise ProbeError("retained-window reserve requires --arm lease")
+    if a.arm == "lease" and not (0 <= a.lease_reserve_bytes <= a.window_bytes - _PITCH
+                                  and a.window_bytes >= 2 * _PITCH and a.cache_bytes >= _PITCH):
+        raise ProbeError("reserve at least one retained page and one working page")
+    if a.admission_hits != 1 and a.arm not in ("lease", "repeat", "page-copy"):
+        raise ProbeError("unsupported cache admission policy")
+    if a.ipc != "configured" and not a.config:
+        raise ProbeError("IPC selection requires a DataSystem deployment")
+    if a.lab_client and (not a.config or not (lab or a.arm in ("page", "lease", "page-copy"))):
         raise ProbeError("historical KVClient only supports real whole-page groups")
     if a.arm in _DS:
         if a.placement == "fixture":
@@ -67,10 +76,12 @@ def _options(a):
                 HISPARSE_MAP_HOST="0", HISPARSE_BATCH_ACQUIRE="1",
                 HISPARSE_STAGED_ACQUIRE_PAGES=str(0 if lab or a.arm == "registered" else a.acquire),
                 HISPARSE_STAGED_SUBMIT_PAGES=str(0 if lab or a.arm == "registered" else a.submit),
-                HISPARSE_LAB_MAPPED_GATHER=str(int(mapped)), HISPARSE_STAGED_CACHE_ADMISSION_HITS="1",
-                HISPARSE_STAGED_CACHE_BYTES=str(a.cache_bytes if a.arm == "repeat" else 0),
+                HISPARSE_LAB_MAPPED_GATHER=str(int(mapped)), HISPARSE_STAGED_CACHE_ADMISSION_HITS=str(a.admission_hits),
+                HISPARSE_STAGED_CACHE_BYTES=str(a.cache_bytes if a.arm in ("repeat", "page-copy") else 0),
+                HISPARSE_LAB_LEASE_BYTES=str(a.cache_bytes if a.arm == "lease" else 0),
+                HISPARSE_LAB_LEASE_RESERVE_BYTES=str(a.lease_reserve_bytes),
                 HISPARSE_LAB_RANGE_CACHE_BYTES=str(a.cache_bytes if a.arm == "overlap" else 0),
-                HISPARSE_STAGED_CACHE_ENTRIES="512", HISPARSE_PRIVATE_TAIL_BYTES="0", HISPARSE_ASYNC_SEAL_DEPTH="0",
+                HISPARSE_STAGED_CACHE_ENTRIES=str(a.cache_entries), HISPARSE_PRIVATE_TAIL_BYTES="0", HISPARSE_ASYNC_SEAL_DEPTH="0",
                 HISPARSE_READ_PROMOTE_RANGES="0", HISPARSE_READ_PROMOTE_BUDGET_BYTES="0",
                 HISPARSE_SPARSE_CHUNK_BYTES="0", HISPARSE_CHUNK_INDEX_MAX_BPS="0")
 
@@ -115,6 +126,14 @@ def _store(a):
         raise ProbeError("expected different local and remote workers")
     if a.placement == "local":
         config["owner"] = dict(config["local"])
+    if a.ipc != "configured":
+        from inspect import signature
+
+        from yr.datasystem.kv_client import KVClient
+
+        if "enable_exclusive_connection" not in signature(KVClient.__init__).parameters:
+            raise Unsupported("this client has no exclusive IPC option")
+        config["local"] = dict(config["local"], enable_exclusive_connection=a.ipc == "exclusive")
     if a.arm == "registered":
         if config.get("host_cache", {}).get("fill_path") != "dualreg":
             raise ProbeError("registered arm needs a configured dualreg host cache")
@@ -147,6 +166,7 @@ def _placement(a, pages, initial=False):
 class Reader:
     def __init__(self, a, work, pairs, pins):
         self.a, self.work, self.handles = a, work, None
+        self.reclaim_keys = []
         self.store = _store(a)
         self.tx = ops.PageTransfer(self.store, mapped=False, profile=True)
         if a.arm == "registered" and getattr(self.tx.host_cache, "fill_path", None) != "dualreg":
@@ -178,6 +198,40 @@ class Reader:
             values.update(handle_hits=self.handles.hits, handle_evictions=self.handles.evictions)
         return values
 
+    def track_versions(self, blocks):
+        if self.a.verify_reclaim:
+            for index in blocks:
+                page = self.source.pages[index]
+                scope, ref = page.transfer.store, page.ref
+                self.reclaim_keys.extend((ref.key, scope._key("intent", ref.op_id), scope._key("receipt", ref.op_id)))
+
+    def check_live_keys(self):
+        if not self.a.verify_reclaim:
+            return
+        sample = self.reclaim_keys[:3] + self.reclaim_keys[-3:]
+        for client in (self.store._reader, self.store._writer):
+            query = getattr(client, "query_object_sizes", None)
+            if not callable(query):
+                raise Unsupported("reclaim audit requires the size query")
+            sizes = query(sample)
+            if (len(sizes) != len(sample) or min(sizes) <= 0
+                    or any(size != _PITCH for size in sizes[::3])):
+                raise ProbeError("live private data or commit metadata is missing")
+
+    def verify_reclaimed(self):
+        if self.source.pages or self.source.retired:
+            raise ProbeError("private pages not retired")
+        keys = self.reclaim_keys
+        if len(set(keys)) != len(keys):
+            raise ProbeError("duplicate private page version")
+        for client in (self.store._reader, self.store._writer):
+            for i in range(0, len(keys), 64):
+                group = keys[i:i+64]
+                sizes = client.query_object_sizes(group)
+                if len(sizes) != len(group) or any(sizes):
+                    raise ProbeError("private data or commit metadata still visible")
+        return dict(versions=len(keys) // 3, keys=len(keys), clients=2, live_sample=6, remaining=0)
+
     def reset_handles(self):
         if self.handles:
             for ref in tuple(self.handles.pins):
@@ -194,7 +248,7 @@ class Reader:
 
 def _delta(old, new):
     return {k: v - old.get(k, 0) for k, v in new.items()
-            if v != old.get(k, 0) and not k.endswith(("_used_bytes", "_entries", "_peak_bytes", "_capacity_bytes"))}
+            if v != old.get(k, 0) and not k.endswith(("_used_bytes", "_entries", "_peak_bytes", "_capacity_bytes", "_reserve_bytes"))}
 
 
 def _copy(work, reader, arm, group, blocks, extra):
@@ -364,6 +418,7 @@ def _arm(a, seq, work, resolver, pairs, pins):
             work.reset()
             summary["history_ns"] = _mirror(work, reader, a.arm, 0, 4096)
             if reader:
+                reader.track_versions(range(1, 65))
                 summary["history_metrics"] = reader.snapshot()
                 summary["placement_sample_pages"] = len(work.refs[1]["pages"])
                 refs = [reader.source.pages[p+1] for p in work.refs[1]["pages"]]
@@ -394,6 +449,8 @@ def _arm(a, seq, work, resolver, pairs, pins):
                     write_begin = perf_counter_ns()
                     if step % 4 == 0:
                         elapsed = _mirror(work, reader, a.arm, 4095 + step // 4, 1)
+                        if reader:
+                            reader.track_versions((65,))
                     row = _step(work, resolver, reader, a, step, seq.BLOCKS, events, baseline)
                     if a.arm == "lab-width":
                         if (reader.copies != [min(a.submit, 28-i) for i in range(0, 28, a.submit)]
@@ -404,6 +461,7 @@ def _arm(a, seq, work, resolver, pairs, pins):
                                warmup=a.sequence == "second" and iteration < a.warmup)
                     rows.append(row)
             if reader:
+                reader.check_live_keys()
                 summary.update(a_replicas_final=_placement(a, refs), window_bytes=reader.store.window_bytes,
                                peak_window_bytes=reader.store.peak_window_bytes)
                 if a.arm == "registered":
@@ -413,6 +471,7 @@ def _arm(a, seq, work, resolver, pairs, pins):
                         "cpu_copy_bytes", "peak_used_bytes", "capacity_bytes", "quarantined_bytes")}
                     summary["registration"] = cache["registration"]
                 if reader.tx.staged_cache is not None:
+                    summary["before_close_window_bytes"] = reader.store.window_used
                     summary["cache"] = reader.tx.staged_cache.stats()
         except ops.DrainError:
             _quarantined.append((cleanup.pop_all(), reader, work, resolver, events))
@@ -421,6 +480,10 @@ def _arm(a, seq, work, resolver, pairs, pins):
     summary.update(release_ns=perf_counter_ns() - release, window_used=reader.store.window_used if reader else None)
     if a.arm == "registered":
         summary["registration_after_close"] = reader.tx.host_cache.stats()["registration"]
+    if reader and a.verify_reclaim:
+        summary["reclaim"] = reader.verify_reclaimed()
+    if reader and reader.tx.staged_cache is not None:
+        summary["cache_after_close"] = reader.tx.staged_cache.stats()
     if trace:
         samples = trace.snapshot()
         summary.update(_classify(rows, samples), trace_dropped=trace.dropped)
@@ -462,7 +525,7 @@ def run(a):
                 raise ProbeError("missing exact coverage or unexpected full-page fallback")
         result.update(status="VERIFIED", lab=LAB_HEAD, vllm=VLLM_HEAD, device=a.device, inputs=inputs,
                       placement=a.placement if a.arm in _DS else None, arm=a.arm, sequence=a.sequence,
-                      acquire=a.acquire, submit=a.submit,
+                      acquire=a.acquire, submit=a.submit, ipc_requested=a.ipc,
                       client=("bundled" if a.lab_client else "installed") if a.config else None,
                       timing="fenced" if a.fence else "end_sync", diagnostic=a.diagnose,
                       resolver="lab_cuda" if a.resolver_lib else "reference_plan",
@@ -486,6 +549,11 @@ def arguments(argv=None):
     p.add_argument("--sequence", choices=("second", "decode"), default="second")
     p.add_argument("--placement", choices=("fixture", "local", "replica", "remote"), default="fixture")
     p.add_argument("--config", type=Path)
+    p.add_argument("--verify-reclaim", action="store_true", help="audit all private versions after close")
+    p.add_argument("--ipc", choices=("configured", "shared", "exclusive"), default="configured")
+    p.add_argument("--lease-reserve-bytes", type=int, default=0)
+    p.add_argument("--admission-hits", type=int, choices=(1, 2), default=1)
+    p.add_argument("--cache-entries", type=int, default=512)
     p.add_argument("--lab-client", action="store_true", help="historical KVClient with the bundled page adapter")
     p.add_argument("--owner-id")
     p.add_argument("--consumer-id")

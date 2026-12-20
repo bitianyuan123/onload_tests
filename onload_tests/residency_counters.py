@@ -13,9 +13,9 @@ SPARSE = _names("read_sparse_", _SPARSE_FIELDS + " admit_pages raw_cold_bytes pl
 SPARSE_SDK = _names("sparse_", """pages ranges selected_bytes fallback_pages unindexed_pages backend_missing_pages
 aligned_full_pages contiguous_bytes copy_bytes copy_ns split_plans split_bytes sampled_pages""")
 STAGED_TUNING = _names("HISPARSE_STAGED_", "ACQUIRE_PAGES SUBMIT_PAGES CACHE_BYTES CACHE_ENTRIES CACHE_ADMISSION_HITS")
-STAGED_TUNING += ("HISPARSE_LAB_RANGE_CACHE_BYTES",)
-STAGED_GAUGES = _names("read_staged_cache_", "used_bytes peak_bytes capacity_bytes entries")
-STAGED = STAGED_GAUGES + _names("read_staged_cache_", "hits misses hit_bytes fill_bytes deferred_bytes evictions lookup_ns copy_ns map_hits partial_hits bypass_pages cold_bytes assemble_ns")
+STAGED_TUNING += _names("HISPARSE_LAB_", "RANGE_CACHE_BYTES LEASE_BYTES LEASE_RESERVE_BYTES")
+STAGED_GAUGES = _names("read_staged_cache_", "used_bytes peak_bytes capacity_bytes entries retired_entries reserve_bytes")
+STAGED = STAGED_GAUGES + _names("read_staged_cache_", "hits misses hit_bytes fill_bytes deferred_bytes evictions lookup_ns copy_ns admissions admitted_bytes pressure_events map_hits partial_hits bypass_pages cold_bytes assemble_ns")
 STAGED += _names("read_staged_", "acquire_batches acquire_pages submit_batches submit_pages")
 TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """LAB_MAPPED_GATHER REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
@@ -130,7 +130,8 @@ def metrics(data, env):
     packed = owner["owner_sparse_contiguous_bytes"] if limit else result["sparse_contiguous_bytes"]
     split = result.get("owner_sparse_split_bytes" if limit else "sparse_split_bytes", 0)
     hits = result["read_staged_cache_hits"]
-    cache_bytes = env.get("HISPARSE_STAGED_CACHE_BYTES") or env.get("HISPARSE_LAB_RANGE_CACHE_BYTES", 0)
+    cache_bytes = (env.get("HISPARSE_STAGED_CACHE_BYTES") or env.get("HISPARSE_LAB_RANGE_CACHE_BYTES")
+                   or env.get("HISPARSE_LAB_LEASE_BYTES", 0))
     if hits and (limit or not cache_bytes or result["read_staged_cache_capacity_bytes"] != cache_bytes
                  or result["read_staged_cache_hit_bytes"] < hits):
         raise ValueError("missing staged selection cache evidence")

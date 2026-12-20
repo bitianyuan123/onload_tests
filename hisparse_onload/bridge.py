@@ -10,6 +10,7 @@ from threading import Lock
 from time import perf_counter_ns
 
 from .host_cache import HostPageCache
+from .lease_cache import LeaseCache
 from .layout import compile_spans, merge_adjacent_spans
 from .ops import DrainedWriteError, DrainError, _quarantined, _tensor, gather_cached_batch, gather_cached_rows, gather_rows, write_blocks
 from .providers import open_multirail_provider, resolve_device_read_provider
@@ -269,12 +270,24 @@ class PageTransfer:
         self.batch_cache = os.getenv("HISPARSE_CACHE_BATCH") == "1"
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
         self.pack_reads = os.getenv("HISPARSE_PACK_READS") == "1"
+        lease_bytes = int(os.getenv("HISPARSE_LAB_LEASE_BYTES", "0"))
+        reserve = int(os.getenv("HISPARSE_LAB_LEASE_RESERVE_BYTES", "0"))
+        if reserve and not lease_bytes:
+            raise ValueError("lease reserve requires retained SDK reads")
         self.acquire_pages, self.submit_pages, budget, entries, threshold = tuning(
-            self.rh2d_mode, host_cache, self.range_history)
+            self.rh2d_mode, host_cache, self.range_history, lease_bytes=lease_bytes)
         if (self.acquire_pages or self.submit_pages) and not self.batch_acquire:
             raise ValueError("staged widths require batch acquire")
         self.staged_cache = SelectionCache(budget, entries, self.profile, threshold) if budget else None
         range_budget = int(os.getenv("HISPARSE_LAB_RANGE_CACHE_BYTES", "0"))
+        self.lease_cache = None
+        if lease_bytes:
+            if (budget or range_budget or self.read_policy.mode != "page" or not self.batch_acquire
+                    or self.rh2d_mode != "staged" or host_cache is not None or self.range_history is not None):
+                raise ValueError("retained SDK leases require staged whole pages without other caches")
+            self.lease_cache = LeaseCache(store, lease_bytes, entries, reserve, threshold, self.profile,
+                                          self._release_read)
+            self.staged_cache = self.lease_cache
         if range_budget:
             from .lab_rpc import RangeCache
 
@@ -462,10 +475,16 @@ class PageTransfer:
 
     def discard_ref(self, ref, discard):
         """Retire one immutable version and drain its accepted fills before owner deletion."""
+        if self.lease_cache is not None:
+            self.lease_cache.clear(self.store, ref)
         with self.host_cache.retire_ref(self.store, ref) if self.host_cache is not None else nullcontext():
             discard(ref)
-        if self.staged_cache is not None:
+        if self.staged_cache is not None and self.lease_cache is None:
             self.staged_cache.clear(self.store, ref)
+
+    def trim_read_leases(self, target_bytes=0):
+        """Drop idle pins on memory pressure and return bytes still charged to retained leases."""
+        return self.lease_cache.trim(target_bytes) if self.lease_cache is not None else 0
 
     def clear_staged_cache(self):
         if self.staged_cache is not None:
@@ -1062,10 +1081,14 @@ class PageTransfer:
                     with self._lock:
                         self._counts["write_tail_flush_bytes"] += size
             else:
+                if self.lease_cache is not None:
+                    self.lease_cache.make_space(size)
                 with reader.acquire_read(base_ref) as base:
                     original = bytes(base.view)
                 if self.profile:
                     base_read_ns = perf_counter_ns() - started
+        if self.lease_cache is not None:
+            self.lease_cache.make_space(size)
         write = self.store.begin_write(op_id, size)
         try:
             if original is not None:
