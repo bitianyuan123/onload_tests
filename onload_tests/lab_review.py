@@ -1,0 +1,126 @@
+"""Compare a single C4 workload and separate synchronous SDK calls from step sums."""
+
+import argparse
+from bisect import bisect_right
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+
+from .lab_staged import _classify, _summarize
+from .owner_hint_bench import _latency
+
+
+def _load(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+
+def _slow_events(path, calls):
+    status = json.loads((path / "summary.json").read_bytes())
+    if status["status"] != "CAPTURED" or status["mode"] != "bpf":
+        raise ValueError("need a complete BPF window")
+    lo, hi = status["bpf_window_ns"]
+    active = [c for c in calls if lo <= c["start_ns"] and c["start_ns"] + c["wall_ns"] <= hi]
+    if not active or any("tid" not in c or c["tid"] != status["pid"] for c in active):
+        raise ValueError("no timed reader TIDs inside this window")
+    trace = (path / "bpf.txt").read_text()
+    starts = [c["start_ns"] for c in active]
+    matches = []
+    for line in trace.splitlines():
+        if not line.startswith(("slow_syscall ", "slow_offcpu ")):
+            continue
+        data = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
+        t = data["start"]
+        i = bisect_right(starts, t) - 1
+        if i < 0:
+            continue
+        c = active[i]
+        end = data.get("end", t + data.get("duration", 0))
+        if c["tid"] != data["tid"] or end > c["start_ns"] + c["wall_ns"]:
+            continue
+        wake = data.get("wake", 0)
+        matches.append(dict(ordinal=c["ordinal"], sdk_ns=c["wall_ns"], syscall=data.get("nr"),
+                            kind=line.split()[0], elapsed_ns=end - t,
+                            blocked_ns=wake-t if t <= wake <= end else None,
+                            wake_to_run_ns=end-wake if t <= wake <= end else None))
+    return dict(complete_reads=len(active), above_3ms=sum(c["wall_ns"] > 3000000 for c in active),
+                contained_examples=matches[:64])
+
+
+def inspect(path, bpf=None):
+    s = json.loads((path / "summary.json").read_bytes())
+    if s["status"] != "VERIFIED" or s.get("trace_dropped") or s.get("mapped_confirmed") is False:
+        raise ValueError("incomplete path or activation evidence")
+    rows = _load(path / "steps.jsonl")
+    measured = []
+    for i, row in enumerate(rows):
+        step = i + 1 if s["sequence"] == "decode" else 2
+        duration = sum(row[k] for k in ("resolve_submit_ns", "plan_export_ns", "onload_ns", "attention_and_drain_ns"))
+        if (row["ordinal"] != i or row["step"] != step or duration != row["wall_ns"]
+                or row["end_ns"] - row["start_ns"] != duration or row["warmup"] != (i < s["warmup"])):
+            raise ValueError("step order or timing mismatch")
+        if not row["warmup"]:
+            measured.append(row)
+    if not measured or any(s[k] != v for k, v in _summarize(measured).items()):
+        raise ValueError("stale or corrupt summary")
+    signature = {k: s[k] for k in ("lab", "vllm", "device", "sequence", "timing", "diagnostic", "inputs",
+                                    "resolver", "attention", "native_libraries", "warmup", "output_sha256")}
+    signature["trace"] = [(r["step"], r["misses"], r["newest"], r["pages"]) for r in measured]
+    fingerprint = sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    data = {k: s[k] for k in ("arm", "placement", "client", "export", "env", "pack_reuse_bytes",
+                              "history_ns", "release_ns", "samples", "selected_bytes")}
+    for k in ("acquire", "submit", "a_replicas_initial", "a_replicas_ready", "a_replicas_final", "mapped_confirmed", "peak_window_bytes"):
+        if k in s:
+            data[k] = s[k]
+    main = measured[1:] if s["sequence"] == "decode" and len(measured) > 1 else measured
+    data.update(first=rows[0]["onload_ns"], active=_summarize(main),
+                p99_exploratory=len(main) < 1000, physical_urma_verified=None)
+    if s["diagnostic"] and s["route"] == "staged":
+        trace = path / "client.jsonl"
+        all_calls = _load(trace) if trace.exists() else []
+        if any(s[k] != v for k, v in _classify(rows, all_calls).items()):
+            raise ValueError("missing or mismatched SDK call trace")
+        calls = [c for c in all_calls if not c["warmup"] and c["stage"] == "read"]
+        if any(not c["ok"] for c in calls):
+            raise ValueError("failed SDK read")
+        sums = Counter()
+        for c in calls:
+            sums[c["ordinal"]] += c["wall_ns"]
+        sdk = dict(calls=len(calls), bindings=Counter(c["binding"] or "unobserved" for c in calls),
+                   above_3ms=sum(c["wall_ns"] > 3000000 for c in calls),
+                   per_step_ns=_latency([sums[r["ordinal"]] for r in measured]))
+        for k in ("wall_ns", "thread_cpu_ns", "binding_ns", "binding_cpu_ns"):
+            if calls and all(c[k] is not None for c in calls):
+                sdk[k] = _latency([c[k] for c in calls])
+        if bpf:
+            sdk["bpf"] = _slow_events(bpf, calls)
+        data["sdk"] = sdk
+    elif bpf:
+        raise ValueError("BPF correlation requires a DataSystem diagnostic run")
+    return fingerprint, data
+
+
+def compare(paths, bpf=None):
+    if bpf and len(paths) != 1:
+        raise ValueError("correlate one client at a time")
+    runs = [inspect(path, bpf) for path in paths]
+    if len({key for key, _ in runs}) != 1:
+        raise ValueError("different replay, outputs, instrumentation or device")
+    return dict(workload=runs[0][0], runs=[run for _, run in runs])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runs", type=Path, nargs="+")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--bpf", type=Path)
+    args = parser.parse_args()
+    report = compare(args.runs, args.bpf)
+    with args.out.open("x") as dest:
+        json.dump(report, dest, indent=2, allow_nan=False)
+        dest.write("\n")
+
+
+if __name__ == "__main__":
+    main()

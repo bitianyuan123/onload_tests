@@ -319,7 +319,15 @@ def acquire_staged(transfer, items, admissions, scopes=None):
         share_ranges(store, requests, policy)
     if transfer.profile:
         counts["read_sparse_plan_ns"] += perf_counter_ns() - started
-    if transfer.staged_cache is not None:
+    reuse = getattr(transfer.staged_cache, "acquire_intervals", None)
+    if reuse is not None:
+        def fetch(indices, parts):
+            owners = None if scopes is None else [scopes[i] for i in indices]
+            return _fetch(store, parts, True, owners)
+
+        owners = scopes if scopes is not None else [store] * len(requests)
+        leases, stats, cold = reuse(requests, owners, fetch, transfer._release_read)
+    elif transfer.staged_cache is not None:
         leases, stats, missing = _cached_fetch(transfer, requests, partial, scopes)
     else:
         leases, stats = _fetch(store, requests, partial, scopes)
@@ -328,27 +336,39 @@ def acquire_staged(transfer, items, admissions, scopes=None):
         for lease in leases:
             cleanup.callback(transfer._release_read, lease)
         if transfer.profile:
-            if missing is None:
-                cold = requests
+            if reuse is not None:
+                actual_cold = sum(n for _, parts in dict.fromkeys(cold) for _, n in parts)
+                counts["read_sparse_raw_cold_bytes"] += actual_cold
+                counts["read_sparse_planned_bytes"] += actual_cold
             else:
-                cold, sources = [], {}
-                for i in missing:
-                    cold.append(requests[i])
-                    sources.setdefault(requests[i][0], []).extend(span_lists[i])
-            counts["read_sparse_raw_cold_bytes"] += sum(n for parts in sources.values() for _, n in cold_union(parts))
-            unique = (v[0] for v in plans.values()) if exact and missing is None else (
-                parts for _, parts in dict.fromkeys(cold))
-            counts["read_sparse_planned_bytes"] += sum(n for parts in unique for _, n in parts)
+                if missing is None:
+                    cold = requests
+                else:
+                    cold, sources = [], {}
+                    for i in missing:
+                        cold.append(requests[i])
+                        sources.setdefault(requests[i][0], []).extend(span_lists[i])
+                counts["read_sparse_raw_cold_bytes"] += sum(
+                    n for parts in sources.values() for _, n in cold_union(parts))
+                unique = (v[0] for v in plans.values()) if exact and missing is None else (
+                    parts for _, parts in dict.fromkeys(cold))
+                counts["read_sparse_planned_bytes"] += sum(n for parts in unique for _, n in parts)
         mapped, validated = [], {}
         for item, (_, requested), (bound, spans), lease in zip(items, requests, compiled, leases, strict=True):
             ref, dst, src, target, pairs = item
             full = ((0, ref.size),)
             actual = tuple(lease.ranges) if partial else full
             length = len(lease.view)
+            if reuse is not None and requested != full and transfer.profile:
+                selected = sum(n for _, n in requested)
+                counts["read_sparse_pages"] += 1
+                counts["read_sparse_ranges"] += len(requested)
+                counts["read_sparse_bytes"] += selected
+                counts["read_sparse_saved_bytes"] += ref.size - selected
             if actual == full:
                 if length != ref.size:
                     raise ValueError("short whole-page read")
-                if requested != full:
+                if requested != full and reuse is None:
                     if exact:
                         raise ValueError("unexpected whole-page fallback on exact read")
                     counts["read_sparse_fallback_pages"] += 1
@@ -357,14 +377,20 @@ def acquire_staged(transfer, items, admissions, scopes=None):
                 if prior is not None and actual is prior[0] and length == prior[1].packed_size:
                     mapping = prior[1]
                 else:
-                    if actual != requested or ref in admissions:
+                    if (actual != requested and reuse is None) or ref in admissions:
                         raise ValueError("unexpected sparse coverage")
-                    mapping = RangeMap(actual, length, ref.size)
+                    if reuse is not None and lease.page is not None:
+                        mapping = lease.page.mapping
+                        if (actual is not lease.page.ranges or length != mapping.packed_size
+                                or ref.size != mapping.logical_size):
+                            raise ValueError("stale range mapping")
+                    else:
+                        mapping = RangeMap(actual, length, ref.size)
                     if exact:
                         validated[ref] = (actual, mapping)
                 src = CompactSource(src, mapping)
                 src._bind(target, pairs, bound, spans)
-                if transfer.profile:
+                if transfer.profile and reuse is None:
                     counts["read_sparse_pages"] += 1
                     counts["read_sparse_ranges"] += len(actual)
                     counts["read_sparse_bytes"] += length

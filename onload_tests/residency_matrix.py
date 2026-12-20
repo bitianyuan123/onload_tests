@@ -127,7 +127,14 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(threshold in (1, 2) and (threshold == 1 or budget), "invalid staged admission threshold")
         require(acquire <= 10000 and submit <= (acquire or 10000)
                 and budget < 1 << 63 and 1 <= entries <= 1 << 20, "invalid staged batch or cache limit")
-        if acquire or submit or budget or entries != 512:
+        ranges = env.get("HISPARSE_LAB_RANGE_CACHE_BYTES", 0)
+        if ranges:
+            require(ranges < 1 << 63 and policy == 3 and integrity == 1 and env.get("HISPARSE_PACKED_INTERVALS")
+                    and not budget and threshold == 1, "range reuse requires exact standard packed staged reads")
+        if env.get("HISPARSE_LAB_MAPPED_GATHER"):
+            require(arm == "staged" and env.get("HISPARSE_PACK_READS") and not env.get("HISPARSE_MAP_HOST")
+                    and env.get("HISPARSE_BATCH_ACQUIRE", 1), "mapped gather requires packed staged reads")
+        if acquire or submit or budget or ranges or entries != 512:
             require(arm == "staged" and not opts["host_cache_bytes"] and not env.get("HISPARSE_READ_PROMOTE_RANGES")
                     and (not (acquire or submit) or env.get("HISPARSE_BATCH_ACQUIRE", 1)),
                     "staged tuning requires a separate strategy without host cache or worker promotion")

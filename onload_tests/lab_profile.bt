@@ -1,0 +1,84 @@
+BEGIN {
+    printf("window_start_ns=%llu\n", nsecs);
+}
+
+tracepoint:raw_syscalls:sys_enter /pid == $1/ {
+    @entered[tid] = nsecs;
+    @nr[tid] = args->id;
+}
+
+tracepoint:raw_syscalls:sys_exit /pid == $1 && @entered[tid]/ {
+    if (args->id == @nr[tid]) {
+        $ns = nsecs - @entered[tid];
+        @calls[args->id] = count();
+        @sys_ns[args->id] = sum($ns);
+        @sys_max_ns[args->id] = max($ns);
+        @sys_us = hist($ns / 1000);
+        if ($ns >= 3000000) {
+            @sys_ge_3ms[args->id] = count();
+            if (@sampled_sys[tid == $1] < 16) {
+                @sampled_sys[tid == $1]++;
+                printf("slow_syscall tid=%llu nr=%lld start=%llu duration=%llu\n",
+                       tid, args->id, @entered[tid], $ns);
+            }
+        }
+    }
+    delete(@entered[tid]);
+    delete(@nr[tid]);
+}
+
+tracepoint:sched:sched_switch /pid == $1/ {
+    @off[(uint64)tid] = nsecs;
+}
+
+tracepoint:sched:sched_wakeup /@off[(uint64)args->pid] && !@wake[(uint64)args->pid]/ {
+    @wake[(uint64)args->pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch /@off[(uint64)args->next_pid]/ {
+    $t = (uint64)args->next_pid;
+    $now = nsecs;
+    $elapsed = $now - @off[$t];
+    @switches[$t] = count();
+    @off_ns[$t] = sum($elapsed);
+    @off_us = hist($elapsed / 1000);
+    if ($elapsed >= 3000000) {
+        @off_ge_3ms[$t] = count();
+        if (@sampled_off[$t == $1] < 16) {
+            @sampled_off[$t == $1]++;
+            printf("slow_offcpu tid=%llu start=%llu wake=%llu end=%llu\n",
+                   $t, @off[$t], @wake[$t], $now);
+        }
+    }
+    if (@wake[$t] && @wake[$t] >= @off[$t] && @wake[$t] <= $now) {
+        $blocked = @wake[$t] - @off[$t];
+        $queue = $now - @wake[$t];
+        @paired[$t] = count();
+        @blocked_ns[$t] = sum($blocked);
+        @wake_to_run_ns[$t] = sum($queue);
+        @wake_to_run_max_ns[$t] = max($queue);
+        @blocked_us = hist($blocked / 1000);
+        @wake_to_run_us = hist($queue / 1000);
+    } else {
+        @unpaired_ns[$t] = sum($elapsed);
+    }
+    if (@wake[$t]) { delete(@wake[$t]); }
+    delete(@off[$t]);
+}
+
+tracepoint:sched:sched_process_exit /pid == $1 && @entered[tid]/ {
+    delete(@entered[tid]);
+    delete(@nr[tid]);
+}
+
+interval:s:$2 {
+    exit();
+}
+
+END {
+    printf("window_end_ns=%llu\n", nsecs);
+    clear(@entered);
+    clear(@nr);
+    clear(@off);
+    clear(@wake);
+}

@@ -50,6 +50,7 @@ def _finish_hot(tx, done, hot, start, issued, counts):
         if tx.profile:
             counts["cache_hot_wait_ns"] += perf_counter_ns() - wait_start
     if tx.profile:
+        counts.update(getattr(done, "lab_counters", {}))
         counts.update(host_cache_batch_fences=1, host_cache_batch_pages=len(hot),
                       read_host_cache_selected_bytes=done.copied_bytes, host_cache_submit_ns=issued-start,
                       host_cache_drain_release_ns=perf_counter_ns()-wait_start)

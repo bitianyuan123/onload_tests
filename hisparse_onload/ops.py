@@ -52,6 +52,8 @@ def _native():
     lib.hisparse_copy_host.argtypes = [ptr, size, ptr, size, ptr, size]
     if hasattr(lib, "hisparse_copy_device"):
         lib.hisparse_copy_device.argtypes = [ptr, ptr, ptr, size, ptr]
+    if hasattr(lib, "hisparse_copy_pinned"):
+        lib.hisparse_copy_pinned.argtypes = [ptr, ptr, ptr, size, ptr]
     if hasattr(lib, "hisparse_map_host") and hasattr(lib, "hisparse_unmap_host"):
         lib.hisparse_map_host.argtypes = [ptr, size, ctypes.c_int, ctypes.POINTER(ptr)]
         lib.hisparse_unmap_host.argtypes = [ptr]
@@ -553,6 +555,13 @@ def gather_cached_batch(items, *, stream=None):
             copied += sum(size for _, _, size in rows)
     if not prepared:
         return Completion()
+    mapped = os.getenv("HISPARSE_LAB_MAPPED_GATHER") == "1"
+    if mapped:
+        from .packed_reads import gather_mapped_cache
+
+        ticket = gather_mapped_cache(prepared, copied, stream)
+        if ticket is not None:
+            return ticket
     with torch.cuda.stream(stream):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("host-cache copies require eager CUDA execution")
@@ -571,6 +580,8 @@ def gather_cached_batch(items, *, stream=None):
             raise
     done = Completion(event, (prepared, stream), release=release, path="host_cache")
     done.copied_bytes = copied
+    if mapped:
+        done.lab_counters = {"read_lab_mapped_fallback_batches": 1}
     return done
 
 

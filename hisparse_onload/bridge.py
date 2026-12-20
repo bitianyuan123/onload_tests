@@ -274,6 +274,14 @@ class PageTransfer:
         if (self.acquire_pages or self.submit_pages) and not self.batch_acquire:
             raise ValueError("staged widths require batch acquire")
         self.staged_cache = SelectionCache(budget, entries, self.profile, threshold) if budget else None
+        range_budget = int(os.getenv("HISPARSE_LAB_RANGE_CACHE_BYTES", "0"))
+        if range_budget:
+            from .lab_rpc import RangeCache
+
+            if (not self.sparse_staged or self.read_policy.mode != "exact" or budget
+                    or self.host_cache is not None or self.range_history is not None):
+                raise ValueError("lab range reuse requires staged exact without other caches")
+            self.staged_cache = RangeCache(range_budget, entries, self.profile)
         if self.staged_cache is not None:
             self.staged_cache.check(store)
         self.cache_overlap = (host_cache is not None and os.getenv("HISPARSE_CACHE_OVERLAP") == "1"
@@ -546,6 +554,7 @@ class PageTransfer:
             counters = dict(read_host_cache_selected_bytes=done.copied_bytes,
                             host_cache_submit_ns=submitted - started,
                             host_cache_drain_release_ns=perf_counter_ns() - submitted)
+            counters.update(getattr(done, "lab_counters", {}))
             if joined:
                 counters.update(read_host_cache_join_pages=1, read_host_cache_join_bytes=done.copied_bytes)
             self._record("read", started, ref.size, done.copied_bytes, "host_cache", counters)
@@ -570,6 +579,7 @@ class PageTransfer:
                             host_cache_submit_ns=submitted - started,
                             host_cache_drain_release_ns=perf_counter_ns() - submitted,
                             host_cache_batch_fences=1, host_cache_batch_pages=len(items))
+            counters.update(getattr(done, "lab_counters", {}))
             self._record("read", started, sum(item[0].size for item in items), done.copied_bytes,
                          "host_cache", counters, pages=len(items))
 

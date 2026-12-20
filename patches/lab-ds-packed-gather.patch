@@ -1,0 +1,94 @@
+--- a/src/datasystem/worker/object_cache/worker_worker_oc_service_impl.cpp
++++ b/src/datasystem/worker/object_cache/worker_worker_oc_service_impl.cpp
+@@ -923,2 +923,51 @@
+-
++
++namespace {
++struct PackedGather {
++    static constexpr size_t MAX_SPANS = 256;
++    static constexpr size_t SGE_PER_WR = 13;
++
++    static size_t Batch(size_t remaining, bool align)
++    {
++        if (!align || remaining <= MAX_SPANS) {
++            return std::min(remaining, MAX_SPANS);
++        }
++        constexpr size_t full = MAX_SPANS / SGE_PER_WR * SGE_PER_WR;
++        const size_t tail = (remaining - 1) / MAX_SPANS * MAX_SPANS;
++        return remaining - tail <= full ? full : MAX_SPANS;
++    }
++
++    static PackedGather Plan(const std::vector<LocalSgeInfo> &spans, bool align)
++    {
++        PackedGather plan;
++        for (size_t i = 0; i < spans.size();) {
++            const size_t stop = i + Batch(spans.size() - i, align);
++            while (i < stop) {
++                const size_t end = std::min(i + SGE_PER_WR, stop);
++                uint64_t bytes = 0;
++                while (i < end) {
++                    bytes += spans[i++].writeSize;
++                }
++                plan.maxBytes = std::max(plan.maxBytes, bytes);
++                ++plan.wrs;
++            }
++        }
++        return plan;
++    }
++
++    static bool Align(const std::vector<LocalSgeInfo> &spans)
++    {
++        if (spans.size() <= MAX_SPANS) {
++            return false;
++        }
++        // Preserve the old per-WR device limit even with mixed payload sizes.
++        const auto original = Plan(spans, false);
++        const auto aligned = Plan(spans, true);
++        return aligned.wrs < original.wrs && aligned.maxBytes <= original.maxBytes;
++    }
++
++    uint64_t maxBytes = 0;
++    size_t wrs = 0;
++};
++}  // namespace
++
+ Status WorkerWorkerOCServiceImpl::ReadPackedSources(const BatchGetObjectRemoteReqPb &req,
+@@ -973,5 +1022,6 @@
+         GetSegmentInfoFromShmUnit(src.unit, address, segment, length);
++        const auto chipId = NumaIdToChipId(src.unit->GetNumaId());
+         for (int j = group.first; j < group.first + group.count; ++j) {
+             spans.push_back({ segment, length, address, req.interval_offsets(j), req.interval_sizes(j), src.meta,
+-                              NumaIdToChipId(src.unit->GetNumaId()) });
++                              chipId });
+         }
+@@ -979,2 +1029,4 @@
+     }
++    size_t gatherCalls = 0;
++    size_t plannedWrs = 0;
+     auto planUs = tracing ? packedTimer.ElapsedMicroSecond() : 0;
+@@ -992,8 +1044,15 @@
+         }
+-        constexpr size_t maxSpans = 256;
+-        for (size_t i = 0; i < spans.size(); i += maxSpans) {
+-            std::vector<uint64_t> events;
+-            std::vector<LocalSgeInfo> part;
+-            if (spans.size() > maxSpans) {
+-                part.assign(spans.begin() + i, spans.begin() + std::min(i + maxSpans, spans.size()));
++        const bool align = PackedGather::Align(spans);
++        std::vector<uint64_t> events;
++        std::vector<LocalSgeInfo> part;
++        for (size_t i = 0; i < spans.size();) {
++            const size_t count = PackedGather::Batch(spans.size() - i, align);
++            if (spans.size() > PackedGather::MAX_SPANS) {
++                part.assign(spans.begin() + i, spans.begin() + i + count);
++            }
++            events.clear();
++            i += count;
++            if (tracing) {
++                ++gatherCalls;
++                plannedWrs += (count + PackedGather::SGE_PER_WR - 1) / PackedGather::SGE_PER_WR;
+             }
+@@ -1016,2 +1075,3 @@
+             << " dma=" << dma << " pin_us=" << pinUs << " copy_or_plan_us=" << planUs - pinUs
++            << " gather_calls=" << gatherCalls << " planned_wrs=" << plannedWrs
+             << " post_wait_us=" << (dma ? packedTimer.ElapsedMicroSecond() - planUs : 0);

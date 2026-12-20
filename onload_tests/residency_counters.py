@@ -13,10 +13,11 @@ SPARSE = _names("read_sparse_", _SPARSE_FIELDS + " admit_pages raw_cold_bytes pl
 SPARSE_SDK = _names("sparse_", """pages ranges selected_bytes fallback_pages unindexed_pages backend_missing_pages
 aligned_full_pages contiguous_bytes copy_bytes copy_ns split_plans split_bytes sampled_pages""")
 STAGED_TUNING = _names("HISPARSE_STAGED_", "ACQUIRE_PAGES SUBMIT_PAGES CACHE_BYTES CACHE_ENTRIES CACHE_ADMISSION_HITS")
+STAGED_TUNING += ("HISPARSE_LAB_RANGE_CACHE_BYTES",)
 STAGED_GAUGES = _names("read_staged_cache_", "used_bytes peak_bytes capacity_bytes entries")
-STAGED = STAGED_GAUGES + _names("read_staged_cache_", "hits misses hit_bytes fill_bytes deferred_bytes evictions lookup_ns copy_ns")
+STAGED = STAGED_GAUGES + _names("read_staged_cache_", "hits misses hit_bytes fill_bytes deferred_bytes evictions lookup_ns copy_ns map_hits partial_hits bypass_pages cold_bytes assemble_ns")
 STAGED += _names("read_staged_", "acquire_batches acquire_pages submit_batches submit_pages")
-TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
+TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """LAB_MAPPED_GATHER REQUIRE_OWNER_METADATA PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
 WRITE = _names("write_", """confirm_bytes confirm_calls confirm_ns indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
 metadata_prepare_ns queue_ns task_ns native_batch_calls native_fallback_groups
@@ -26,6 +27,8 @@ FALLBACK = _names("read_pack_fallback_", "non_cuda destinations empty overlap pa
 PACK = FALLBACK + _names("read_pack_", """runs h2d_calls segmented_batches reuse_hits reuse_misses reuse_evictions
 wait_ns scatter_available_batches scatter_missing_batches planned_batches planned_pages planned_bytes runs_1_batches
 runs_2_batches runs_3_4_batches runs_5p_batches reject_ns""")
+PACK += _names("read_pack_", "reserve_ns allocate_ns enqueue_ns")
+PACK += _names("read_lab_mapped_", "pack_batches cache_batches payload_bytes descriptor_bytes launches fallback_batches prepare_ns launch_ns")
 CACHE = STAGED + _names("cache_", """ordered_groups range_check_ns mixed_groups group_hot_pages group_cold_pages
 hot_wait_ns cold_service_ns hot_deferred_groups""")
 GATHER = _names("owner_sparse_", _SPARSE_FIELDS) + tuple("""device_gather_calls device_gather_objects owner_read_groups owner_logical_bytes
@@ -127,14 +130,18 @@ def metrics(data, env):
     packed = owner["owner_sparse_contiguous_bytes"] if limit else result["sparse_contiguous_bytes"]
     split = result.get("owner_sparse_split_bytes" if limit else "sparse_split_bytes", 0)
     hits = result["read_staged_cache_hits"]
-    cache_bytes = env.get("HISPARSE_STAGED_CACHE_BYTES", 0)
+    cache_bytes = env.get("HISPARSE_STAGED_CACHE_BYTES") or env.get("HISPARSE_LAB_RANGE_CACHE_BYTES", 0)
     if hits and (limit or not cache_bytes or result["read_staged_cache_capacity_bytes"] != cache_bytes
                  or result["read_staged_cache_hit_bytes"] < hits):
         raise ValueError("missing staged selection cache evidence")
     all_hot = bool(hits and staged_all_hot(tx, eligible))
     # A mixed batch may send only single ranges to the SDK. This does not prove packed delivery.
-    single_cold = (hits and 0 < sdk.get("sparse_pages", 0) == sdk.get("sparse_ranges")
-                   and sparse - hits <= sdk["sparse_pages"] <= min(sparse, result["read_staged_cache_misses"]))
+    partial = result["read_staged_cache_partial_hits"]
+    misses = result["read_staged_cache_misses"]
+    partial_only = (not limit and 0 < partial <= misses and result["read_staged_cache_hit_bytes"] >= partial
+                    and 0 < env.get("HISPARSE_LAB_RANGE_CACHE_BYTES", 0) == result["read_staged_cache_capacity_bytes"])
+    single_cold = ((hits or partial_only) and 0 < sdk.get("sparse_pages", 0) == sdk.get("sparse_ranges")
+                   and sparse - hits <= sdk["sparse_pages"] <= min(sparse, misses))
     if env.get("HISPARSE_PACKED_INTERVALS") and ranges > sparse and (
             result[prefix + "pack_bytes"] != split or not 0 <= packed + split <= size
             or (packed + split == 0 and not (all_hot or single_cold))):

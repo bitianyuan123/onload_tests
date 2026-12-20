@@ -1,0 +1,111 @@
+--- a/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp
++++ b/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp
+@@ -131,2 +131,21 @@
+-
++
++namespace {
++struct PackedReadTimer {
++    using Clock = std::chrono::steady_clock;
++    const bool enabled = FLAGS_hisparse_owner_hint_trace;
++    Clock::time_point last = enabled ? Clock::now() : Clock::time_point{};
++
++    int64_t Lap()
++    {
++        if (!enabled) {
++            return 0;
++        }
++        const auto now = Clock::now();
++        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - last).count();
++        last = now;
++        return us;
++    }
++};
++}  // namespace
++
+ Status WorkerOcServiceGetImpl::FetchPacked(const std::string &address, BatchGetObjectRemoteReqPb &batch,
+@@ -134,2 +153,3 @@
+ {
++    PackedReadTimer sample;
+     rejected = false;
+@@ -162,4 +182,7 @@
+     });
++    const auto setupUs = sample.Lap();
++    int attempts = 0;
+     for (int attempt = 0; attempt < 2; ++attempt) {
+         std::unique_ptr<ClientUnaryWriterReader<BatchGetObjectRemoteReqPb, BatchGetObjectRemoteRspPb>> rpc;
++        ++attempts;
+         RETURN_IF_NOT_OK(stub->BatchGetObjectRemote(&rpc));
+@@ -194,2 +217,4 @@
+     }
++    const auto requestUs = sample.Lap();
++    const auto remoteParts = out.size();
+     CHECK_FAIL_RETURN_STATUS(dma ? out.empty() : out.size() == static_cast<size_t>(batch.requests_size()),
+@@ -213,2 +238,8 @@
+     }
++    if (sample.enabled) {
++        const auto verifyWrapUs = sample.Lap();
++        LOG(INFO) << "HiSparse lab owner dma=" << dma << " bytes=" << total << " rpc_parts=" << remoteParts
++                  << " attempts=" << attempts << " setup_us=" << setupUs << " request_us=" << requestUs
++                  << " verify_wrap_us=" << verifyWrapUs;
++    }
+     exposed = false;
+@@ -220,2 +251,3 @@
+ {
++    PackedReadTimer sample;
+     CHECK_FAIL_RETURN_STATUS(req.no_query_l2cache() && req.return_object_index() && req.sub_timeout() == 0
+@@ -230,3 +262,5 @@
+     std::vector<RpcMessage> output(keys.size());
++    const auto validateUs = sample.Lap();
+     RETURN_IF_NOT_OK(LoadPacked(req, keys, groups, output, true));
++    const auto loadUs = sample.Lap();
+     GetRspPb rsp;
+@@ -240,2 +274,3 @@
+     }
++    const auto replyUs = sample.Lap();
+     RETURN_IF_NOT_OK(api->Write(rsp));
+@@ -243,2 +278,7 @@
+     api->SetRequestComplete();
++    if (sample.enabled) {
++        const auto sendUs = sample.Lap();
++        LOG(INFO) << "HiSparse lab get keys=" << keys.size() << " validate_us=" << validateUs
++                  << " load_us=" << loadUs << " reply_us=" << replyUs << " send_us=" << sendUs;
++    }
+     return Status::OK();
+@@ -250,2 +290,3 @@
+ {
++    PackedReadTimer sample;
+     std::vector<IntervalOwnerTable::Value> directory(keys.size());
+@@ -281,2 +322,3 @@
+     }
++    const auto probeUs = sample.Lap();
+     if (!cold.empty()) {
+@@ -291,2 +333,3 @@
+     }
++    const auto directoryUs = sample.Lap();
+     struct Owner {
+@@ -372,2 +415,3 @@
+     };
++    const auto routeUs = sample.Lap();
+     if (parallelism <= 1 || routes.size() < 2) {
+@@ -403,2 +447,7 @@
+     }
++    if (sample.enabled) {
++        const auto pullUs = sample.Lap();
++        LOG(INFO) << "HiSparse lab load refresh=" << !allowHints << " local_probe_us=" << probeUs
++                  << " directory_us=" << directoryUs << " routes_us=" << routeUs << " pull_us=" << pullUs;
++    }
+     if (allowHints && std::any_of(routes.begin(), routes.end(), [](const auto &r) { return r.second.refresh; })) {
+@@ -445,2 +494,5 @@
+         if (!serverApi->EnableMsgQ()) {
++            if (FLAGS_hisparse_owner_hint_trace) {
++                LOG(INFO) << "HiSparse lab dispatch queued=0";
++            }
+             auto rc = GetPacked(req, tenantId, serverApi);
+@@ -455,2 +507,7 @@
+             TraceGuard traceGuard = Trace::Instance().SetTraceContext(traceContext);
++            if (FLAGS_hisparse_owner_hint_trace) {
++                const auto elapsed = std::chrono::steady_clock::now() - dispatchTime;
++                LOG(INFO) << "HiSparse lab dispatch queued=1 dispatch_us="
++                          << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
++            }
+             auto rc = InitTimeoutsFromDispatch(remainingUs, dispatchTime);

@@ -38,6 +38,35 @@ extern "C" int hisparse_copy_device(const void *source, void *destination,
     return cudaGetLastError();
 }
 
+namespace {
+int pinned_alias(const void *host, void **alias)
+{
+    cudaPointerAttributes attributes{};
+    auto status = cudaPointerGetAttributes(&attributes, host);
+    if (status == cudaErrorInvalidValue || status == cudaErrorNotSupported) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    if (status != cudaSuccess) return status;
+    if (attributes.type != cudaMemoryTypeHost || attributes.devicePointer == nullptr) return -1;
+    *alias = attributes.devicePointer;
+    return 0;
+}
+}
+
+// -1 is only returned before dispatch. The caller owns both pinned allocations through completion.
+extern "C" int hisparse_copy_pinned(const void *source, void *destination,
+                                    const ByteSpan *plan, std::size_t count, cudaStream_t stream)
+{
+    if (!count) return cudaSuccess;
+    void *src_device = nullptr, *plan_device = nullptr;
+    int status = pinned_alias(source, &src_device);
+    if (status) return status;
+    status = pinned_alias(plan, &plan_device);
+    if (status) return status;
+    return hisparse_copy_device(src_device, destination, static_cast<const ByteSpan *>(plan_device), count, stream);
+}
+
 extern "C" int hisparse_map_host(void *host, std::size_t bytes, int readonly, void **device)
 {
     int ord = 0, supported = 0;
