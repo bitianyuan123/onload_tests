@@ -1,0 +1,24 @@
+4e6be274df879de80ba8ce334fa943a8de60481e
+READ 1->2  remote=0x100000  local=0x300000/64,0x301000/32  blocks=2
+READ 2->2  invalid input: same as 1->2, src[1] ignored, dst[1] encoded
+READ chain remote=0x100000,0x158000  blocks=2
+READ dst[6] accepted, dst[7] rejected, prior WR retained
+WRITE 2->1 local src[1] encoded
+a4768b149b6040c11a1c42971addb768a4222b74
+READ 1->2  remote=0x100000  local=0x300000/64,0x301000/32  blocks=2
+READ 2->2  invalid input: same as 1->2, src[1] ignored, dst[1] encoded
+READ chain remote=0x100000,0x158000  blocks=2
+READ dst[6] accepted, dst[7] rejected, prior WR retained
+WRITE 2->1 local src[1] encoded
+5246216bad30764331d6c76187731f3568c7d284
+READ 1->2  remote=0x100000  local=0x300000/64,0x301000/32  blocks=2
+READ 2->2  invalid input: same as 1->2, src[1] ignored, dst[1] encoded
+READ chain remote=0x100000,0x158000  blocks=2
+READ dst[6] accepted, dst[7] rejected, prior WR retained
+WRITE 2->1 local src[1] encoded
+cc31636d34bd4c5e443e6f2400d9104eeef44062
+READ 1->2  remote=0x100000  local=0x300000/64,0x301000/32  blocks=2
+READ 2->2  invalid input: same as 1->2, src[1] ignored, dst[1] encoded
+READ chain remote=0x100000,0x158000  blocks=2
+READ dst[6] accepted, dst[7] rejected, prior WR retained
+WRITE 2->1 local src[1] encoded

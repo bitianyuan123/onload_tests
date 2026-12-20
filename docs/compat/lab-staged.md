@@ -1,5 +1,7 @@
 # hisparse-lab 主存中转专项审阅和验证
 
+新增实现见[读放大、单边 READ 和聚合 WRITE](lab-metadata-registered-reads.md)及[现场任务](lab-direct-field.md)。下文保留改造前对照。
+
 [现场任务](lab-staged-field.md) · [Lab 环境复用](lab-environment.md) · [SDK 与 URMA](lab-rpc.md) · [GPU 搬运](lab-h2d.md) · [系统采样](lab-profile.md) · [29 组回放结果](lab-staged-cpu.csv) · [慢调用配对样本](lab-staged-events.json)
 
 **最新结果**　[本机 Get 与有界读租约](lab-lease.md) 记录了后续实现和 48 组新对照。[93 个慢批](lab-get-wait.md)与[独立回放的用户栈](lab-wait-tool.md)定位到共享连接的回包等待。原实验和 837 项回归保留为历史基线。分支差异见 [RH2D 读缓存](lab-rh2d-cache.md)。

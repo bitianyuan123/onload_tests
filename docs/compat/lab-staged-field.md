@@ -1,6 +1,8 @@
 # 现场 Agent 任务 · hisparse-lab 双机主存中转
 
-本轮优先执行第 1～3 节、第 4 节本机 Get 与租约对照、第 5 节等待归因。确认正确性和回收后扩展其余矩阵，再按第 6 节交付。请独立完成测试、定位、修改代码、复测、反证、回滚无效改动并归档。以 hisparse-lab 的测试环境为准，可以复用它记录的机器、软件与启动方式。只评估远端 DataSystem 经本机 DRAM 到 GPU 的 staged 链路，禁止切换远端写 HBM。不要依赖之前的对话。遇到单项工具或硬件不可用，保留失败证据并继续其他可做的组。任何正确性或完成状态异常都停止受影响路径的性能验收。
+**新路径从[直接 READ 和聚合 WRITE 现场任务](lab-direct-field.md)开始。** 本文保留已有基线、工具和归档约束。以下通用对照可在最新独立分支运行。
+
+原始基线优先执行第 1～3 节、第 4 节本机 Get 与租约对照、第 5 节等待归因。确认正确性和回收后扩展其余矩阵，再按第 6 节交付。请独立完成测试、定位、修改代码、复测、反证、回滚无效改动并归档。以 hisparse-lab 的测试环境为准，可以复用它记录的机器、软件与启动方式。只评估远端 DataSystem 经本机 DRAM 到 GPU 的 staged 链路，禁止切换远端写 HBM。不要依赖之前的对话。遇到单项工具或硬件不可用，保留失败证据并继续其他可做的组。任何正确性或完成状态异常都停止受影响路径的性能验收。
 
 ## 1　准备独立工作目录
 
@@ -22,14 +24,14 @@ export LAB="$PRIVATE/lab" VLLM="$PRIVATE/vllm" LAB_ROOT="$PRIVATE/onload"
 git -C "$LAB" switch --detach 45fe4a1ccdae192987f0ef3e867b910e5b80cce5
 git -C "$VLLM" switch --detach 31c9d6cc8950172e767c019109c39cbb39944166
 cd "$LAB_ROOT"
-git merge-base --is-ancestor df3da25f3af34ade35c5b4c296b61703e1017cd0 HEAD
-git diff --exit-code df3da25f3af34ade35c5b4c296b61703e1017cd0 HEAD -- hisparse_onload onload_tests patches
+git merge-base --is-ancestor 6fe6c8fec89ba67e6bd79ae8d41d7eeee45c0459 HEAD
+git diff --exit-code 6fe6c8fec89ba67e6bd79ae8d41d7eeee45c0459 HEAD -- hisparse_onload onload_tests patches
 git rev-parse HEAD > "$PRIVATE/onload-base"
 export PYTHONDONTWRITEBYTECODE=1 DEBUGINFOD_URLS=""
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 ```
 
-如分支已有新代码，用 `df3da25f3af34ade35c5b4c296b61703e1017cd0` 建独立代码工作树，保留分支文档。大仓库可用已有 checkout，需有脚本、standalone、对应 vendor 和 HS-023 输入样本。不要从实验报告启动历史 SSH 批处理。
+如分支已有新代码，用 `6fe6c8fec89ba67e6bd79ae8d41d7eeee45c0459` 建独立代码工作树，保留分支文档。大仓库可用已有 checkout，需有脚本、standalone、对应 vendor 和 HS-023 输入样本。不要从实验报告启动历史 SSH 批处理。
 
 先读 [本机借读优化](lab-lease.md)、[专项审阅](lab-staged.md)、[环境复用](lab-environment.md)、[SDK/URMA 路径](lab-rpc.md)、[H2D 对照](lab-h2d.md)、[系统采样](lab-profile.md)。按环境指南的本地交叉校验生成 `history-private.json`，从历史 reader、owner、port、metastore_port、GPU 序号及运行记录定位环境，只在现场私有终端查看。A 为 GPU 读端，B 为远端 owner。已知历史是 aarch64、4090 D SM89、Python 3.11.18、Torch 2.7.1 / CUDA 12.6、nvcc 12.8.93、DataSystem 0.8.2。重查内核、UB 驱动/用户态、网卡、EID、NUMA、PCIe 协商速率、CPU 亲和、GPU 频率和功耗、隔离容量、代理与两端库。历史版本只用于复现，环境发生变化要记录。特别检查 Protobuf 冲突及 B 端运行库。
 

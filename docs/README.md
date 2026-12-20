@@ -1,6 +1,8 @@
 # HiSparse on DataSystem 设计文档
 
-**hisparse-lab 独立分支**　[本机 Get 与读租约](compat/lab-lease.md) · [等待栈](compat/lab-wait-tool.md) · [RH2D 对照](compat/lab-rh2d-cache.md) · [审阅与实测](compat/lab-staged.md) · [现场 Agent 完整任务](compat/lab-staged-field.md) · [复用 Lab 环境](compat/lab-environment.md) · [SDK 与 URMA](compat/lab-rpc.md) · [GPU 搬运](compat/lab-h2d.md) · [系统剖析](compat/lab-profile.md)
+**hisparse-lab 本轮交付**　[读放大与直接传输](compat/lab-metadata-registered-reads.md) · [12 组 B089 回放](compat/lab-direct-loopback.jsonl) · [当前现场 Agent 任务](compat/lab-direct-field.md)
+
+**hisparse-lab 独立分支**　[本机 Get 与读租约](compat/lab-lease.md) · [等待栈](compat/lab-wait-tool.md) · [RH2D 对照](compat/lab-rh2d-cache.md) · [审阅与实测](compat/lab-staged.md) · [原始基线和系统剖析](compat/lab-staged-field.md) · [复用 Lab 环境](compat/lab-environment.md) · [SDK 与 URMA](compat/lab-rpc.md) · [GPU 搬运](compat/lab-h2d.md) · [系统剖析](compat/lab-profile.md)
 
 **R9 URMA 主存中转**　[外部源码与提交对照](compat/r9-lab-review.md) · [合批、缓存和本地验证](compat/r9-staged-design.md) · [92 组记录](compat/r9-staged-cpu.csv) · [现场 agent 完整任务](compat/r9-staged-field.md)
 
