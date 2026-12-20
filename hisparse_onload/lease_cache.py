@@ -216,6 +216,8 @@ class LeaseCache:
                         fresh[pos] = loans[i] = loan or lease
             if self.profile:
                 with self.lock:
+                    self.counts["batches"] += int(bool(loans))
+                    self.counts["full_hit_batches"] += int(bool(loans) and not missing)
                     self.counts.update(hits=len(loans)-len(missing), misses=len(missing),
                                        hit_bytes=hit_bytes, lookup_ns=elapsed)
             failure.pop_all()

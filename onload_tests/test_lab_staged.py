@@ -118,6 +118,11 @@ class LabReplayTest(unittest.TestCase):
             for row in results[-6:]:
                 self.assertEqual(row["reclaim"]["remaining"], 0)
                 self.assertEqual(row["reclaim"]["versions"], 66)
+            for row in results[-5:-3] + results[-2:]:
+                cache = row["cache"]
+                total = cache["read_staged_cache_batches"]
+                self.assertGreaterEqual(total, 8)
+                self.assertLess(cache["read_staged_cache_full_hit_batches"], total)
             self.assertLess(results[-1]["active"]["totals"]["materialized_bytes"],
                             results[-3]["active"]["totals"]["materialized_bytes"])
             args[args.index("decode")] = "second"

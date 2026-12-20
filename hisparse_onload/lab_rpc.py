@@ -238,6 +238,8 @@ class RangeCache(SelectionCache):
                 for plan in groups.values():
                     self._publish(plan)
                 if self.profile:
+                    self.counts["batches"] += int(bool(leases))
+                    self.counts["full_hit_batches"] += int(bool(leases) and not cold)
                     self.counts.update(counts)
             failure.pop_all()
         return leases, stats, cold

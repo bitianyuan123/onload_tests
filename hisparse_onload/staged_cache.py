@@ -178,6 +178,8 @@ class SelectionCache:
                     self._admit(*ticket, lease.view)
             if self.profile:
                 with self.lock:
+                    self.counts["batches"] += int(bool(leases))
+                    self.counts["full_hit_batches"] += int(bool(leases) and not missing)
                     self.counts["lookup_ns"] += lookup_ns
                     self.counts["hits"] += len(leases) - len(missing)
                     self.counts["misses"] += len(missing)
