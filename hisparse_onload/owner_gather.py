@@ -150,7 +150,7 @@ class OwnerGatherService:
                  max_source_bytes, timeout_s=30.0, batch_limit=64, source_cache_bytes=0, admission_hits=2,
                  read_policy=None, integrity_mode=None, integrity_sample_bps=None,
                  source_lease_bytes=0, source_lease_entries=512, source_lease_reserve_bytes=0,
-                 coalesce_scopes=True, owner_aggregation=None):
+                 coalesce_scopes=True, owner_aggregation=None, interleave_chains=False):
         if (type(max_source_bytes) is not int or max_source_bytes < 1 or not callable(claim)
                 or type(batch_limit) is not int or not 1 <= batch_limit <= 64):
             raise ValueError("invalid owner gather limits or grant verifier")
@@ -166,12 +166,16 @@ class OwnerGatherService:
                                             completion_timeout_s=timeout_s, grouped_post=endpoint.post_chain > 1,
                                             integrity_mode=integrity_mode, integrity_sample_bps=integrity_sample_bps)
         self._metadata = getattr(endpoint, "_metadata", None)
+        if type(interleave_chains) is not bool:
+            raise TypeError("interleave_chains must be boolean")
+        self._interleave_width = endpoint.post_chain if interleave_chains else 0
+        self._routed = _optional_method(endpoint, "_bind_routed_vector") is not None
         self._scratch = None
         if owner_aggregation is not None:
             if self._metadata is None or not isinstance(owner_aggregation, dict):
                 raise ValueError("aggregation requires authorized owner metadata and a policy dictionary")
             policy = Aggregation(**owner_aggregation)
-            if policy.mode != "pack" and not callable(endpoint._bind_vector):
+            if policy.mode != "pack" and not self._routed and not callable(endpoint._bind_vector):
                 raise NotImplementedError("vector aggregation requires multi-source registration")
             self._scheduler.owner_aggregation = policy
             self._scratch = bytearray(policy.pack_bytes)
@@ -289,7 +293,8 @@ class OwnerGatherService:
                 for source in sources:
                     source.check_permit()
                 assembling = perf_counter_ns()
-                payload, writes = batch.materialize(sources, self._scratch)
+                payload, writes = batch.materialize(sources, self._scratch,
+                                                    routed_rails=self._scheduler.rails if self._routed else None)
                 groups = [(sources, rails, writes)]
                 extra = dict(aggregation=self._scheduler.owner_aggregation.signature(), compact=handles is not None,
                              owner_assemble_ns=perf_counter_ns() - assembling,
@@ -315,7 +320,8 @@ class OwnerGatherService:
                     binding_started = False
                     raise
                 bound = perf_counter_ns()
-                done = _Gather(source, counts, group, writes, deadline=deadline)
+                done = _Gather(source, counts, group, writes, deadline=deadline,
+                               interleave_width=self._interleave_width)
                 done.start()
                 if done.wait_visible() != sum(wr.nbytes for wr in writes):
                     raise DrainError("short owner device write")

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from . import residency_matrix as matrix
 from .field_archive import strict_json
+from .field_budget import Deferred, budget_args
 from .residency_matrix import require
 
 
@@ -67,6 +68,8 @@ def _assess(p, result, group, cv_limit):
     reasons, variability = set(), {}
     if p["diagnostic"]:
         reasons.add("diagnostic_only")
+    if p["case"] == "screen":
+        reasons.add("screening_only")
     if p["rounds"] < 3:
         reasons.add("insufficient_repeats")
     if "pinned" in p["arms"] and p["pinned_copy"] != "vllm":
@@ -107,7 +110,7 @@ def _assess(p, result, group, cv_limit):
         if len(rows) < 2:
             continue
         for metric in ("tokens_per_s", "steady_batch_tokens_per_s", "steady_itl_p99_ms", "onload_p99_ms"):
-            if arm == "hbm" and metric == "onload_p99_ms":
+            if ("p99" in metric and p["case"] == "screen") or (arm == "hbm" and metric == "onload_p99_ms"):
                 continue
             values = [r[metric] for r in rows if metric in r]
             if len(values) != len(rows) or not all(v > 0 for v in values):
@@ -176,6 +179,7 @@ def main(argv=None):
         cmd.add_argument("--diagnostic", action="store_true")
         cmd.add_argument("--system-interval-ms", type=int, default=0)
         if name == "run":
+            budget_args(cmd)
             for flag in ("config", "deployment-manifest", "evidence-key-file"):
                 cmd.add_argument("--" + flag, type=Path, required=True)
             cmd.add_argument("--consumer-id", required=True)
@@ -194,6 +198,8 @@ def main(argv=None):
                 result["trial_id"] = uuid4().hex
                 result = review(a.out, a.group, a.max_cv_pct, result=matrix.run(a, result))
         print(json.dumps(result, allow_nan=False))
+    except Deferred as exc:
+        return exc.report()
     except (OSError, KeyError, ValueError, TypeError, ArithmeticError, AttributeError) as exc:
         message = str(exc) if type(exc) is ValueError else type(exc).__name__
         print(f"Rejected matched comparison ({message})", file=sys.stderr)

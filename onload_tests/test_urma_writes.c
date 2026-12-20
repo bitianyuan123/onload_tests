@@ -231,6 +231,16 @@ int main(void)
     assert(hso_urma_validate_bindings(connections, 1, a.size, b.size) == 0);
     assert(hso_urma_validate_bindings(connections, 2, a.size, b.size) == -EINVAL);
     assert(hso_urma_validate_bindings(connections, 1, a.size + 1, b.size) == -ERANGE);
+    hso_urma_range authorized[] = {{(uintptr_t)src + 3, a.size}, {(uintptr_t)src + 3, a.size}};
+    uint32_t per_rail[] = {1, 1};
+    assert(hso_urma_validate_routed_bindings(connections, authorized, per_rail, 1, 1, b.size) == 0);
+    assert(hso_urma_validate_routed_bindings(connections, authorized, per_rail, 2, 2, b.size) == -EINVAL);
+    assert(hso_urma_validate_routed_bindings(connections, authorized, per_rail, 1, 2, b.size) == -EINVAL);
+    per_rail[0] = 2;
+    assert(hso_urma_validate_routed_bindings(connections, authorized, per_rail, 1, 2, b.size) == 0);
+    assert(hso_urma_validate_routed_bindings(connections, authorized, per_rail, 1, 1, b.size) == -EINVAL);
+    authorized[1].offset++;
+    assert(hso_urma_validate_routed_bindings(connections, authorized, per_rail, 1, 2, b.size) == -EXDEV);
     binding.local_jetty_id++;
     assert(hso_urma_validate_bindings(connections, 1, a.size, b.size) == -EXDEV);
     const hso_urma_range gather[] = {{2, 2}, {0, 3}, {2, 2}};

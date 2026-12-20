@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from hisparse_onload.multirail import Completion, MultiRailProvider, PostRejected, RailLimits
+from hisparse_onload.multirail import Completion, MultiRailProvider, PostRejected, RailLimits, _Gather, _interleave_chains
+from hisparse_onload.owner_aggregation import VectorWrite
 from hisparse_onload.ops import DrainError, DrainedWriteError
 from hisparse_onload.registered_transport import BindRejected, RegisteredRailTransport
 from hisparse_onload.urma_owner import (OwnerQueueStats, OwnerRegistration, OwnerWriteGroup, RegisteredWriteQueue,
@@ -33,6 +34,11 @@ class TestOwnerGroup(unittest.TestCase):
         with self.assertRaises(ValueError):
             MultiRailProvider(None, ["a"], stripe_threshold_bytes=1, max_wr_bytes=1, max_src_sge=1,
                               queue_depth=2, batch_control=False, grouped_post=True)
+
+    def test_interleave_respects_256_sge_boundary_and_rail_order(self):
+        batch = [(i, VectorWrite(i // 4, 0, (None,)*120, 120)) for i in range(8)]
+        order = [i for i, _ in _interleave_chains(batch, 32)]
+        self.assertEqual(order, [0, 1, 4, 5, 2, 3, 6, 7])
 
     def test_wait_wakes_for_second_queue_and_release_is_idempotent(self):
         a, b = Mock(), Mock()
@@ -175,6 +181,81 @@ class TestRegisteredWriteQueue(unittest.TestCase):
         self.assertEqual(bytes(self.destination), expected)
         group.release()
         reg.release.assert_called_once()
+
+    def test_routed_vector_independent_native_queues_and_suffix_rejection(self):
+        for reject in (False, True):
+            with self.subTest(reject=reject):
+                self.lib.test_reset()
+                ctypes.memset(self.destination, 0xfa, 32)
+                other = (ctypes.c_uint8 * 32)(*range(100, 132))
+                last = (ctypes.c_uint8 * 32)(*range(200, 232))
+                views = [memoryview(buf).cast("B")[1:-1].toreadonly() for buf in (self.source, other, last)]
+                ptr = self.lib.test_queue_new(7, self.source, self.destination, 32)
+                sibling = self.lib.test_sibling_source(ptr, other, 32)
+                second = self.lib.test_queue_new(7, last, self.destination, 32)
+                reg = OwnerRegistration({"a": (self.wrap(ptr), self.wrap(sibling)), "b": (self.wrap(second),)},
+                                        30, Mock(), Mock(return_value=None), Mock(return_value=None))
+                route, stats = Mock(return_value=reg), OwnerQueueStats()
+                pinned, *_ = self.pinned_source(reg, register_routed_vector=route, post_chain=2, cq_batch=4, stats=stats)
+                payload = {"a": tuple(views[:2]), "b": (views[2],)}
+                group = pinned.bind("grant", rails=("b", "a"), payload=payload)
+                route.assert_called_once_with(payload, "grant", rails=("b", "a"))
+                with self.assertRaises(PostRejected):
+                    group._backend.post("b", 10, (((1, 0), 1),), 0)
+                provider = MultiRailProvider(pinned._endpoint, ("a", "b"), stripe_threshold_bytes=1,
+                                             max_wr_bytes=32, max_src_sge=4, queue_depth=4, grouped_post=True)
+                writes = [VectorWrite(0, 2*i, (((0, i), 1), ((1, i), 1)), 2) for i in range(4)]
+                writes += [VectorWrite(1, 8+i, (((0, i), 1),), 1) for i in range(4)]
+                calls = []
+                post = group._backend.post_chain
+
+                def traced(batch):
+                    calls.append(batch[0][0])
+                    if reject and len(calls) == 2:
+                        self.lib.test_reject_at(1)
+                    return post(batch)
+
+                group._backend.post_chain = traced
+                done = _Gather(pinned, provider, group, writes, interleave_width=2)
+                done.start()
+                self.assertEqual(calls, ["a", "b"] if reject else ["a", "b", "a", "b"])
+                self.assertEqual(self.lib.test_post_calls(), len(calls))
+                if reject:
+                    with self.assertRaises(DrainedWriteError):
+                        done.wait_visible()
+                else:
+                    self.assertEqual(done.wait_visible(), 12)
+                self.assertEqual(provider._credits, [4, 4])
+                expected = bytearray([0xfa]*32)
+                expected[1:5] = bytes([1, 101, 2, 102])
+                expected[9] = 201
+                if not reject:
+                    expected[5:9] = bytes([3, 103, 4, 104])
+                    expected[10:13] = bytes([202, 203, 204])
+                self.assertEqual(bytes(self.destination), expected)
+                group.release()
+                pinned.release()
+                reg.confirm_drained.assert_called_once()
+                reg.release.assert_called_once()
+                self.assertEqual(stats.snapshot()["vector_bindings"], 3)
+                self.assertEqual(stats.snapshot()["routed_groups"], 1)
+
+    def test_routed_vector_rejects_swapped_sources_extra_grants_and_shared_cq(self):
+        other = (ctypes.c_uint8 * 32)(*range(100, 132))
+        a = self.capsule(7)
+        b = self.wrap(self.lib.test_queue_new(8, other, self.destination, 32))
+        v, w = [memoryview(buf).cast("B")[1:-1].toreadonly() for buf in (self.source, other)]
+        for bindings, payload in [({"a": (b,), "b": (a,)}, {"a": (v,), "b": (w,)}),
+                                  ({"a": (a,), "b": (a,)}, {"a": (v,), "b": (v,)}),
+                                  ({"a": (a,), "b": (b,)}, {"a": (v,), "b": (w[:29],)}),
+                                  ({"a": (a,), "b": (b, b)}, {"a": (v,), "b": (w,)})]:
+            reg = OwnerRegistration(bindings, 30, Mock(), Mock(return_value=None), Mock(return_value=None))
+            pinned, *_ = self.pinned_source(reg, register_routed_vector=Mock(return_value=reg))
+            with self.assertRaises(BindRejected):
+                pinned.bind("grant", rails=("a", "b"), payload=payload)
+            pinned.release()
+            reg.release.assert_called_once()
+        self.assertEqual(self.lib.test_post_calls(), 0)
 
     def test_vector_rejects_unrelated_capsules_before_post(self):
         reg = OwnerRegistration({"a": (self.capsule(1), self.capsule(2))}, 30, Mock(),

@@ -54,15 +54,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("--out", type=Path, required=True)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--pair", action="store_true", help="generate only staged/required policies")
+    selection.add_argument("--only", choices=("staged", "required", "ds-local"), help="one replay arm")
     parser.add_argument("--budget", type=int, default=8 << 20)
     parser.add_argument("--reserve", type=int, default=1 << 20)
     parser.add_argument("--width", type=int, default=28)
     parser.add_argument("--tail", type=int, default=0, help="nonzero reserves private tails for growing replay")
     args = vars(parser.parse_args())
     root = args.pop("out")
+    pair, only = args.pop("pair"), args.pop("only")
     a, b = settings(**args)
+    if pair:
+        del a["ds-local"]
+    if only:
+        a = {only: a[only]}
     work = {"decode_writeback": bool(args["tail"])}
-    plan(case="smoke", policies=a, workload=work)
+    plan(case="smoke", arms=tuple(a), policies=a, workload=work)
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     for name, data in (("policies", a), ("owner", b), ("workload", work)):
         (root / (name + ".json")).write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 
+from .field_budget import Budget, Deferred, budget_args
 from .staged_c4_probe import ProbeError, Unsupported, probe
 
 
@@ -32,6 +33,8 @@ class Case:
 
 
 def cases(study):
+    if study == "screen":
+        return [Case("exact", acquire=acq, submit=sub) for acq, sub in ((2, 2), (28, 2), (28, 28))]
     plan = {}
     if study in ("widths", "all"):
         for policy in ("exact", "page"):
@@ -63,7 +66,8 @@ def settings(values):
                 os.environ[k] = value
 
 
-def run(config, owner_id, consumer_id, *, device, study, rounds, warmup, iterations, seed):
+def run(config, owner_id, consumer_id, *, device, study, rounds, warmup, iterations, seed, budget_seconds=None, deadline_unix=None):
+    budget = Budget(budget_seconds, deadline_unix)
     if not 1 <= rounds <= 100 or not 0 <= seed <= 2**63 - rounds:
         raise ProbeError("invalid round count or seed")
     if config is not None and not (owner_id and consumer_id):
@@ -78,7 +82,7 @@ def run(config, owner_id, consumer_id, *, device, study, rounds, warmup, iterati
             order.reverse()
         pairs = {}
         for index, case in enumerate(order):
-            with settings(case.settings(device)):
+            with budget.job(case.policy), settings(case.settings(device)):
                 report = probe(config, owner_id, consumer_id, device=device, pattern=case.pattern,
                                private_scopes=True, warmup=warmup, iterations=iterations, seed=seed + turn)
             identity = report["workload_sha256"], report["output_sha256"]
@@ -106,18 +110,24 @@ def run(config, owner_id, consumer_id, *, device, study, rounds, warmup, iterati
             packed = (device == "cuda" and tx.get("read_pack_pages") == logical
                       and tx.get("read_pack_fences") == tx.get("read_staged_submit_batches")
                       and not tx.get("read_pack_fallback_batches"))
+            if study == "screen":
+                for name in ("wall_ns", "thread_cpu_ns", "warmup_wall_ns"):
+                    if report[name]:
+                        report[name].pop("p99", None)
             yield dict(report, round=turn + 1, order=index + 1, cache_budget=case.budget,
+                       exploratory=study == "screen" or rounds < 3 or iterations < 1000,
                        packed_gpu_confirmed=packed, width_split=bool(tx.get("read_window_splits")
                                                                      or tx.get("read_scoped_window_splits")))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    budget_args(parser)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--owner-id")
     parser.add_argument("--consumer-id")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--study", choices=("widths", "reuse", "all"), default="all")
+    parser.add_argument("--study", choices=("screen", "widths", "reuse", "all"), default="all")
     for key, default in (("warmup", 4), ("iterations", 32), ("seed", 917), ("rounds", 1)):
         parser.add_argument("--" + key, type=int, default=default)
     parser.add_argument("--output", type=Path, required=True)
@@ -129,6 +139,9 @@ def main(argv=None):
         try:
             for record in run(json.loads(config.read_bytes()) if config else None, **args):
                 print(json.dumps(record, sort_keys=True, allow_nan=False), file=out, flush=True)
+        except Deferred as exc:
+            print(json.dumps(dict(status="DEFERRED_BUDGET", **exc.args[0])), file=out)
+            return exc.report()
         except Exception as exc:
             code = 77 if isinstance(exc, Unsupported) else 1
             report = dict(status="BLOCKED" if code == 77 else "FAILED",

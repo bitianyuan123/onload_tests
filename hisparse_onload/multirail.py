@@ -2,7 +2,7 @@
 
 import math
 import os
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from inspect import getattr_static
 from numbers import Integral
@@ -300,8 +300,36 @@ class _Lease:
                 self._timing_rail = None
 
 
+def _interleave_chains(batch, limit):
+    """Rotate complete chains before assigning the acknowledged prefix to a post."""
+    if not 1 <= limit <= 32:
+        raise ValueError("invalid chain width")
+    if len(batch) <= limit and sum(len(wr.src_sges) for _, wr in batch) <= 256:
+        return batch
+    lanes = defaultdict(deque)
+    for item in batch:
+        lanes[item[1].rail].append(item)
+    if len(lanes) <= 1:
+        return batch
+    ready = deque(lanes.values())
+    ordered = []
+    while ready:
+        queue = ready.popleft()
+        sges = 0
+        for _ in range(min(limit, len(queue))):
+            count = len(queue[0][1].src_sges)
+            if sges and sges + count > 256:
+                break
+            ordered.append(queue.popleft())
+            sges += count
+        if queue:
+            ready.append(queue)
+    return ordered
+
+
 class _Gather:
-    def __init__(self, lease, provider, group, requests, *, deadline=None):
+    def __init__(self, lease, provider, group, requests, *, deadline=None, interleave_width=0):
+        self._interleave_width = interleave_width
         self._lease = lease
         self._provider = provider
         self._group = group
@@ -335,6 +363,8 @@ class _Gather:
             self._failure = exc
             return
         if self._post_many is not None and len(batch) > 1:
+            if self._interleave_width and len(self._queues) > 1:
+                batch = _interleave_chains(batch, self._interleave_width)
             self._post_batch(batch, self._post_many)
             return
         counters = {}

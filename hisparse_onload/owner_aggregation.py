@@ -1,6 +1,6 @@
 """Plan an authenticated WRITE batch without changing its exact source or destination coverage."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from .rail_plan import WriteRequest
@@ -48,14 +48,16 @@ class Batch:
                 posted_bytes=wr.nbytes, posted_wrs=1, posted_sges=1 if self.packed else len(wr.src_sges))
         return result
 
-    def materialize(self, sources, scratch):
+    def materialize(self, sources, scratch, *, routed_rails=None):
         views = tuple(s.view for s in sources)
+        indices = defaultdict(dict) if routed_rails is not None and not self.packed else None
         target = memoryview(scratch)[:self.nbytes] if self.packed else None
         output = []
         cursor = 0
         for wr in self.writes:
             start = cursor
             sges = []
+            route = indices[routed_rails[wr.rail]] if indices is not None else None
             for (i, offset), n in wr.src_sges:
                 mapping = sources[i].mapping
                 local = mapping.offset(offset, n) if mapping is not None else offset
@@ -65,13 +67,16 @@ class Batch:
                     target[cursor:cursor+n] = views[i][local:local+n]
                     cursor += n
                 else:
-                    sges.append(((i, local), n))
+                    slot = i if route is None else route.setdefault(i, len(route))
+                    sges.append(((slot, local), n))
             if self.packed:
                 output.append(WriteRequest(wr.rail, wr.dst_offset, ((start, cursor-start),), wr.nbytes))
             else:
                 output.append(VectorWrite(wr.rail, wr.dst_offset, tuple(sges), wr.nbytes))
         if self.packed and cursor != self.nbytes:
             raise ValueError("short owner packing plan")
+        if indices is not None:
+            return {name: tuple(views[i] for i in slots) for name, slots in indices.items()}, tuple(output)
         return (target.toreadonly() if self.packed else views), tuple(output)
 
 

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from . import r9_read_probe as probe
+from .field_budget import Budget, Deferred, budget_args
 
 
 _LISTS = (1, 2, 4, 8, 16, 32)
@@ -162,14 +163,19 @@ def _trial(factory, spec, cell):
     return row
 
 
-def run(spec, factory, stream):
+def run(spec, factory, stream, *, budget_seconds=None, deadline_unix=None):
+    budget = Budget(budget_seconds, deadline_unix)
     campaign, digest = uuid4().hex, _id(spec)
     outputs = {}
     for repeat, i, cell in _schedule(spec):
         prefix = dict(plan=digest, campaign=campaign, round=repeat, cell=i)
         try:
-            row = _trial(factory, spec, cell)
-            _match(outputs, cell, row)
+            with budget.job(cell["route"]):
+                row = _trial(factory, spec, cell)
+                _match(outputs, cell, row)
+        except Deferred as exc:
+            print(_json(dict(prefix, status="DEFERRED_BUDGET", **exc.args[0])), file=stream, flush=True)
+            raise
         except Exception as exc:
             print(_json(dict(prefix, status="STOPPED", error_type=type(exc).__name__)), file=stream, flush=True)
             raise
@@ -193,7 +199,7 @@ def summary(spec, stream):
         row = json.loads(line)
         if campaign is None:
             campaign = row["campaign"]
-        _check(row.get("status") != "STOPPED" and row["plan"] == digest and row["campaign"] == campaign
+        _check("status" not in row and row["plan"] == digest and row["campaign"] == campaign
                and row["cell"] == i and row["round"] == repeat, "mixed, incomplete or out-of-order sweep")
         _verify(row, spec, cell)
         _match(outputs, cell, row)
@@ -202,7 +208,9 @@ def summary(spec, stream):
     base = dict(spec["anchor"], post_chain=1, max_sge=1, route="write", strategy="zero-copy")
     for i, cell in enumerate(spec["cells"]):
         data = groups[i]
-        p99 = [r["result"][f"session_{cell['route']}_ns"]["p99"] for r in data]
+        exploratory = spec["iterations"] < 1000 or spec["rounds"] < 3
+        quantile = "p50" if exploratory else "p99"
+        times = [r["result"][f"session_{cell['route']}_ns"][quantile] for r in data]
         counters = [r["native"] for r in data]
         totals = {k: sum(c[k] for c in counters) for k in set.intersection(*(set(c) for c in counters))}
         compare = {}
@@ -214,16 +222,17 @@ def summary(spec, stream):
                 continue
             control = groups[j]
             control_route = spec["cells"][j]["route"]
-            ratios = [t / c["result"][f"session_{control_route}_ns"]["p99"] for t, c in zip(p99, control)]
-            compare[axis] = dict(control=j, p99_ratio_median=median(ratios), wins=sum(x < 1 for x in ratios))
+            ratios = [t / c["result"][f"session_{control_route}_ns"][quantile] for t, c in zip(times, control)]
+            compare[axis] = dict(control=j, wins=sum(x < 1 for x in ratios),
+                                 **{quantile + "_ratio_median": median(ratios)})
             if axis in ("post_chain", "max_sge"):
                 measure = "post_calls" if axis == "post_chain" else "cqes"
                 compare[axis]["reduced_" + measure + "_rounds"] = sum(
                     observed[measure] < baseline["native"][measure]
                     for observed, baseline in zip(counters, control, strict=True))
         yield dict(plan=digest, campaign=campaign, cell=i, config=cell, target=spec["target"],
-                   iterations=spec["iterations"], rounds=spec["rounds"], p99_ns=p99,
-                   exploratory=spec["iterations"] < 1000 or spec["rounds"] < 3, paired=compare,
+                   iterations=spec["iterations"], rounds=spec["rounds"], **{quantile + "_ns": times},
+                   exploratory=exploratory, paired=compare,
                    wrs_per_post=totals["cqes"] / totals["post_calls"],
                    sges_per_wr=totals["sges"] / totals["cqes"],
                    cqes_per_poll=totals["cqes"] / totals["poll_calls"],
@@ -243,6 +252,7 @@ def _parse(argv):
                 "warmup", "iterations", "rounds"):
         make.add_argument("--" + key, type=int, default=argparse.SUPPRESS)
     launch = actions.add_parser("run")
+    budget_args(launch)
     launch.add_argument("--factory", required=True, metavar="module:function")
     report = actions.add_parser("summary")
     report.add_argument("--runs", type=Path, required=True)
@@ -272,7 +282,7 @@ def main(argv=None):
         if action == "run":
             factory = probe._factory(args["factory"])
             with output.open("x") as stream:
-                run(spec, factory, stream)
+                run(spec, factory, stream, budget_seconds=args["budget_seconds"], deadline_unix=args["deadline_unix"])
         else:
             with args["runs"].open() as stream:
                 rows = list(summary(spec, stream))
@@ -280,6 +290,8 @@ def main(argv=None):
                 for row in rows:
                     print(_json(row), file=stream)
         return 0
+    except Deferred as exc:
+        return exc.report()
     except (ImportError, NotImplementedError):
         print(_json(dict(status="BLOCKED", reason="provider_unavailable")))
         return 77

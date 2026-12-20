@@ -59,6 +59,37 @@ int hso_urma_validate_bindings(const hso_urma_binding *const *bindings, uint32_t
     return 0;
 }
 
+int hso_urma_validate_routed_bindings(const hso_urma_binding *const *bindings, const hso_urma_range *views,
+                                      const uint32_t *counts, uint32_t rails, uint32_t total,
+                                      uint64_t destination_size)
+{
+    if (!bindings || !views || !counts || !rails || rails > 256 || total < rails || total > rails * 64)
+        return -EINVAL;
+    uint32_t start = 0;
+    for (uint32_t i = 0; i < rails; ++i) {
+        if (!counts[i] || counts[i] > 64 || counts[i] > total - start)
+            return -EINVAL;
+        const hso_urma_binding *first = bindings[start];
+        for (uint32_t j = start; j < start + counts[i]; ++j) {
+            int ret = hso_urma_validate_bindings(bindings + j, 1, views[j].length, destination_size);
+            if (ret)
+                return ret;
+            const hso_urma_binding *b = bindings[j];
+            if (b->lane != first->lane || b->destination != first->destination ||
+                b->source->segment->seg.ubva.va + b->source->offset != views[j].offset)
+                return -EXDEV;
+        }
+        uint32_t previous = 0;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (first->lane->cq == bindings[previous]->lane->cq)
+                return -EINVAL;
+            previous += counts[j];
+        }
+        start += counts[i];
+    }
+    return start == total ? 0 : -EINVAL;
+}
+
 static int prepare_rw(const hso_urma_lane *lane, const hso_urma_slice *local_slice,
                       const hso_urma_slice *remote_slice, uint64_t remote_offset,
                       const hso_urma_range *ranges, uint32_t count, uint64_t wr_id,

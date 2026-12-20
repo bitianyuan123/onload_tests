@@ -8,6 +8,8 @@ from operator import index
 from threading import Lock
 from time import monotonic
 
+import numpy as np
+
 from .multirail import Completion, PostRejected
 from .ops import DrainError, _quarantined
 from .registered_transport import DataSystemPoolEndpoint, _confirm_release
@@ -226,7 +228,7 @@ class OwnerRegistration:
 
 def open_registered_pool_endpoint(limits, *, resolve_object, register_slices, write_library,
                                   post_chain=1, cq_batch=16, spin_polls=0, stats=None,
-                                  posted_length_on_zero=False, register_vector=None):
+                                  posted_length_on_zero=False, register_vector=None, register_routed_vector=None):
     """Opt in to chained WRs only on a provider verified to accept a WQE list."""
     for value, name, minimum, maximum in ((post_chain, "post_chain", 1, 32), (cq_batch, "cq_batch", 1, 64),
                                            (spin_polls, "spin_polls", 0, 64)):
@@ -245,20 +247,36 @@ def open_registered_pool_endpoint(limits, *, resolve_object, register_slices, wr
     check.argtypes = [C.POINTER(C.POINTER(_Binding)), C.c_uint32, C.c_uint64, C.c_uint64]
     check.restype = C.c_int
 
-    if register_vector is not None:
+    if register_routed_vector is not None:
+        check_routes = getattr(write_library, "hso_urma_validate_routed_bindings", None)
+        if not callable(register_routed_vector) or check_routes is None:
+            raise NotImplementedError("routed registration requires the routed binding validator and registrar")
+        check_routes.argtypes = [C.POINTER(C.POINTER(_Binding)), C.POINTER(_Range), C.POINTER(C.c_uint32),
+                                 C.c_uint32, C.c_uint32, C.c_uint64]
+        check_routes.restype = C.c_int
+    if register_vector is not None or register_routed_vector is not None:
         post = getattr(write_library, "hso_urma_post_vector_chain", None)
-        if not callable(register_vector) or post is None:
+        if (register_vector is not None and not callable(register_vector)) or post is None:
             raise NotImplementedError("multi-source WRITE requires a registrar and the vector ABI")
         post.argtypes = [C.c_void_p, C.POINTER(C.c_void_p), C.c_void_p, C.POINTER(_Write), C.c_uint32,
                          C.POINTER(_Range), C.c_uint32, C.POINTER(C.c_uint32), C.POINTER(C.c_int)]
         post.restype = C.c_int
 
     def bind(view, descriptor, *, rails):
-        vector = isinstance(view, tuple)
-        views = view if vector else (view,)
-        if not 1 <= len(views) <= 64 or any(not v.readonly or not v.c_contiguous for v in views):
+        routed = isinstance(view, dict)
+        vector = routed or isinstance(view, tuple)
+        if routed:
+            if (not 1 <= len(rails) <= 256 or set(rails) != view.keys() or len(rails) != len(view)
+                    or any(not isinstance(v, tuple) or not 1 <= len(v) <= 64 for v in view.values())):
+                raise ValueError("expected a non-empty registered source set for every requested rail")
+            counts = tuple(len(view[name]) for name in rails)
+            views = tuple(item for name in rails for item in view[name])
+        else:
+            views = view if vector else (view,)
+        if not views or (not routed and len(views) > 64) or any(not v.readonly or not v.c_contiguous for v in views):
             raise ValueError("expected a pinned, contiguous, immutable owner view")
-        reg = (register_vector if vector else register_slices)(view, descriptor, rails=rails)
+        register = register_routed_vector if routed else register_vector if vector else register_slices
+        reg = register(view, descriptor, rails=rails)
         try:
             if set(reg.bindings) != set(rails):
                 raise ValueError("registration must bind exactly the requested connections")
@@ -266,17 +284,32 @@ def open_registered_pool_endpoint(limits, *, resolve_object, register_slices, wr
                 raise TypeError("registration requires queue wakeup, drain and release callbacks")
             cls = RegisteredVectorQueue if vector else RegisteredWriteQueue
             queues = [cls(write_library, name, reg.bindings[name], cq_batch=cq_batch) for name in rails]
-            if vector and any(len(q.bindings) != len(views) for q in queues):
-                raise ValueError("expected one binding for each authorized source")
-            for i, item in enumerate(views):
-                pointers = (C.POINTER(_Binding) * len(queues))(*(
-                    C.pointer(q.bindings[i] if vector else q._binding) for q in queues))
-                rc = check(pointers, len(queues), item.nbytes, _uint64(reg.destination_bytes))
+            if routed:
+                if tuple(len(q.bindings) for q in queues) != counts:
+                    raise ValueError("routed registration does not match the requested source sets")
+                pointers = (C.POINTER(_Binding) * len(views))(*(C.pointer(b) for q in queues for b in q.bindings))
+                extents = (_Range * len(views))(*((np.frombuffer(v, dtype=np.uint8).ctypes.data, v.nbytes)
+                                                 for v in views))
+                rc = check_routes(pointers, extents, (C.c_uint32 * len(queues))(*counts),
+                                  len(queues), len(views), _uint64(reg.destination_bytes))
                 if rc:
-                    raise ValueError(f"invalid registered slices or completion queues: {rc}")
-            return OwnerWriteGroup(queues, wait_activity=reg.wait_activity, confirm_visible=reg.confirm_drained,
-                                   release=reg.release, post_chain=post_chain, poll_many=poll_many,
-                                   spin_polls=spin_polls, stats=stats)
+                    raise ValueError(f"invalid routed source, destination or completion queue: {rc}")
+            else:
+                if vector and any(len(q.bindings) != len(views) for q in queues):
+                    raise ValueError("expected one binding for each authorized source")
+                for i, item in enumerate(views):
+                    pointers = (C.POINTER(_Binding) * len(queues))(*(
+                        C.pointer(q.bindings[i] if vector else q._binding) for q in queues))
+                    rc = check(pointers, len(queues), item.nbytes, _uint64(reg.destination_bytes))
+                    if rc:
+                        raise ValueError(f"invalid registered slices or completion queues: {rc}")
+            group = OwnerWriteGroup(queues, wait_activity=reg.wait_activity, confirm_visible=reg.confirm_drained,
+                                    release=reg.release, post_chain=post_chain, poll_many=poll_many,
+                                    spin_polls=spin_polls, stats=stats)
+            if stats is not None and vector:
+                group._counts.update(vector_bindings=sum(len(q.bindings) for q in queues),
+                                     routed_groups=int(routed))
+            return group
         except BaseException:
             try:
                 _confirm_release(reg.release)
@@ -287,6 +320,7 @@ def open_registered_pool_endpoint(limits, *, resolve_object, register_slices, wr
 
     return DataSystemPoolEndpoint(limits, resolve_object=resolve_object, bind_registered_group=bind,
                                   bind_registered_vector=bind if register_vector is not None else None,
+                                  bind_registered_routed_vector=bind if register_routed_vector is not None else None,
                                   post_chain=post_chain, posted_length_on_zero=posted_length_on_zero)
 
 

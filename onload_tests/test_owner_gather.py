@@ -255,7 +255,7 @@ class DeviceGatherTests(unittest.TestCase):
         self.tx = PageTransfer(self.consumer, profile=True)
 
     def aggregate(self, mode, *, refs=None, sge=4, budget=64, savings=1, handles=True,
-                  rails=("first",), batch_routing="legacy", threshold=8, quarantine=False):
+                  rails=("first",), batch_routing="legacy", threshold=8, quarantine=False, routed=False):
         refs = self.refs if refs is None else refs
         self.enable_leases(refs)
         self.install_handles(refs, rails=rails)
@@ -265,13 +265,16 @@ class DeviceGatherTests(unittest.TestCase):
         opts = dict(mode=mode, pack_bytes=0 if mode == "vector" else budget, min_saved_wrs=savings)
 
         def bind(payload, dst, *, rails):
-            self.log.append("vector" if isinstance(payload, tuple) else "pack")
+            self.log.append("vector" if isinstance(payload, (tuple, dict)) else "pack")
+            if isinstance(payload, dict):
+                self.routed_views = {k: tuple(bytes(v) for v in vv) for k, vv in payload.items()}
             group = self.bind(payload, dst, rails=rails)
             post = group.post
 
             def submit(rail, number, pieces, offset):
-                if isinstance(payload, tuple):
-                    data = b"".join(payload[i][start:start+n] for (i, start), n in pieces)
+                if isinstance(payload, (tuple, dict)):
+                    views = payload[rail] if isinstance(payload, dict) else payload
+                    data = b"".join(views[i][start:start+n] for (i, start), n in pieces)
                     group.transport.data = data
                     pieces = [(0, len(data))]
                 post(rail, number, pieces, offset)
@@ -285,10 +288,11 @@ class DeviceGatherTests(unittest.TestCase):
             return group
 
         endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=self.table, bind_registered_group=bind,
-                                          bind_registered_vector=bind, post_chain=4)
+                                          bind_registered_vector=None if routed else bind, post_chain=4,
+                                          bind_registered_routed_vector=bind if routed else None)
         self.service = OwnerGatherService(endpoint, rails, claim=self.claim, max_wr_bytes=32, max_src_sge=sge,
                                           queue_depth=2, max_source_bytes=2048, source_lease_bytes=1024,
-                                          admission_hits=1, owner_aggregation=opts)
+                                          admission_hits=1, owner_aggregation=opts, interleave_chains=routed)
         if not quarantine:
             self.addCleanup(self.service.close)
         transport = RegisteredRailTransport(self.endpoint, self, owner_handles=self.handles if handles else None)
@@ -303,6 +307,9 @@ class DeviceGatherTests(unittest.TestCase):
         transport = SimpleNamespace(limits=lambda _: RailLimits(8192, 4, 8, True),
                                     export_device_batch=self.export_device_batch, gather_device_batch=self.rpc)
         items = [(str(i), 37440, "digest", [(576*i, 584*i, 576), (36864+8*i, 584*i+576, 8)]) for i in range(32)]
+        sources = [SimpleNamespace(view=memoryview(bytes([i])*36864 + bytes([i+64])*576), mapping=None)
+                   for i in range(32)]
+        expected_data = b"".join(bytes([i])*576 + bytes([i+64])*8 for i in range(32))
         for mode, request_id, expected in (
             ("legacy", "decode", [(18688, 16)]),
             ("legacy", None, [(9344, 16), (9344, 16)]),
@@ -321,6 +328,37 @@ class DeviceGatherTests(unittest.TestCase):
                 self.assertEqual(sum(c["posted_sges"] for c in counts.values()), 64)
                 self.assertFalse(batch.packed)
                 self.assertEqual(batch.nbytes, 18688)
+                dense, _ = batch.materialize(sources, None)
+                routed, writes = batch.materialize(sources, None, routed_rails=rails)
+                self.assertEqual(len(dense) * len(counts), 32 * len(expected))
+                self.assertEqual(sum(map(len, routed.values())), 32)
+                dst = bytearray(batch.nbytes)
+                for wr in writes:
+                    views = routed[rails[wr.rail]]
+                    dst[wr.dst_offset:wr.dst_offset+wr.nbytes] = b"".join(
+                        views[i][off:off+n] for (i, off), n in wr.src_sges)
+                self.assertEqual(dst, expected_data)
+
+    def test_routed_vector_preserves_grants_and_rebases_only_used_sources(self):
+        self.aggregate("vector", sge=2, rails=("first", "second"), batch_routing="contiguous", routed=True)
+        items = [self.item(i, i) for i in (3, 1, 0, 2)]
+        self.tx.gather_batch(items, request_id="decode")
+        self.assertEqual(bytes(self.dst[:16]), b"".join(bytes(range(i*16, i*16+4)) for i in range(4)))
+        self.assertTrue((self.dst[16:] == 255).all())
+        self.assertEqual(sorted(tuple(v[0] for v in group) for group in self.routed_views.values()),
+                         [(0, 16), (32, 48)])
+        self.assertEqual([self.log.count(k) for k in ("rpc", "claim", "vector", "unbind", "revoke")], [1]*5)
+        self.assertEqual([self.total(k) for k in ("owner_pack_bytes", "posted_wrs", "posted_sges")], [0, 2, 4])
+        self.tx.gather_batch([self.item(1, 0, nrows=3)], request_id="decode")
+        self.assertEqual(bytes(self.dst[:12]), bytes(range(16, 28)))
+        self.assertEqual(list(self.routed_views.values()), [(bytes(range(16, 32)),)]*2)
+
+    def test_routed_registration_never_changes_adaptive_pack(self):
+        self.aggregate("adaptive", sge=1, rails=("first", "second"), batch_routing="contiguous", routed=True)
+        self.tx.gather_batch([self.item(i, i) for i in range(4)], request_id="decode")
+        self.assertEqual(bytes(self.dst[:16]), b"".join(bytes(range(i*16, i*16+4)) for i in range(4)))
+        self.assertEqual(self.log.count("pack"), 1)
+        self.assertEqual(self.total("owner_pack_bytes"), 16)
 
     def test_batch_routing_whole_objects_preserve_aggregation_and_order(self):
         self.aggregate("vector", sge=2, rails=("first", "second"), batch_routing="contiguous")

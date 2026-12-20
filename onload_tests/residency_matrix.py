@@ -13,6 +13,7 @@ import sys
 from uuid import uuid4
 
 from . import residency_counters as counters
+from .field_budget import Budget, Deferred, budget_args
 from .replay_workload import ReplaySpec, _quantiles, request_latency_samples
 
 ARMS = ("hbm", "pinned", "ds-local", "staged", "required")
@@ -20,6 +21,7 @@ COMMON = dict(requests=32, steps=80, layers=4, context_rows=512, page_rows=16, h
               topk=8, hot_rows=16, layout="linear", dtype="float16", pattern="hotspot", hotspot_fraction=0.9,
               cache_warmup_steps=8, seed=2026, max_active=4, batch_size=4)
 CASES = dict(origin={}, split=dict(layout="split-kv"),
+             screen=dict(requests=4, steps=20, cache_warmup_steps=4, decode_writeback=True),
              smoke=dict(requests=4, steps=6, layers=2, context_rows=64, batch_size=2, max_active=2,
                         cache_warmup_steps=1),
              capacity=dict(requests=8, steps=12, layers=40, context_rows=65536, page_rows=256, heads=8,
@@ -59,7 +61,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
     policies, workload = policies or {}, workload or {}
     require(set(workload) <= set(COMMON) | {"miss_count", "locality_rows", "repeats", "decode_writeback"},
             "invalid workload fields")
-    growing = workload.get("decode_writeback", False)
+    growing = workload.get("decode_writeback", CASES[case].get("decode_writeback", False))
     require(type(growing) is bool, "expected boolean decode_writeback")
     require(set(policies) <= set(ARMS[2:]), "tune only DataSystem arms")
     args = {**COMMON, **CASES[case], **workload}
@@ -87,6 +89,8 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         env = opts["env"]
         require(isinstance(env, dict) and env.keys() <= set(TUNABLE) and
                 all(type(v) is int and v >= 0 for v in env.values()), "invalid tuning environment")
+        if case == "screen" and growing and rows > 1:
+            opts["env"] = env = {"HISPARSE_PRIVATE_TAIL_BYTES": active * work.layers * page, **env}
         require(env.get("HISPARSE_DIRECT_DEPTH", 1) in (1, 2, 4, 8), "unsupported direct depth")
         require(env.get("HISPARSE_WRITE_PIPELINE", 0) in (0, 1, 2, 4), "unsupported write depth")
         chunk = env.get("HISPARSE_SPARSE_CHUNK_BYTES", 0)
@@ -521,6 +525,8 @@ def compare(directory):
             for metric in ("onload_p99_ms", "layer_p99_ms", "writeback_p99_ms", "steady_itl_p99_ms", "cpu_ms_per_token", "tokens_per_s",
                            "decode_active_tokens_per_s", "decode_active_cpu_ms_per_token", "steady_active_tokens_per_s",
                            "steady_active_cpu_ms_per_token", "steady_batch_tokens_per_s", "steady_batch_p99_ms"):
+                if p["case"] == "screen":
+                    metric = metric.replace("p99", "p50")
                 if metric not in medians[a]:
                     continue
                 changes = [y[metric] - x[metric] for x, y in zip(rows[a], rows[b])]
@@ -545,6 +551,12 @@ def compare(directory):
         notes.append("Pinned proxy only. No framework kernel.")
     if p["policies"].get("required", {}).get("host_cache_bytes"):
         notes.append("Hybrid direct miss path. Report separately from pure required.")
+    if p["case"] == "screen":
+        notes.append("Screening only. Tail percentiles are excluded from the comparison.")
+        for row in [*medians.values(), *deltas.values(), *(r for group in rows.values() for r in group)]:
+            for key in tuple(row):
+                if "p99" in key:
+                    del row[key]
     return dict(status="LOGICAL_CHECKS_PASSED", plan_id=_hash(p), notes=notes, medians=medians,
                 paired_changes=deltas, trials=rows)
 
@@ -554,6 +566,7 @@ def run(a, p):
         require(a.config and a.consumer_id and a.owner_id and a.consumer_id != a.owner_id,
                 "provide the private config and distinct A/B worker IDs")
     require(a.deployment_manifest and a.evidence_key_file, "provide site evidence")
+    budget = Budget(getattr(a, "budget_seconds", None), getattr(a, "deadline_unix", None))
     a.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (a.out / "plan.json").write_text(json.dumps(p, allow_nan=False) + "\n")
     for phase, arm in p["jobs"]:
@@ -569,21 +582,23 @@ def run(a, p):
         env = {k: v for k, v in os.environ.items() if k not in TUNABLE}
         env.update({k: str(v) for k, v in p["policies"].get(arm, {}).get("env", {}).items()})
         env["HISPARSE_CAPTURE_ID"] = _hash([p, name])
-        print("Executing", name, file=sys.stderr, flush=True)
-        if p.get("system_interval_ms"):
-            from .system_observe import run_with_observer
-            status = run_with_observer(cmd, env, a.out / (name + ".jsonl"), a.out / (name + ".system.jsonl"),
-                                       p["system_interval_ms"])
-        else:
-            status = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL).returncode
-        require(status == 0, f"{name} failed on site, excluded from comparison")
-        validate(json.loads(output.read_bytes()), p, phase, arm)
+        with budget.job(arm):
+            print("Executing", name, file=sys.stderr, flush=True)
+            if p.get("system_interval_ms"):
+                from .system_observe import run_with_observer
+                status = run_with_observer(cmd, env, a.out / (name + ".jsonl"), a.out / (name + ".system.jsonl"),
+                                           p["system_interval_ms"])
+            else:
+                status = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL).returncode
+            require(status == 0, f"{name} failed on site, excluded from comparison")
+            validate(json.loads(output.read_bytes()), p, phase, arm)
     return compare(a.out)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("plan", "run", "compare"))
+    budget_args(parser)
     parser.add_argument("--arms", default=",".join(ARMS))
     parser.add_argument("--case", choices=CASES, default="origin")
     parser.add_argument("--pinned-copy", choices=("vllm", "spans", "packed"), default="vllm")
@@ -610,6 +625,8 @@ def main(argv=None):
             else:
                 result = p
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    except Deferred as exc:
+        return exc.report()
     except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as exc:
         print(f"Comparison rejected ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 1

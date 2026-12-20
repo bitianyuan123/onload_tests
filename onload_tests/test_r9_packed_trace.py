@@ -29,6 +29,21 @@ class PackedTraceTests(unittest.TestCase):
             r, = scan(cases, **args)
             self.assertEqual(tuple(r[k] for k in ("post_calls", "posted_wrs", "posted_sges", "posted_bytes")),
                              (2, 4, 8, 2336))
+            rail = lead + "HiSparse packed completed rail={} bytes={} posts={} threshold={}\n"
+            for threshold, a_bytes, b_bytes in ((8192, 2336, 0), (1, 1168, 1168)):
+                msg = (post * 2 + rail.format(0, a_bytes, a_bytes // 1168, threshold)
+                       + rail.format(1, b_bytes, b_bytes // 1168, threshold) + source)
+                b.write_text(msg)
+                joined, = scan(cases, rails=2, **args)
+                self.assertEqual((joined["rail_0_bytes"], joined["rail_1_bytes"]), (a_bytes, b_bytes))
+                with self.assertRaises(ValueError):
+                    scan(cases, rails=1, **args)
+                for bad in (msg.replace("rail=1", "rail=0"), msg.replace("rail=1", "rail=3"),
+                            msg.replace(f"threshold={threshold}", "threshold=17", 1),
+                            msg.replace(f"rail=0 bytes={a_bytes}", "rail=0 bytes=1000"), post * 2 + source):
+                    b.write_text(bad)
+                    with self.assertRaises(ValueError):
+                        scan(cases, rails=2, **args)
             for text in (old*2, "", old.replace("keys=4", "keys=3"), post+source, post+old, post*3+source,
                          post*2+source.replace("chain_limit=2", "chain_limit=1"),
                          (post*2+source).replace("bytes=1168", "bytes=1169")):

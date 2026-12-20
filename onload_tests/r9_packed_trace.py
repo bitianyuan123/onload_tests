@@ -15,6 +15,7 @@ _PACK = re.compile(r"HiSparse packed keys=(\d+) intervals=(\d+) hits=(\d+) cold=
 _OWNER = re.compile(r"HiSparse packed source keys=(\d+) intervals=(\d+) dma=([01])\b")
 _POST = re.compile(r"HiSparse packed URMA post wrs=(\d+) sges=(\d+) bytes=(\d+)")
 _GATHER = re.compile(r"gather_spans=(\d+) gather_posts=(\d+) sge_limit=(\d+) chain_limit=(\d+) merge=(\d+)")
+_RAIL = re.compile(r"HiSparse packed completed rail=(\d+) bytes=(\d+) posts=(\d+) threshold=(\d+)")
 _FIELDS = """pattern steps width cache_pages full_hit_batches read_native_calls read_native_keys
 materialized_bytes reclaimed_keys window_used output_sha256 workload_sha256""".split()
 
@@ -34,12 +35,16 @@ def run(config):
     return cases
 
 
-def scan(cases, *, a_access, a_info, b_info, slots):
+def scan(cases, *, a_access, a_info, b_info, slots, rails=None):
     tags = {tag: (i, j) for i, case in enumerate(cases) for j, tag in enumerate(case["tags"])}
     if (not cases or len(tags) != sum(c["result"]["steps"] for c in cases)
             or any(len(c["tags"]) != c["result"]["steps"] for c in cases)):
         raise ValueError("missing or duplicated step tags")
     steps = {pair: Counter() for pair in tags.values()}
+    if rails is not None and rails not in range(1, 5):
+        raise ValueError("expected 1..4 independent rails")
+    completed = {pair: {} for pair in steps}
+    topology = None
     policy = None
     reported = {}
     submitted = {pair: [] for pair in steps}
@@ -57,6 +62,11 @@ def scan(cases, *, a_access, a_info, b_info, slots):
                 if not keys or keys != hits + cold or owners != 1 or refresh:
                     raise ValueError("expected one stable cold owner, no refresh")
                 row.update(packed_calls=1, hint_hits=hits, cold_keys=cold, packed_ranges=count)
+            elif source == "b" and (m := _RAIL.search(note)):
+                index, size, posts, threshold = map(int, m.groups())
+                if index in completed[pair] or index >= 4 or bool(posts) != bool(size) or threshold == 0:
+                    raise ValueError("invalid or repeated packed completion record")
+                completed[pair][index] = (size, posts, threshold)
             elif source == "b" and (m := _POST.search(note)):
                 submitted[pair].append(tuple(map(int, m.groups())))
             elif source == "b" and (m := _OWNER.search(note)):
@@ -73,6 +83,8 @@ def scan(cases, *, a_access, a_info, b_info, slots):
                         raise ValueError("invalid or changing gather policy")
                     policy = current
                     reported[pair] = spans, posts
+    if rails is None and any(completed.values()):
+        rails = max(map(len, completed.values()))
     results = []
     for i, case in enumerate(cases):
         stats = case["result"]
@@ -99,12 +111,34 @@ def scan(cases, *, a_access, a_info, b_info, slots):
                 if z["posted_bytes"] != 584 * z["owner_keys"] * z["dma_batches"]:
                     raise ValueError("packed URMA payload mismatch")
                 z.update(gather_spans=spans)
+            ports = completed[i, j]
+            if ports and (not batch or rails == 1):
+                raise ValueError("unexpected multi-rail records")
+            if rails and z["owner_calls"] and not batch:
+                raise ValueError("expected a native URMA transfer")
+            if rails and rails > 1 and batch:
+                if set(ports) != set(range(rails)):
+                    raise ValueError("missing rail completion")
+                for index, (size, nposts, threshold) in ports.items():
+                    if topology is not None and topology != threshold:
+                        raise ValueError("stripe threshold drift")
+                    topology = threshold
+                    z[f"rail_{index}_bytes"] = size
+                    z[f"rail_{index}_posts"] = nposts
+                active = sum(1 for size, _, _ in ports.values() if size)
+                expected = 1 if z["posted_bytes"] < topology else min(rails, z["posted_bytes"])
+                if (active != expected or sum(v[0] for v in ports.values()) != z["posted_bytes"]
+                        or sum(v[1] for v in ports.values()) != len(batch)):
+                    raise ValueError("packed stripe accounting mismatch")
+                z["striped_batches" if active > 1 else "single_rail_batches"] = 1
             total.update(z)
         if not (stats["status"] == "VERIFIED" and not stats["window_used"] and
                 total["owner_calls"] == stats["read_native_calls"] == stats["steps"] - stats["full_hit_batches"]
                 and total["owner_keys"] == stats["read_native_keys"] and total["owner_keys"] > 0
                 and stats["materialized_bytes"] == 584 * total["owner_keys"]):
             raise ValueError("SDK totals disagree with Worker events")
+        if rails and rails > 1:
+            total.update(configured_rails=rails, stripe_bytes=topology)
         results.append(dict(slots=slots, **(policy or {}), **{k: stats[k] for k in _FIELDS}, **total))
     return results
 
@@ -116,6 +150,7 @@ def main():
     launch.add_argument("--config", type=Path, required=True)
     analyze = sub.add_parser("scan")
     analyze.add_argument("--trials", type=Path, required=True)
+    analyze.add_argument("--rails", type=int, choices=range(1, 5))
     analyze.add_argument("--slots", type=int, required=True)
     for name in ("a-access", "a-info", "b-info"):
         analyze.add_argument("--" + name, type=Path, nargs="+", required=True)
@@ -126,7 +161,7 @@ def main():
         data = json.dumps(run(json.loads(args.config.read_bytes()))) + "\n"
     else:
         rows = scan(json.loads(args.trials.read_bytes()), a_access=args.a_access, a_info=args.a_info,
-                    b_info=args.b_info, slots=args.slots)
+                    b_info=args.b_info, slots=args.slots, rails=args.rails)
         data = "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows)
     with args.output.open("x") as fh:
         fh.write(data)
