@@ -108,7 +108,8 @@ class TestProviderPreflight(unittest.TestCase):
     def test_unknown_multirail_option_and_duplicate_rails(self):
         options = self.spec['rh2d_multirail']
         for changes in ({'private-typo': 2}, {'rails': ['private-rail', 'private-rail']},
-                        {'device_gather_limit': 65}, {'device_gather_limit': True}):
+                        {'device_gather_limit': 65}, {'device_gather_limit': True},
+                        {'batch_routing': 'invalid'}, {'batch_routing': 'contiguous'}):
             with self.subTest(changes=changes):
                 self.spec['rh2d_multirail'] = {**options, **changes}
                 self.assertEqual(self.run_mode('required')[0], 1)

@@ -1,6 +1,5 @@
 """Schedule verified reads across allocation-scoped transport connections."""
 
-import hashlib
 import math
 import os
 from collections import Counter, deque
@@ -12,7 +11,7 @@ from time import monotonic, perf_counter_ns
 
 from .ops import DrainedWriteError, DrainError, _quarantined
 from .rail_plan import plan_writes
-from .routing import current_request
+from .routing import affinity_rail, current_request
 
 
 @dataclass(frozen=True)
@@ -58,7 +57,7 @@ class MultiRailProvider:
                  max_src_sge, queue_depth, completion_timeout_s=30.0, profile=False,
                  require_queue_depth=False, batch_control=True, time_control_calls=False, owner_fill=False,
                  grouped_post=False, device_gather_limit=0, integrity_mode=None, integrity_sample_bps=None,
-                 read_policy=None, owner_aggregation=None):
+                 read_policy=None, owner_aggregation=None, batch_routing="legacy"):
         if integrity_mode is None:
             integrity_mode = os.getenv("HISPARSE_INTEGRITY_MODE", "strict")
         integrity_mode = {"0": "strict", "1": "standard", "2": "sample"}.get(integrity_mode, integrity_mode)
@@ -121,6 +120,10 @@ class MultiRailProvider:
             if not device_gather_limit or not isinstance(owner_aggregation, dict):
                 raise ValueError("owner_aggregation requires batch device gather and a policy dictionary")
             self.owner_aggregation = Aggregation(**owner_aggregation)
+        if batch_routing not in ("legacy", "contiguous") or (
+                batch_routing == "contiguous" and self.owner_aggregation is None):
+            raise ValueError("contiguous batch_routing requires owner_aggregation")
+        self.batch_routing = batch_routing
         self.device_gather_limit = device_gather_limit
         self._batch_client = None
         if device_gather_limit:
@@ -172,8 +175,7 @@ class MultiRailProvider:
         if size >= self.threshold and size > 1:
             return tuple(range(min(size, len(self.rails))))
         if affinity is not None:
-            digest = hashlib.blake2b(affinity.encode("utf-8"), digest_size=8).digest()
-            return (int.from_bytes(digest, "big") % len(self.rails),)
+            return (affinity_rail(affinity, len(self.rails)),)
         with self._changed:
             selected = self._next
             self._next = (selected + 1) % len(self.rails)

@@ -1,5 +1,7 @@
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass
+from itertools import accumulate
 from operator import index, itemgetter
 
 import numpy as np
@@ -49,6 +51,24 @@ def _destination_order(spans, source_bytes, destination_bytes):
         src_end = src + length
         dst_end = dst + length
     return runs, total
+
+
+def _contiguous_groups(weights, count):
+    """Assign whole items in order, cutting at the nearest cumulative byte target."""
+    prefix = tuple(accumulate(weights, initial=0))
+    n = len(prefix) - 1
+    if not 1 <= count <= n:
+        raise ValueError("each rail needs at least one item")
+    start = 0
+    for lane in range(1, count):
+        goal = prefix[-1] * lane
+        last = n - (count - lane)
+        end = bisect_left(prefix, (goal + count - 1) // count, start + 1, last)
+        if end > start + 1 and (prefix[end - 1] + prefix[end]) * count >= 2 * goal:
+            end -= 1
+        yield start, end, prefix[end] - prefix[start]
+        start = end
+    yield start, n, prefix[-1] - prefix[start]
 
 
 def _stripes(spans, total, rails):

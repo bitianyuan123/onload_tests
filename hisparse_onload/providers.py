@@ -99,6 +99,12 @@ def multirail_settings(settings):
                     time_control_calls=False, owner_fill=False, grouped_post=False, device_gather_limit=0)
     if "owner_aggregation" in options:
         defaults["owner_aggregation"] = None
+    if "batch_routing" in options:
+        routing = options["batch_routing"]
+        if routing not in ("legacy", "contiguous") or (routing == "contiguous" and (
+                not options.get("device_gather_limit") or not isinstance(options.get("owner_aggregation"), dict))):
+            raise ValueError("unsupported batch_routing or missing owner_aggregation")
+        defaults["batch_routing"] = "legacy"
     if options.keys() - defaults.keys():
         raise ValueError(f"unknown rh2d_multirail settings: {sorted(options.keys() - defaults.keys())}")
     limit = options.get("device_gather_limit", 0)

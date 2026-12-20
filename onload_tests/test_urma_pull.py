@@ -4,7 +4,8 @@ from unittest.mock import Mock, patch
 
 from hisparse_onload.multirail import Completion, PostRejected
 from hisparse_onload.ops import DrainError
-from hisparse_onload.urma_pull import RegisteredReadSession
+from hisparse_onload.urma_pull import RegisteredReadSession, _plan
+from hisparse_onload.routing import request_scope
 
 
 class SessionTests(unittest.TestCase):
@@ -49,6 +50,30 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.fence.call_count, 3)
         with self.assertRaises(PermissionError):
             self.read()
+
+    def test_contiguous_keeps_almost_balanced_wrs_and_falls_back_for_skew(self):
+        spans = [(0, 0, 9), (24, 32, 7)]
+        old = _plan(spans, 64, 64, ("a", "b"), 16, 4, 1)
+        new = _plan(spans, 64, 64, ("a", "b"), 16, 4, 1, contiguous=True)
+        self.assertEqual(len(old), 3)
+        self.assertEqual([(w.rail, w.dst_offset, w.nbytes) for w in new], [(0, 0, 9), (1, 24, 7)])
+        skew = _plan([(0, 0, 15), (24, 32, 1)], 64, 64, ("a", "b"), 16, 4, 1, contiguous=True)
+        self.assertEqual([sum(w.nbytes for w in skew if w.rail == i) for i in range(2)], [8, 8])
+
+    def test_contiguous_small_read_affinity_rotation_and_failure(self):
+        self.session = RegisteredReadSession(
+            self.group, rails=("a", "b"), source_bytes=128, destination_bytes=96, generation=1,
+            is_live=lambda g: g == 1, wait_reusable=self.fence, max_wr_bytes=4, queue_depth=2,
+            post_chain=3, max_dst_sge=2, stripe_threshold_bytes=12, batch_routing="contiguous")
+        short = [(3, 2, 1), (4, 9, 1), (19, 7, 1)]
+        self.assertEqual(self.read(short).by_rail, {"a": 3})
+        with request_scope("decode-7"):
+            pinned = self.read(short).by_rail
+            self.assertEqual(len(pinned), 1)
+            self.assertEqual(self.read(short).by_rail, pinned)
+        self.assertEqual(self.read(short).by_rail, {"b": 3})
+        self.group.wait_completions.side_effect = lambda **kw: [replace(self.cq.pop(), status=7)]
+        self.uncertain()
 
     def test_bad_plan_or_generation_never_posts(self):
         for spans in ([], [(0, 0, 0)], [(1, 0, 2), (2, 8, 2)], [(1, 0, 2), (4, 1, 2)],

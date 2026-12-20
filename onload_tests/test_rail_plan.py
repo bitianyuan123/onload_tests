@@ -3,7 +3,7 @@ from collections import Counter
 
 import numpy as np
 
-from hisparse_onload.rail_plan import WriteRequest, plan_writes
+from hisparse_onload.rail_plan import WriteRequest, _contiguous_groups, plan_writes
 
 
 class TestRailPlan(unittest.TestCase):
@@ -12,6 +12,23 @@ class TestRailPlan(unittest.TestCase):
             source_bytes=64, destination_bytes=64, rails=(0,), max_wr_bytes=16, max_src_sge=3
         )
         return plan_writes(spans, **{**defaults, **options})
+
+    def test_contiguous_assignment_nearest_legal_boundaries(self):
+        rng = np.random.default_rng(4303)
+        for count in (1, 2, 3, 4, 8, 16):
+            for length in (count, 2*count+1, 64):
+                weights = rng.integers(1, 1000, size=length).tolist()
+                assigned = list(_contiguous_groups(weights, count))
+                self.assertEqual(len(assigned), count)
+                start = 0
+                for i, (lo, end, size) in enumerate(assigned, 1):
+                    self.assertEqual(lo, start)
+                    self.assertEqual(size, sum(weights[lo:end]))
+                    candidates = range(lo + 1, length - (count - i) + 1)
+                    nearest = min(candidates, key=lambda j: abs(sum(weights[:j])*count - sum(weights)*i))
+                    self.assertEqual(end, nearest)
+                    start = end
+                self.assertEqual(start, length)
 
     def test_sparse_source_sges_contiguous_destination_and_holes(self):
         spans = [(30, 6, 2), (2, 0, 2), (2, 2, 2), (20, 9, 3), (4, 4, 2)]

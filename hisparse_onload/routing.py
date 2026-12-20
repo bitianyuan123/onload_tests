@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
+from hashlib import blake2b
 
 
 _request = ContextVar("hisparse_read_request", default=None)
@@ -7,6 +8,11 @@ _request = ContextVar("hisparse_read_request", default=None)
 
 def current_request():
     return _request.get()
+
+
+def affinity_rail(request_id, count):
+    digest = blake2b(request_id.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") % count
 
 
 @contextmanager

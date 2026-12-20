@@ -9,11 +9,13 @@ import torch
 
 from hisparse_onload import DrainError, PageTransfer, RowLayout
 from hisparse_onload.multirail import MultiRailProvider, RailLimits
-from hisparse_onload.owner_gather import OwnerGatherService
+from hisparse_onload.owner_gather import OwnerGatherService, _plan, _route_entries
 from hisparse_onload.owner_metadata import OwnerMetadata
 from hisparse_onload.owner_handles import OwnerHandleTable
+from hisparse_onload.providers import multirail_settings
 from hisparse_onload.registered_transport import DataSystemPoolEndpoint, RegisteredRailTransport
 from hisparse_onload.sparse_reads import ReadPolicy
+from hisparse_onload.routing import request_scope
 from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
 from .test_multirail import MemoryTransport, MemoryWrites
 
@@ -252,12 +254,14 @@ class DeviceGatherTests(unittest.TestCase):
                                                rh2d_mode="required", device_read_provider=self.provider)
         self.tx = PageTransfer(self.consumer, profile=True)
 
-    def aggregate(self, mode, *, refs=None, sge=4, budget=64, savings=1, handles=True):
+    def aggregate(self, mode, *, refs=None, sge=4, budget=64, savings=1, handles=True,
+                  rails=("first",), batch_routing="legacy", threshold=8, quarantine=False):
         refs = self.refs if refs is None else refs
         self.enable_leases(refs)
-        self.install_handles(refs, rails=("first",))
+        self.install_handles(refs, rails=rails)
         self.service.close()
-        self.addCleanup(self.table.close)
+        if not quarantine:
+            self.addCleanup(self.table.close)
         opts = dict(mode=mode, pack_bytes=0 if mode == "vector" else budget, min_saved_wrs=savings)
 
         def bind(payload, dst, *, rails):
@@ -282,17 +286,101 @@ class DeviceGatherTests(unittest.TestCase):
 
         endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=self.table, bind_registered_group=bind,
                                           bind_registered_vector=bind, post_chain=4)
-        self.service = OwnerGatherService(endpoint, ("first",), claim=self.claim, max_wr_bytes=32, max_src_sge=sge,
+        self.service = OwnerGatherService(endpoint, rails, claim=self.claim, max_wr_bytes=32, max_src_sge=sge,
                                           queue_depth=2, max_source_bytes=2048, source_lease_bytes=1024,
                                           admission_hits=1, owner_aggregation=opts)
-        self.addCleanup(self.service.close)
+        if not quarantine:
+            self.addCleanup(self.service.close)
         transport = RegisteredRailTransport(self.endpoint, self, owner_handles=self.handles if handles else None)
-        self.provider = MultiRailProvider(transport, ("first",), stripe_threshold_bytes=8, max_wr_bytes=32,
+        self.provider = MultiRailProvider(transport, rails, stripe_threshold_bytes=threshold, max_wr_bytes=32,
                                           max_src_sge=sge, queue_depth=2, profile=True, device_gather_limit=4,
-                                          owner_aggregation=opts)
+                                          owner_aggregation=opts, batch_routing=batch_routing)
         self.consumer = self.sdk.HiSparseStore(self.kv, 2048, namespace="owner", profile=True,
                                                rh2d_mode="required", device_read_provider=self.provider)
         self.tx = PageTransfer(self.consumer, profile=True)
+
+    def test_batch_routing_c4_two_independent_ports(self):
+        transport = SimpleNamespace(limits=lambda _: RailLimits(8192, 4, 8, True),
+                                    export_device_batch=self.export_device_batch, gather_device_batch=self.rpc)
+        items = [(str(i), 37440, "digest", [(576*i, 584*i, 576), (36864+8*i, 584*i+576, 8)]) for i in range(32)]
+        for mode, request_id, expected in (
+            ("legacy", "decode", [(18688, 16)]),
+            ("legacy", None, [(9344, 16), (9344, 16)]),
+            ("contiguous", "decode", [(9344, 8), (9344, 8)]),
+            ("contiguous", None, [(9344, 8), (9344, 8)]),
+        ):
+            with self.subTest(mode=mode, request_id=request_id):
+                _, rails, _, settings = multirail_settings(dict(
+                    transport="registered", rails=list(self.limits), stripe_threshold_bytes=8192,
+                    max_wr_bytes=8192, max_src_sge=4, device_gather_limit=32,
+                    batch_routing=mode, owner_aggregation=dict(mode="vector")))
+                provider = MultiRailProvider(transport, rails, **settings)
+                entries = _route_entries(provider, items, request_id)
+                _, _, counts, batch = _plan(provider, entries, 18688, 32)
+                self.assertEqual([(c["posted_bytes"], c["posted_wrs"]) for c in counts.values()], expected)
+                self.assertEqual(sum(c["posted_sges"] for c in counts.values()), 64)
+                self.assertFalse(batch.packed)
+                self.assertEqual(batch.nbytes, 18688)
+
+    def test_batch_routing_whole_objects_preserve_aggregation_and_order(self):
+        self.aggregate("vector", sge=2, rails=("first", "second"), batch_routing="contiguous")
+        self.service.prime_read_leases(self.owner_scopes[0], self.refs)
+        items = [self.item(i, i) for i in (3, 1, 0, 2)]
+        for _ in range(2):
+            self.tx.gather_batch(items, request_id="decode")
+            self.assertEqual(bytes(self.dst[:16]), b"".join(bytes(range(i*16, i*16+4)) for i in range(4)))
+            self.assertTrue((self.dst[16:] == 255).all())
+        entries = self.wire[0]["entries"]
+        self.assertEqual(entries, self.wire[1]["entries"])
+        self.assertEqual([e[0] for e in entries], [self.records[i][0] for i in (3, 1, 0, 2)])
+        names = [e[2] for e in entries]
+        self.assertEqual(names[0], names[3])
+        self.assertEqual(names[1], names[2])
+        self.assertNotEqual(names[0], names[1])
+        self.assertEqual(self.log.count("rpc"), 2)
+        self.assertEqual(self.log.count("bind"), 2)
+        self.assertEqual(self.total("owner_native_calls"), 0)
+        self.assertEqual(self.total("owner_pack_bytes"), 0)
+        for stats in self.provider.stats().values():
+            self.assertEqual((stats["posted_wrs"], stats["posted_sges"], stats["completed_bytes"]), (2, 4, 16))
+
+    def test_batch_routing_below_threshold_rotates_batches_not_objects(self):
+        self.aggregate("vector", handles=False, rails=("first", "second"),
+                       batch_routing="contiguous", threshold=64)
+        for _ in range(2):
+            self.tx.gather_batch([self.item(i, i) for i in range(4)])
+        self.assertEqual([g.rails for g in self.groups], [("first",), ("second",)])
+        self.assertEqual(self.total("posted_wrs"), 2)
+        self.assertEqual(self.total("posted_sges"), 8)
+
+    def test_batch_routing_large_object_keeps_byte_striping(self):
+        self.aggregate("vector", rails=("first", "second"), batch_routing="contiguous")
+        self.tx.gather_batch([self.item(0, 0, nrows=3)], request_id="decode")
+        self.assertEqual(bytes(self.dst[:12]), bytes(range(12)))
+        self.assertEqual([s["completed_bytes"] for s in self.provider.stats().values()], [6, 6])
+
+    def test_batch_routing_requires_independent_writes_before_export(self):
+        self.limits["second"] = replace(self.limits["second"], independent_byte_writes=False)
+        self.endpoint = DataSystemPoolEndpoint(self.limits, resolve_object=self.resolve, bind_registered_group=self.bind)
+        self.aggregate("vector", rails=("first", "second"), batch_routing="contiguous")
+        items = [(ref.key, ref.size, ref.digest, [(0, 4*i, 4)]) for i, ref in enumerate(self.refs)]
+        with request_scope("decode"), self.assertRaisesRegex(ValueError, "independent byte writes"):
+            self.provider.gather_verified_device_batch(items, self.dst, stream=None)
+        self.assertNotIn("export", self.log)
+        self.assertNotIn("rpc", self.log)
+
+    def test_batch_routing_failure_blocks_visibility(self):
+        self.aggregate("vector", rails=("first", "second"), batch_routing="contiguous", quarantine=True)
+        self.fail_cq = True
+        with self.assertRaises(DrainError):
+            self.tx.gather_batch([self.item(i, i) for i in range(4)], request_id="decode")
+        self.assertNotIn("visible", self.log)
+        self.assertNotIn("release", self.log)
+        self.assertNotIn("revoke", self.log)
+        with self.assertRaises(DrainError):
+            self.service.close()
+        with self.assertRaises(TimeoutError):
+            self.table.close()
 
     def test_vector_one_grant_merges_distinct_objects_and_hot_lease_hits(self):
         self.aggregate("vector", sge=2)

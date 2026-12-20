@@ -10,7 +10,10 @@ from time import monotonic
 
 from .multirail import Completion, PostRejected
 from .ops import DrainError, _quarantined
-from .rail_plan import WriteRequest, _bounded_integer, _destination_order, _stripes, _work_requests
+from .rail_plan import (
+    WriteRequest, _bounded_integer, _contiguous_groups, _destination_order, _stripes, _work_requests,
+)
+from .routing import affinity_rail, current_request
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +26,8 @@ class ReadResult:
     by_rail: dict
 
 
-def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold):
+def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold,
+          *, contiguous=False, next_rail=0):
     if not 1 <= len(spans) <= 4096:
         raise ValueError("expected 1..4096 READ spans")
     ordered, total = _destination_order(spans, source_bytes, destination_bytes)
@@ -32,18 +36,28 @@ def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_s
     # A READ has a contiguous remote source, dual to a WRITE's contiguous remote destination.
     transposed = [(local, remote, size) for remote, local, size in ordered]
     runs, _ = _destination_order(transposed, destination_bytes, source_bytes)
-    requests = tuple(_work_requests(0, runs, max_wr_bytes, max_dst_sge))
     count = min(len(rails), total) if total >= threshold else 1
+    home = 0
+    if contiguous and count == 1 and len(rails) > 1:
+        request_id = current_request()
+        home = next_rail if request_id is None else affinity_rail(request_id, len(rails))
+    requests = tuple(_work_requests(home, runs, max_wr_bytes, max_dst_sge))
     if count > 1:
-        requests = _balance(requests, count, total, runs, max_wr_bytes, max_dst_sge)
+        requests = _balance(requests, count, total, runs, max_wr_bytes, max_dst_sge, contiguous)
     if len(requests) > 65536:
         raise ValueError("READ plan exceeds WR budget")
     return requests
 
 
-def _balance(requests, count, total, runs, max_wr_bytes, max_dst_sge):
+def _balance(requests, count, total, runs, max_wr_bytes, max_dst_sge, contiguous):
     # Preserve complete scatter lists whenever they already cover balanced byte stripes.
     target = (total + count - 1) // count
+    if contiguous and len(requests) >= count:
+        groups = tuple(_contiguous_groups((wr.nbytes for wr in requests), count))
+        # Keep complete scatter lists in source order within 12.5% of the ideal per-rail load.
+        if max(n for _, _, n in groups) <= target + target // 8:
+            return tuple(WriteRequest(i, w.dst_offset, w.src_sges, w.nbytes)
+                         for i, (start, end, _) in enumerate(groups) for w in requests[start:end])
     if len(requests) >= count and max(w.nbytes for w in requests) <= target:
         loads = [(0, i) for i in range(count)]
         placed = []
@@ -64,7 +78,7 @@ class RegisteredReadSession:
 
     def __init__(self, group, *, rails, source_bytes, destination_bytes, generation, is_live,
                  wait_reusable, max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1,
-                 stripe_threshold_bytes=1, timeout_s=30.0):
+                 stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy"):
         self._rails = tuple(rails)
         if (isinstance(rails, (str, bytes)) or not 1 <= len(self._rails) <= 256
                 or any(type(name) is not str or not name for name in self._rails)
@@ -76,6 +90,10 @@ class RegisteredReadSession:
             raise ValueError("local authorization and consumer fences are required")
         if type(timeout_s) not in (int, float) or not isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("expected positive timeout")
+        if batch_routing not in ("legacy", "contiguous"):
+            raise ValueError("unknown READ batch_routing")
+        self._contiguous = batch_routing == "contiguous"
+        self._next_rail = 0
         self._starts = None
         if isinstance(source_bytes, tuple):
             if not 1 <= len(source_bytes) <= 64:
@@ -149,7 +167,7 @@ class RegisteredReadSession:
             if self._starts is not None:
                 spans = self._indexed_spans(spans)
             requests = _plan(spans, self._source, self._destination, self._rails, self._max_bytes,
-                             self._max_sge, self._threshold)
+                             self._max_sge, self._threshold, contiguous=self._contiguous, next_rail=self._next_rail)
             if self._next + len(requests) > 1 << 64:
                 raise OverflowError("rotate exhausted READ session")
             self._fence(deadline)
@@ -162,6 +180,8 @@ class RegisteredReadSession:
             if isinstance(result, Exception):
                 raise result
             self._check()
+            if self._contiguous and len(result.by_rail) == 1 and current_request() is None:
+                self._next_rail = (self._next_rail + 1) % len(self._rails)
             return result
 
     def _transfer(self, requests, deadline):
@@ -249,7 +269,7 @@ class RegisteredReadSession:
 
 def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_live, wait_reusable,
                       max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1, cq_batch=16, spin_polls=0,
-                      stats=None, stripe_threshold_bytes=1, timeout_s=30.0):
+                      stats=None, stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy"):
     """Take ownership of one site registration, including on failed construction."""
     from collections.abc import Mapping
     from .urma_read_queue import open_registered_read_group
@@ -263,7 +283,7 @@ def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_
             group, rails=group.read_rails, source_bytes=source_bytes, destination_bytes=destination_bytes,
             generation=generation, is_live=is_live, wait_reusable=wait_reusable, max_wr_bytes=max_wr_bytes,
             queue_depth=queue_depth, max_dst_sge=max_dst_sge, post_chain=post_chain,
-            stripe_threshold_bytes=stripe_threshold_bytes, timeout_s=timeout_s)
+            stripe_threshold_bytes=stripe_threshold_bytes, timeout_s=timeout_s, batch_routing=batch_routing)
     except BaseException:
         group.release()
         raise

@@ -14,7 +14,7 @@ from .ops import DrainError, _quarantined
 from .owner_aggregation import Aggregation, aggregate
 from .owner_handles import OwnerHandleTable
 from .owner_leases import OwnerLeaseCache
-from .rail_plan import WriteRequest, plan_writes
+from .rail_plan import WriteRequest, _contiguous_groups, plan_writes
 from .registered_transport import (
     BindRejected, BindUnsupported, _MAX_SPANS, _OWNER_BYTES, _OWNER_SPARSE, _confirm_release, _integrity,
 )
@@ -113,6 +113,9 @@ def _plan(provider, entries, bound, limit):
         raise ValueError("overlapping destination in device gather")
     batch = None
     if provider.owner_aggregation is not None:
+        if len(expected) > 1 and any(not provider.limits[provider.rails.index(name)].independent_byte_writes
+                                     for name in expected):
+            raise ValueError("parallel connections require independent byte writes")
         batch = aggregate(provider, plans)
         expected = batch.expected(provider.rails)
     return plans, tuple(regions), expected, batch
@@ -465,6 +468,30 @@ def _receipt(result, request, expected, handles=None, batch=None):
             raise DrainError("unconfirmed owner gather completions")
 
 
+def _route_entries(provider, items, request_id):
+    entries, small = [], []
+    localized = provider.batch_routing == "contiguous" and len(provider.rails) > 1
+    for key, size, digest, spans in items:
+        nbytes = sum(row[2] for row in spans)
+        if localized and (nbytes < provider.threshold or nbytes == 1):
+            small.append((min(row[1] for row in spans), len(entries), nbytes))
+            names = ()
+        else:
+            names = tuple(provider.rails[i] for i in provider._routes(nbytes, request_id))
+        entries.append((key, size, digest, spans, names))
+    if small:
+        home = provider._routes(1, request_id)[0]
+        count = 1
+        if len(small) > 1 and sum(item[2] for item in small) >= provider.threshold:
+            count = min(len(small), len(provider.rails))
+            small.sort()
+        for lane, (start, end, _) in enumerate(_contiguous_groups((item[2] for item in small), count)):
+            name = provider.rails[(home + lane) % len(provider.rails)]
+            for _, i, _ in small[start:end]:
+                entries[i] = (*entries[i][:4], (name,))
+    return entries
+
+
 class DeviceGatherClient:
     def __init__(self, provider, read_policy=None):
         self._provider = provider
@@ -488,10 +515,7 @@ class DeviceGatherClient:
         provider = self._provider
         request_id = current_request()
         snapshot = self.handles.snapshot(request_id) if self.handles is not None else None
-        entries = []
-        for key, size, digest, spans in items:
-            routes = provider._routes(sum(row[2] for row in spans), current_request())
-            entries.append((key, size, digest, spans, tuple(provider.rails[i] for i in routes)))
+        entries = _route_entries(provider, items, request_id)
         _, regions, expected, batch = _plan(provider, entries, len(destination), provider.device_gather_limit)
         handles = None
         call_id = uuid4().hex

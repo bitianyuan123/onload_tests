@@ -1,0 +1,459 @@
+diff --git a/src/urma/lib/urma/bond/bondp_api.c b/src/urma/lib/urma/bond/bondp_api.c
+index fc129fe..92eb902 100644
+--- a/src/urma/lib/urma/bond/bondp_api.c
++++ b/src/urma/lib/urma/bond/bondp_api.c
+@@ -72,7 +72,11 @@ static int bondp_init_wr_buf(const bondp_comp_t *bdp_comp, wr_buf_t *wr_buf, uin
+         return 0;
+     }
+
+-    return wr_buf_init(wr_buf, depth * bdp_comp->enabled_count);
++    int ret = wr_buf_init(wr_buf, depth * bdp_comp->enabled_count);
++    if (ret == 0 && wr_buf == &bdp_comp->send_wr_buf && bdp_comp->comp_type == BONDP_COMP_JETTY) {
++        bondp_rw_cache_init(wr_buf);
++    }
++    return ret;
+ }
+
+ static void bondp_uninit_wr_buf(wr_buf_t *wr_buf)
+diff --git a/src/urma/lib/urma/bond/bondp_datapath.c b/src/urma/lib/urma/bond/bondp_datapath.c
+index 2823f08..091ed68 100644
+--- a/src/urma/lib/urma/bond/bondp_datapath.c
++++ b/src/urma/lib/urma/bond/bondp_datapath.c
+@@ -355,25 +355,38 @@ FREE_PWR:
+     return ret;
+ }
+
++#include "bondp_rw_list.h"
++
+ urma_status_t bondp_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr, urma_jfs_wr_t **bad_wr)
+ {
+     bondp_comp_t *bdp_jetty = CONTAINER_OF_FIELD(jetty, bondp_comp_t, v_jetty);
+     urma_status_t ret = URMA_SUCCESS;
+
+     PERF_PROFILING_START(BOND_JETTY_POST_SEND);
++    bool batch_rw = !is_single_dev_mode(bdp_jetty->bondp_ctx) && bondp_rw_eligible(wr);
+     ret = post_send_check_wr_list_valid(bdp_jetty, wr, bad_wr);
+     if (ret != URMA_SUCCESS) {
++        if (batch_rw) {
++            *bad_wr = wr;
++        }
+         PERF_PROFILING_END(BOND_JETTY_POST_SEND);
+         return ret;
+     }
+
+     if (is_single_dev_mode(bdp_jetty->bondp_ctx)) {
+         ret = bondp_post_send_wr_no_store(bdp_jetty, wr, bad_wr);
++    } else if (batch_rw) {
++        ret = bondp_post_rw_list(bdp_jetty, wr, bad_wr);
+     } else {
+         urma_jfs_wr_t *cur = wr;
+         while (cur != NULL) {
+             (void)pthread_spin_lock(&bdp_jetty->send_lock);
+-            ret = bondp_post_send_wr_and_store(bdp_jetty, cur, bad_wr);
++            if (bdp_jetty->send_wr_buf.rw_uncertain) {
++                *bad_wr = cur;
++                ret = URMA_FAIL;
++            } else {
++                ret = bondp_post_send_wr_and_store(bdp_jetty, cur, bad_wr);
++            }
+             (void)pthread_spin_unlock(&bdp_jetty->send_lock);
+             if (ret != URMA_SUCCESS) {
+                 PERF_PROFILING_END(BOND_JETTY_POST_SEND);
+@@ -797,6 +810,10 @@ static cr_convert_ret_t handle_send_cr_with_store(bondp_context_t *bdp_ctx, int
+
+     if (is_failover_cr(cr) && !bdp_comp->modify_to_error) {
+         (void)pthread_spin_lock(&bdp_comp->send_lock);
++        if (bdp_comp->send_wr_buf.rw_uncertain) {
++            (void)pthread_spin_unlock(&bdp_comp->send_lock);
++            goto CONVERT_CR;
++        }
+         bdp_comp->valid[send_idx] = false;
+
+         int new_send_idx = -1, new_target_idx = -1;
+@@ -816,8 +833,9 @@ static cr_convert_ret_t handle_send_cr_with_store(bondp_context_t *bdp_ctx, int
+
+         for (int i = 0; i < bdp_comp->send_wr_buf.max_wr_num; i++) {
+             const uint64_t resend_wr_id = (wr_entry->wr_id + i - 1) % bdp_comp->send_wr_buf.max_wr_num + 1;
+-            jfs_wr_entry_t *resend_wr_entry = jfs_wr_buf_get(&bdp_comp->send_wr_buf, resend_wr_id);
+-            if (resend_wr_entry == NULL ||
++            /* Failover scans occupied slots. CQ lookup still compares the full epoch-tagged ID. */
++            jfs_wr_entry_t *resend_wr_entry = __wr_buf_idx(&bdp_comp->send_wr_buf, (uint32_t)resend_wr_id - 1);
++            if (resend_wr_entry->wr_id == 0 ||
+                 resend_wr_entry->entry_type != WR_BUF_ENTRY_JFS ||
+                 resend_wr_entry->bdp_comp != bdp_comp ||
+                 resend_wr_entry->send_idx != send_idx ||
+@@ -825,7 +843,14 @@ static cr_convert_ret_t handle_send_cr_with_store(bondp_context_t *bdp_ctx, int
+                 continue;
+             }
+             atomic_fetch_sub(&bdp_comp->sqe_cnt[send_idx], 1);
+-            if (resend_jfs_wr(bdp_comp, resend_wr_entry, new_send_idx, new_target_idx) != 0) {
++            if (resend_wr_entry->wr_id > bdp_comp->send_wr_buf.max_wr_num) {
++                if (bondp_rw_replay(bdp_comp, resend_wr_entry, new_send_idx, new_target_idx) != URMA_SUCCESS) {
++                    bdp_comp->send_wr_buf.rw_uncertain = 1;
++                    (void)pthread_spin_unlock(&bdp_comp->send_lock);
++                    put_comp(bdp_comp);
++                    return CONVERT_SKIP;
++                }
++            } else if (resend_jfs_wr(bdp_comp, resend_wr_entry, new_send_idx, new_target_idx) != 0) {
+                 URMA_LOG_ERR("Failed to resend jfs wr, wr_id=%lu\n", resend_wr_id);
+             }
+         }
+@@ -864,7 +889,9 @@ CONVERT_CR:
+
+     convert_jfs_pwr_to_vwr_resend(&wr_entry->wr, &wr_entry->target_vjetty->v_tjetty);
+     release_vwr_use_cnt(&wr_entry->wr);
+-    free_jfs_wr(&wr_entry->wr);
++    if (!wr_entry->cached_sges) {
++        free_jfs_wr(&wr_entry->wr);
++    }
+     (void)pthread_spin_lock(&bdp_comp->send_wr_lock);
+     jfs_wr_buf_release(wr_entry);
+     (void)pthread_spin_unlock(&bdp_comp->send_wr_lock);
+diff --git a/src/urma/lib/urma/bond/bondp_datapath_convert.c b/src/urma/lib/urma/bond/bondp_datapath_convert.c
+index 00053a9..9c74f69 100644
+--- a/src/urma/lib/urma/bond/bondp_datapath_convert.c
++++ b/src/urma/lib/urma/bond/bondp_datapath_convert.c
+@@ -79,6 +79,7 @@ urma_status_t copy_jfs_wr(const urma_jfs_wr_t *src, urma_jfs_wr_t *dst,
+     dst->next = NULL;
+
+     if (is_rw_wr(src)) {
++        dst->rw.dst.sge = NULL;
+         if (copy_sg_list(&src->rw.src, &dst->rw.src, prealloc_src_sge) != 0 ||
+             copy_sg_list(&src->rw.dst, &dst->rw.dst, prealloc_dst_sge) != 0) {
+             return URMA_ENOMEM;
+diff --git a/src/urma/lib/urma/bond/bondp_rw_list.h b/src/urma/lib/urma/bond/bondp_rw_list.h
+new file mode 100644
+index 0000000..4d0c485
+--- /dev/null
++++ b/src/urma/lib/urma/bond/bondp_rw_list.h
+@@ -0,0 +1,257 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef BONDP_RW_LIST_H
++#define BONDP_RW_LIST_H
++
++#include <stdlib.h>
++
++#define BONDP_RW_CAP 32U
++static uint32_t g_rw_batch;
++
++static uint32_t bondp_rw_option(const char *name, uint32_t cap)
++{
++    const char *s = getenv(name);
++    if (s == NULL || *s < '1' || *s > '9') {
++        return 0;
++    }
++    char *end;
++    unsigned long n = strtoul(s, &end, 10);
++    return *end == '\0' && n <= cap ? (uint32_t)n : 0;
++}
++
++static __attribute__((constructor)) void bondp_rw_init(void)
++{
++    g_rw_batch = bondp_rw_option("URMA_BOND_RW_BATCH", BONDP_RW_CAP);
++}
++
++void bondp_rw_cache_init(wr_buf_t *buf)
++{
++    uint32_t local_sge = g_rw_batch ? bondp_rw_option("URMA_BOND_RW_SGE", 13) : 0;
++    if (!local_sge || buf->max_wr_num > (2U << 20) / sizeof(urma_sge_t) / (local_sge + 1)) {
++        return;
++    }
++    buf->rw_storage = calloc(buf->max_wr_num, (local_sge + 1) * sizeof(urma_sge_t));
++    if (buf->rw_storage) {
++        buf->rw_stride = local_sge + 1;
++    }
++}
++
++static bool bondp_rw_eligible(const urma_jfs_wr_t *head)
++{
++    if (!g_rw_batch || !head->tjetty ||
++        (head->opcode != URMA_OPC_WRITE && head->opcode != URMA_OPC_READ)) {
++        return false;
++    }
++    urma_jfs_wr_flag_t flag = {.value = 0};
++    flag.bs.complete_enable = 1;
++    for (const urma_jfs_wr_t *v = head; v != NULL; v = v->next) {
++        if (v->opcode != head->opcode || v->tjetty != head->tjetty || v->flag.value != flag.value) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool bondp_rw_mapped(const urma_sg_t *sg, int local, int peer, bool imported)
++{
++    for (uint32_t i = 0; i < sg->num_sge; i++) {
++        urma_target_seg_t *v = sg->sge[i].tseg;
++        if (!v || (v->token_id == NULL) != imported) {
++            return false;
++        }
++        urma_target_seg_t *p = imported ?
++            CONTAINER_OF_FIELD(v, bondp_import_tseg_t, v_tseg)->p_tseg[local][peer] :
++            CONTAINER_OF_FIELD(v, bondp_tseg_t, v_tseg)->p_tseg[local];
++        if (!p || p->handle != (uint64_t)(uintptr_t)v) {
++            return false;
++        }
++    }
++    return true;
++}
++
++typedef struct {
++    urma_jfs_wr_t physical[BONDP_RW_CAP];
++    jfs_wr_entry_t *saved[BONDP_RW_CAP];
++    urma_jfs_wr_t *original[BONDP_RW_CAP];
++} bondp_rw_batch_t;
++
++static void bondp_rw_rollback(bondp_comp_t *comp, bondp_rw_batch_t *b, uint32_t start, uint32_t end,
++                              uint32_t ready)
++{
++    if (start == end) {
++        return;
++    }
++    for (uint32_t i = start; i < ready; i++) {
++        jfs_wr_entry_t *e = b->saved[i];
++        convert_jfs_pwr_to_vwr_resend(&e->wr, &e->target_vjetty->v_tjetty);
++        release_vwr_use_cnt(&e->wr);
++        if (!e->cached_sges) {
++            free_jfs_wr(&e->wr);
++        }
++    }
++    (void)pthread_spin_lock(&comp->send_wr_lock);
++    for (uint32_t i = start; i < end; i++) {
++        jfs_wr_buf_release(b->saved[i]);
++    }
++    (void)pthread_spin_unlock(&comp->send_wr_lock);
++}
++
++static urma_status_t bondp_rw_prepare(bondp_comp_t *comp, bondp_rw_batch_t *b, uint32_t n,
++                                      int local, int peer, bondp_target_jetty_t *target)
++{
++    wr_buf_t *buf = &comp->send_wr_buf;
++    if (buf->max_wr_num < n || buf->rw_epoch >= (BONDP_CTRL_USER_CTX_MASK - 1) / buf->max_wr_num - 1) {
++        return URMA_EAGAIN;
++    }
++    uint64_t base = ++buf->rw_epoch * buf->max_wr_num;
++    uint32_t allocated = 0;
++    (void)pthread_spin_lock(&comp->send_wr_lock);
++    for (; allocated < n; allocated++) {
++        jfs_wr_entry_t *e = jfs_wr_buf_alloc(buf);
++        if (e == NULL) {
++            break;
++        }
++        e->wr_id += base;
++        b->saved[allocated] = e;
++    }
++    (void)pthread_spin_unlock(&comp->send_wr_lock);
++    if (allocated != n) {
++        bondp_rw_rollback(comp, b, 0, allocated, 0);
++        return URMA_EAGAIN;
++    }
++
++    for (uint32_t i = 0; i < n; i++) {
++        urma_jfs_wr_t *v = b->original[i];
++        jfs_wr_entry_t *e = b->saved[i];
++        e->user_ctx = v->user_ctx;
++        e->bdp_comp = comp;
++        e->target_vjetty = target;
++        e->send_idx = local;
++        e->target_idx = peer;
++        uint32_t local_sge = v->opcode == URMA_OPC_READ ? v->rw.dst.num_sge : v->rw.src.num_sge;
++        e->cached_sges = local_sge < buf->rw_stride;
++        urma_sge_t *sg = e->cached_sges ? buf->rw_storage + (e->wr_id - base - 1) * buf->rw_stride : NULL;
++        urma_status_t ret = copy_jfs_wr(v, &e->wr, sg, sg ? sg + v->rw.src.num_sge : NULL);
++        if (ret != URMA_SUCCESS) {
++            if (!e->cached_sges) {
++                free_jfs_wr(&e->wr);
++            }
++            bondp_rw_rollback(comp, b, 0, n, i);
++            return ret;
++        }
++        add_vwr_use_cnt(&e->wr);
++        ret = convert_jfs_vwr_to_pwr(&e->wr, local, peer, comp);
++        if (ret != URMA_SUCCESS) {
++            release_vwr_use_cnt(&e->wr);
++            if (!e->cached_sges) {
++                free_jfs_wr(&e->wr);
++            }
++            bondp_rw_rollback(comp, b, 0, n, i);
++            return ret;
++        }
++        e->wr.user_ctx = e->wr_id;
++        /* Resend must see a single WR. Only the temporary descriptors form a chain. */
++        b->physical[i] = e->wr;
++        b->physical[i].next = i + 1 < n ? &b->physical[i + 1] : NULL;
++    }
++    return URMA_SUCCESS;
++}
++
++static urma_status_t bondp_rw_submit(bondp_comp_t *comp, bondp_rw_batch_t *b, uint32_t n,
++                                     urma_jfs_wr_t **bad)
++{
++    int local = -1;
++    int peer = -1;
++    urma_jfs_wr_t *head = b->original[0];
++    *bad = head;
++    if (comp->send_wr_buf.rw_uncertain || comp->modify_to_error) {
++        return URMA_FAIL;
++    }
++    if (schedule_send(head->tjetty, comp, &local, &peer, NULL) != 0 ||
++        (uint32_t)local >= URMA_UBAGG_DEV_MAX_NUM || (uint32_t)peer >= URMA_UBAGG_DEV_MAX_NUM) {
++        return URMA_FAIL;
++    }
++    bondp_target_jetty_t *target = CONTAINER_OF_FIELD(head->tjetty, bondp_target_jetty_t, v_tjetty);
++    if (comp->p_jetty[local] == NULL || target->p_tjetty[local][peer] == NULL) {
++        return URMA_EINVAL;
++    }
++    bool read = head->opcode == URMA_OPC_READ;
++    for (uint32_t i = 0; i < n; i++) {
++        const urma_rw_wr_t *rw = &b->original[i]->rw;
++        if ((read ? rw->src.num_sge : rw->dst.num_sge) != 1 ||
++            !bondp_rw_mapped(&rw->src, local, peer, read) || !bondp_rw_mapped(&rw->dst, local, peer, !read)) {
++            return URMA_EINVAL;
++        }
++    }
++
++    urma_status_t ret = bondp_rw_prepare(comp, b, n, local, peer, target);
++    if (ret != URMA_SUCCESS) {
++        return ret;
++    }
++    /* A CQ thread may release accepted entries before the provider returns. */
++    atomic_fetch_add(&comp->sqe_cnt[local], n);
++    urma_jfs_wr_t *rejected = NULL;
++    ret = urma_post_jetty_send_wr(comp->p_jetty[local], b->physical, &rejected);
++    *bad = NULL;
++    if (ret == URMA_SUCCESS && !rejected) {
++        return URMA_SUCCESS;
++    }
++    if (ret != URMA_SUCCESS && rejected) {
++        for (uint32_t i = 0; i < n; i++) {
++            if (rejected == &b->physical[i]) {
++                *bad = b->original[i];
++                atomic_fetch_sub(&comp->sqe_cnt[local], n - i);
++                bondp_rw_rollback(comp, b, i, n, n);
++                return ret;
++            }
++        }
++    }
++    comp->send_wr_buf.rw_uncertain = 1;
++    return URMA_FAIL;
++}
++
++static int bondp_rw_replay(bondp_comp_t *comp, jfs_wr_entry_t *e, int local, int peer)
++{
++    urma_jfs_wr_t *wr = &e->wr;
++    bool read = wr->opcode == URMA_OPC_READ;
++    if ((uint32_t)local >= URMA_UBAGG_DEV_MAX_NUM || (uint32_t)peer >= URMA_UBAGG_DEV_MAX_NUM ||
++        !comp->p_jetty[local] || !e->target_vjetty->p_tjetty[local][peer]) {
++        return URMA_FAIL;
++    }
++    convert_jfs_pwr_to_vwr_resend(wr, &e->target_vjetty->v_tjetty);
++    if (!bondp_rw_mapped(&wr->rw.src, local, peer, read) || !bondp_rw_mapped(&wr->rw.dst, local, peer, !read)) {
++        convert_jfs_vwr_to_pwr_for_resend(wr, e->send_idx, e->target_idx);
++        return URMA_FAIL;
++    }
++    convert_jfs_vwr_to_pwr_for_resend(wr, local, peer);
++    e->send_idx = local;
++    e->target_idx = peer;
++    urma_jfs_wr_t one = *wr;
++    one.next = NULL;
++    urma_jfs_wr_t *bad = NULL;
++    atomic_fetch_add(&comp->sqe_cnt[local], 1);
++    urma_status_t ret = urma_post_jetty_send_wr(comp->p_jetty[local], &one, &bad);
++    if (ret != URMA_SUCCESS && bad == &one) {
++        atomic_fetch_sub(&comp->sqe_cnt[local], 1);
++    }
++    return ret == URMA_SUCCESS && bad == NULL ? URMA_SUCCESS : URMA_FAIL;
++}
++
++static urma_status_t bondp_post_rw_list(bondp_comp_t *comp, urma_jfs_wr_t *cur, urma_jfs_wr_t **bad)
++{
++    bondp_rw_batch_t batch;
++    while (cur != NULL) {
++        uint32_t n = 0;
++        while (cur != NULL && n < g_rw_batch) {
++            batch.original[n++] = cur;
++            cur = cur->next;
++        }
++        (void)pthread_spin_lock(&comp->send_lock);
++        urma_status_t ret = bondp_rw_submit(comp, &batch, n, bad);
++        (void)pthread_spin_unlock(&comp->send_lock);
++        if (ret != URMA_SUCCESS) {
++            return ret;
++        }
++    }
++    return URMA_SUCCESS;
++}
++#endif
+diff --git a/src/urma/lib/urma/bond/bondp_wr_buf.c b/src/urma/lib/urma/bond/bondp_wr_buf.c
+index 021e930..4462e3d 100644
+--- a/src/urma/lib/urma/bond/bondp_wr_buf.c
++++ b/src/urma/lib/urma/bond/bondp_wr_buf.c
+@@ -28,6 +28,10 @@ int wr_buf_init(wr_buf_t *buf, uint32_t max_wr_num)
+     buf->max_wr_num = max_wr_num;
+     buf->wr_entry_size = max_entry_size;
+     buf->latest_used = max_wr_num - 1;
++    buf->rw_stride = 0;
++    buf->rw_storage = NULL;
++    buf->rw_epoch = 0;
++    buf->rw_uncertain = 0;
+     return 0;
+ }
+
+@@ -47,13 +51,17 @@ void wr_buf_uninit(wr_buf_t *buf)
+             jfs_wr_entry_t *entry = (jfs_wr_entry_t *)__wr_buf_idx(buf, idx);
+             convert_jfs_pwr_to_vwr_resend(&entry->wr, &entry->target_vjetty->v_tjetty);
+             release_vwr_use_cnt(&entry->wr);
+-            free_jfs_wr(&entry->wr);
++            if (!entry->cached_sges) {
++                free_jfs_wr(&entry->wr);
++            }
+         } else if (entry_hdr->entry_type == WR_BUF_ENTRY_JFR) {
+             jfr_wr_entry_t *entry = (jfr_wr_entry_t *)__wr_buf_idx(buf, idx);
+             free_jfr_wr(&entry->wr);
+         }
+     }
+
++    free(buf->rw_storage);
++    buf->rw_storage = NULL;
+     free(buf->entries);
+     buf->entries = NULL;
+     buf->max_wr_num = 0;
+diff --git a/src/urma/lib/urma/bond/bondp_wr_buf.h b/src/urma/lib/urma/bond/bondp_wr_buf.h
+index 2d33f0e..5385a58 100644
+--- a/src/urma/lib/urma/bond/bondp_wr_buf.h
++++ b/src/urma/lib/urma/bond/bondp_wr_buf.h
+@@ -12,6 +12,7 @@
+ #define BONDP_WR_BUF_H
+
+ #include <stdint.h>
++#include "urma_types.h"
+
+ struct bondp_comp;
+ struct bondp_target_jetty;
+@@ -30,6 +31,7 @@ typedef struct wr_buf_entry_hdr {
+ typedef struct jfs_wr_entry {
+     uint64_t wr_id;
+     uint8_t entry_type;
++    uint8_t cached_sges;
+     urma_jfs_wr_t wr;
+     uint64_t user_ctx;
+     struct bondp_comp *bdp_comp;
+@@ -50,6 +52,10 @@ typedef struct jfr_wr_entry {
+ typedef struct wr_buf {
+     uint32_t max_wr_num;
+     uint32_t latest_used;
++    uint32_t rw_uncertain;
++    uint64_t rw_epoch;
++    uint32_t rw_stride;
++    urma_sge_t *rw_storage;
+     uint32_t wr_entry_size;
+     void *entries;
+ } wr_buf_t;
+@@ -81,6 +87,7 @@ static inline void *__wr_buf_idx(wr_buf_t *buf, uint32_t idx)
+
+ int wr_buf_init(wr_buf_t *buf, uint32_t max_wr_num);
+ void wr_buf_uninit(wr_buf_t *buf);
++__attribute__((visibility("hidden"))) void bondp_rw_cache_init(wr_buf_t *buf);
+
+ static inline jfs_wr_entry_t *jfs_wr_buf_get(wr_buf_t *buf, uint64_t wr_id)
+ {
