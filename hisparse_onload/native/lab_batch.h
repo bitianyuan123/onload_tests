@@ -1,0 +1,31 @@
+#pragma once
+
+#include "urma_writes.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    uint64_t src_offset, dst_offset, length;
+    uint32_t source_index, reserved;
+} hso_lab_range;
+
+enum hso_lab_counter {
+    HSO_LAB_WRS, HSO_LAB_SGES, HSO_LAB_POSTS, HSO_LAB_POLLS, HSO_LAB_EMPTY_POLLS,
+    HSO_LAB_CQES, HSO_LAB_BATCHES, HSO_LAB_BYTES, HSO_LAB_PEAK, HSO_LAB_ZERO_LEN,
+    HSO_LAB_POST_NS, HSO_LAB_POLL_NS, HSO_LAB_COUNTERS
+};
+
+/* Exclusive jetty and JFC. A positive errno requires quarantine of the endpoint,
+ * source leases and destination until a separate drain is proven. A negative
+ * errno indicates no accepted WR remains outstanding. No GPU visibility implied. */
+int hso_lab_transfer(const hso_urma_lane *lane, uint32_t read_op, const hso_urma_slice *sources,
+                     uint32_t source_count, const hso_urma_slice *destination,
+                     const hso_lab_range *ranges, uint32_t count, uint32_t depth,
+                     uint32_t chain, uint32_t cq_batch, uint32_t max_sge, uint32_t timeout_ms,
+                     uint64_t *stats);
+
+#ifdef __cplusplus
+}
+#endif

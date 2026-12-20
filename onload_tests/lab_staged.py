@@ -23,13 +23,26 @@ from .staged_c4_sweep import settings
 
 
 _MEMORY = ("hbm", "pinned", "mapped", "native")
-_DS = ("lab-rows", "lab-pairs", "lab-pins", "lab-width", "page", "lease", "page-copy", "exact", "repeat", "overlap", "registered")
+_DIRECT = ("urma-read", "urma-write")
+_DS = _DIRECT + ("lab-rows", "lab-pairs", "lab-pins", "lab-width", "page", "lease", "page-copy", "exact", "repeat", "overlap", "registered")
 _PITCH = 37440
 
 
 def _options(a):
     exact = a.arm in ("exact", "repeat", "overlap")
+    direct = a.arm in _DIRECT
     lab = a.arm.startswith("lab-")
+    if not 0 <= a.overread_bps <= 10000 or (a.overread_bps != 500 and a.direct_policy != "adaptive"):
+        raise ProbeError("use --overread-bps 0..10000 with the adaptive policy")
+    if direct:
+        if not a.direct_config or a.placement != "remote":
+            raise ProbeError("URMA replay requires --direct-config and remote DataSystem placement")
+        if a.device != "cuda":
+            raise Unsupported("direct URMA replay requires a CUDA consumer")
+        if (a.acquire, a.submit) != (2, 2):
+            raise ProbeError("configure URMA queue/chain limits in --direct-config, not SDK read widths")
+    elif a.direct_config or a.direct_policy != "exact":
+        raise ProbeError("direct options require an URMA replay arm")
     mapped = a.arm == "mapped" or a.mapped
     if not 1 <= a.iterations <= 100000 or not 0 <= a.warmup <= 10000 or not 1 <= a.steps <= 128:
         raise ProbeError("invalid steps, iterations or warmup")
@@ -41,7 +54,7 @@ def _options(a):
         raise Unsupported("selected path requires CUDA")
     if a.arm == "native" and not a.resolver_lib:
         raise Unsupported("native Lab copy requires its CUDA resolver")
-    if a.mapped and a.arm not in ("page", "lease", "page-copy", "exact", "repeat", "overlap", "registered"):
+    if a.mapped and not direct and a.arm not in ("page", "lease", "page-copy", "exact", "repeat", "overlap", "registered"):
         raise ProbeError("use the mapped arm for the pinned comparison")
     if a.lease_reserve_bytes and a.arm != "lease":
         raise ProbeError("retained-window reserve requires --arm lease")
@@ -69,13 +82,13 @@ def _options(a):
             raise ProbeError("HS-090 requires step two and a supported acquisition/submission pair")
     elif lab and (a.acquire, a.submit) != (2, 2):
         raise ProbeError("Lab controls require --acquire 2 --submit 2")
-    return dict(HISPARSE_READ_POLICY="exact" if exact else "page",
-                HISPARSE_INTEGRITY_MODE="standard" if exact or a.standard else "strict",
+    return dict(HISPARSE_READ_POLICY="exact" if exact or direct else "page",
+                HISPARSE_INTEGRITY_MODE="standard" if exact or direct or a.standard else "strict",
                 HISPARSE_PACKED_INTERVALS=str(int(exact)), HISPARSE_SCOPED_READS=str(int(not lab)),
-                HISPARSE_PACK_READS=str(int(a.device == "cuda" and not lab)),
+                HISPARSE_PACK_READS=str(int(a.device == "cuda" and not lab and not direct)),
                 HISPARSE_MAP_HOST="0", HISPARSE_BATCH_ACQUIRE="1",
-                HISPARSE_STAGED_ACQUIRE_PAGES=str(0 if lab or a.arm == "registered" else a.acquire),
-                HISPARSE_STAGED_SUBMIT_PAGES=str(0 if lab or a.arm == "registered" else a.submit),
+                HISPARSE_STAGED_ACQUIRE_PAGES=str(0 if lab or direct or a.arm == "registered" else a.acquire),
+                HISPARSE_STAGED_SUBMIT_PAGES=str(0 if lab or direct or a.arm == "registered" else a.submit),
                 HISPARSE_LAB_MAPPED_GATHER=str(int(mapped)), HISPARSE_STAGED_CACHE_ADMISSION_HITS=str(a.admission_hits),
                 HISPARSE_STAGED_CACHE_BYTES=str(a.cache_bytes if a.arm in ("repeat", "page-copy") else 0),
                 HISPARSE_LAB_LEASE_BYTES=str(a.cache_bytes if a.arm == "lease" else 0),
@@ -145,7 +158,10 @@ def _store(a):
                   rh2d_mode="staged", packed_intervals=packed, integrity_mode=os.environ["HISPARSE_INTEGRITY_MODE"])
     if a.lab_client:
         return _legacy_store(config)
-    return ops.open_store(config, host_only=a.arm != "registered")
+    store = ops.open_store(config, host_only=a.arm != "registered")
+    if a.arm in _DIRECT:
+        store._lab_namespace = config["namespace"]
+    return store
 
 
 def _placement(a, pages, initial=False):
@@ -157,7 +173,7 @@ def _placement(a, pages, initial=False):
         ids = set(ids)
         owner = a.consumer_id if a.placement == "local" else a.owner_id
         if (size != _PITCH or owner not in ids or ids - {owner, a.consumer_id}
-                or (initial and ids != {owner})):
+                or ((initial or a.arm in _DIRECT) and ids != {owner})):
             raise ProbeError("unexpected C4 page size or placement")
         count += a.consumer_id in ids
     return count
@@ -167,6 +183,7 @@ class Reader:
     def __init__(self, a, work, pairs, pins):
         self.a, self.work, self.handles = a, work, None
         self.reclaim_keys = []
+        self.direct = None
         self.store = _store(a)
         self.tx = ops.PageTransfer(self.store, mapped=False, profile=True)
         if a.arm == "registered" and getattr(self.tx.host_cache, "fill_path", None) != "dualreg":
@@ -180,16 +197,43 @@ class Reader:
                                                 submit_pages=a.submit, submitted_pages=self.copies)
         elif a.arm in ("lab-pairs", "lab-pins"):
             self.source.private_batch = partial(pairs.gather, self.store, merge=True, cache=self.handles)
-        elif a.arm not in ("registered", "lab-rows") and not self.tx.scoped_reads:
+        elif a.arm not in _DIRECT + ("registered", "lab-rows") and not self.tx.scoped_reads:
             raise Unsupported("SDK lacks cross-scope acquisition for this policy")
+
+    def prepare_direct(self):
+        from hisparse_onload.lab_direct import open_direct
+        from hisparse_onload.lab_ranges import C4Consumer, DirectGather
+
+        opened = perf_counter_ns()
+        try:
+            consumer = C4Consumer(self.work.hot.device, self.a.mapped)
+        except NotImplementedError as exc:
+            raise Unsupported(str(exc)) from exc
+        mode = self.a.arm.removeprefix("urma-")
+        session = open_direct(self.a.direct_config, self.store, mode)
+        self.direct = DirectGather(self.store, session, consumer, self.a.direct_policy, self.a.overread_bps)
+        self.source.private_batch = self.direct.gather
+        prepared = perf_counter_ns()
+        self.direct.prepare(self.source.pages.values())
+        finished = perf_counter_ns()
+        fields = ("source", "max_pages", "slab_bytes", "chain", "depth", "cq_batch", "max_sge", "timeout_ms")
+        return dict(direct_open_ns=prepared - opened, direct_prepare_ns=finished - prepared,
+                    direct_options=dict(overread_bps=self.a.overread_bps, **{k: session.config[k] for k in fields}),
+                    direct_policy=self.a.direct_policy, direct_initial=session.stats())
 
     def mirror(self, start, count):
         if self.handles and start >= 4096 and 65 in self.source.pages:
             self.handles.invalidate(self.source.pages[65].ref)
+        if self.direct and 65 in self.source.pages:
+            self.direct.retire(self.source.pages[65])
         self.source.mirror(self.work.full.squeeze(2), [(start, 64 + start, count)])
+        if self.direct:
+            self.direct.prepare([self.source.pages[65]])
 
     def snapshot(self):
         values = self.tx.stats()
+        if self.direct:
+            values.update(self.direct.session.stats())
         for key, value in self.store.profile_snapshot().items():
             if key in values:
                 raise ProbeError("SDK and transfer metrics overlap")
@@ -239,6 +283,8 @@ class Reader:
 
     def close(self):
         self.reset_handles()
+        if self.direct:
+            self.direct.close()
         self.source.close()
         if self.tx.host_cache:
             self.tx.host_cache.close()
@@ -420,9 +466,12 @@ def _arm(a, seq, work, resolver, pairs, pins):
             if reader:
                 reader.track_versions(range(1, 65))
                 summary["history_metrics"] = reader.snapshot()
-                summary["placement_sample_pages"] = len(work.refs[1]["pages"])
-                refs = [reader.source.pages[p+1] for p in work.refs[1]["pages"]]
+                refs = (list(reader.source.pages.values()) if a.arm in _DIRECT else
+                        [reader.source.pages[p+1] for p in work.refs[1]["pages"]])
+                summary["placement_sample_pages"] = len(refs)
                 summary["a_replicas_initial"] = _placement(a, refs, True)
+                if a.arm in _DIRECT:
+                    summary.update(reader.prepare_direct())
                 if a.placement == "replica":
                     for page in refs:
                         page.transfer.store.acquire_read(page.ref).release()
@@ -446,12 +495,19 @@ def _arm(a, seq, work, resolver, pairs, pins):
                         reader.reset_handles()
                         reader.copies.clear()
                     elapsed = 0
+                    incremental = reader and reader.direct and step % 4 == 0
+                    if incremental:
+                        old = reader.direct.session.stats()
                     write_begin = perf_counter_ns()
                     if step % 4 == 0:
                         elapsed = _mirror(work, reader, a.arm, 4095 + step // 4, 1)
                         if reader:
                             reader.track_versions((65,))
+                    if incremental:
+                        update = _delta(old, reader.direct.session.stats())
                     row = _step(work, resolver, reader, a, step, seq.BLOCKS, events, baseline)
+                    if incremental:
+                        row["direct_update"] = update
                     if a.arm == "lab-width":
                         if (reader.copies != [min(a.submit, 28-i) for i in range(0, 28, a.submit)]
                                 or row["metrics"].get("read_native_calls") != (27 // a.acquire) + 1
@@ -462,6 +518,9 @@ def _arm(a, seq, work, resolver, pairs, pins):
                     rows.append(row)
             if reader:
                 reader.check_live_keys()
+                if reader.direct:
+                    refs = list(reader.source.pages.values())
+                    summary["direct_final"] = reader.direct.session.stats()
                 summary.update(a_replicas_final=_placement(a, refs), window_bytes=reader.store.window_bytes,
                                peak_window_bytes=reader.store.peak_window_bytes)
                 if a.arm == "registered":
@@ -480,6 +539,8 @@ def _arm(a, seq, work, resolver, pairs, pins):
     summary.update(release_ns=perf_counter_ns() - release, window_used=reader.store.window_used if reader else None)
     if a.arm == "registered":
         summary["registration_after_close"] = reader.tx.host_cache.stats()["registration"]
+    if reader and reader.direct:
+        summary["direct_after_close"] = reader.direct.session.stats()
     if reader and a.verify_reclaim:
         summary["reclaim"] = reader.verify_reclaimed()
     if reader and reader.tx.staged_cache is not None:
@@ -498,6 +559,36 @@ def _arm(a, seq, work, resolver, pairs, pins):
         summary["mapped_confirmed"] = (totals.get("read_lab_mapped_payload_bytes", 0) == summary["selected_bytes"]
                                        and not totals.get("read_lab_mapped_fallback_batches"))
     return summary, rows, samples
+
+
+def _check_direct(arm, totals, policy=None, overread_bps=0):
+    batches, wrs = totals.get("direct_transfers", 0), totals.get("direct_wr_count", 0)
+    if (batches <= 0 or wrs <= 0 or totals.get("direct_cqe_count") != wrs
+            or totals.get("direct_bytes", 0) <= 0 or totals["direct_bytes"] != totals.get("read_direct_planned_bytes")
+            or batches != totals.get("read_submits") or totals.get("read_native_calls") or totals.get("materializations")
+            or totals.get("direct_prepare_calls") or totals.get("direct_retire_calls")):
+        raise ProbeError("incomplete URMA evidence or unexpected SDK access in reader")
+    if policy is not None:
+        useful, extra = totals.get("read_direct_useful_bytes", 0), totals.get("read_direct_extra_bytes", 0)
+        if (not 0 < useful <= totals["read_selected_bytes"] or extra < 0 or useful + extra != totals["direct_bytes"]
+                or (policy == "exact" and extra) or (policy == "adaptive" and extra * 10000 > useful * overread_bps)):
+            raise ProbeError("inconsistent or excessive registered payload")
+    if totals.get("direct_metadata_hits", 0) < batches:
+        raise ProbeError("missing resident metadata lookups")
+    if arm == "urma-read" and (totals.get("direct_control_calls") or totals.get("direct_write_requests")):
+        raise ProbeError("one-sided read used a control request during onload")
+    if arm == "urma-write" and (totals.get("direct_write_requests") != batches
+                                or totals.get("direct_control_calls") != batches):
+        raise ProbeError("missing owner WRITE requests")
+
+
+def _check_direct_lifetime(summary):
+    before = summary.get("direct_initial", {})
+    closed = summary.get("direct_after_close", {})
+    if (before.get("direct_entries") != 64 or before.get("direct_prepare_calls") != 1
+            or closed.get("direct_registrations") != 1 or closed.get("direct_entries") != 0
+            or closed.get("direct_closed") != 1 or summary.get("sdk_reads")):
+        raise ProbeError("incomplete direct preparation, isolation or release evidence")
 
 
 def run(a):
@@ -523,6 +614,10 @@ def run(a):
             if (not m.get("read_sparse_pages") or m.get("read_sparse_fallback_pages")
                     or m.get("read_sparse_planned_bytes", 0) != m.get("read_sparse_raw_cold_bytes", 0)):
                 raise ProbeError("missing exact coverage or unexpected full-page fallback")
+        if a.arm in _DIRECT:
+            for row in rows:
+                _check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
+            _check_direct_lifetime(result)
         result.update(status="VERIFIED", lab=LAB_HEAD, vllm=VLLM_HEAD, device=a.device, inputs=inputs,
                       placement=a.placement if a.arm in _DS else None, arm=a.arm, sequence=a.sequence,
                       acquire=a.acquire, submit=a.submit, ipc_requested=a.ipc,
@@ -549,6 +644,9 @@ def arguments(argv=None):
     p.add_argument("--sequence", choices=("second", "decode"), default="second")
     p.add_argument("--placement", choices=("fixture", "local", "replica", "remote"), default="fixture")
     p.add_argument("--config", type=Path)
+    p.add_argument("--direct-config", type=Path, help="private jetty and owner-service settings")
+    p.add_argument("--direct-policy", choices=("exact", "scale-span", "adaptive"), default="exact")
+    p.add_argument("--overread-bps", type=int, default=500, help="adaptive scale padding budget in basis points")
     p.add_argument("--verify-reclaim", action="store_true", help="audit all private versions after close")
     p.add_argument("--ipc", choices=("configured", "shared", "exclusive"), default="configured")
     p.add_argument("--lease-reserve-bytes", type=int, default=0)

@@ -1,0 +1,88 @@
+"""CPU dev test: real isolated DataSystem workers, TLS, mock provider and CPU scatter."""
+
+import argparse
+from contextlib import ExitStack
+import ipaddress
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import torch
+
+from . import lab_staged as lab
+from .lab_direct_owner import owner_store
+from .staged_c4_sweep import settings
+from .test_lab_direct import connected, setup_mock
+from .test_lab_ranges import _CPUConsumer
+
+
+def replay(cfg, config, a):
+    with ExitStack() as stack:
+        def session(path, store, mode):
+            sess = stack.enter_context(connected(cfg, store._lab_namespace,
+                                                 lambda ns: owner_store(config, cfg, ns), mode))
+            sess.slab = torch.frombuffer(sess.slab, dtype=torch.uint8)
+            return sess
+
+        template = lab.arguments(["--lab-root", str(a.lab_root), "--vllm-root", str(a.vllm_root),
+                                  "--arm", "exact", "--out", "."])
+        switches = lab._options(template)
+        switches.update(HISPARSE_PACKED_INTERVALS="0")
+        with (patch("hisparse_onload.lab_direct.open_direct", session),
+              patch("hisparse_onload.lab_ranges.C4Consumer", _CPUConsumer),
+              settings(switches), torch.inference_mode(), lab.source_tree(a.lab_root, a.vllm_root) as source):
+            seq, pairs, pins, layer, fixture, _, decode = source
+            resolver = lab.Resolver(None, True)
+            work = seq.Sequence({"probe": {"fixture": fixture}}, (lab.ops, None, None, layer),
+                                resolver, decode, "cpu", {})
+            result, rows, _ = lab._arm(a, seq, work, resolver, pairs, pins)
+        lab._check_direct_lifetime(result)
+        for row in rows:
+            lab._check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
+        if result["a_replicas_final"] or result["reclaim"]["remaining"]:
+            raise RuntimeError("unexpected replica or remaining keys")
+        fields = ("direct_transfers", "direct_bytes", "direct_wr_count", "direct_sge_count", "direct_cqe_count",
+                  "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges")
+
+        def select(metrics):
+            return {k: metrics.get(k, 0) for k in fields}
+
+        return dict(op=a.arm.removeprefix("urma-"), policy=a.direct_policy, source=cfg["source"],
+                    digest=result["output_sha256"], metrics=select(result["totals"]), reclaim=result["reclaim"],
+                    sdk=result["sdk_reads"], copies=result["direct_after_close"]["direct_source_copy_bytes"],
+                    step2=select(rows[1]["metrics"]), transport="mock_urma", gpu="cpu", steps=a.steps)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for field in ("config", "lab-root", "vllm-root", "owner-id", "consumer-id"):
+        parser.add_argument("--" + field, required=True)
+    args = parser.parse_args(argv)
+    config = json.loads(Path(args.config).read_text())
+    if (not all(ipaddress.ip_address(config[k]["host"]).is_loopback for k in ("local", "owner"))
+            or config["local"] == config["owner"] or args.owner_id == args.consumer_id
+            or config.get("backend", "datasystem") != "datasystem"):
+        parser.error("use a disposable two-worker loopback DataSystem deployment")
+    flags = ["--lab-root", args.lab_root, "--vllm-root", args.vllm_root, "--placement", "remote",
+             "--config", args.config, "--owner-id", args.owner_id, "--consumer-id", args.consumer_id,
+             "--sequence", "decode", "--steps", "128", "--verify-reclaim", "--out", ".", "--diagnose"]
+    reference = None
+    with TemporaryDirectory() as tmp:
+        cfg = setup_mock(Path(tmp), os.environ["HISPARSE_UMDK_INCLUDE_DIR"])
+        cfg.update(owner_id=args.owner_id, max_pages=96, depth=64, chain=16, cq_batch=16, max_sge=13)
+        for source in ("borrow", "arena"):
+            cfg.update(source=source)
+            for policy in ("exact", "adaptive", "scale-span"):
+                for mode in ("read", "write"):
+                    case = lab.arguments([*flags, "--arm", "urma-" + mode, "--direct-policy", policy])
+                    record = replay(cfg, config, case)
+                    if reference is not None and record["digest"] != reference:
+                        raise RuntimeError("attention output mismatch")
+                    reference = record["digest"]
+                    print(json.dumps(record, sort_keys=True), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 
-from .lab_staged import _classify, _summarize
+from .lab_staged import _DIRECT, _check_direct, _check_direct_lifetime, _classify, _summarize
 from .owner_hint_bench import _latency
 
 
@@ -48,6 +48,29 @@ def _slow_events(path, calls):
                 contained_examples=matches[:64])
 
 
+def _direct_report(rows, summary):
+    totals = summary["totals"]
+    timings = {k: _latency([r["metrics"].get(k, 0) for r in rows])
+               for k in ("read_direct_plan_ns", "read_direct_visible_ns", "direct_control_ns", "direct_lookup_ns",
+                         "direct_transfer_ns", "direct_post_ns", "direct_poll_ns", "read_direct_descriptors_ns",
+                         "gather_submit_ns", "gather_drain_release_ns") if k in totals}
+    update = Counter()
+    for row in rows:
+        update.update(row.get("direct_update", {}))
+    measures = dict(step_timing_ns=timings, incremental_totals=dict(update),
+                    bytes_per_selected_byte=totals["direct_bytes"] / summary["selected_bytes"])
+    useful = totals.get("read_direct_useful_bytes", 0)
+    if useful:
+        measures.update(unique_useful_bytes=useful, overread_bytes=totals["direct_bytes"] - useful,
+                        payload_amplification=totals["direct_bytes"] / useful)
+    for key, n, d in (("wr_per_post", "direct_wr_count", "direct_post_calls"),
+                      ("sge_per_wr", "direct_sge_count", "direct_wr_count"),
+                      ("cqe_per_nonempty_poll", "direct_cqe_count", "direct_completion_batches")):
+        if n in totals and totals.get(d):
+            measures[key] = totals[n] / totals[d]
+    return measures
+
+
 def inspect(path, bpf=None):
     s = json.loads((path / "summary.json").read_bytes())
     if s["status"] != "VERIFIED" or s.get("trace_dropped") or s.get("mapped_confirmed") is False:
@@ -73,6 +96,13 @@ def inspect(path, bpf=None):
             measured.append(row)
     if not measured or any(s[k] != v for k, v in _summarize(measured).items()):
         raise ValueError("stale or corrupt summary")
+    if s["arm"] in _DIRECT:
+        _check_direct_lifetime(s)
+        if (s["placement"] != "remote" or s.get("direct_policy") not in ("exact", "scale-span", "adaptive")
+                or any(s.get("a_replicas_" + phase) != 0 for phase in ("initial", "ready", "final"))):
+            raise ValueError("missing registered remote placement or setup evidence")
+        for row in rows:
+            _check_direct(s["arm"], row["metrics"], s["direct_policy"], s["direct_options"]["overread_bps"])
     signature = {k: s[k] for k in ("lab", "vllm", "device", "sequence", "timing", "diagnostic", "inputs",
                                     "resolver", "attention", "native_libraries", "warmup", "output_sha256")}
     signature["trace"] = [(r["step"], r["misses"], r["newest"], r["pages"]) for r in measured]
@@ -82,9 +112,15 @@ def inspect(path, bpf=None):
     for k in ("acquire", "submit", "ipc_requested", "reclaim", "before_close_window_bytes", "cache", "cache_after_close", "a_replicas_initial", "a_replicas_ready", "a_replicas_final", "mapped_confirmed", "peak_window_bytes"):
         if k in s:
             data[k] = s[k]
+    if s["arm"] in _DIRECT:
+        for key in ("direct_policy", "direct_options", "direct_open_ns", "direct_prepare_ns", "direct_initial",
+                    "direct_final", "direct_after_close"):
+            data[key] = s[key]
     main = measured[1:] if s["sequence"] == "decode" and len(measured) > 1 else measured
     data.update(first=rows[0]["onload_ns"], active=_summarize(main),
                 p99_exploratory=len(main) < 1000, physical_urma_verified=None)
+    if s["arm"] in _DIRECT:
+        data["direct_active"] = _direct_report(main, data["active"])
     if s["diagnostic"] and s["route"] == "staged":
         trace = path / "client.jsonl"
         all_calls = _load(trace) if trace.exists() else []

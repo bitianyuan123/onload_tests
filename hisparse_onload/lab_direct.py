@@ -1,0 +1,434 @@
+"""Lab-only staged reads over an exclusive URMA session and a bounded owner."""
+
+from collections import Counter
+from dataclasses import dataclass
+import json
+import mmap
+from pathlib import Path
+import re
+import socket
+import sys
+from threading import get_ident
+from time import perf_counter_ns
+
+from . import lab_control as control
+from .lab_fabric import COUNTERS, Endpoint, LOCAL, READ, WRITE, options, pinned_slab
+from .ops import DrainError, _quarantined
+
+PITCH = 37440
+_ZERO_PAGE = bytes(PITCH)
+
+
+def settings(cfg):
+    pages = cfg.get("max_pages", 96)
+    size = cfg.get("slab_bytes", 1 << 20)
+    source = cfg.get("source", "borrow")
+    if type(pages) is not int or not 1 <= pages <= 4096:
+        raise ValueError("invalid owner page budget")
+    if type(size) is not int or not 0 < size <= 1 << 30 or size % mmap.PAGESIZE:
+        raise ValueError("invalid pinned host slab budget or alignment")
+    if source not in ("borrow", "arena"):
+        raise ValueError("source must be borrow or arena")
+    return dict(version=1, source=source, max_pages=pages, slab_bytes=size, **options(cfg))
+
+
+def _aligned(n):
+    return (n + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+
+
+def _validate(sources, ranges, capacity):
+    if not 0 < len(ranges) <= control.MAX_RANGES or not 0 < len(sources) <= 4096:
+        raise ValueError("invalid source or range count")
+    pos = 0
+    for i, off, dst, n in ranges:
+        if (type(i) is not int or type(off) is not int or type(dst) is not int or type(n) is not int
+                or not 0 <= i < len(sources) or not 0 < n <= capacity - pos
+                or dst != pos or not 0 <= off <= sources[i].size - n):
+            raise ValueError("invalid compact range or source bounds")
+        pos += n
+    return pos
+
+
+def _confirmed(stats, size):
+    if (stats.keys() != set(COUNTERS) or any(type(n) is not int or n < 0 for n in stats.values())
+            or stats["bytes"] != size or not stats["wr_count"] or stats["cqe_count"] != stats["wr_count"]):
+        raise DrainError("partial or inconsistent URMA completion")
+
+
+@dataclass
+class Binding:
+    ticket: int
+    region: object
+    offset: int
+    size: int
+    lease: object = None
+
+
+class Owner:
+    """B retains immutable versions until the reader acknowledges local drain."""
+
+    def __init__(self, cfg, store, endpoint, mode):
+        self.config, self.store, self.endpoint = settings(cfg), store, endpoint
+        if mode not in ("read", "write") or store.durable or store.integrity_mode != "standard":
+            raise ValueError("Lab exports require volatile standard-integrity pages")
+        self.read = mode == "read"
+        self.owner_id = cfg["owner_id"]
+        self.sdk = sys.modules[type(store).__module__]
+        self.pages, self.keys, self.sequence = {}, {}, 0
+        self.slots = list(reversed(range(self.config["max_pages"])))
+        self.destination = self.arena = self.memory = None
+        self.closed = False
+
+    def start(self, hello):
+        if hello["settings"] != self.config or hello["mode"] != ("read" if self.read else "write"):
+            raise ValueError("Lab endpoint capabilities differ")
+        self.endpoint.connect(hello["peer"])
+        if not self.read:
+            self.destination = self.endpoint.imported(hello["destination"], self.config["slab_bytes"], WRITE)
+        if self.config["source"] == "arena":
+            self.memory = mmap.mmap(-1, _aligned(len(self.slots) * PITCH))
+            self.arena = self.endpoint.register(self.memory, READ if self.read else LOCAL)
+        return dict(peer=self.endpoint.info, arena=self.arena.wire if self.arena else None)
+
+    def _open(self, records):
+        if not 0 < len(records) <= len(self.slots):
+            raise BufferError("owner export budget exceeded")
+        items, keys = [], set()
+        for source, record in records:
+            scope = self.sdk._PrivateStore(self.store, source)
+            ref = self.sdk.ObjectRef.from_dict(record)
+            scope._check_ref(ref)
+            if (ref.size != PITCH or ".m.data3." not in ref.key or ref.key in self.keys or ref.key in keys):
+                raise ValueError("unsupported or duplicate immutable C4 object")
+            keys.add(ref.key)
+            items.append((scope, ref))
+        for start in range(0, len(items), 64):
+            batch = [ref.key for _, ref in items[start:start+64]]
+            locations = self.store._reader.get_object_locations(batch)
+            if (len(locations) != len(batch)
+                    or any(size != PITCH or set(ids) != {self.owner_id} for size, ids in locations)):
+                raise ValueError("source must be exclusively resident on the declared owner")
+        return items
+
+    def prepare(self, records):
+        begin = perf_counter_ns()
+        items = self._open(records)
+        leases = self.store.acquire_scoped_reads(items)
+        acquired = perf_counter_ns()
+        installed = []
+        try:
+            for index, ((_, ref), lease) in enumerate(zip(items, leases, strict=True)):
+                if not lease.view.readonly or lease.view.nbytes != PITCH:
+                    raise ValueError("invalid immutable owner lease")
+                slot = self.slots[-1]
+                if self.arena:
+                    offset = slot * PITCH
+                    self.memory[offset:offset+PITCH] = lease.view
+                    region = self.arena
+                else:
+                    try:
+                        region = self.endpoint.register(lease.view, READ if self.read else LOCAL)
+                    except DrainError:
+                        _quarantined.append(lease)
+                        leases[index] = None
+                        raise
+                    offset = 0
+                    leases[index] = None
+                self.sequence += 1
+                binding = Binding(self.sequence, region, offset, PITCH, None if self.arena else lease)
+                self.pages[binding.ticket] = (binding, ref.key, self.slots.pop())
+                self.keys[ref.key] = binding.ticket
+                installed.append([binding.ticket, binding.offset, None if self.arena else region.wire])
+        except BaseException:
+            for ticket, _, _ in reversed(installed):
+                self.retire(ticket)
+            raise
+        finally:
+            for lease in leases:
+                if lease is not None:
+                    lease.release()
+        return dict(bindings=installed, owner_acquire_ns=acquired - begin,
+                    owner_install_ns=perf_counter_ns() - acquired,
+                    source_copy_bytes=len(items) * PITCH if self.arena else 0)
+
+    def retire(self, ticket):
+        binding, key, slot = self.pages[ticket]
+        if binding.lease is not None:
+            binding.region.close()
+            binding.lease.release()
+        else:
+            self.memory[binding.offset:binding.offset + PITCH] = _ZERO_PAGE
+        del self.pages[ticket], self.keys[key]
+        self.slots.append(slot)
+
+    def write(self, payload):
+        if self.read:
+            raise PermissionError("WRITE on a READ session")
+        tickets, ranges = control.unpack_write(payload)
+        sources = [self.pages[ticket][0] for ticket in tickets]
+        size = _validate(sources, ranges, self.destination.size)
+        stats = self.endpoint.transfer(False, sources, self.destination, ranges)
+        _confirmed(stats, size)
+        return stats
+
+    def close(self):
+        if self.closed:
+            return
+        for ticket in tuple(self.pages):
+            self.retire(ticket)
+        if self.destination:
+            self.destination.close()
+        if self.arena:
+            self.arena.close()
+            self.memory.close()
+        self.endpoint.close()
+        self.closed = True
+
+    def dispatch(self, payload):
+        if self.closed:
+            raise RuntimeError("owner session closed")
+        if payload[:1] == b"W":
+            return self.write(payload)
+        msg = json.loads(payload)
+        if msg["op"] == "prepare":
+            return self.prepare(msg["records"])
+        if msg["op"] == "retire":
+            self.retire(msg["ticket"])
+            return {}
+        if msg["op"] != "close":
+            raise ValueError("unsupported control command")
+        self.close()
+        return dict(closed=True, remaining=self.store.window_used)
+
+
+def _namespace(value):
+    if not isinstance(value, str) or not re.fullmatch(r"lab-[0-9a-f]{32}", value):
+        raise ValueError("invalid Lab namespace")
+    return value
+
+
+def serve_session(sock, cfg, make_store, endpoint_factory=Endpoint):
+    hello = json.loads(control.receive(sock, 1))
+    if hello["settings"] != settings(cfg) or hello["mode"] not in ("read", "write"):
+        raise ValueError("inconsistent endpoint settings")
+    store = make_store(_namespace(hello["namespace"]))
+    owner = Owner(cfg, store, endpoint_factory(cfg), hello["mode"])
+    sequence = 1
+    try:
+        try:
+            reply = owner.start(hello)
+        except (ValueError, OSError, BufferError, PermissionError) as exc:
+            owner.close()
+            control.send(sock, sequence, control.encode({"error": type(exc).__name__}))
+            return
+        control.send(sock, sequence, control.encode(reply))
+        while not owner.closed:
+            sequence += 1
+            payload = control.receive(sock, sequence)
+            try:
+                response = owner.dispatch(payload)
+            except (ValueError, KeyError, PermissionError, BufferError, OSError) as exc:
+                response = {"error": type(exc).__name__}
+            control.send(sock, sequence, control.encode(response))
+    except BaseException as exc:
+        if not owner.closed:
+            _quarantined.append(owner)
+            raise DrainError("owner lost peer before confirmed release") from exc
+        raise
+
+
+class DirectSession:
+    """One issuing thread. Only a completed GPU consumer can return the shared slot."""
+
+    def __init__(self, cfg, namespace, mode, channel, endpoint, slab):
+        self.config, self.endpoint, self.channel = settings(cfg), endpoint, channel
+        self.thread = get_ident()
+        self.table, self.slab, self.arena = {}, slab, None
+        self.counts = Counter(transfers=0, bytes=0, wr_count=0, cqe_count=0, control_calls=0,
+                              write_requests=0, prepare_calls=0, metadata_hits=0, transfer_ns=0,
+                              registrations=0, retire_calls=0, source_copy_bytes=0)
+        self.read = mode == "read"
+        self.active = self.closed = self.fault = False
+        self.destination = None
+        if mode not in ("read", "write"):
+            raise ValueError("invalid transfer mode")
+        namespace = _namespace(namespace)
+        try:
+            self.destination = endpoint.register(slab, LOCAL if self.read else WRITE)
+            if self.destination.size != self.config["slab_bytes"]:
+                raise ValueError("wrong DMA slab size")
+            self.counts["registrations"] += 1
+            hello = dict(settings=self.config, namespace=namespace, mode=mode,
+                         peer=endpoint.info, destination=self.destination.wire)
+            try:
+                reply = self._request(control.encode(hello))
+            except control.Rejected:
+                self.destination.close()
+                endpoint.close()
+                self.closed = True
+                raise
+            endpoint.connect(reply["peer"])
+            if self.read and self.config["source"] == "arena":
+                self.arena = endpoint.imported(reply["arena"], _aligned(PITCH * self.config["max_pages"]), READ)
+                self.counts["imports"] += 1
+        except BaseException:
+            if self.closed:
+                raise
+            if not self.fault and self.counts["control_calls"]:
+                self.close()
+            elif not self.fault:
+                if self.destination:
+                    self.destination.close()
+                endpoint.close()
+            raise
+
+    def _poison(self):
+        if not self.fault:
+            self.fault = True
+            _quarantined.append(self)
+
+    def _request(self, data):
+        start = perf_counter_ns()
+        self.counts.update(control_calls=1, control_sent_bytes=len(data))
+        try:
+            return self.channel.exchange(data)
+        except control.Rejected:
+            raise
+        except BaseException as exc:
+            self._poison()
+            raise DrainError("Lab control acknowledgement lost") from exc
+        finally:
+            self.counts["control_ns"] += perf_counter_ns() - start
+
+    def _idle(self):
+        if self.thread != get_ident():
+            raise RuntimeError("URMA session requires a single issuer")
+        if self.closed or self.fault or self.active:
+            raise DrainError("Lab session closed, quarantined or awaiting GPU completion")
+
+    def prepare(self, pages):
+        self._idle()
+        additions = {ref: scope for scope, ref in pages if ref not in self.table}
+        if not additions:
+            return
+        if len(self.table) + len(additions) > self.config["max_pages"]:
+            raise BufferError("Lab replica capacity exceeded")
+        records = [[scope, ref.to_dict()] for ref, scope in additions.items()]
+        response = self._request(control.encode(dict(op="prepare", records=records)))
+        bindings = response["bindings"]
+        used = {b.ticket for b in self.table.values()}
+        offsets = {b.offset for b in self.table.values()}
+        if len(bindings) != len(additions):
+            raise ValueError("incomplete owner binding list")
+        for ref, (ticket, offset, wire) in zip(additions, bindings):
+            if (type(ticket) is not int or not 0 < ticket < 2**64 or ticket in used
+                    or type(offset) is not int or ref.size != PITCH
+                    or (self.config["source"] == "borrow" and offset)
+                    or (self.config["source"] == "arena" and (offset in offsets or offset % PITCH
+                        or not 0 <= offset < self.config["max_pages"] * PITCH))):
+                raise ValueError("invalid or repeated source binding")
+            used.add(ticket)
+            offsets.add(offset)
+            region = self.arena
+            if self.read and not region:
+                region = self.endpoint.imported(wire, ref.size, READ)
+                self.counts["imports"] += 1
+            self.table[ref] = Binding(ticket, region, offset, ref.size)
+        self.counts.update(prepare_calls=1, prepared_pages=len(additions))
+        for name in ("owner_acquire_ns", "owner_install_ns", "source_copy_bytes"):
+            self.counts[name] += response[name]
+        self.counts["owner_registrations"] = (1 if self.config["source"] == "arena"
+                                               else self.counts["prepared_pages"])
+
+    def transfer(self, refs, ranges):
+        self._idle()
+        started = perf_counter_ns()
+        sources = [self.table[ref] for ref in refs]
+        size = _validate(sources, ranges, self.destination.size)
+        self.counts["metadata_hits"] += len(sources)
+        self.counts["lookup_ns"] += perf_counter_ns() - started
+        try:
+            if self.read:
+                stats = self.endpoint.transfer(True, sources, self.destination, ranges)
+            else:
+                self.counts["write_requests"] += 1
+                stats = self._request(control.write_request([s.ticket for s in sources], ranges))
+            _confirmed(stats, size)
+            self.endpoint.visible()
+        except (control.Rejected, OSError):
+            raise
+        except BaseException:
+            self._poison()
+            raise
+        self.active = True
+        self.counts["peak_inflight"] = max(stats.pop("peak_inflight"), self.counts["peak_inflight"])
+        self.counts.update(stats)
+        self.counts.update(transfers=1, transfer_ns=perf_counter_ns() - started)
+        return self.slab[:size]
+
+    def release_buffer(self):
+        if not self.active or self.thread != get_ident():
+            raise RuntimeError("no consumable buffer on this thread")
+        self.active = False
+
+    def _drop(self, binding):
+        if binding.region and binding.region is not self.arena:
+            binding.region.close()
+
+    def retire(self, ref):
+        self._idle()
+        binding = self.table[ref]
+        try:
+            self._drop(binding)
+            self._request(control.encode(dict(op="retire", ticket=binding.ticket)))
+        except BaseException:
+            self._poison()
+            raise
+        del self.table[ref]
+        self.counts["retire_calls"] += 1
+
+    def close(self):
+        if self.closed:
+            return
+        self._idle()
+        try:
+            for binding in self.table.values():
+                self._drop(binding)
+            if self.arena:
+                self.arena.close()
+            response = self._request(control.encode(dict(op="close")))
+            if response != dict(closed=True, remaining=0):
+                raise DrainError("owner retained source bytes")
+            self.table.clear()
+            self.destination.close()
+            self.endpoint.close()
+            self.slab = None
+            self.closed = True
+        except BaseException:
+            self._poison()
+            raise
+        finally:
+            self.channel.close()
+
+    def stats(self):
+        arena = self.config["source"] == "arena"
+        return dict(direct_entries=len(self.table), direct_closed=int(self.closed),
+                    direct_owner_lease_used_bytes=0 if arena else len(self.table) * PITCH,
+                    direct_arena_capacity_bytes=_aligned(self.config["max_pages"] * PITCH) if arena else 0,
+                    direct_slab_capacity_bytes=self.config["slab_bytes"],
+                    **{"direct_" + name: value for name, value in self.counts.items()})
+
+
+def open_direct(path, store, mode):
+    cfg = json.loads(Path(path).read_text())
+    if store.integrity_mode != "standard" or store.durable or mode not in ("read", "write"):
+        raise ValueError("Lab direct replay requires volatile standard-integrity pages")
+    ns = _namespace(store._lab_namespace)
+    slab = pinned_slab(settings(cfg)["slab_bytes"])
+    with socket.create_connection((cfg["host"], cfg["port"]), timeout=10) as raw:
+        sock = control.secure(raw, cfg, server=False)
+    try:
+        return DirectSession(cfg, ns, mode, control.Channel(sock), Endpoint(cfg), slab)
+    except BaseException:
+        sock.close()
+        raise
