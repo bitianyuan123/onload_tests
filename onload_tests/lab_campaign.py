@@ -1,6 +1,7 @@
 """Run independent Worker replays and compare matched trajectories, resampling whole pairs."""
 
 import argparse
+from collections import Counter
 from hashlib import sha256
 import json
 import os
@@ -25,7 +26,8 @@ def cases():
                 result[f"{place}-{method}-{width}"] = (
                     method, place, "--standard", "--acquire", str(width), "--submit", str(width))
     for name, arm in (("local", "local-direct"), ("read", "urma-read"), ("write", "urma-write"),
-                      ("loop-read", "urma-read"), ("loop-write", "urma-write")):
+                      ("loop-read", "urma-read"), ("loop-write", "urma-write"),
+                      ("pool-read", "urma-read"), ("loop-pool-read", "urma-read")):
         base = (arm, "local" if name == "local" or name.startswith("loop-") else "remote")
         result[name] = base
         for policy in ("adaptive", "scale-span"):
@@ -45,7 +47,15 @@ def plan(names, rounds, *, known=None):
     return [[*names] if i % 2 == 0 else list(reversed(names)) for i in range(rounds)]
 
 
-def args_for(a, name, out, env):
+def _config_key(case, chunk=False):
+    if chunk:
+        return "DIRECT_LOOP_CHUNK" if case.startswith("loop-") else "DIRECT_CHUNK_A"
+    if case.startswith("loop-"):
+        return "DIRECT_LOOP_POOL" if case.startswith("loop-pool-") else "DIRECT_LOOP"
+    return "DIRECT_POOL_A" if case.startswith("pool-") else "DIRECT_A"
+
+
+def args_for(a, name, out, env, *, direct_key=None):
     arm, place, *flags = cases()[name]
     if a.sequence == "second" and "--tail" in flags:
         raise ValueError("private snapshot variants require decode")
@@ -62,7 +72,7 @@ def args_for(a, name, out, env):
             args.extend(["--config", env["DS_BASE"], "--consumer-id", env["A_ID"], "--owner-id", env["B_ID"],
                          "--placement", place])
         if arm.startswith("urma-"):
-            args.extend(["--direct-config", env["DIRECT_LOOP" if place == "local" else "DIRECT_A"]])
+            args.extend(["--direct-config", env[direct_key or _config_key(name)]])
     if place != "memory":
         args.extend(["--verify-reclaim", "--window-bytes", str(68 * 37440)])
     if a.diagnose:
@@ -138,6 +148,12 @@ def report(root, orders):
             if data["arm"] in lab_review._RESIDENT and data["active"]["totals"].get("read_native_calls"):
                 raise ValueError("unexpected SDK lookup")
             entry = series.setdefault(name, dict(rounds=[], active_steps=0))
+            if data["arm"] in lab_review._DIRECT:
+                entry.setdefault("setup_rounds_ns", []).append(dict(
+                    open=data["direct_open_ns"], prepare=data["direct_prepare_ns"],
+                    owner_acquire=data["direct_initial"]["direct_owner_acquire_ns"],
+                    owner_install=data["direct_initial"]["direct_owner_install_ns"], release=data["release_ns"]))
+                entry.setdefault("source_rounds", []).append(data["source_accounting"])
             entry["rounds"].append(metrics)
             entry["active_steps"] += data["active"]["samples"]
         if len(keys) != 1:
@@ -149,6 +165,8 @@ def report(root, orders):
         if name != first:
             matches[name] = dict(per_run=paired(series[first]["rounds"], entry["rounds"]),
                                  pooled_p99=pooled(samples[first], samples[name]))
+            if "setup_rounds_ns" in entry and "setup_rounds_ns" in series[first]:
+                matches[name]["setup_per_run"] = paired(series[first]["setup_rounds_ns"], entry["setup_rounds_ns"])
     return dict(workload=keys.pop(), baseline=first, candidate_minus_baseline=matches,
                 statistic="whole-run pairs; pooled nearest-rank p99 with paired cluster bootstrap", cases=series)
 
@@ -179,6 +197,14 @@ def _variants(a):
         raise ValueError("a paired ablation requires a single case")
     case = a.cases[0]
     arm, _, *flags = cases()[case]
+    if a.ablate == "pool-chunk":
+        if a.fixture or not case.startswith(("pool-read", "loop-pool-read")):
+            raise ValueError("pool-chunk ablation requires pool-read or loop-pool-read, optionally with a suffix")
+        return {"control": (case, {}), "candidate": (case, {})}
+    if a.ablate == "source":
+        if a.fixture or arm != "urma-read" or "pool-" in case:
+            raise ValueError("source ablation requires read or loop-read, optionally with a suffix")
+        return {"control": (case, {}), "candidate": (case.replace("read", "pool-read", 1), {})}
     if arm not in ("local-direct", "urma-read", "urma-write"):
         raise ValueError("select a resident C4 case")
     if a.ablate == "local-bindings" and arm != "local-direct":
@@ -192,6 +218,38 @@ def _variants(a):
         common["HISPARSE_LAB_FUSED_TILES"] = "0"
     key, off, on = _ABLATIONS[a.ablate]
     return {"control": (case, {**common, key: off}), "candidate": (case, {**common, key: on})}
+
+
+def _check_source_configs(paths, env, *, chunk=False):
+    from hisparse_onload.lab_direct import settings
+
+    base, pool = (json.loads(Path(env[_config_key(name, chunk and i == 1)]).read_bytes())
+                  for i, name in enumerate(paths))
+    if (base.get("source") != ("pool" if chunk else "arena") or pool.get("source") != "pool"
+            or base.get("owner_id") != pool.get("owner_id")
+            or base.get("port") == pool.get("port")):
+        raise ValueError("source comparison requires matching sources on distinct control ports of the same owner")
+    for key in ("device", "eid_index", "library", "coherent_host", "host", "binding_cache_entries"):
+        if base.get(key) != pool.get(key):
+            raise ValueError(f"source comparison changed {key}")
+    a, b = settings(base), settings(pool)
+    if chunk and (a["pool_chunk_bytes"] != 0 or not b["pool_chunk_bytes"]):
+        raise ValueError("pool-chunk requires a whole mapping baseline and positive candidate window")
+    allowed = {"pool_chunk_bytes"} if chunk else {"source", "version", "pool_bytes", "pool_isolated", "pool_chunk_bytes"}
+    if any(a.get(k) != b.get(k) for k in (a.keys() | b.keys()) - allowed):
+        raise ValueError("source comparison changed transport parameters")
+
+
+def _confirm_source(case, run, ablate, variant=None):
+    if case.startswith(("pool-", "loop-pool-")):
+        if run["arm"] != "urma-read" or run["direct_options"]["source"] != "pool":
+            raise ValueError("pool READ path was not exercised")
+        if ablate == "pool-chunk":
+            chunk = run["direct_options"]["pool_chunk_bytes"]
+            if (variant == "candidate") != (chunk > 0):
+                raise ValueError("pool window setting was not propagated")
+    elif ablate == "source" and run["direct_options"]["source"] != "arena":
+        raise ValueError("source comparison needs an arena baseline")
 
 
 def _confirm_variant(run, switches):
@@ -217,7 +275,7 @@ def _confirm_variant(run, switches):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cases", nargs="+", required=True, choices=sorted(cases()))
-    p.add_argument("--ablate", choices=sorted(_ABLATIONS))
+    p.add_argument("--ablate", choices=sorted([*_ABLATIONS, "source", "pool-chunk"]))
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--steps", type=int, default=128)
     p.add_argument("--iterations", type=int, default=1024)
@@ -242,13 +300,20 @@ def main(argv=None):
                     fence=a.fence, flags={name: cases()[case] for name, (case, _) in variants.items()},
                     ablate=a.ablate, variants=variants)
     local = sum(n.startswith("loop-") for n in paths) * a.rounds
-    manifest.update(local_owner_sessions=local, remote_owner_sessions=manifest["owner_sessions"] - local)
+    direct_keys = {name: _config_key(case, a.ablate == "pool-chunk" and name == "candidate")
+                   for name, (case, _) in variants.items() if cases()[case][0].startswith("urma-")}
+    sessions = Counter(direct_keys.values())
+    manifest.update(local_owner_sessions=local, remote_owner_sessions=manifest["owner_sessions"] - local,
+                    direct_configs=direct_keys,
+                    owner_sessions_by_config={k: v * a.rounds for k, v in sessions.items()})
     print(json.dumps(manifest), flush=True)
     if a.dry_run:
         return
     env = child_env(os.environ)
-    for name in a.cases:
-        args_for(a, name, a.out, env)
+    for name, (case, _) in variants.items():
+        args_for(a, case, a.out, env, direct_key=direct_keys.get(name))
+    if a.ablate in ("source", "pool-chunk"):
+        _check_source_configs(paths, env, chunk=a.ablate == "pool-chunk")
     a.out.mkdir(mode=0o700, exist_ok=False, parents=True)
     manifest["driver_sha256"] = sha256(Path(__file__).read_bytes()).hexdigest()
     (a.out / "schedule.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -256,10 +321,12 @@ def main(argv=None):
         root = a.out / f"r{r:03d}"
         for name in order:
             case, overrides = variants[name]
-            cmd = [sys.executable, "-B", "-m", "onload_tests.lab_staged", *args_for(a, case, root/name, env)]
+            args = args_for(a, case, root/name, env, direct_key=direct_keys.get(name))
+            cmd = [sys.executable, "-B", "-m", "onload_tests.lab_staged", *args]
             subprocess.run(cmd, check=True, env={**env, **overrides})
         data = lab_review.compare([root / name for name in order])
         for name, run in zip(order, data["runs"], strict=True):
+            _confirm_source(variants[name][0], run, a.ablate, name)
             _confirm_variant(run, variants[name][1])
         (root / "comparison.json").write_text(json.dumps(data, allow_nan=False) + "\n")
     result = report(a.out, orders)

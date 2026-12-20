@@ -11,7 +11,8 @@
 #endif
 
 static int inits, stops, live, imports;
-static bool external, fail_create, fail_revoke, fail_destroy, fail_attr;
+static bool external, fail_create, fail_revoke, fail_destroy, fail_attr, bad_size;
+static int fail_register, fail_import;
 static urma_device_t dev = {.name = "mock", .type = URMA_TRANSPORT_UB};
 static urma_context_t ctx[2];
 static urma_jfce_t event[2];
@@ -114,12 +115,17 @@ urma_status_t urma_unimport_jetty(urma_target_jetty_t *p) { return drop(p); }
 
 urma_target_seg_t *urma_register_seg(urma_context_t *c, urma_seg_cfg_t *cfg)
 {
+    if (fail_register) {
+        if (fail_register > 0)
+            errno = fail_register;
+        return NULL;
+    }
     ++live;
     urma_target_seg_t *seg = calloc(1, sizeof(*seg));
     assert(seg);
     seg->urma_ctx = c;
     seg->seg.ubva = (urma_ubva_t){.eid = c->eid, .uasid = c->uasid, .va = cfg->va};
-    seg->seg.len = cfg->len;
+    seg->seg.len = cfg->len + bad_size;
     seg->seg.attr.value = cfg->flag.value;
     if (fail_attr)
         seg->seg.attr.bs.access |= URMA_ACCESS_ATOMIC;
@@ -131,6 +137,10 @@ urma_target_seg_t *urma_import_seg(urma_context_t *c, urma_seg_t *seg, urma_toke
 {
     assert(token->token && !address && flags.bs.mapping == URMA_SEG_NOMAP);
     assert(flags.bs.access == (seg->attr.bs.access == URMA_ACCESS_READ ? URMA_ACCESS_READ : URMA_ACCESS_WRITE));
+    if (fail_import) {
+        errno = fail_import;
+        return NULL;
+    }
     ++imports;
     ++live;
     urma_target_seg_t *remote = calloc(1, sizeof(*remote));
@@ -178,6 +188,16 @@ int main(void)
     urma_target_seg_t *s, *r;
     assert(hso_lab_register(A, UINT64_MAX - 20, 64, 1, 1, &wire, &s) == -EINVAL);
     assert(hso_lab_register(A, 4096, 64, 0, 1, &wire, &s) == -EINVAL && !s && !next_token);
+    fail_register = EACCES;
+    assert(hso_lab_register(B, 8192, 4096, 123, HSO_LAB_READ, &wire, &s) == -EACCES && !s && !wire.va);
+    fail_register = -1;
+    errno = EPERM;
+    assert(hso_lab_register(B, 8192, 4096, 123, HSO_LAB_READ, &wire, &s) == -EIO && !s && !wire.va);
+    fail_register = 0;
+    bad_size = true;
+    assert(hso_lab_register(B, 8192, 4096, 123, HSO_LAB_READ, &wire, &s) == -EPROTO && s && !wire.va);
+    assert(!hso_lab_release_segment(s, 0));
+    bad_size = false;
     assert(!hso_lab_register(A, 4096, 64, 0, 0, &wire, &s));
     assert(!wire.va && !wire.token && s->seg.attr.bs.access == URMA_ACCESS_LOCAL_ONLY);
     assert(!hso_lab_release_segment(s, 0));
@@ -188,6 +208,9 @@ int main(void)
         wire.uasid++;
         assert(hso_lab_import(A, &wire, kind, &r) == -EXDEV && !r);
         wire.uasid--;
+        fail_import = ENOMEM;
+        assert(hso_lab_import(A, &wire, kind, &r) == -ENOMEM && !r);
+        fail_import = 0;
         assert(!hso_lab_import(A, &wire, kind, &r) && r && r->seg.len == 4096);
         assert(hso_lab_close(A) == -EBUSY && hso_lab_close(B) == -EBUSY);
         assert(hso_lab_release_segment(r, 0) == -EINVAL && !hso_lab_release_segment(r, 1));

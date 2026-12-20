@@ -6,6 +6,7 @@ from contextlib import ExitStack, nullcontext
 from functools import partial
 from hashlib import sha256
 import json
+import mmap
 import os
 from pathlib import Path
 from time import perf_counter_ns, thread_time_ns
@@ -152,8 +153,15 @@ def _store(a):
         raise ProbeError("expected different local and remote workers")
     if a.arm in _DIRECT and a.direct_config is not None:
         expected = a.consumer_id if a.placement == "local" else a.owner_id
-        if json.loads(a.direct_config.read_bytes()).get("owner_id") != expected:
+        direct = json.loads(a.direct_config.read_bytes())
+        if direct.get("owner_id") != expected:
             raise ProbeError("URMA owner configuration does not match the requested placement")
+        if direct.get("source") == "pool":
+            from hisparse_onload.lab_direct import settings as direct_settings
+
+            direct_settings(direct)
+            if a.arm != "urma-read":
+                raise ProbeError("registered SHM pools require one-sided READ")
     if a.placement == "local":
         config["owner"] = dict(config["local"])
     if a.ipc != "configured":
@@ -251,7 +259,7 @@ class Reader:
         self.direct.prepare(self.source.pages.values())
         finished = perf_counter_ns()
         fields = ("source", "max_pages", "slab_bytes", "chain", "depth", "cq_batch", "max_sge", "timeout_ms",
-                  "tp_type", "compact_io", "version", "binding_cache_entries")
+                  "tp_type", "compact_io", "version", "binding_cache_entries", "pool_bytes", "pool_isolated", "pool_chunk_bytes")
         return dict(direct_open_ns=prepared - opened, direct_prepare_ns=finished - prepared,
                     direct_options=dict(overread_bps=self.a.overread_bps, planner=planner_backend(),
                                         slow_scatter=os.getenv("HISPARSE_LAB_SLOW_SCATTER") == "1",
@@ -662,7 +670,10 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
     if (batches <= 0 or (not local and (wrs <= 0 or totals.get("direct_cqe_count") != wrs))
             or totals.get("direct_bytes", 0) <= 0 or totals["direct_bytes"] != totals.get("read_direct_planned_bytes")
             or batches != totals.get("read_submits") or totals.get("read_native_calls") or totals.get("materializations")
-            or totals.get("direct_prepare_calls") or totals.get("direct_retire_calls")):
+            or totals.get("direct_prepare_calls") or totals.get("direct_retire_calls")
+            or totals.get("direct_source_copy_bytes") or totals.get("direct_owner_registrations")
+            or totals.get("direct_imports") or totals.get("direct_pool_registered_bytes")
+            or totals.get("direct_pool_accounted_bytes")):
         raise ProbeError("incomplete URMA evidence or unexpected SDK access in reader")
     if policy is not None:
         useful, extra = totals.get("read_direct_useful_bytes", 0), totals.get("read_direct_extra_bytes", 0)
@@ -692,6 +703,31 @@ def _check_gpu_submits(summary):
         raise ProbeError("C4 submit count or payload/descriptor byte mismatch")
 
 
+def _check_pool_snapshot(options, stats, prepared, live):
+    from hisparse_onload.lab_pool import pool_settings
+
+    try:
+        pool_settings(options)
+    except (ValueError, PermissionError) as exc:
+        raise ProbeError("invalid SHM registration settings") from exc
+    count = stats.get("direct_owner_registrations", 0)
+    size = stats.get("direct_pool_registered_bytes", 0)
+    accounted = stats.get("direct_pool_accounted_bytes", 0)
+    hits = stats.get("direct_pool_hits", -1)
+    if (options.get("version") != 3
+            or stats.get("direct_source_copy_bytes") != 0 or stats.get("direct_arena_capacity_bytes") != 0
+            or stats.get("direct_prepared_pages") != prepared or stats.get("direct_entries") != live
+            or stats.get("direct_owner_lease_used_bytes") != live * _PITCH
+            or stats.get("direct_pool_live_bytes") != (size if live else 0)
+            or stats.get("direct_pool_register_ns", -1) < 0 or stats.get("direct_pool_import_ns", -1) < 0
+            or stats.get("direct_pool_resolve_ns", -1) < 0
+            or not 0 < size <= accounted <= options.get("pool_bytes", 0)
+            or accounted % mmap.PAGESIZE or accounted - size >= count * mmap.PAGESIZE
+            or not 0 < count <= prepared or stats.get("direct_imports") != count
+            or hits < 0 or hits + count != prepared):
+        raise ProbeError("missing SHM registration, copy, lease or import evidence")
+
+
 def _check_direct_lifetime(summary):
     before = summary.get("direct_initial", {})
     closed = summary.get("direct_after_close", {})
@@ -700,6 +736,21 @@ def _check_direct_lifetime(summary):
             or (not local and closed.get("direct_registrations") != 1) or closed.get("direct_entries") != 0
             or closed.get("direct_closed") != 1 or summary.get("sdk_reads")):
         raise ProbeError("incomplete direct preparation, isolation or release evidence")
+    opts = summary.get("direct_options", {})
+    if opts.get("source") != "pool":
+        return
+    if summary.get("arm") != "urma-read":
+        raise ProbeError("SHM pool evidence requires READ")
+    updates = summary["samples"] // 4 if summary["sequence"] == "decode" and summary["tail_mode"] == "commit" else 0
+    final = summary["direct_final"]
+    _check_pool_snapshot(opts, before, 64, 64)
+    _check_pool_snapshot(opts, final, 64 + updates, 64 + int(updates > 0))
+    _check_pool_snapshot(opts, closed, 64 + updates, 0)
+    if (closed["direct_prepare_calls"] != 1 + updates or closed["direct_retire_calls"] != max(0, updates - 1)
+            or any(not before[k] <= final[k] == closed[k] for k in
+                   ("direct_pool_registered_bytes", "direct_pool_accounted_bytes",
+                    "direct_pool_hits", "direct_owner_registrations"))):
+        raise ProbeError("unexpected SHM pool re-registration or version churn")
 
 
 def _runtime_profile(torch):
@@ -753,7 +804,6 @@ def run(a):
         if a.arm in _RESIDENT:
             for row in rows:
                 _check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
-            _check_direct_lifetime(result)
         result.update(status="VERIFIED", lab=LAB_HEAD, vllm=VLLM_HEAD, device=a.device, inputs=inputs,
                       placement=a.placement if a.arm in _DS else None, arm=a.arm, sequence=a.sequence,
                       acquire=a.acquire, submit=a.submit, ipc_requested=a.ipc,
@@ -769,6 +819,8 @@ def run(a):
                       pack_reuse_bytes=int(os.getenv("HISPARSE_PACK_REUSE_BYTES", 0)),
                       native_libraries={k: sha256(lib.read_bytes()).hexdigest() for k, lib in (
                           ("resolve", a.resolver_lib), ("attention", a.attention_lib)) if lib})
+        if a.arm in _RESIDENT:
+            _check_direct_lifetime(result)
         _check_gpu_submits(result)
         if worker:
             from .lab_worker import check_worker

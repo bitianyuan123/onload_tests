@@ -74,6 +74,31 @@ def _direct_report(rows, summary):
     return measures
 
 
+def _source_accounting(s):
+    initial, closed = s["direct_initial"], s["direct_after_close"]
+    phases = ("prepare_rpc", "owner_scope", "owner_location", "owner_lease", "owner_acquire", "owner_copy",
+              "owner_install", "pool_resolve", "pool_register", "pool_import", "install")
+    times = {p: (initial["direct_" + p + "_ns"], closed["direct_" + p + "_ns"]) for p in phases
+             if "direct_" + p + "_ns" in initial and "direct_" + p + "_ns" in closed}
+    return dict(source=s["direct_options"]["source"],
+                initial_ns={k: a for k, (a, _) in times.items()},
+                incremental_ns={k: b - a for k, (a, b) in times.items()},
+                initial_copy_bytes=initial["direct_source_copy_bytes"],
+                cumulative_copy_bytes=closed["direct_source_copy_bytes"],
+                incremental_copy_bytes=closed["direct_source_copy_bytes"] - initial["direct_source_copy_bytes"],
+                prepared_pages=closed["direct_prepared_pages"], source_registrations=closed["direct_owner_registrations"],
+                imported_segments=closed.get("direct_imports", 0), pool_hits=closed.get("direct_pool_hits"),
+                pool_budget_bytes=s["direct_options"].get("pool_bytes"),
+                pool_chunk_bytes=s["direct_options"].get("pool_chunk_bytes", 0),
+                pool_registered_bytes=closed.get("direct_pool_registered_bytes"),
+                pool_accounted_bytes=closed.get("direct_pool_accounted_bytes"),
+                pool_resolve_ns=closed.get("direct_pool_resolve_ns"),
+                pool_register_ns=closed.get("direct_pool_register_ns"), pool_import_ns=closed.get("direct_pool_import_ns"),
+                final_live_bytes=closed.get("direct_pool_live_bytes"),
+                initial_lease_bytes=initial["direct_owner_lease_used_bytes"],
+                arena_capacity_bytes=initial["direct_arena_capacity_bytes"])
+
+
 def _check_placement(s, writes):
     expected = (0, 0, 0)
     if s["placement"] == "local":
@@ -176,6 +201,8 @@ def inspect(path, bpf=None):
                         if k in data["active"]["totals"]}
     if s["arm"] in _RESIDENT:
         data["direct_active"] = _direct_report(main, data["active"])
+        if s["arm"] in _DIRECT:
+            data["source_accounting"] = _source_accounting(s)
     if s["diagnostic"] and s["route"] == "staged":
         trace = path / "client.jsonl"
         all_calls = _load(trace) if trace.exists() else []

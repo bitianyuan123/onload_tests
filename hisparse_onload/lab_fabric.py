@@ -1,7 +1,8 @@
 """Dedicated, synchronous Lab data plane. One SQ/JFC and one issuer per session."""
 
 import ctypes as C
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from errno import EIO
 from mmap import PAGESIZE
 import secrets
 from time import perf_counter_ns
@@ -67,17 +68,29 @@ class Region:
     endpoint: object
     handle: object
     size: int
-    wire: str | None
+    wire: str | None = field(repr=False)
     imported: bool
-    backing: object
+    backing: object = field(repr=False)
+    _uncertain: bool = field(default=False, init=False)
+
+    def _isolate(self):
+        self._uncertain = True
+        _quarantined.append(self)
 
     def close(self):
-        if self.handle:
-            if self.endpoint.lib.hso_lab_release_segment(self.handle, int(self.imported)):
-                _quarantined.append(self)
-                raise DrainError("URMA segment release unconfirmed")
-            self.endpoint.live -= 1
-            self.backing = self.handle = None
+        if self._uncertain:
+            raise DrainError("URMA segment already quarantined")
+        if not self.handle:
+            return
+        try:
+            rc = self.endpoint.lib.hso_lab_release_segment(self.handle, int(self.imported))
+            if rc:
+                raise OSError(-rc, "URMA segment release failed")
+        except BaseException as exc:
+            self._isolate()
+            raise DrainError("URMA segment release unconfirmed") from exc
+        self.endpoint._regions.pop(id(self))
+        self.backing = self.handle = self.wire = None
 
 
 def pinned_slab(size):
@@ -111,7 +124,7 @@ class Endpoint:
                 self._submit = self.lib.hso_lab_transfer_compact_timed
                 self.validation = C.c_uint64()
                 self._args += (C.byref(self.validation),)
-        self.ctx, self.live, self.lane = C.c_void_p(), 0, None
+        self.ctx, self._regions, self.lane = C.c_void_p(), {}, None
         info = C.create_string_buffer(128)
         eid = config["eid_index"]
         if type(eid) is not int or not 0 <= eid < 2**32:
@@ -123,6 +136,10 @@ class Endpoint:
                 self.close()
             raise OSError(f"cannot create URMA connection ({rc})")
         self.info = info.raw.hex()
+
+    @property
+    def live(self):
+        return len(self._regions)
 
     def connect(self, peer):
         data = bytes.fromhex(peer)
@@ -141,27 +158,58 @@ class Endpoint:
         else:
             array = np.frombuffer(data, dtype=np.uint8)
             address, size = int(array.ctypes.data), array.size
-        handle, seg = C.c_void_p(), _Segment()
+        return self._register(address, size, kind, data)
+
+    def register_pool(self, base: int, size: int, guard: object) -> Region:
+        if getattr(guard, "base", None) != base or getattr(guard, "size", None) != size:
+            raise ValueError("expected the exact SDK mapping length and page-aligned base")
+        return self.register_pool_slice(base, size, guard)
+
+    def register_pool_slice(self, base: int, size: int, guard: object) -> Region:
+        origin = getattr(guard, "base", None)
+        length = getattr(guard, "size", None)
+        if (any(type(n) is not int or n <= 0 for n in (origin, length, base, size))
+                or origin % PAGESIZE or origin + length >= 1 << (8 * C.sizeof(C.c_void_p))
+                or base % PAGESIZE or base < origin or base + size > origin + length
+                or (size % PAGESIZE and base + size != origin + length)):
+            raise ValueError("expected a page-bounded slice within the SDK mapping")
+        return self._register(base, size, READ, guard)
+
+    def _register(self, address, size, kind, backing):
+        seg = _Segment()
         token = secrets.randbelow(2**32 - 1) + 1 if kind else 0
-        rc = self.lib.hso_lab_register(self.ctx, address, size, token, kind, C.byref(seg), C.byref(handle))
-        wire = _WIRE.pack(bytes(seg.eid), seg.uasid, seg.token_id, seg.va, seg.length, seg.attr, seg.token)
-        return self._region(handle, size, wire.hex() if kind else None, False, data, rc)
+        region = self._region(size, False, backing, self.lib.hso_lab_register, address, size, token, kind, C.byref(seg))
+        try:
+            if kind:
+                region.wire = _WIRE.pack(bytes(seg.eid), seg.uasid, seg.token_id, seg.va,
+                                         seg.length, seg.attr, seg.token).hex()
+            return region
+        except BaseException:
+            region.close()
+            raise
 
     def imported(self, wire, size, kind):
         eid, *fields = _WIRE.unpack(bytes.fromhex(wire))
         seg = _Segment((C.c_uint8 * 16)(*eid), *fields)
         if seg.length != size or not seg.token or not size:
             raise ValueError("incorrect URMA segment length or authorization")
-        handle = C.c_void_p()
-        rc = self.lib.hso_lab_import(self.ctx, C.byref(seg), kind, C.byref(handle))
-        return self._region(handle, size, None, True, None, rc)
+        return self._region(size, True, None, self.lib.hso_lab_import, C.byref(seg), kind)
 
-    def _region(self, handle, size, wire, imported, data, rc):
-        region = Region(self, handle, size, wire, imported, data)
-        self.live += int(bool(handle))
-        if rc or not handle:
-            region.close()
-            raise OSError(f"URMA segment registration or import failed ({rc})")
+    def _region(self, size, imported, backing, operation, *args):
+        region = Region(self, C.c_void_p(), size, None, imported, backing)
+        self._regions[id(region)] = region
+        try:
+            rc = operation(self.ctx, *args, C.byref(region.handle))
+        except BaseException as exc:
+            region._isolate()
+            raise DrainError("URMA segment creation unconfirmed") from exc
+        if rc or not region.handle:
+            if region.handle:
+                region.close()
+            else:
+                self._regions.pop(id(region))
+            action = "import" if imported else "registration"
+            raise OSError(-rc if rc < 0 else EIO, f"URMA segment {action} failed")
         return region
 
     def transfer(self, read, sources, destination, ranges, *, offset=0, capacity=None):

@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack, nullcontext
 import ipaddress
 import json
+import mmap
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import torch
 
 from . import lab_staged as lab
+from .lab_review import _check_placement, _source_accounting
 from .lab_direct_owner import owner_store
 from .staged_c4_sweep import settings
 from .test_lab_direct import connected, setup_mock
@@ -47,12 +49,13 @@ def replay(cfg, config, a):
                 result, rows, _ = lab._arm(a, seq, work, resolver, pairs, pins, worker=worker)
             if worker:
                 check_worker(dict(result, worker=worker.evidence, device="cpu", arm=a.arm), rows)
+        result.update(arm=a.arm, placement=a.placement, sequence=a.sequence, tail_mode=a.tail)
         lab._check_direct_lifetime(result)
+        _check_placement(result, a.steps // 4)
         for row in rows:
             lab._check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
-        lab_expected = 64 + int(a.tail == "commit" and a.steps >= 4) if a.placement == "local" else 0
-        if result["a_replicas_final"] != lab_expected or result["reclaim"]["remaining"]:
-            raise RuntimeError("unexpected replica or remaining keys")
+        if result["reclaim"]["remaining"]:
+            raise RuntimeError("unreclaimed private versions")
         fields = ("direct_transfers", "direct_bytes", "direct_wr_count", "direct_sge_count", "direct_cqe_count",
                   "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges")
 
@@ -64,6 +67,7 @@ def replay(cfg, config, a):
                     pipeline=a.pipeline, tail=a.tail, tail_commits=result.get("tail_write", {}).get("commits"),
                     digest=result["output_sha256"], metrics=select(result["totals"]), reclaim=result["reclaim"],
                     sdk=result["sdk_reads"], copies=result["direct_after_close"]["direct_source_copy_bytes"],
+                    source_accounting=_source_accounting(result),
                     step2=select(rows[1]["metrics"]), transport="mock_urma", gpu="cpu", steps=a.steps)
 
 
@@ -77,10 +81,22 @@ def main(argv=None):
     parser.add_argument("--seal-every", type=int, default=0)
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--local-owner", action="store_true")
-    parser.add_argument("--site-shape", action="store_true", help="CTP, 6 SGE, arena, exact and adaptive")
+    parser.add_argument("--site-shape", action="store_true", help="CTP, 6 SGE, exact and adaptive; default arena")
+    parser.add_argument("--source", choices=("arena", "borrow", "pool"),
+                        help="pool requires a dedicated disposable SHM pool and exercises READ only")
+    parser.add_argument("--pool-bytes", type=int, help="exclusive SHM registration budget for --source pool")
+    parser.add_argument("--pool-chunk-bytes", type=int, help="aligned pool window size, 0 registers full mappings")
     args = parser.parse_args(argv)
     if not 2 <= args.steps <= 128 or not 0 <= args.seal_every <= 32 or args.seal_every and args.tail != "private":
         parser.error("expected 2..128 steps and 0..32 writes per private snapshot")
+    if args.source == "pool":
+        if not args.pool_bytes or args.pool_bytes < 0 or args.pool_bytes % mmap.PAGESIZE:
+            parser.error("--source pool requires a positive, page-aligned --pool-bytes")
+        chunk = args.pool_chunk_bytes or 0
+        if not 0 <= chunk <= args.pool_bytes or chunk % mmap.PAGESIZE:
+            parser.error("--pool-chunk-bytes must be page-aligned and within --pool-bytes")
+    elif args.pool_bytes is not None or args.pool_chunk_bytes is not None:
+        parser.error("--pool-bytes and --pool-chunk-bytes require --source pool")
     config = json.loads(Path(args.config).read_text())
     if (not all(ipaddress.ip_address(config[k]["host"]).is_loopback for k in ("local", "owner"))
             or config["local"] == config["owner"] or args.owner_id == args.consumer_id
@@ -101,10 +117,13 @@ def main(argv=None):
         cfg.update(owner_id=args.consumer_id if args.local_owner else args.owner_id, max_pages=96, depth=64, chain=16, cq_batch=16, max_sge=13)
         if args.site_shape:
             cfg.update(tp_type="ctp", max_sge=6)
-        for source in (("arena",) if args.site_shape else ("borrow", "arena")):
+        if args.source == "pool":
+            cfg.update(pool_bytes=args.pool_bytes, pool_isolated=True, pool_chunk_bytes=chunk)
+        sources = (args.source,) if args.source else (("arena",) if args.site_shape else ("borrow", "arena"))
+        for source in sources:
             cfg.update(source=source)
             for policy in (("exact", "adaptive") if args.site_shape else ("exact", "adaptive", "scale-span")):
-                for mode in ("read", "write"):
+                for mode in (("read",) if source == "pool" else ("read", "write")):
                     case = lab.arguments([*flags, "--arm", "urma-" + mode, "--direct-policy", policy])
                     record = replay(cfg, config, case)
                     if reference is not None and record["digest"] != reference:

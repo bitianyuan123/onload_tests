@@ -96,7 +96,8 @@ class Channel:
         send(self.sock, self.sequence, payload)
         data = json.loads(receive(self.sock, self.sequence))
         if "error" in data:
-            raise Rejected(f"owner rejected Lab operation ({data['error']})")
+            detail = f", errno={data['errno']}" if type(data.get("errno")) is int else ""
+            raise Rejected(f"owner rejected Lab operation ({data['error']}{detail})")
         return data
 
     def close(self):

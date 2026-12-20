@@ -12,7 +12,12 @@ from hisparse_onload.lab_ranges import plan_c4
 
 def probe(store, session, mode, iterations):
     requests, refs, pages, keys = [], [], [], []
-    evidence = {}
+    source = session.config["source"]
+    evidence = {"source": source, "physical_urma_verified": None}
+    if source == "pool":
+        from .lab_staged import _check_pool_snapshot
+
+        evidence.update(pool_bytes=session.config["pool_bytes"], pool_chunk_bytes=session.config["pool_chunk_bytes"])
 
     def add(i):
         req = store.private_request()
@@ -36,6 +41,10 @@ def probe(store, session, mode, iterations):
     try:
         session.prepare([add(i) for i in range(3)])
         first = session.stats()
+        if source == "pool":
+            if mode != "read":
+                raise ValueError("registered SHM pool requires READ")
+            _check_pool_snapshot(session.config, first, 3, 3)
         for _ in range(iterations):
             check(refs, [(0, 0, 0, 64), (0, 4096, 64, 32), (2, 64, 96, 8)],
                   pages[0][:64] + pages[0][4096:4128] + pages[2][64:72])
@@ -49,11 +58,17 @@ def probe(store, session, mode, iterations):
         if (controls != (0 if mode == "read" else 3 * iterations)
                 or stats["direct_wr_count"] != stats["direct_cqe_count"]):
             raise RuntimeError("unexpected cold-path activity or incomplete drain")
+        if source == "pool":
+            _check_pool_snapshot(session.config, stats, 3, 3)
+            if any(stats[k] != first[k] for k in ("direct_imports", "direct_pool_registered_bytes")):
+                raise RuntimeError("one-sided reads changed the pool registration")
         old = refs[0]
         session.retire(old)
         requests[0].close()
         session.prepare([add(3)])
         check([refs[3]], [(0, 0, 0, 64)], pages[3][:64])
+        if source == "pool":
+            _check_pool_snapshot(session.config, session.stats(), 4, 3)
         try:
             session.transfer([old], [(0, 0, 0, 1)])
         except KeyError:
@@ -67,6 +82,8 @@ def probe(store, session, mode, iterations):
             request.close()
         if requests:
             requests[0].close()
+    if source == "pool":
+        _check_pool_snapshot(session.config, session.stats(), 4, 0)
     for client in (store._reader, store._writer):
         sizes = client.query_object_sizes(keys)
         if len(sizes) != len(keys) or any(sizes):
@@ -88,6 +105,9 @@ def main():
     cfg = json.loads(args.config.read_text())
     if cfg["local"] == cfg["owner"] or cfg.get("backend", "datasystem") != "datasystem":
         parser.error("expected two isolated DataSystem workers")
+    direct = json.loads(args.direct_config.read_text())
+    if direct["owner_id"] != args.owner_id or (direct.get("source") == "pool" and args.mode != "read"):
+        parser.error("wrong owner ID or unsupported pool transfer mode")
     store = open_store(dict(cfg, namespace=ns, expected_owner_id=args.owner_id, durable=False,
                             rh2d_mode="staged", packed_intervals=False, window_bytes=PITCH * 8,
                             integrity_mode="standard"), host_only=True)

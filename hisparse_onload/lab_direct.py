@@ -17,6 +17,7 @@ import numpy as np
 
 from . import lab_control as control
 from .lab_fabric import COUNTERS, Endpoint, LOCAL, READ, WRITE, _Slice, options, pinned_slab
+from .lab_pool import PoolExports, PoolImports, pool_settings
 from .ops import DrainError, _quarantined
 
 PITCH = 37440
@@ -34,16 +35,17 @@ def settings(cfg):
         raise ValueError("invalid owner page budget")
     if type(size) is not int or not 0 < size <= 1 << 30 or size % mmap.PAGESIZE:
         raise ValueError("invalid pinned host slab budget or alignment")
-    if source not in ("borrow", "arena"):
-        raise ValueError("source must be borrow or arena")
+    if source not in ("borrow", "arena", "pool"):
+        raise ValueError("source must be borrow, arena or pool")
+    pool = pool_settings(cfg) if source == "pool" else {}
     entries = cfg.get("binding_cache_entries", 0)
     if type(entries) is not int or not 0 <= entries <= 16:
         raise ValueError("invalid local binding cache size")
     tp_type, compact = cfg.get("tp_type", "rtp"), cfg.get("compact_io", True)
     if tp_type not in ("rtp", "ctp") or type(compact) is not bool:
         raise ValueError("invalid endpoint transport or compact_io")
-    return dict(version=2, source=source, max_pages=pages, slab_bytes=size, tp_type=tp_type,
-                compact_io=compact, **options(cfg))
+    return dict(version=3 if pool else 2, source=source, max_pages=pages, slab_bytes=size, tp_type=tp_type,
+                compact_io=compact, **pool, **options(cfg))
 
 
 def _aligned(n):
@@ -190,6 +192,9 @@ class Owner:
         if mode not in ("read", "write") or store.durable or store.integrity_mode != "standard":
             raise ValueError("Lab exports require volatile standard-integrity pages")
         self.read = mode == "read"
+        self.pool = PoolExports(endpoint, self.config) if self.config["source"] == "pool" else None
+        if self.pool and not self.read:
+            raise ValueError("SHM pool export is READ-only")
         self.owner_id = cfg["owner_id"]
         self.sdk = sys.modules[type(store).__module__]
         self.pages, self.keys, self.sequence = {}, {}, 0
@@ -226,28 +231,41 @@ class Owner:
                 raise ValueError("unsupported or duplicate immutable C4 object")
             keys.add(ref.key)
             items.append((scope, ref))
+        location_start = perf_counter_ns()
         for start in range(0, len(items), 64):
             batch = [ref.key for _, ref in items[start:start+64]]
             locations = self.store._reader.get_object_locations(batch)
             if (len(locations) != len(batch)
                     or any(size != PITCH or set(ids) != {self.owner_id} for size, ids in locations)):
                 raise ValueError("source must be exclusively resident on the declared owner")
-        return items
+        return items, location_start
 
     def prepare(self, records):
         begin = perf_counter_ns()
-        items = self._open(records)
+        items, location_start = self._open(records)
+        checked = perf_counter_ns()
         leases = self.store.acquire_scoped_reads(items)
         acquired = perf_counter_ns()
         installed = []
+        extra = {}
+        copied = 0
         try:
+            if self.pool:
+                live = (binding for binding, _, _ in self.pages.values())
+                mapped, extra = self.pool.install(leases, PITCH, live)
             for index, ((_, ref), lease) in enumerate(zip(items, leases, strict=True)):
                 if not lease.view.readonly or lease.view.nbytes != PITCH:
                     raise ValueError("invalid immutable owner lease")
                 slot = self.slots[-1]
-                if self.arena:
+                segment = None
+                if self.pool:
+                    segment, region, offset = mapped[index]
+                    leases[index] = None
+                elif self.arena:
                     offset = slot * PITCH
+                    copy_started = perf_counter_ns()
                     self.memory[offset:offset+PITCH] = lease.view
+                    copied += perf_counter_ns() - copy_started
                     region = self.arena
                 else:
                     try:
@@ -256,13 +274,14 @@ class Owner:
                         _quarantined.append(lease)
                         leases[index] = None
                         raise
+                    segment = region.wire
                     offset = 0
                     leases[index] = None
                 self.sequence += 1
                 binding = Binding(self.sequence, region, offset, PITCH, None if self.arena else lease)
                 self.pages[binding.ticket] = (binding, ref.key, self.slots.pop())
                 self.keys[ref.key] = binding.ticket
-                installed.append([binding.ticket, binding.offset, None if self.arena else region.wire])
+                installed.append([binding.ticket, binding.offset, segment])
         except BaseException:
             for ticket, _, _ in reversed(installed):
                 self.retire(ticket)
@@ -272,14 +291,17 @@ class Owner:
                 if lease is not None:
                     lease.release()
         return dict(bindings=installed, owner_acquire_ns=acquired - begin,
+                    owner_scope_ns=location_start - begin, owner_location_ns=checked - location_start,
+                    owner_lease_ns=acquired - checked, owner_copy_ns=copied,
                     owner_install_ns=perf_counter_ns() - acquired,
-                    source_copy_bytes=len(items) * PITCH if self.arena else 0)
+                    source_copy_bytes=len(items) * PITCH if self.arena else 0, **extra)
 
     def retire(self, ticket):
         binding, key, slot = self.pages[ticket]
         self.batches.retire(binding)
         if binding.lease is not None:
-            binding.region.close()
+            if not self.pool:
+                binding.region.close()
             binding.lease.release()
         else:
             self.memory[binding.offset:binding.offset + PITCH] = _ZERO_PAGE
@@ -308,6 +330,8 @@ class Owner:
     def close(self):
         if self.closed:
             return
+        if self.pool:
+            self.pool.close()
         for ticket in tuple(self.pages):
             self.retire(ticket)
         if self.destination:
@@ -356,6 +380,8 @@ def serve_session(sock, cfg, make_store, endpoint_factory=Endpoint):
     hello = json.loads(control.receive(sock, 1))
     if hello["settings"] != settings(cfg) or hello["mode"] not in ("read", "write"):
         raise ValueError("inconsistent endpoint settings")
+    if hello["mode"] != "read" and hello["settings"]["source"] == "pool":
+        raise PermissionError("SHM pool session requires READ")
     store = make_store(_namespace(hello["namespace"]))
     owner = Owner(cfg, store, endpoint_factory(cfg), hello["mode"])
     sequence = 1
@@ -374,6 +400,9 @@ def serve_session(sock, cfg, make_store, endpoint_factory=Endpoint):
                 response = owner.dispatch(payload)
             except (ValueError, KeyError, PermissionError, BufferError, OSError) as exc:
                 response = {"error": type(exc).__name__}
+                if isinstance(exc, OSError) and type(exc.errno) is int:
+                    response["errno"] = exc.errno
+                    print(f"OWNER_ERROR errno={exc.errno}", file=sys.stderr, flush=True)
             control.send(sock, sequence, control.encode(response))
     except BaseException as exc:
         if not owner.closed:
@@ -397,10 +426,14 @@ class DirectSession:
         self.active = {}
         self.closed = self.fault = self.report_close = False
         self.destination = None
-        if mode not in ("read", "write"):
-            raise ValueError("invalid transfer mode")
-        namespace = _namespace(namespace)
+        self.pool = PoolImports(endpoint, self.config) if self.config["source"] == "pool" else None
+        if self.pool:
+            self.counts.update(pool_registered_bytes=0, pool_hits=0, pool_register_ns=0,
+                               pool_resolve_ns=0, pool_import_ns=0, imports=0, owner_registrations=0)
         try:
+            if mode not in ("read", "write") or (self.pool and not self.read):
+                raise ValueError("invalid transfer mode or non-READ pool request")
+            namespace = _namespace(namespace)
             self.destination = endpoint.register(slab, LOCAL if self.read else WRITE)
             if self.destination.size != self.config["slab_bytes"]:
                 raise ValueError("wrong DMA slab size")
@@ -467,6 +500,30 @@ class DirectSession:
         begin = perf_counter_ns()
         response = self._request(payload)
         received = perf_counter_ns()
+        if self.pool:
+            try:
+                bound = self.pool.install(response, additions, self.table.values(), self.counts, Binding)
+            except DrainError:
+                self._poison()
+                raise
+            except BaseException:
+                self.close()
+                raise
+            self.table.update(bound)
+        else:
+            self._install_sources(response, additions)
+        self.counts.update(prepare_calls=1, prepared_pages=len(additions), prepare_rpc_ns=received-begin,
+                           install_ns=perf_counter_ns()-received)
+        for name in ("owner_acquire_ns", "owner_install_ns", "source_copy_bytes"):
+            self.counts[name] += response[name]
+        for name in ("owner_scope_ns", "owner_location_ns", "owner_lease_ns", "owner_copy_ns"):
+            if name in response:
+                self.counts[name] += response[name]
+        if not self.pool:
+            self.counts["owner_registrations"] = (1 if self.config["source"] == "arena"
+                                                  else self.counts["prepared_pages"])
+
+    def _install_sources(self, response, additions):
         bindings = response["bindings"]
         used = {b.ticket for b in self.table.values()}
         offsets = {b.offset for b in self.table.values()}
@@ -486,12 +543,6 @@ class DirectSession:
                 region = self.endpoint.imported(wire, ref.size, READ)
                 self.counts["imports"] += 1
             self.table[ref] = Binding(ticket, region, offset, ref.size)
-        self.counts.update(prepare_calls=1, prepared_pages=len(additions), prepare_rpc_ns=received-begin,
-                           install_ns=perf_counter_ns()-received)
-        for name in ("owner_acquire_ns", "owner_install_ns", "source_copy_bytes"):
-            self.counts[name] += response[name]
-        self.counts["owner_registrations"] = (1 if self.config["source"] == "arena"
-                                               else self.counts["prepared_pages"])
 
     def transfer(self, refs, ranges, *, offset=0, capacity=None):
         self._idle(allow_active=True)
@@ -542,7 +593,7 @@ class DirectSession:
         del self.active[offset]
 
     def _drop(self, binding):
-        if binding.region and binding.region is not self.arena:
+        if not self.pool and binding.region and binding.region is not self.arena:
             binding.region.close()
 
     def retire(self, ref):
@@ -568,6 +619,8 @@ class DirectSession:
                 self._drop(binding)
             if self.arena:
                 self.arena.close()
+            if self.pool:
+                self.pool.close()
             response = self._request(control.encode(dict(op="close")))
             if self.report_close:
                 profile = response.pop("owner_profile", None)
@@ -591,6 +644,7 @@ class DirectSession:
     def stats(self):
         arena = self.config["source"] == "arena"
         return dict(direct_entries=len(self.table), direct_closed=int(self.closed),
+                    direct_pool_live_bytes=self.pool.size if self.pool else 0,
                     direct_binding_cache_limit=self.batches.limit,
                     direct_binding_cache_entries=len(self.batches.entries),
                     direct_binding_cache_hits=self.batches.hits, direct_binding_cache_misses=self.batches.misses,
@@ -606,6 +660,8 @@ def open_direct(path, store, mode):
     cfg = json.loads(Path(path).read_text())
     if store.integrity_mode != "standard" or store.durable or mode not in ("read", "write"):
         raise ValueError("Lab direct replay requires volatile standard-integrity pages")
+    if cfg.get("source") == "pool" and mode != "read":
+        raise ValueError("SHM pool mode requires READ")
     ns = _namespace(store._lab_namespace)
     slab = pinned_slab(settings(cfg)["slab_bytes"])
     with socket.create_connection((cfg["host"], cfg["port"]), timeout=10) as raw:

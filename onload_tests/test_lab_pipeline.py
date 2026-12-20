@@ -250,13 +250,18 @@ class CampaignTest(unittest.TestCase):
     def test_cases(self):
         a = SimpleNamespace(sequence="decode", steps=128, iterations=32, warmup=0, fixture=False,
                             tile_pages=8, diagnose=True, fence=False, policy="adaptive")
-        env = {k: k for k in ("LAB", "VLLM", "RESOLVER_LIB", "ATTENTION_LIB", "DS_BASE", "A_ID", "B_ID", "DIRECT_A", "DIRECT_LOOP")}
+        env = {k: k for k in ("LAB", "VLLM", "RESOLVER_LIB", "ATTENTION_LIB", "DS_BASE", "A_ID", "B_ID",
+                            "DIRECT_A", "DIRECT_LOOP", "DIRECT_POOL_A", "DIRECT_LOOP_POOL")}
         for name in cases():
             args = arguments(args_for(a, name, Path("."), env))
             _options(args)
             self.assertTrue(args.worker)
             if name.startswith("loop-"):
-                self.assertEqual((args.placement, str(args.direct_config)), ("local", "DIRECT_LOOP"))
+                endpoint = "DIRECT_LOOP_POOL" if name.startswith("loop-pool-") else "DIRECT_LOOP"
+                self.assertEqual((args.placement, str(args.direct_config)), ("local", endpoint))
+            if name.startswith("pool-"):
+                self.assertEqual((args.placement, str(args.direct_config), args.arm),
+                                 ("remote", "DIRECT_POOL_A", "urma-read"))
         self.assertEqual(plan(["local", "read"], 2), [["local", "read"], ["read", "local"]])
         ci = paired([dict(ns=10)]*8, [dict(ns=7)]*8)["ns"]
         self.assertEqual(ci["paired_ci95_ns"], [-3, -3])

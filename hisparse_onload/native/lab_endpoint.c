@@ -178,8 +178,9 @@ static registration **bucket(urma_target_seg_t *seg)
 static int retain(registration *r, endpoint *e, urma_target_seg_t *seg, bool imported)
 {
     if (!seg) {
+        int error = errno;
         free(r);
-        return -EIO;
+        return error > 0 ? -error : -EIO;
     }
     pthread_mutex_lock(&guard);
     registration **head = bucket(seg);
@@ -217,6 +218,7 @@ int hso_lab_register(void *handle, uint64_t address, uint64_t size, uint32_t tok
     urma_seg_cfg_t cfg = {.va = address, .len = size, .token_value.token = kind ? token : 0};
     cfg.flag.bs.access = attr.bs.access;
     cfg.flag.bs.token_policy = attr.bs.token_policy;
+    errno = 0;
     *seg = urma_register_seg(e->ctx, &cfg);
     int rc = retain(r, e, *seg, false);
     if (rc)
@@ -260,6 +262,7 @@ int hso_lab_import(void *handle, const hso_urma_host_segment *wire, uint32_t kin
     urma_token_t token = {.token = wire->token};
     urma_import_seg_flag_t flags = {.bs = {.access = kind == HSO_LAB_READ ? URMA_ACCESS_READ : URMA_ACCESS_WRITE,
                                            .mapping = URMA_SEG_NOMAP}};
+    errno = 0;
     *seg = urma_import_seg(e->ctx, &remote, &token, 0, flags);
     int rc = retain(r, e, *seg, true);
     if (rc)
@@ -283,7 +286,9 @@ int hso_lab_release_segment(urma_target_seg_t *seg, int imported)
     registration *r = *link;
     int rc = -EINVAL;
     if (r && r->imported == imported) {
-        rc = (imported ? urma_unimport_seg(seg) : urma_unregister_seg(seg)) == URMA_SUCCESS ? 0 : -EIO;
+        errno = 0;
+        urma_status_t status = imported ? urma_unimport_seg(seg) : urma_unregister_seg(seg);
+        rc = status == URMA_SUCCESS ? 0 : -(errno > 0 ? errno : EIO);
         if (!rc) {
             *link = r->next;
             --r->owner->segments;
