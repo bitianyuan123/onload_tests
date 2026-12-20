@@ -1,6 +1,8 @@
 # HiSparse on DataSystem
 
-**R9 最新联调**　[原生多设备 staged 与 RH2D](docs/compat/r9-native-rails.md) · [R5 进度和 R9 快速筛选](docs/compat/r9-fast-field.md) · [B089 bonding 移植和多独立 UDMA](docs/compat/r9-b089-bond.md) · [WR list、SGE 与零拷贝](docs/compat/r9-urma-aggregation.md) · [18 组计数](docs/compat/r9-aggregation-counts.jsonl) · [B WRITE 与 A READ 的实现和边界](docs/compat/r9-direct-read-design.md) · [目录与取数对照](docs/compat/r9-metadata-events.jsonl) · [R5 完成后交给现场 Agent 的完整任务](docs/compat/r9-lease-field.md) · [A/B 读租约与冷读合批](docs/compat/r9-leases.md) · [48 组实测](docs/compat/r9-lease-results.jsonl) · [等待归因](docs/compat/r9-lease-waits.json)
+**R9 持续 decode**　[元数据、传输和 HBM 换入](docs/compat/r9-decode-read.md) · [128 步计数](docs/compat/r9-decode-128.jsonl) · [现场 Agent 完整任务](docs/compat/r9-lease-field.md)
+
+**R9 多口联调**　[原生多设备 staged 与 RH2D](docs/compat/r9-native-rails.md) · [R5 进度和 R9 快速筛选](docs/compat/r9-fast-field.md) · [B089 bonding 移植和多独立 UDMA](docs/compat/r9-b089-bond.md) · [WR list、SGE 与零拷贝](docs/compat/r9-urma-aggregation.md) · [18 组计数](docs/compat/r9-aggregation-counts.jsonl) · [B WRITE 与 A READ 的实现和边界](docs/compat/r9-direct-read-design.md) · [目录与取数对照](docs/compat/r9-metadata-events.jsonl) · [R5 完成后交给现场 Agent 的完整任务](docs/compat/r9-lease-field.md) · [A/B 读租约与冷读合批](docs/compat/r9-leases.md) · [48 组实测](docs/compat/r9-lease-results.jsonl) · [等待归因](docs/compat/r9-lease-waits.json)
 
 **R9 URMA 主存中转**　[外部源码与提交对照](docs/compat/r9-lab-review.md) · [合批、缓存和本地验证](docs/compat/r9-staged-design.md) · [92 组记录](docs/compat/r9-staged-cpu.csv) · [历史专项任务](docs/compat/r9-staged-field.md)
 

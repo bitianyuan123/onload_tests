@@ -1,10 +1,20 @@
-# R9 现场 Agent 完整任务 · R5 进度、原生独立 UDMA 和 RH2D 短测与优化
+# R9 现场 Agent 完整任务 · 128 步元数据、精准取数、vLLM 换入与 RH2D 性能迭代
 
 你在独占的双机推理测试环境工作。A 是带 GPU 的计算节点，B 是历史 KV 的远端内存池。请独立完成 R9 的部署、正确性验证、物理路径证明、持续 decode 与生命周期性能分析、多轮代码优化、复测和本地归档。收到本任务即开始处理，不要只输出计划。
 
+首先保留 R5 已验证的构建、网络、GPU 注册和运行配置。以本页固定版本和当前机器探测为准。旧版 R4 的直通诊断平均每源对象约 457 B，等待释放、授权及绑定占比较大。旧数据只用于提出实验假设，必须用本轮同等尾页、缓存、布局、目标和完成条件复核。
+
 优先复用 R5 原会话。R5 仍在运行时只读查看进度，先反馈当前时间花在哪里。R5 完成后，首要任务是用原厂 UMDK 在 B089 和当前主线验证 DS 原生 staged 与 R9 required 两条路径的独立物理口分流、WR list 和 SGE 聚合。先比较端口 0、端口 1、双口小批轮转和双口大批分片，核心方向为 B WRITE。所有变更保留旧基线。A 主动 READ 是独立实验，不能用 B 发起的 READ 作为 A 读取 GPU 的证据。
 
-**按问题选择测试。** 本文是一份可按条件执行的任务手册。按“进度检查 → 固定版本 → 最小正确性与物理口取证 → 纯换入短测 → 多步短测 → 诊断并改一个变量 → 独立配对复测 → 保留集与归档”的顺序推进。第 2 节原生多设备和短测优先，第 4 节按需提前接通真实服务，第 5 节优先用第 2 节的 onload_pair_screen 做正确性与纯读初筛，第 5 节的 128 步复查只用于稳定性确认，五路完整回放只对决选配置执行。第 2 节 READ、bonding 和全网格专项仅在有对应假设或需要兼容对照时运行。第 3 节针对元数据和本地冷读，第 6 节根据瓶颈取样，不要求每个开关展开全部组合。安全、正确性和真实物理路径不可跳过。区分每批每层时延、所有层累计、发布写回、构建和进程启动。现场未完成部分标出原因，不虚报验收。
+**按问题选择测试。** 本文是一份可按条件执行的任务手册。按“进度检查 → 固定版本 → 最小正确性与物理口取证 → 纯换入短测 → 多步短测 → 诊断并改一个变量 → 独立配对复测 → 保留集与归档”的顺序推进。第 2 节原生多设备和短测优先，第 4 节按需提前接通真实服务，第 5 节优先用第 2 节的 onload_pair_screen 做正确性与纯读初筛，第 5 节的 128 步用于首次访问与稳态对账，不作正式 p99 排名，五路完整回放只对决选配置执行。第 2 节 READ、bonding 和全网格专项仅在有对应假设或需要兼容对照时运行。第 3 节针对元数据和本地冷读，第 6 节根据瓶颈取样，不要求每个开关展开全部组合。安全、正确性和真实物理路径不可跳过。区分每批每层时延、所有层累计、发布写回、构建和进程启动。现场未完成部分标出原因，不虚报验收。
+
+## 本轮优先回答的三个问题
+
+1. **128 步是否还有同步元数据查询。** 给出准入解析次数、每步每层实际目录批次及键数、A Worker Get、A→B 控制 RPC、B 的授权查找、租约与 SDK 调用。给出首步、2–128 步和失效重查的耗时。目录为零但数据请求非零是允许的结果。无事件源应报缺证。
+2. **精准读取能否降低关键路径。** 分开报告唯一源、冷源、计划、物化、CPU 重排、成功 WR、物理端口流量、GPU 目标字节。测同一组输入的整批、分批、分批流水、选区缓存与 RH2D。找出在哪种 payload、命中率和并发下受固定成本、DDR、URMA、PCIe 或 GPU 限制。
+3. **单独的 DRAM→HBM 能否追平 vLLM。** 以真实原生算子为基线，分离 GPU 已有计划、CPU 计划上传、已锁页 UVA、普通逐段提交、真实 SDK 入参。用配对区间报告差值和不确定性。没有原生扩展时先修好扩展，仍不可用则注明缺口。
+
+**第一份反馈先交短测。** 不要等全矩阵、模型或长时间 profiling。完成最小物理取证后执行第 2 节 16 步配对、第 5 节一次 128 步同轨迹核对、第 3 节按 trace 查目录，并行准备独立 GPU 算子对照。计时期间隔离其他测量。给出各阶段已用时间和剩余阻塞项。随后自行修改代码、补测试、复测与归档，继续推进，不停下来等用户回复。
 
 ## 执行授权和 R5 交接
 
@@ -31,7 +41,7 @@
   git -C "$src" remote get-url "$remote" >/dev/null 2>&1 || remote=origin
   git -C "$src" fetch --no-tags "$remote" refs/heads/codex/hisparse-r9-compat
   snapshot=$(mktemp -d)
-  git -C "$src" archive 6bd2ef24216ccac242863e22d9284b1198d43254 onload_tests/__init__.py onload_tests/field_budget.py | tar -x -C "$snapshot"
+  git -C "$src" archive a882e0c2ff9f5a4680a1d862aaf36721509c4fe3 onload_tests/__init__.py onload_tests/field_budget.py | tar -x -C "$snapshot"
   cd "$snapshot"
   python3 -B -S -m onload_tests.field_budget "$job"
 )
@@ -50,7 +60,7 @@ run_matched_r5 screen-auto "$PRIVATE/p2.json" --case origin --rounds 1 --workloa
 
 ## 一、固定代码和部署
 
-先读 [原生多设备架构与接口](r9-native-rails.md)、[短测](r9-fast-field.md)。按需查看 [B089 移植与独立口](r9-b089-bond.md)、[两级聚合与源码证据](r9-urma-aggregation.md)、[双向操作、元数据与验收边界](r9-direct-read-design.md)、[租约设计与开发机实测](r9-leases.md)、[UB/URMA 和 RH2D 重建](rh2d-environment.md)、[B089](urma-b089.md)、[多口实测](rh2d-multirail-field.md)、[原生多区间](r8-datasystem-native.md)、[精确寻址](r9-exact-reads.md)、[回放](rh2d-residency-field.md)、[归档](field-archive.md)。旧手册只取构建、硬件和工具细节，**提交、范围和授权以本页为准**。不要套用 hisparse-lab 的地址、默认关闭 URMA 的脚本或旧分支版本。
+先读 [读路径总览](r9-decode-read.md)、[Worker 路由语义](r9-worker-read.md)、[原生多设备架构与接口](r9-native-rails.md)、[短测](r9-fast-field.md)。按需查看 [B089 移植与独立口](r9-b089-bond.md)、[两级聚合与源码证据](r9-urma-aggregation.md)、[双向操作、元数据与验收边界](r9-direct-read-design.md)、[租约设计与开发机实测](r9-leases.md)、[UB/URMA 和 RH2D 重建](rh2d-environment.md)、[B089](urma-b089.md)、[多口实测](rh2d-multirail-field.md)、[原生多区间](r8-datasystem-native.md)、[精确寻址](r9-exact-reads.md)、[回放](rh2d-residency-field.md)、[归档](field-archive.md)。旧手册只取构建、硬件和工具细节，**提交、范围和授权以本页为准**。不要套用 hisparse-lab 的地址、默认关闭 URMA 的脚本或旧分支版本。
 
 在两机查找既有 clone，缺失时从 `git@github.com:bitianyuan123/onload_tests.git`、`git@github.com:bitianyuan123/yuanrong-datasystem.git`、`git@github.com:bitianyuan123/vllm.git` 拉取。按实际路径设置 `ONLOAD_REPO DS_REPO VLLM_REPO`，都指向仓库根。`RUN_ROOT` 取新的绝对路径，`REMOTE` 默认 bty，clone 默认为 origin 时自行修正。以下命令按阶段执行，失败时保存上下文、诊断并继续，不能因 shell 退出而结束任务。
 
@@ -62,12 +72,12 @@ mkdir -m 700 "$RUN_ROOT"
 export OUT="$RUN_ROOT/evidence"
 mkdir "$OUT"
 branch=codex/hisparse-r9-compat
-h9=6bd2ef24216ccac242863e22d9284b1198d43254
+h9=a882e0c2ff9f5a4680a1d862aaf36721509c4fe3
 v9=dc04679cddbfe6b9966956670a22ed2f51adc46f
 flavor=${DS_FLAVOR:-b089}
 case "$flavor" in
-  b089) d9=e902c0662bca5673f7ef0d0f592a4282e6860c89 ;;
-  mainline) d9=6c2919ca7789085041595a4a1efa749c028e7146 ;;
+  b089) d9=c8e485d45282019ddfc5eb6a2ad67db232015e62 ;;
+  mainline) d9=390680a4c6d2e4dcce241960dd84578d21b8b90b ;;
   *) exit 2 ;;
 esac
 r9_checkout() {
@@ -89,6 +99,8 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 ```
 
+本轮 `GetParam` 增加内部字段，两版均需配套重建并核实 SDK、pybind、客户端动态库及 Worker，不能混用旧二进制。先独立运行 DS 的 `tests/python/test_kv_cache_client.py::TestReadIntervalBatches`，再在专用测试实例运行 `TestKVClientMethods::test_hisparse_exact_packed_memory`，核实单段、混合多段、旧接口对照。检查设备探针指向的实际库，不在正在执行的 R5 实例上换库。
+
 代码固定到上述 SHA，随后的文档提交由 `git archive` 单独提取到 `$RUN_ROOT/docs/compat`，避免读到旧 prompt。先复用现场已跑通的 openEuler、UB 驱动、UMDK、CUDA 和 GPU 驱动。B089 为优先验收版本，主线在独立目录用 `DS_FLAVOR=mainline` 重复，禁止混装 SDK、原生绑定、Worker 和 master。用实际进程加载路径和摘要核对版本。保留 R5 原始状态及其最佳配置作为独立参照，R9 同版内部先做开关消融，避免把升级整体收益归给单项优化。
 
 在 A、B 现场建立独立私有配置，按现有服务自动发现变量。`A_ID B_ID` 是实际 Worker ID。`DS_BASE` 使用 local=A、owner=B、durable=false、足够大窗口和独立 namespace，保留 multirail 参数，无 host_cache，不锁定 owner ID、完整性、读策略和 packed 参数，由矩阵按路径注入。`DS_STAGED` 和 `DS_REQUIRED` 为相同拓扑的专用配置，分别固定 staged 与 required。`DS_LOCAL` 为 local=owner=A。`DS_B_LOCAL` 为 local=owner=B。配置中不要遗留错误的 expected_owner_id。`MANIFEST EVIDENCE_KEY` 按 `onload_tests/replay_evidence.py` 的真实部署字段生成，配对组使用同一密钥并留在现场。每组另记 B 服务配置和运行实例的摘要。
@@ -101,7 +113,7 @@ for key in ("acquire_scoped_sparse_reads", "shares_read_session", "acquire_cache
     assert hasattr(sdk.HiSparseStore, key), key
 PY
 python3 -B -m pytest -q -rs onload_tests/test_r9_*.py \
-  onload_tests/test_{owner_gather,owner_metadata,owner_handles,owner_handle_table,owner_read_exports,owner_priming,registered_transport,portable_onload_probe,residency_extensions,residency_matrix,residency_matched}.py
+  onload_tests/test_{hbm_pair_probe,staged_pipeline,owner_gather,owner_metadata,owner_handles,owner_handle_table,owner_read_exports,owner_priming,registered_transport,portable_onload_probe,residency_extensions,residency_matrix,residency_matched}.py
 ```
 
 先重新构建含 READ、向量提交和原生探针的库。`URMA_INCLUDE_DIR` 与 `URMA_LIBRARY` 指向本次实际使用的配套头文件目录和 liburma 文件。检查依赖解析与动态加载路径，禁止使用测试桩冒充真机。
@@ -511,23 +523,107 @@ r9_wait_trial staged "$DS_LOCAL" exclusive a-exclusive
 
 只用时钟、PID/TID、有效调用窗口、符号和配对完整的系统调用作直接归因。分别报告整轮和采样窗口的 >3 ms 样本分母、等待占比、调度和线程 CPU，核查 dropped/lost、边界截断、首次接收与后续读取。futex 位于 RecvConnReply 只证明线程等待回复，继续下钻到客户端发送/收件、Worker 接收排队、共享内存元数据与引用计数、序列化、唤醒和重新调度。需有同一请求标识或可核实时钟关联才分解跨进程时间。采样工具不可用时自行用对应 tracepoint 和用户态打点补证。
 
+### 同输入拆解与反证实验
+
+第 5 节 128 步 staged 和 required 的 `check-*.json` 生成后，使用下面的审计。要求本组准入 1 次、稳态 0 次 manifest 解析、相同输出及回收，用 `--warmup 0 --seed 917` 保留首触。前缀校验与本节四组 C4 Worker 追踪是不同实验。后者使用私有对象，不计前缀准入。所有诊断轮与干净测速分开。第一次可只完成可用路径，一条路径未通时不要丢掉其他结果。
+
+```bash
+python3 -B -m onload_tests.r9_decode_read_audit --reports \
+  "$OUT/check-staged.json" "$OUT/check-required.json" > "$OUT/admission-128.jsonl"
+```
+
+下列命令各自启动一个独立读者，A 的配置须确认写入 B、读取经过 A、无 host_cache、没有冲突的 profile 设置。配置文件中已显式指定的参数可能优先于环境变量。每组使用不同 `LABEL` 目录，关闭诊断之外的详细日志。先固定单口和 Worker 策略，再按需对优胜者复查双口。短测环境使用原始 UMDK。
+
+```bash
+r9_read_arms() (
+  set -eu
+  local dir="$RUN_ROOT/read-$LABEL"
+  mkdir -m 700 "$dir"
+  export HISPARSE_INTEGRITY_MODE=1 HISPARSE_SPARSE_CHUNK_BYTES=0 HISPARSE_CHUNK_INDEX_MAX_BPS=0
+  export HISPARSE_PACKED_INTERVALS=1 HISPARSE_BATCH_ACQUIRE=1 HISPARSE_SHARE_RANGES=1
+  export HISPARSE_PACKED_SINGLETONS=0 HISPARSE_STAGED_PIPELINE=0 HISPARSE_UVA_MIN_SPANS=0
+  unset HISPARSE_STAGED_CACHE_BYTES HISPARSE_STAGED_LEASE_BYTES HISPARSE_STAGED_LEASE_RESERVE_BYTES
+  unset HISPARSE_STAGED_RANGE_CACHE_BYTES HISPARSE_STAGED_ACQUIRE_PAGES HISPARSE_STAGED_SUBMIT_PAGES
+  unset HISPARSE_READ_PROMOTE_RANGES HISPARSE_READ_PROMOTE_BUDGET_BYTES HISPARSE_INTEGRITY_SAMPLE_BPS
+  local -a probe=(python3 -B -m onload_tests.portable_onload_probe --config "$DS_STAGED"
+    --mode staged --device cuda --seed 917 --warmup 0 --steps 128 --page-rows 64 --row-bytes 576
+    --objects 4 --pattern mixed)
+  local name
+  for name in page exact split pipeline cache; do
+    (
+      export HISPARSE_READ_POLICY=3
+      case "$name" in
+        page) export HISPARSE_READ_POLICY=0 ;;
+        split|pipeline)
+          export HISPARSE_STAGED_ACQUIRE_PAGES=4 HISPARSE_STAGED_SUBMIT_PAGES=4
+          if [[ $name == pipeline ]]; then export HISPARSE_STAGED_PIPELINE=1; fi ;;
+        cache) export HISPARSE_STAGED_RANGE_CACHE_BYTES=4194304 ;;
+      esac
+      "${probe[@]}" --fanout 2 --ranges 3 > "$dir/$name.json"
+    )
+  done
+  python3 -B -m onload_tests.r9_decode_read_audit --reports \
+    "$dir"/{page,exact,split,pipeline,cache}.json > "$dir/result.jsonl"
+  for name in 0 1; do
+    HISPARSE_PACKED_SINGLETONS="$name" HISPARSE_READ_POLICY=3 \
+      "${probe[@]}" --fanout 1 --ranges 1 > "$dir/single-$name.json"
+  done
+  python3 -B -m onload_tests.r9_decode_read_audit --reports "$dir"/single-{0,1}.json > "$dir/single.jsonl"
+  python3 - "$dir" <<'PY'
+from pathlib import Path
+import json, sys
+def counters(name):
+    return json.loads((Path(sys.argv[1]) / (name + ".json")).read_text())["evidence"]
+assert counters("pipeline")["transfer"]["read_pipeline_submitted"] > 0
+assert not counters("single-0")["sdk"].get("read_packed_singleton_calls")
+s = counters("single-1")["sdk"]
+assert s["read_packed_singleton_calls"] == s["read_native_calls"] > 0
+assert s["read_packed_singleton_keys"] == s["read_native_keys"]
+PY
+)
+r9_read_arms
+```
+
+- 五组输出摘要与 [CPU 同输入计数](r9-decode-128.jsonl) 核对。每步源 9,216 B，目标 13,824 B。记录每组启动、准入、取数、释放、回收耗时，按首步与后续分开。工具的 `steps.first` 和 `steps.after_first` 分开记录首个测量步与其余步。诊断时可追加 `--step-output 路径`，在计时段外取计数差，回收后输出 JSONL，每步保留轨迹组、wall、call、thread CPU 和 evidence。缓存容量等瞬时值不能累加。干净复测移除此参数。严禁把 `directory_queries=null` 当零。用独立 Worker 观测判断查表与取数关系。
+- `single-0/1` 每键仅一行，以旧 ReadIntervals 和新 packed 显式选择配对。确认 A/B 实际进入对应路径、URMA WR 字节和目录变化。开启时必须配套新客户端。若 native 次数与预期不同，先检查 reader 配置、键类型、拆包和回退。此组目标字节与上面五组不同，不混排。
+- `split/pipeline` 固定两批。比较 `read_pipeline_submitted, read_pipeline_service_ns, read_pipeline_wait_ns, read_pipeline_window_retries`、主线程和后台线程合计 CPU、排队和驻留峰值。窗口不足、短读和消费失败必须验证。若对分批串行有益但输给全批，保留全批。缓存要另测低于工作集的 1/32、1/8、1/2 预算和冷启动、滑动、突发热点，按冷源差集、重排字节及 TTL 解释收益。
+- required 由 A 的 `rh2d_multirail.gather_plan_cache_spans` 和 B 的 `OwnerGatherService(..., gather_plan_cache_spans=...)` 独立设置。以 0/0 对 4096/4096，有收益再分 4096/0 和 0/4096，固定聚合、预借和在途预算。A 诊断用 `profile=true` 和 `rh2d_multirail.time_control_calls=true`。对固定、滑动和随机缺行逐批读 `device_plan_* / owner_plan_* / device_queue_ns / owner_queue_ns / device_rpc_ns / owner_claim_ns / owner_acquire_ns / owner_bind_ns / owner_transfer_ns / visibility_ns`。旧服务缺字段要重建。几何命中时仍检查撤权、换代、源及目标越界，授权不能复用。参见 [B 端读与写规划](r9-owner-read.md)。
+- 把真实单口 0、单口 1、双口的 WR payload 和 post 数对齐到该批的 SGE、CQE、poll 数、通知唤醒、空轮询、每口在途峰值和端口计数。以[计量定义](r9-decode-read.md)统一 U 为唯一源，C 为冷源，P 为计划，M 为实际物化，W 为成功 WR payload，D 为目标字节。用按请求或批分类的直方图，不用均值推断聚合。对相同目的拓扑独立扫描 SGE、链长、CQ batch、并发 1/2/4/8/16、总在途；与本 NUMA 的 DDR、对应包长的 URMA 主存写和 GPU 写基线比较。在增吞吐时同时报告排队 p99。缺硬件 doorbell 证据只能称 post 次数。
+
+### GPU 原生算子单独对照
+
+在 A 核实对应 vLLM 编译扩展并按实际 GPU 架构编译共享库。脚本默认 sm_89。使用独立目录，先测一组，随后覆盖 1/4/16/64/128 个有效片段和不同 batch。100 步只做初筛，决选使用至少 1000 个有效样本、多轮交替与留出种子。
+
+```bash
+bash onload_tests/compile_cuda.sh shared "$RUN_ROOT/hbm-native"
+export HISPARSE_OPS_LIBRARY="$RUN_ROOT/hbm-native/libhisparse_copy.so"
+nm -D --defined-only "$HISPARSE_OPS_LIBRARY" | grep hisparse_gather_uva
+python3 -B -m onload_tests.hbm_pair_probe --rows 64 --miss 16 --batch 1 \
+  --row-bytes 576 --warmup 10 --steps 100 --seed 917 --output "$OUT/hbm-$LABEL.json"
+```
+
+核验五臂逐字节与哨兵。`vllm_device` 用原始 GPU 计划，`vllm_upload` 加上传，`uva_preplanned` 使用已有描述符，`torch_copy` 和 `uva` 包含通用地址规划。分别报告 wall、submit、thread CPU、stream 时间。CUDA event 区间可能包含 CPU 供给不足造成的流空闲，另用短 GPU 时间线判定纯 kernel 时间。退出 77 是能力缺失。真实 DS 路径固定 `HISPARSE_PACK_READS=1 HISPARSE_MAP_HOST=0` 比较 `HISPARSE_UVA_MIN_SPANS=0/4`，报告 `read_uva_batches/spans/selected_bytes/fallbacks`。原生 SDK 裸 SHM 无 CUDA 生命周期证明时必须保留原路，单独测已注册缓存命中，不得把回退当加速。若只在端到端慢，优先分析 CPU 导出、Worker、源准备和同步，避免仅优化 kernel。详见[同输入测试边界](r9-hbm-path.md)。
+
+
 ### 目录查询和数据读取分开验收
 
-在 A 配置 staged 远端单 owner，B 源对象仅在 B，A 无全量副本。为隔离诊断轮开启 `--hisparse_owner_hint_trace=true --v=1`，对比 `--hisparse_owner_hint_entries=0` 与 `4096`，两次均设 `--hisparse_owner_hint_ttl_ms=10000`。配置是 Worker 启动参数，每组独立启动与确认。`--slots` 只记录原值。确保同一请求可通过合规的现场内部日志访问方式核对 A access、A INFO 和 B INFO。真实离机传输始终禁止。无法合看时在两侧按 trace 分别聚合后在现场核对，明确缺证项。
+在 A 配置 staged 远端单 owner，B 源对象仅在 B，A 无全量副本。为隔离诊断轮开启 `--hisparse_owner_hint_trace=true --v=1`，按 `entries/ways=0/0、4096/1、4096/4` 三组对照，分别设置 Worker 的 `--hisparse_owner_hint_entries` 与 `--hisparse_owner_hint_ways`。关闭时只设 entries=0，扫描器记录 ways=0。各组均设 `--hisparse_owner_hint_ttl_ms=10000`。配置是 Worker 启动参数，每组独立启动与确认。`--slots` 只记录原值。确保同一请求可通过合规的现场内部日志访问方式核对 A access、A INFO 和 B INFO。真实离机传输始终禁止。无法合看时在两侧按 trace 分别聚合后在现场核对，明确缺证项。
 
 ```bash
 # 每次按当前实际 Worker 配置设置 SLOTS。先 run，等日志落盘后 scan
-trace_dir="$RUN_ROOT/packed-$LABEL-$SLOTS"
+trace_dir="$RUN_ROOT/packed-$LABEL-$SLOTS-$WAYS"
 mkdir -m 700 "$trace_dir"
-python3 -B -m onload_tests.r9_packed_trace run --config "$DS_STAGED" \
+HISPARSE_STAGED_PIPELINE=0 python3 -B -m onload_tests.r9_packed_trace run --steps 128 --config "$DS_STAGED" \
   --output "$trace_dir/trials.json"
 python3 -B -m onload_tests.r9_packed_trace scan \
-  --trials "$trace_dir/trials.json" --slots "$SLOTS" --rails "$RAILS" \
+  --trials "$trace_dir/trials.json" --slots "$SLOTS" --ways "$WAYS" --rails "$RAILS" --details "$trace_dir/detail.jsonl" \
   --a-access "$A_ACCESS" --a-info "$A_INFO" --b-info "$B_INFO" \
-  --output "$OUT/packed-$LABEL-$SLOTS.jsonl"
+  --output "$OUT/packed-$LABEL-$SLOTS-$WAYS.jsonl"
 ```
 
-与[开发机八组结果](r9-metadata-events.jsonl)逐项对照。关注 `query_keys,worker_get,owner_calls,dma_batches,full_hit_batches`。本机 shift 的目录键次 96→4，取数仍是 24 批。mixed 的 A 选区命中使取数减至 3 批。真实站点单独核对 `dma_batches` 和硬件流量。刷新、缺日志、多 owner、重复行或跨版本格式变化会使严格扫描失败，保留原始证据并在诊断组定位原因，禁止通过修改预期计数制造通过。诊断开关和详细日志在正式计时前关闭。
+按 case/step 保存 A 的 `local_ns, hint_ns, query_ns, route_ns, fetch_ns` 及 B 的 `owner_pin_ns, owner_copy_or_plan_ns, owner_post_wait_ns`。B 的微秒转纳秒后精度仍为微秒。分别列 `after_first_query_keys, after_first_query_ns, directory_batches, data_without_directory_batches`，在未跨 TTL 且路由稳定的 shift 轨迹中核实 2–128 步是否不再查目录。出现额外查询时区分新键、到期、冲突、迁移和错误重试。再主动验证跨 TTL、迁移与旧版本拒绝。日志字段重叠不能直接相加。
+
+与[开发机八组结果](r9-metadata-events.jsonl)逐项对照。关注 `query_keys,worker_get,owner_calls,dma_batches,full_hit_batches`。原记录仅 24 步，本机 shift 的目录键次 96→4，取数仍是 24 批。mixed 的 A 选区命中使取数减至 3 批。真实站点单独核对 `dma_batches` 和硬件流量。刷新、缺日志、多 owner、重复行或跨版本格式变化会使严格扫描失败，保留原始证据并在诊断组定位原因，禁止通过修改预期计数制造通过。诊断开关和详细日志在正式计时前关闭。
 
 
 ### staged 精准读取的 B 端聚合
@@ -609,8 +705,8 @@ def start_owner(open_reader, limits, claim, rails, transport_limits, registratio
     file="$DS_STAGED"
     if [[ $mode = required ]]; then file="$DS_REQUIRED"; fi
     python3 -B -m onload_tests.portable_onload_probe --config "$file" --mode "$mode" \
-      --device cuda --pattern mixed --seed 1 --objects 4 --fanout 2 --ranges 3 \
-      --page-rows 64 --row-bytes 576 --warmup 16 --steps 128 > "$OUT/check-$mode.json"
+      --device cuda --pattern mixed --seed 917 --objects 4 --fanout 2 --ranges 3 \
+      --page-rows 64 --row-bytes 576 --warmup 0 --steps 128 --step-output "$RUN_ROOT/$mode-steps.jsonl" > "$OUT/check-$mode.json"
   done
   python3 - "$OUT" <<'PY'
 from pathlib import Path
@@ -678,6 +774,8 @@ python3 -B -m onload_tests.residency_matched compare --group strategy \
 7. **持续迭代。** 按证据选瓶颈，先写预测与反证条件，再改代码并补回归、故障测试、独立复测。冷调用多就查 scope 共享、窗口拆批与 Worker 排队。物化过高就查区间、校验对齐和选区重用。重组代价高就测试旁路及容量。全热仍慢就看授权、注册、H2D、CQ 等待和提交线程。进一步比较队深、WR/SGE/CQE 聚合、NUMA、唤醒、批量和异步封页。不得削弱授权、校验契约、完成和回收条件换取数字。保留超过噪声且无明显正确性、容量、吞吐、长尾或 CPU 退化的修改，更新当前最佳；否则记录负结果并回滚自己的候选。重新找下一瓶颈，不在首个改进处停止。有效方向穷尽或连续独立复测无法改善时，在干净基线上按顺序重放保留补丁、复测留出集，核验恢复步骤。
 
 ## 七、仅在现场归档并汇报
+
+输出结论时先给一张五路径总表，再给三张可核验的表。第一张按首步、后续冷批、全热、过期、迁移拆元数据与控制请求。第二张按布局、miss、口数和路径给 U/C/P/M/W/D、WR/SGE/CQE 与有效带宽。第三张列五种本机算子对照、原生与接入后端到端差异及主要增量来源。每项附版本、轨迹、样本数、物理证据、对照、独立复验、限制及后续动作。附短测耗时分解，注明 R5 在哪一阶段消耗时间。分别指出每条路径保留的开关、适用范围和退化条件。
 
 A、B 和所有实验合并后，**最终交付最多 50 个 UTF-8 纯文本文件，每个最多 5,000 行，每行最多 16 KiB**。中间原始数据只在现场私有临时区。不得归档二进制、perf.data、原始 trace、压缩包、编码二进制、地址、密钥、完整环境、可还原对象、原始业务数据。先用 [field_archive](field-archive.md) 做 plan/build/verify，给本轮探针、补丁和负结果预留文件名额，再核对整个交付目录。不可通过超长行、分目录或多包规避总限制。
 

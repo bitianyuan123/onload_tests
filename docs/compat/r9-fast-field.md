@@ -1,6 +1,6 @@
 # R5 进度复核与 R9 快速筛选
 
-[现场完整任务](r9-lease-field.md) · [R5 原测试方案](residency-r5-field.md) · [R4 数据复核](residency-r4-review-and-r5.md)
+[128 步持续换入分析](r9-decode-read.md) · [现场完整任务](r9-lease-field.md) · [R5 原测试方案](residency-r5-field.md) · [R4 数据复核](residency-r4-review-and-r5.md)
 
 ## 先分清一次换入与一轮测试
 

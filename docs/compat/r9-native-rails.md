@@ -1,6 +1,6 @@
 # R9 原生多设备 URMA 换入设计
 
-[现场任务](r9-lease-field.md) · [R5 进度和 R9 短测](r9-fast-field.md) · [验证记录](r9-native-checks.txt) · [WR 与 SGE](r9-urma-aggregation.md) · [可选 bonding 对照](r9-b089-bond.md)
+[128 步持续换入分析](r9-decode-read.md) · [现场任务](r9-lease-field.md) · [R5 进度和 R9 短测](r9-fast-field.md) · [验证记录](r9-native-checks.txt) · [WR 与 SGE](r9-urma-aggregation.md) · [可选 bonding 对照](r9-b089-bond.md)
 
 ## 需求与结论
 

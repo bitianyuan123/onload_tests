@@ -254,7 +254,7 @@ stateDiagram-v2
 
 ### 实现边界、并发与恢复
 
-**DataSystem B089 与主线。** 共享实现见 [page_store.py](../../hisparse_onload/page_store.py)，两个 SDK 各保留其存在性查询方式。Python 识别两种内存键，worker 只扩展合法键解析。沿用现有 packed v1 RPC、长度和版本检查，单键单段仍可走普通 ReadIntervals。位置提示与完整副本分开。一次原生调用可以包含多个键，跨分区仍可能拆成多个元数据 RPC。单键超过 256 段或多段超过 64 MiB 时按原有空隙切批，批总数还受 10,000 段限制。分批允许多次定位和读保护，不能承诺全程只有一把原生锁。
+**DataSystem B089 与主线。** 共享实现见 [page_store.py](../../hisparse_onload/page_store.py)，两个 SDK 各保留其存在性查询方式。Python 识别两种内存键，worker 只扩展合法键解析。沿用现有 packed v1 RPC、长度和版本检查，每键单段默认走普通 ReadIntervals。当前 R9 支持同时开启 `HISPARSE_PACKED_INTERVALS=1 HISPARSE_PACKED_SINGLETONS=1` 让全单段批也进入 packed，详见[读路径与计量](r9-decode-read.md)。位置提示与完整副本分开。一次原生调用可以包含多个键，跨分区仍可能拆成多个元数据 RPC。单键超过 256 段或多段超过 64 MiB 时按原有空隙切批，批总数还受 10,000 段限制。分批允许多次定位和读保护，不能承诺全程只有一把原生锁。
 
 **空间。** 顺序拆批时保留紧凑结果，复用当前分片临时空间，按最大分片预留。512 个相隔一字节的单字节段需要 512 + 256 B，两个原生批次，一个最终视图。`sparse_split_bytes` 已含于 `sparse_copy_bytes`。未开启 packed 的分轮拼装还要计入分散源。B 端对授权预算独立保守检查。SDK 窗口是逻辑物化预算，进程 RSS 还包括原生 SHM、队列、注册区和元数据。容量不足时可在提交前拆分独立需求，单项不足则显式拒绝，不补洞也不扩大本地池。
 
