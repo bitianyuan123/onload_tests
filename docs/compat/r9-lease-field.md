@@ -1,8 +1,8 @@
-# R9 现场 Agent 完整任务 · R5 交接、URMA 两级聚合、零拷贝与双向性能优化
+# R9 现场 Agent 完整任务 · R5 交接、B089 bonding 移植与独立 UDMA 对照
 
 你在独占的双机推理测试环境工作。A 是带 GPU 的计算节点，B 是历史 KV 的远端内存池。请独立完成 R9 的部署、正确性验证、物理路径证明、持续 decode 与生命周期性能分析、多轮代码优化、复测和本地归档。收到本任务即开始处理，不要只输出计划。
 
-本轮独立验证 WR list 和单 WR 多 SGE，目标是让稳态免同步元数据查询，比较零拷贝和预算内的少量复制，找出真实 decode p99、CPU 与容量的最佳组合。保留已验证方向的 B WRITE 并独立探索 A 主动 READ。先验证物理路径和可见性，再测同一缺行分布的 p99 和 CPU，最后接入实际回放。优先复用正在跑 R5 的原会话，单独新开会话时以本文重建上下文。既有五路径基线保持原定义。不得将历史 B 发起的反向 READ 记作 A READ GPU 成功。
+本轮新增 B089 原版 bonding、B089 链表移植版和独立单口、双口 UDMA 四组配对实验。先证明真实路径与故障安全，再区分 WR list、SGE、提交深度与 CQ 的贡献，目标是让稳态免同步元数据查询，比较零拷贝和预算内的少量复制，找出真实 decode p99、CPU 与容量的最佳组合。保留已验证方向的 B WRITE 并独立探索 A 主动 READ。先验证物理路径和可见性，再测同一缺行分布的 p99 和 CPU，最后接入实际回放。优先复用正在跑 R5 的原会话，单独新开会话时以本文重建上下文。既有五路径基线保持原定义。不得将历史 B 发起的反向 READ 记作 A READ GPU 成功。
 
 ## 执行授权和 R5 交接
 
@@ -15,7 +15,7 @@
 
 ## 一、固定代码和部署
 
-先读 [两级聚合与源码证据](r9-urma-aggregation.md)、[双向操作、元数据与验收边界](r9-direct-read-design.md)、[租约设计与开发机实测](r9-leases.md)、[UB/URMA 和 RH2D 重建](rh2d-environment.md)、[B089](urma-b089.md)、[多口实测](rh2d-multirail-field.md)、[原生多区间](r8-datasystem-native.md)、[精确寻址](r9-exact-reads.md)、[回放](rh2d-residency-field.md)、[归档](field-archive.md)。旧手册只取构建、硬件和工具细节，**提交、范围和授权以本页为准**。不要套用 hisparse-lab 的地址、默认关闭 URMA 的脚本或旧分支版本。
+先读 [B089 移植与独立口](r9-b089-bond.md)、[两级聚合与源码证据](r9-urma-aggregation.md)、[双向操作、元数据与验收边界](r9-direct-read-design.md)、[租约设计与开发机实测](r9-leases.md)、[UB/URMA 和 RH2D 重建](rh2d-environment.md)、[B089](urma-b089.md)、[多口实测](rh2d-multirail-field.md)、[原生多区间](r8-datasystem-native.md)、[精确寻址](r9-exact-reads.md)、[回放](rh2d-residency-field.md)、[归档](field-archive.md)。旧手册只取构建、硬件和工具细节，**提交、范围和授权以本页为准**。不要套用 hisparse-lab 的地址、默认关闭 URMA 的脚本或旧分支版本。
 
 在两机查找既有 clone，缺失时从 `git@github.com:bitianyuan123/onload_tests.git`、`git@github.com:bitianyuan123/yuanrong-datasystem.git`、`git@github.com:bitianyuan123/vllm.git` 拉取。按实际路径设置 `ONLOAD_REPO DS_REPO VLLM_REPO`，都指向仓库根。`RUN_ROOT` 取新的绝对路径，`REMOTE` 默认 bty，clone 默认为 origin 时自行修正。以下命令按阶段执行，失败时保存上下文、诊断并继续，不能因 shell 退出而结束任务。
 
@@ -27,7 +27,7 @@ mkdir -m 700 "$RUN_ROOT"
 export OUT="$RUN_ROOT/evidence"
 mkdir "$OUT"
 branch=codex/hisparse-r9-compat
-h9=bae256a9a8c32c7d7f3a0de5f042b92eb0fff41c
+h9=f5fca85244544f6571bd0352e9c93e106bf2d507
 v9=dc04679cddbfe6b9966956670a22ed2f51adc46f
 flavor=${DS_FLAVOR:-b089}
 case "$flavor" in
@@ -172,9 +172,79 @@ r9_direction write gpu clustered guarded check 32 0 || echo "inspect GPU WRITE s
 **故障和后续。** 测错误 generation、回执错位、撤销后读、区间重叠、短完成、单路错误、断连、在途退出和隔离区回收。危险故障先用注入回调和 CPU mock。只在支持设备级撤权的专属测试段进行真实撤权。若 A READ GPU 实证通过，在现场独立 provider 上串接真实缺行计划，按源授权分组、去重扇出、保留同一步补齐和失败屏蔽，作为独立附加臂测整层 p99。若仅主存可用，另测双注册窗口直入加 H2D。仓库的 `required` 仍指 B WRITE，禁止自动降级、替换或混合统计。
 
 
+### B089 多设备 bonding 与独立 UDMA 的专项验收
+
+先测原版，保留原始基线。此次远端仓库在 `compat/umdk-b089` 提供可重放的 B089 补丁、校验、故障测试及私有加载脚本。读[源码、实现边界和开发机计数](r9-b089-bond.md)。硬件可用性、单臂测通和配对验收分别判定。不能因为某个硬件模式失败而结束整个任务。
+
+**准备插件。** 优先找本机按发行包完成准备的 B089 源码，设置 `B089_SRC` 指向其根目录，下面应有 `src/urma`。找不到时按 [B089 版本复原](urma-b089.md) 的第一节，以现场可用的 `src-openeuler/umdk@a3326ec4de8fba5abf6a1aff5e03161e5564c54a` 或匹配的 SRPM 恢复 Source0 和全部 198 个补丁。禁止把上游 25.12.0 标签或新 UMDK 直接当作此基线。校验不符时先定位打包差异，独立重建并复核，禁止跳过校验或强打补丁。若受现场取源限制，保留阻塞记录并继续独立设备和原版组。
+
+```bash
+cd "$RUN_ROOT/onload"
+export KIT="$PWD/compat/umdk-b089" UBWORK="$RUN_ROOT/ubagg"
+mkdir -m 700 "$UBWORK"
+bash "$KIT/prepare.sh" "$B089_SRC" "$UBWORK/src"
+SANITIZE=1 bash "$KIT/verify.sh" "$UBWORK/src"
+cmake -S "$UBWORK/src/src" -B "$UBWORK/build" \
+  -DBUILD_ALL=disable -DBUILD_URMA=enable -DUB_AGG=enable \
+  -DBUILD_UDMA=disable -DBUILD_DEBUG=off
+cmake --build "$UBWORK/build" --target urma_ubagg --parallel 2
+export CANDIDATE="$UBWORK/build/urma/lib/urma/bond/liburma_ubagg.so.0"
+export STOCK=/usr/lib64/urma/liburma_ubagg.so.0
+file -L "$STOCK" "$CANDIDATE"
+sha256sum "$STOCK" "$CANDIDATE"
+for lib in "$STOCK" "$CANDIDATE"; do
+  readelf -d "$lib" | grep -E 'SONAME|NEEDED|RUNPATH|RPATH'
+done
+python3 -B -m pytest -q onload_tests/test_r9_bond_compare.py \
+  onload_tests/test_owner_gather.py onload_tests/test_urma_pull.py \
+  onload_tests/test_provider_preflight.py onload_tests/test_rail_plan.py
+```
+
+只在独立测试进程或容器挂载新插件，不覆盖系统库，不改宿主默认设备。先确认硬件、驱动、插件版本和设备拓扑一致。`prepare.sh` 创建新的源副本并跑 CPU 模拟，`SANITIZE=1` 缺运行库时记录后补齐，单独报告。若发行版实际路径不同，按进程映射调整 `STOCK` 和 `URMA_STOCK_PLUGIN`。有多个不同插件副本或不能使用私有挂载时，改用隔离容器单文件 bind 并纠正加载路径。DS 可按绝对路径打开插件，不能只设置 LD_LIBRARY_PATH。测试进程必须直接由包装器启动，不能向外部 systemd 发启动请求后假定继承同一挂载。退出前验证全部 WR、注册和租约已排空。
+
+```bash
+export URMA_STOCK_PLUGIN="$STOCK"
+r9_bond_launch() {
+  local lib=$1 sub=$2 sge_slots=$3
+  shift 3
+  URMA_BOND_RW_BATCH="$sub" URMA_BOND_RW_SGE="$sge_slots" \
+    bash "$KIT/run-provider.sh" "$lib" "$@"
+}
+# 验证私有挂载与还原。以下两条的哈希应分别等于候选和原版
+r9_bond_launch "$CANDIDATE" 4 0 sha256sum "$STOCK"
+sha256sum "$STOCK"
+# 把实际服务或独立探针命令作为后续实参。基线也在全新进程中启动
+# r9_bond_launch "$STOCK" 0 0 "$SERVICE" "$@"
+# r9_bond_launch "$CANDIDATE" 4 2 "$SERVICE" "$@"
+```
+
+A、B 分别在需要用虚拟设备的进程加载匹配版本。B WRITE 的发起端在 B，A READ 在 A，DS staged 的远端 packed 发送在 B Worker。执行前检查每个进程的 `/proc/PID/maps`、`/proc/PID/root` 下插件内容哈希、SONAME、实际环境变量和物理端口归属。若看不到插件、加载了两份、走了 standalone、混合 WR、has_drv_ext 或其他非适用 flag，不能认定新路径生效。以实际的调用栈和下层 WR List 长度验证。
+
+**每个目标独立按下面顺序完成。**
+
+1. 在已验收的主存 WRITE、主存 READ、B→A GPU WRITE、条件允许的 A 主动 READ GPU 和真实 staged、required 回放上，分别测试 `bond-stock`、`bond-list`、`rail-1`、`rail-2`。GPU 单口先做字节和可见性检查，再验双口并发写不重叠区域。链路不合法、GPU 无法经虚拟设备注册等情况按具体路径标记 BLOCKED，继续其余路径。bonding 选择真正多设备 balance；active-backup 只做恢复对照，不能充当双口负载均衡。两条独立 rail 分别绑定不同物理 UDMA/EID、独立 SQ/CQ、相同源版本与受限目标，验证映射和端口计数。两条同一虚拟设备上的连接不能当作独立物理口。
+2. 用同一提供方、库和序列对照发行版及移植库关闭开关的结果。然后在上面的原生探针固定 `--segments 96 --segment-bytes 584 --sge 1 --depth 32 --chain 32 --cq-batch 16`。先令 `URMA_BOND_RW_SGE=0`，扫新插件的 `URMA_BOND_RW_BATCH=1,2,4,8,16,32`，每组重启发起进程。每轮期望 96 WR、96 CQE、3 次逻辑 post，无重试且链完整时预计下层分别 96、48、24、12、6、3 次。独立核验真实路径，按实际完成判断。再在合适子链下扫 SGE 缓存 0/1/2/4/8/13，测描述符 malloc/free、队列驻留、锁等待和 CPU 开销，区分描述符预留与单个 WR 实际 SGE 数。超过 2 MiB/Jetty 等限制会绕过缓存。改变 WR 数时相应调整 segments，保证能填满预期链。
+3. 独立双口先测相同总在途和总 CPU 预算，后测每口固定资源。WRITE 在 `rh2d_multirail` 设置 `batch_routing="contiguous"`，需同时用 v4 的 `owner_aggregation={"mode":"vector"}` 与正数 `device_gather_limit`。READ 给 `open_read_session` 显式传 `batch_routing="contiguous"`。对照 `legacy`。每组分别设置并记录 `stripe_threshold_bytes=1/2048/8192/65536`。读写入口的历史默认阈值不同，不能依赖默认值。小于阈值时同一个请求可能只使用一口，另做多请求和无 ID 整批轮转。务必补 32 对象、每对象一条 C4 行、总 18,688 B、每 WR 8192 B、4 SGE、连续目的、阈值 8192 B 的真实回放。4,672 B 的单页探针不能替代这组测试。
+4. 原生 DS packed Get 的一次 gather 仍使用一个 Jetty。比较其两种 bonding 时保持 `--hisparse_packed_chain`、`--hisparse_packed_sge`、merge 和 A 端窗口一致。外部 provider 的独立双口写主存单列。只有接入相同 Worker 数据和控制流程、相同窗口与 H2D 之后才能声称完成该路径的端到端多口对照。不得混用纯传输和整个 staged 的 p99。
+5. 注入部分提交、乱序、旧 ID 迟到、单口无效、单口错误、重发失败和缺失映射。核实仅接受前缀可有完成，单条重发未带上下一条，全部可归属且无重复成功。未知结果保留源和目标、拒绝新请求，按硬件撤权及排空程序恢复，禁止盲重发。真实断链只在独立测试数据口且已排除管理链路后执行。加测缓存超预算、并发压力及回收后复用。使用专用 Jetty、单 CQ 消费者，禁止在共享业务上下文开启实验开关。
+
+**同配置配对和证据汇总。** 在下文原生与 C4 探针接通后执行。`site_aggregation` 从单独的本地配置读取本节额外参数并记录实际值，保持原 `.aggregation` 字典字段不变。每份文件只比较一个共同配置和工作负载。`bond-list` 每个子链和 SGE 缓存配置各生成一份对照，独立口路由和阈值也不混轮。先分别测候选，再在同一留出集复验。四臂轮换顺序，至少 3 轮、决选 5 轮，每轮不少于 1,000 个有效样本，先跑 A/A。
+
+```bash
+python3 -B -m onload_tests.r9_bond_compare --template >"$UBWORK/template.json"
+# 在现场将采集结果按模板写入每个 case 的 JSONL，文件名包含策略和阈值
+r9_bond_report() {
+  python3 -B -m onload_tests.r9_bond_compare \
+    --runs "$UBWORK/$1.jsonl" --output "$UBWORK/$1.report.json"
+}
+```
+
+- 用 `from_sweep(recipe,row,arm=...,phase=...,common_sha256=...,build_sha256=...,batch_routing=...,stripe_threshold_bytes=...,bond_batch=...,bond_sge=...,cpu_a_ns=...,cpu_b_ns=...,ports=...,doorbells=...,retries=...)` 对接本轮 C4 sweep 的 plan 和单行 runs。`common_sha256` 覆盖公共代码、工作负载设置、硬件和 CPU 限额，排除实验变量。`build_sha256` 取实际加载的对应 provider。记录同版本换参数的真实值，只有 `bond-list` 的 bond_batch 为 1–32，其他组两个 bond 字段均为 0。`phase=clean` 记录整窗口去预热的 A/B CPU ns 和每批 p99 ns，禁止附带物理打点。`phase=diag` 用同一配置另跑，可缩短样本但组间对齐。`ports.p0,p1` 分别记录实际 B TX、A RX、归属到该链路的净 payload 和发起端 `lower_posts`。字节统一换算，扣除背景，重试、通知分支与链路计数单列。缺数据保留 null，不能从 API 次数倒填。物理证据缺失或重试时下层收益比留空。分析器不会证明物理路径。发生不一致时保留原始记录并补测，不能改变计数凑齐结论。
+- 当下层提交减少但 p99 不变时，优先验证直接 WQE、队列等待、跨芯片访问、单链独占一口及 A/B 控制请求。WR 多时先查选路打断连续性，再查 SGE 限额。CPU 热点在描述符分配时调槽缓存，热点在虚拟 CQ 扫描时对比直接口、每物理口实际返回数和亲和性。先保留通过正确性与独立复验的改动，连续迭代到下一个瓶颈。所有新增临时报告在现场合并后再计入统一归档，不上传。
+
 ### 拆开测试 WR list、SGE、在途深度和 CQ 批量
 
-先按[源码和实验设计](r9-urma-aggregation.md)核对现场实际加载的 provider。目标是回答精准读取时哪些组合可以让热批免同步目录查询、免额外 KV 复制，并且降低持续 decode 的 p99。保留未改动的基线，原 R9 代码为 `585cb3df7144db718a90756d7951412e77ef361b`，旧 DS 见 `0d7f0353c8870fad21423f55273389f60b22f1d4` 和 `adc5e55691079823cca0fc8b9b4f92bd64ba5ce4`。在独立工作树构建与比较，避免混用动态库。
+先按[源码和实验设计](r9-urma-aggregation.md)核对现场实际加载的 provider。目标是回答精准读取时哪些组合可以让热批免同步目录查询、免额外 KV 复制，并且降低持续 decode 的 p99。保留未改动的基线，本轮软件路由对照为 `cca19134e5bd293cee86d4fe1bd7dd6e6d3c6a72`，两级聚合引入前的 R9 为 `585cb3df7144db718a90756d7951412e77ef361b`，旧 DS 见 `0d7f0353c8870fad21423f55273389f60b22f1d4` 和 `adc5e55691079823cca0fc8b9b4f92bd64ba5ce4`。在独立工作树构建与比较，避免混用动态库。
 
 **第一组，固定队深的原生探针。** 自行基于已运行的现场注册器编写 `site_post:open_probe`。WRITE 在 B 发起，READ 在 A 发起。接口为 `open_probe(*,route,target,source,destination_bytes,depth,max_sge,max_wr_bytes)`。建立双机、独占 SQ/JFC、同一绑定及 peer，准备完整的 source 和等长目的区，保留两端内存与注册到结束。返回具备 `route,target,binding,reset(byte),confirm_drained(timeout_s=...),snapshot(),release(),quarantine()` 的对象。`binding` 是 `hisparse_onload.urma_binding.v1` capsule。控制回调成功返回 None，snapshot 返回包含保护区的 bytes。quarantine 必须实际阻止两端复用。`--verified-zero-write` 仅用于已有独立证据且站点返回 `verified_zero_write=True` 的 WRITE，READ 禁用。不能在计时段做每 WR 的 Python 回调或隐式控制 RPC。
 
@@ -207,7 +277,7 @@ r9_native_grid write host physical01
 
 - 先用 96 × 584 B 隔离变量。`sge=1,chain=1→8` 保持 96 WR、96 CQE/轮，API 调用 96→12。`sge=4,chain=8` 应为 24 WR、24 CQE、3 次调用。核对 `totals`、输出摘要、保护字节和真实 DMA 证据。固定 SGE 与总在途时分离 `submit_ns`、`completion_wait_ns`、`total_ns` 及发起端 CPU。单独列 setup、reset、可见性确认和校验。差值只代表提交后仍需等待和处理的时间。
 - 逐步扩展 8、64、576、584、1152、4096 B 和大包。地址对齐、跨 cacheline、冷热缓冲分别测。先固定队深 32，扫 list 1/2/4/8/16/32 与 SGE 1/2/4/5/6/9/13，READ 上限 6，WRITE 上限 13，受 SQ 和实际设备进一步限制。单链 `list × SGE ≤ 256`，每 WR 字节不能超过设备上限。为填满长链将 segments 扩至 416 或 768，确认实际 WR/list。再固定 list 和 SGE，分别扫深度 1/2/4/8/16/32/64 和 CQ 1/8/16/32/64。原生探针要求链长不超过深度。微基准使用独占 CPU 忙轮询，另在业务组比较有限 spin 与等待。
-- 物理单口、两个独立物理连接和 bonding 分开。原生探针一次只测一条绑定，多连接用下一组和真实回放。对于 B089 多设备 bonding，检查下层 WR 是否被拆成单发。借助 provider 本地计数、可用的 uprobe 或临时编译打点分别统计逻辑 post、下层 post、每次 WR、普通 SQ 门铃、直接 WQE、延迟分支、WQEBB、CQ poll、空 poll、CQE 和重试。内联 MMIO 无符号时在源码分支统计并留补丁，缺证项写 unknown。对诊断轮做 A/A 扰动测量，正式轮关重探针。严禁用逻辑 post 推断物理门铃或 DMA 次数。
+- 物理单口、两个独立物理连接、原版与移植版 bonding 分开。原生探针一次只测一条绑定，多连接用下一组和真实回放。对于 B089 多设备 bonding，检查下层 WR 是否被拆成单发。借助 provider 本地计数、可用的 uprobe 或临时编译打点分别统计逻辑 post、下层 post、每次 WR、普通 SQ 门铃、直接 WQE、延迟分支、WQEBB、CQ poll、空 poll、CQE 和重试。内联 MMIO 无符号时在源码分支统计并留补丁，缺证项写 unknown。对诊断轮做 A/A 扰动测量，正式轮关重探针。严禁用逻辑 post 推断物理门铃或 DMA 次数。
 
 **第二组，同一条 C4 回放轨迹。** 实现 `site_aggregation:make_probe(*,target,source,destination_bytes,aggregation)`。沿用两方向的 session、reset、snapshot 等接口，增加 `.aggregation` 返回实际生效的 `route,strategy,post_chain,max_sge,cq_batch,total_depth,rails,max_wr_bytes`。总深度均分到连接，改变连接数时先固定总深度，另设每连接固定深度的扩展实验。配置不支持时拆分 plan，不要静默钳制、退回其他路径或混用结果。
 
@@ -474,4 +544,4 @@ python3 -B -m onload_tests.residency_matched compare --group strategy \
 
 A、B 和所有实验合并后，**最终交付最多 50 个 UTF-8 纯文本文件，每个最多 5,000 行，每行最多 16 KiB**。中间原始数据只在现场私有临时区。不得归档二进制、perf.data、原始 trace、压缩包、编码二进制、地址、密钥、完整环境、可还原对象、原始业务数据。先用 [field_archive](field-archive.md) 做 plan/build/verify，给本轮探针、补丁和负结果预留文件名额，再核对整个交付目录。不可通过超长行、分目录或多包规避总限制。
 
-将同类探针汇总为紧凑的 JSONL 或表格，保留每组的 SGE、链长、总深度、CQ 批量、实际 WR/list、SGE/WR、物理下层 post、门铃类型、复制字节、配对收益和反例。READ 和 WRITE 分列发起端、目标、硬件证据、源和目标分布、初始建立和稳态、撤销与异常清理。计入同一份 50 文件限额。至少保留版本与变更摘要、可复现命令、环境和配置差异、覆盖/缺测表、回收证据、物理链路、分组逐轮结果、样本量与分位数、直方图、Top 慢样本及普通随机对照、分段与关键路径、热点函数/指令偏移、SPE 分类、等待和调度栈、丢样与时间关联质量、优化假设/反证/复测、原始输入摘要、干净基线可重放的脱敏文本补丁与撤销顺序。汇报中说明 R5 是否完整保存、两模式和各物理口通过情况、最佳策略的适用区间、内存/回收与性能代价、仍受阻的项及归档核查结果。不要传输任何文件，也不要要求用户手工执行下一轮。
+同时保留原版与移植插件基线、补丁摘要、实际激活证据、两口负载分布、失败隔离和回滚记录。将同类探针汇总为紧凑的 JSONL 或表格，保留每组的 SGE、链长、总深度、CQ 批量、实际 WR/list、SGE/WR、物理下层 post、门铃类型、复制字节、配对收益和反例。READ 和 WRITE 分列发起端、目标、硬件证据、源和目标分布、初始建立和稳态、撤销与异常清理。计入同一份 50 文件限额。至少保留版本与变更摘要、可复现命令、环境和配置差异、覆盖/缺测表、回收证据、物理链路、分组逐轮结果、样本量与分位数、直方图、Top 慢样本及普通随机对照、分段与关键路径、热点函数/指令偏移、SPE 分类、等待和调度栈、丢样与时间关联质量、优化假设/反证/复测、原始输入摘要、干净基线可重放的脱敏文本补丁与撤销顺序。汇报中说明 R5 是否完整保存、两模式和各物理口通过情况、最佳策略的适用区间、内存/回收与性能代价、仍受阻的项及归档核查结果。不要传输任何文件，也不要要求用户手工执行下一轮。

@@ -1,0 +1,57 @@
+R9 f5fca85244544f6571bd0352e9c93e106bf2d507 / B089 user-space only
+d8ed5f4ff984475ea9162aa6736166e5c1d4365fd4f8c8c3f67bb77d171ba5bb  0001-bond-rw-list.patch
+Files checked before application
+src/urma/lib/urma/bond/bondp_api.c: OK
+src/urma/lib/urma/bond/bondp_datapath.c: OK
+src/urma/lib/urma/bond/bondp_datapath_convert.c: OK
+src/urma/lib/urma/bond/bondp_datapath_convert.h: OK
+src/urma/lib/urma/bond/bondp_wr_buf.h: OK
+src/urma/lib/urma/bond/bondp_wr_buf.c: OK
+src/urma/lib/urma/bond/bondp_types.h: OK
+src/urma/lib/urma/bond/bondp_datapath_schedule.c: OK
+src/urma/lib/urma/bond/bondp_segment.c: OK
+src/urma/lib/urma/bond/include/urma_ubagg.h: OK
+src/urma/lib/urma/core/include/urma_types.h: OK
+Building only the provider target with the B089 sources and AArch64 GNU toolchain
+stock sha256 cd69cfa60d9d7004f2ea930025ce639bf1e791ed6a7ad37b9d76a9ac7d370bd3
+patched sha256 c877167df2f2fc8109b118c56c4b816a9a7a04d4c98676ebfc480a94d9310e9c
+  Class:                             ELF64
+  Machine:                           AArch64
+ 0x000000000000000e (SONAME)             Library soname: [liburma_ubagg.so.0]
+same dynamic symbol names 124
+Host ASan+UBSan / lower provider simulated / 32 WR per direction
+write batch=0 lower_posts=32 ports=16,16
+write batch=1 lower_posts=32 ports=16,16
+write batch=2 lower_posts=16 ports=16,16
+write batch=4 lower_posts=8 ports=16,16
+write batch=8 lower_posts=4 ports=16,16
+write batch=16 lower_posts=2 ports=16,16
+write batch=32 lower_posts=1 ports=0,32
+read batch=0 lower_posts=32 ports=16,16
+read batch=1 lower_posts=32 ports=16,16
+read batch=2 lower_posts=16 ports=16,16
+read batch=4 lower_posts=8 ports=16,16
+read batch=8 lower_posts=4 ports=16,16
+read batch=16 lower_posts=2 ports=16,16
+read batch=32 lower_posts=1 ports=32,0
+PASS: real B089 list, scheduler, CQ conversion, rollback and replay with simulated lower provider
+QEMU AArch64 / lower provider simulated / 32 WR per direction
+write batch=0 lower_posts=32 ports=16,16
+write batch=1 lower_posts=32 ports=16,16
+write batch=2 lower_posts=16 ports=16,16
+write batch=4 lower_posts=8 ports=16,16
+write batch=8 lower_posts=4 ports=16,16
+write batch=16 lower_posts=2 ports=16,16
+write batch=32 lower_posts=1 ports=0,32
+read batch=0 lower_posts=32 ports=16,16
+read batch=1 lower_posts=32 ports=16,16
+read batch=2 lower_posts=16 ports=16,16
+read batch=4 lower_posts=8 ports=16,16
+read batch=8 lower_posts=4 ports=16,16
+read batch=16 lower_posts=2 ports=16,16
+read batch=32 lower_posts=1 ports=0,32
+PASS: real B089 list, scheduler, CQ conversion, rollback and replay with simulated lower provider
+SDK pytest summaries
+common 988 passed, 19 skipped, 1 warning, 796 subtests passed in 17.64s
+b089 988 passed, 19 skipped, 1 warning, 796 subtests passed in 17.66s
+mainline 988 passed, 19 skipped, 1 warning, 796 subtests passed in 17.61s
