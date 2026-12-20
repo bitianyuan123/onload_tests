@@ -1,6 +1,6 @@
 # R9 · 在 staged 消费端和 RH2D 源端复用读租约
 
-[现场完整任务](r9-lease-field.md) · [48 组逐项记录](r9-lease-results.jsonl) · [等待相关性摘要](r9-lease-waits.json) · [精准读取](r9-exact-reads.md) · [原有 staged 方案](r9-staged-design.md)
+[后续实现与本轮数据](r9-direct-read-design.md) · [现场完整任务](r9-lease-field.md) · [48 组逐项记录](r9-lease-results.jsonl) · [等待相关性摘要](r9-lease-waits.json) · [精准读取](r9-exact-reads.md) · [原有 staged 方案](r9-staged-design.md)
 
 ## 1. 需求和决策
 

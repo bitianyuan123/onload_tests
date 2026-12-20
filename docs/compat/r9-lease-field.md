@@ -1,6 +1,8 @@
-# R9 现场 Agent 完整任务 · R5 结束后接续验收与性能优化
+# R9 现场 Agent 完整任务 · R5 交接、B WRITE 与 A READ 的配对验证和优化
 
 你在独占的双机推理测试环境工作。A 是带 GPU 的计算节点，B 是历史 KV 的远端内存池。请独立完成 R9 的部署、正确性验证、物理路径证明、持续 decode 与生命周期性能分析、多轮代码优化、复测和本地归档。收到本任务即开始处理，不要只输出计划。
+
+本轮保留已验证方向的 B WRITE 并独立探索 A 主动 READ。先验证物理路径和可见性，再测同一缺行分布的 p99 和 CPU，最后接入实际回放。优先复用正在跑 R5 的原会话，单独新开会话时以本文重建上下文。既有五路径基线保持原定义。不得将历史 B 发起的反向 READ 记作 A READ GPU 成功。
 
 ## 执行授权和 R5 交接
 
@@ -13,7 +15,7 @@
 
 ## 一、固定代码和部署
 
-先读 [本轮设计与开发机实测](r9-leases.md)、[UB/URMA 和 RH2D 重建](rh2d-environment.md)、[B089](urma-b089.md)、[多口实测](rh2d-multirail-field.md)、[原生多区间](r8-datasystem-native.md)、[精确寻址](r9-exact-reads.md)、[回放](rh2d-residency-field.md)、[归档](field-archive.md)。旧手册只取构建、硬件和工具细节，**提交、范围和授权以本页为准**。不要套用 hisparse-lab 的地址、默认关闭 URMA 的脚本或旧分支版本。
+先读 [双向操作、元数据与验收边界](r9-direct-read-design.md)、[租约设计与开发机实测](r9-leases.md)、[UB/URMA 和 RH2D 重建](rh2d-environment.md)、[B089](urma-b089.md)、[多口实测](rh2d-multirail-field.md)、[原生多区间](r8-datasystem-native.md)、[精确寻址](r9-exact-reads.md)、[回放](rh2d-residency-field.md)、[归档](field-archive.md)。旧手册只取构建、硬件和工具细节，**提交、范围和授权以本页为准**。不要套用 hisparse-lab 的地址、默认关闭 URMA 的脚本或旧分支版本。
 
 在两机查找既有 clone，缺失时从 `git@github.com:bitianyuan123/onload_tests.git`、`git@github.com:bitianyuan123/yuanrong-datasystem.git`、`git@github.com:bitianyuan123/vllm.git` 拉取。按实际路径设置 `ONLOAD_REPO DS_REPO VLLM_REPO`，都指向仓库根。`RUN_ROOT` 取新的绝对路径，`REMOTE` 默认 bty，clone 默认为 origin 时自行修正。以下命令按阶段执行，失败时保存上下文、诊断并继续，不能因 shell 退出而结束任务。
 
@@ -25,7 +27,7 @@ mkdir -m 700 "$RUN_ROOT"
 export OUT="$RUN_ROOT/evidence"
 mkdir "$OUT"
 branch=codex/hisparse-r9-compat
-h9=4b4c973ad36a36827186aa70ba6681accb342406
+h9=21e26ab2619f89744bc1646820f5391b57b01090
 v9=dc04679cddbfe6b9966956670a22ed2f51adc46f
 flavor=${DS_FLAVOR:-b089}
 case "$flavor" in
@@ -64,7 +66,7 @@ for key in ("acquire_scoped_sparse_reads", "shares_read_session", "acquire_cache
     assert hasattr(sdk.HiSparseStore, key), key
 PY
 python3 -B -m pytest -q -rs onload_tests/test_r9_*.py \
-  onload_tests/test_{owner_gather,owner_metadata,registered_transport,portable_onload_probe,residency_extensions,residency_matrix,residency_matched}.py
+  onload_tests/test_{owner_gather,owner_metadata,owner_handles,owner_handle_table,owner_read_exports,owner_priming,registered_transport,portable_onload_probe,residency_extensions,residency_matrix,residency_matched}.py
 ```
 
 ## 二、先证明传输与对象位置
@@ -90,6 +92,80 @@ HISPARSE_SPARSE_CHUNK_BYTES=0 HISPARSE_CHUNK_INDEX_MAX_BPS=0 \
 python3 -B -m onload_tests.exact_interval_probe --config "$DS_STAGED" \
   --owner-id "$B_ID" --consumer-id "$A_ID" --output "$OUT/exact-native.json"
 ```
+
+### 独立验证 A 主动 READ，保留 B WRITE 基准
+
+把本节作为本轮早期的可行性试验。先查现场 `RH2D-final-delivery-v2-20261217/10_urma` 的架构第 7 节、使用和排障。历史 WRITE 是 B→A GPU，历史反向 rread 是 B 读取 A GPU 到 B 主存。此次要让 **A 的 Jetty 提交 READ，B 的 DRAM 是远端源，A 是本地目的**。先主存，后 GPU。主存成功不能替代 GPU 成功。测试期间使用独占环境，若用户已经在另一进程验证 A READ，先只读检查其进度、证据和设备占用，复用其有效结果，错开对同一资源的压力测试。
+
+先重新构建含 READ 的库。`URMA_INCLUDE_DIR` 与 `URMA_LIBRARY` 指向本次实际使用的配套头文件目录和 liburma 文件。检查依赖解析与动态加载路径，禁止使用测试桩冒充真机。
+
+```bash
+cmake -S hisparse_onload/native -B "$RUN_ROOT/urma-native" \
+  -DHISPARSE_WITH_URMA=ON -DBUILD_TESTING=OFF \
+  -DURMA_INCLUDE_DIR="$URMA_INCLUDE_DIR" -DURMA_LIBRARY="$URMA_LIBRARY"
+cmake --build "$RUN_ROOT/urma-native" --target hisparse_urma_writes -j2
+export R9_URMA_LIB="$RUN_ROOT/urma-native/libhisparse_urma_writes.so"
+nm -D "$R9_URMA_LIB" | grep -E 'hso_urma_(post_read_chain|post_chain|poll_many|validate_bindings)'
+HISPARSE_URMA_INCLUDE_DIR="$URMA_INCLUDE_DIR" python3 -B -m pytest -q -rs \
+  onload_tests/test_urma_read_queue.py onload_tests/test_urma_pull.py \
+  onload_tests/test_owner_read_exports.py onload_tests/test_r9_read_probe.py
+```
+
+**现场需要实现的部分。** 仓库提供提交、完成、租约、规划与验证，`site_read` 和 `site_write` 是现场适配模块名。沿用已有 provider 的设备枚举、认证、区间授权和 PyCapsule 工厂，缺失部分自行在隔离目录实现并留补丁。独立插件目录加入 PYTHONPATH。不要只运行命令等模块出现。
+
+1. B 先用专属、对齐且只读的合成主存分配验证硬件。A 导入真实远端 Jetty 和源段，禁止 self-import。使用匹配的 EID、UASID、独占发送 JFC，先单口单流单 WR 小区间检查状态、长度和目的内容。`binding.source` 为 B 的导入段，`binding.destination` 为 A 的注册段，`hso_urma_slice` 只覆盖本轮精确边界。`lane.max_write_bytes,max_src_sge` 按当前 READ 的最大长度和本地目的 SGE 填写。使用 `hisparse_onload.urma_binding.v1`。导入权限必须只读，不能附加远端 WRITE 或 ATOMIC。硬件或站点无法隔离时记录阻塞，禁止暴露整个 Worker 池。
+2. A 先使用普通注册 DRAM。只有主存、完成长度和硬件撤权验证通过后，才让独立进程尝试将 A 本地目的换成受支持的 GPU 分配。检查现场 non-pin 映射与本地 UDMA 目的支持。普通 pin 作用于 BAR1/MMIO 有宿主机故障风险，严禁尝试。沿用现场允许的映射和驱动，不尝试已知挂死的 WRITE_NOTIFY。无法合法注册、数据不可见、只有远端写能力或只支持主存就记录具体阶段、状态与反证，继续 WRITE 及主存组。不要用 A DRAM 后接 H2D 冒充本地 GPU READ。
+3. 真正接入 DataSystem 时，在 B 用 `OwnerMetadata.install/describe` 和 `OwnerReadExports.issue(token, ref, handle=..., registered_bytes=...)` 固定不可变源。只读注册器按[设计](r9-direct-read-design.md)提供授权描述符和 `revoke_and_drain`。按真实注册字节收费，保留 SDK 窗口留白。先在 B 读出一次源并注册。将 `generation, handle, source_bytes, descriptor` 通过已有认证会话发给 A。A 本地检查期限、代次和连接，注册、导入、续约及回收单独计时。未接真实 DS 时只报合成链路通过。
+4. 下面是 `site_read.py` 的接线代码。将 `site_provider.open_local_read` 对接真实现场插件。其结果 `p` 必须包含下列成员。`p.registration` 含 `bindings, destination_bytes, wait_activity, confirm_drained, release`。`wait_activity` 必须避免丢唤醒，`confirm_drained` 确认完成及本地数据可见，`wait_reusable` 等待旧消费者，成功返回 None。`release` 仅在排空后清理目的注册、解除导入并协调 B 的 `exports.revoke(generation)`，确认硬件不再可访问后才释放源。超时留住两端和目标区域。`reset(byte)` 和 `snapshot()->bytes` 仅用本机同步清空和校验，禁止回源。`control_counts()` 是累计本地观测，缺项省略，禁止硬编码 0。
+
+```python
+import os
+from types import SimpleNamespace
+from hisparse_onload.urma_read_queue import load_read_library
+from hisparse_onload.urma_pull import open_read_session
+from site_provider import open_local_read
+
+def make_probe(*, target, source, destination_bytes):
+    lib = load_read_library(os.environ["R9_URMA_LIB"])
+    p = open_local_read(target=target, source=source, destination_bytes=destination_bytes)
+    session = open_read_session(
+        p.registration, read_library=lib, source_bytes=len(source), rails=p.rails,
+        generation=p.generation, is_live=p.is_live, wait_reusable=p.wait_reusable,
+        max_wr_bytes=p.max_read_bytes, max_dst_sge=p.read_sge,
+        queue_depth=p.queue_depth, post_chain=p.post_chain,
+        cq_batch=p.cq_batch, spin_polls=p.spin_polls,
+        stripe_threshold_bytes=p.threshold, timeout_s=p.timeout_s)
+    return SimpleNamespace(session=session, target=p.target, generation=p.generation,
+                           reset=p.reset, snapshot=p.snapshot,
+                           control_counts=getattr(p, "control_counts", None))
+```
+
+5. 用同一合成页、初始状态和目的布局接 `site_write:make_probe`。接口相同，仅将传输入口换成 `session.write(spans,generation=...)`，在该调用内执行 A 的授权与控制请求、B 侧 WRITE 和 A 可见性确认。返回 `ReadResult(nbytes,wrs,sges,posts,completions,by_rail)`，取自真实回执与计数差值。`posts` 为批量提交调用数，`by_rail` 仅列有数据的连接及有效字节，`completions` 为每 WR 可核验的完成数。先用逐 WR CQE，当前探针不会把缺失或零长度按已发长度补齐。主存 WRITE 有独立回调时也要比较。
+6. 两个模块用 `make_probe(target=...,source=...,destination_bytes=...)`，准备一次后复用。先按下列命令逐项跑通，再做矩阵。函数失败时保存阶段、原生错误和排空状态，在另一安全进程继续可用项。`77` 代表能力缺失，`1` 代表失败，`0` 只代表字节、保护区与回执通过。GPU 先验 B WRITE。各轮使用新标签，不覆盖文件。
+
+```bash
+r9_direction() {
+  local route=$1 target=$2 pattern=$3 layout=$4 label=$5 n=$6 warm=$7
+  local file="$OUT/$label-$route-$target-$pattern-$layout.json" rc=0
+  python3 -B -m onload_tests.r9_read_probe \
+    --factory "site_${route}:make_probe" --route "$route" --target "$target" \
+    --pattern "$pattern" --layout "$layout" --iterations "$n" --warmup "$warm" > "$file" || rc=$?
+  printf '%s %s\n' "$rc" "$file"
+  return "$rc"
+}
+r9_direction write host clustered guarded check 32 0 || echo "inspect host WRITE status"
+r9_direction read host clustered guarded check 32 0 || echo "inspect host READ status"
+r9_direction write gpu clustered guarded check 32 0 || echo "inspect GPU WRITE status"
+# 确认本地主存 READ、GPU 注册和隔离条件后单独执行
+# r9_direction read gpu clustered guarded check 32 0
+```
+
+每臂以 `pattern=linear/clustered/isolated` 和 `layout=guarded/compact` 交叉。每批同一 37440 B 合成页中 8 行、16 段、4672 B，有保护的目的窗口为 5696 B。每组按 `r9_direction read host isolated compact round01 1000 100` 格式调用。按后文配对和留出集要求轮换次序，比较首批与稳态。先将双方锁到单连接、8192 B/WR、4 个本地 SGE 或更低的共同上限，再各自优化 SGE、post_chain、CQ 批量、总在途深度、单口多流/双物理口/bond。所有上限都要按设备实际能力收缩。记录各自最佳参数，区分同配置和各自最优。现场允许时再加入大块、跨层多对象和真实 miss 轨迹。
+
+**证明无稳态 B 软件调用。** 配对的 `output_sha256` 必须相同。`owner_rpc,worker_get,query_meta` 取预热结束到正式轮结束的差，缺失为未知。核对 A 的 READ opcode 和 CQE、B 侧控制服务调用、B 源校验、双端端口计数及 GPU 目标和可见性。静默 B 的应用处理线程但保留授权、租约、安全监控和驱动的独立验证可作补充。不能暂停必须参与保活、完成或回收的线程。另以 CUDA 跟踪及映射证据排除隐式主存中转，读回和清零在传输计时外。`physical_path_verified=false` 由探针固定输出，另写硬件证据结论。此项测的是已绑定会话，不能直接替代持续 decode 的层时延。
+
+**故障和后续。** 测错误 generation、回执错位、撤销后读、区间重叠、短完成、单路错误、断连、在途退出和隔离区回收。危险故障先用注入回调和 CPU mock。只在支持设备级撤权的专属测试段进行真实撤权。若 A READ GPU 实证通过，在现场独立 provider 上串接真实缺行计划，按源授权分组、去重扇出、保留同一步补齐和失败屏蔽，作为独立附加臂测整层 p99。若仅主存可用，另测双注册窗口直入加 H2D。仓库的 `required` 仍指 B WRITE，禁止自动降级、替换或混合统计。
+
 
 ## 三、定位 A、B 各自的本地 Get 与冷批开销
 
@@ -161,6 +237,25 @@ r9_wait_trial staged "$DS_LOCAL" exclusive a-exclusive
 
 只用时钟、PID/TID、有效调用窗口、符号和配对完整的系统调用作直接归因。分别报告整轮和采样窗口的 >3 ms 样本分母、等待占比、调度和线程 CPU，核查 dropped/lost、边界截断、首次接收与后续读取。futex 位于 RecvConnReply 只证明线程等待回复，继续下钻到客户端发送/收件、Worker 接收排队、共享内存元数据与引用计数、序列化、唤醒和重新调度。需有同一请求标识或可核实时钟关联才分解跨进程时间。采样工具不可用时自行用对应 tracepoint 和用户态打点补证。
 
+### 目录查询和数据读取分开验收
+
+在 A 配置 staged 远端单 owner，B 源对象仅在 B，A 无全量副本。为隔离诊断轮开启 `--hisparse_owner_hint_trace=true --v=1`，对比 `--hisparse_owner_hint_entries=0` 与 `4096`，两次均设 `--hisparse_owner_hint_ttl_ms=10000`。配置是 Worker 启动参数，每组独立启动与确认。`--slots` 只记录原值。确保同一请求可通过合规的现场内部日志访问方式核对 A access、A INFO 和 B INFO。真实离机传输始终禁止。无法合看时在两侧按 trace 分别聚合后在现场核对，明确缺证项。
+
+```bash
+# 每次按当前实际 Worker 配置设置 SLOTS。先 run，等日志落盘后 scan
+trace_dir="$RUN_ROOT/packed-$SLOTS"
+mkdir -m 700 "$trace_dir"
+python3 -B -m onload_tests.r9_packed_trace run --config "$DS_STAGED" \
+  --output "$trace_dir/trials.json"
+python3 -B -m onload_tests.r9_packed_trace scan \
+  --trials "$trace_dir/trials.json" --slots "$SLOTS" \
+  --a-access "$A_ACCESS" --a-info "$A_INFO" --b-info "$B_INFO" \
+  --output "$OUT/packed-$SLOTS.jsonl"
+```
+
+与[开发机八组结果](r9-metadata-events.jsonl)逐项对照。关注 `query_keys,worker_get,owner_calls,dma_batches,full_hit_batches`。本机 shift 的目录键次 96→4，取数仍是 24 批。mixed 的 A 选区命中使取数减至 3 批。真实站点单独核对 `dma_batches` 和硬件流量。刷新、缺日志、多 owner、重复行或跨版本格式变化会使严格扫描失败，保留原始证据并在诊断组定位原因，禁止通过修改预期计数制造通过。诊断开关和详细日志在正式计时前关闭。
+
+
 ## 四、接通真实 B 端服务并固定 A/B 参数
 
 `r9_lease_matrix` 生成三份 JSON。`policies.json` 由 A 的矩阵消费，`owner.json` 必须由 B 的现场服务读取，`workload.json` 供回放使用。两机可以本地各自生成同名同参文件，核对摘要。脚本不会远程配置 B。下面示例切换策略前必须换新目录。主实验使用增长模式，静态对照去掉 `--tail`。
@@ -199,7 +294,16 @@ def start_owner(open_reader, limits, bind, claim, rails, transport_limits):
 
 3. `transport_limits` 提供每 WR 字节上限 `max_wr_bytes`、`max_src_sge`、`queue_depth`、`max_source_bytes` 和与 A 一致的 `batch_limit`。保留已验证的 post_chain、零长度 CQE 约定及目标可见性规程。真实注册、claim 和 release 回调由站点绑定实现。B 只在可信准入或 commit 后 `table.install(scope_id, generation, store, refs, is_live=...)` 或 `table.append(token, refs)`。claim 在 B 本地查出对应的 `grant.owner_scopes`，只能包含该次授权的 token。不得相信客户端提交的对象列表或反序列化本机句柄。不存在可信授权材料时，不能用恒真回调绕过。
 4. 必须打通删除前回调。替换旧页前先保证新页已提交并被授权，停用旧版本后执行 `table.discard(token, refs, timeout_s=...)`。结束请求先 `table.revoke(token, timeout_s=...)` 再删私有对象。共享页按最后逻辑引用回收。A 端前缀释放、B 端撤权、未决 CQ、未知释放、私有对象删除需各自有证据。每轮记录 `service.lease_stats()`，包括占用、峰值、active_borrows、releasing_bytes、quarantined_bytes。空闲时测 `service.trim_read_leases(0)`。确保所有请求和传输退出后执行 `service.close()`、`table.close()` 和 SDK 释放。停用服务仅靠进程退出不能证明回收正确。
-5. A 的 `HISPARSE_REQUIRE_OWNER_METADATA=1` 和 `HISPARSE_REQUIRE_OWNER_LEASES=1` 是证据校验开关，不能启动 B 端缓存。确认两端完整性、read_policy 签名、协议和作用域一致。strict page 可为 v1，exact 或非 strict 使用 v2。若未走批量 owner 服务、只有历史单对象接口、没有完整授权或没有回执计数，记录该组受阻并继续修复；禁止以旧路径冒充新路径。
+5. A 的 `HISPARSE_REQUIRE_OWNER_METADATA=1` 和 `HISPARSE_REQUIRE_OWNER_LEASES=1` 是证据校验开关，不能启动 B 端缓存。确认两端完整性、read_policy 签名、协议和作用域一致。未启用短句柄时 strict page 可为 v1，exact 或非 strict 使用 v2，显式短句柄使用 v3。若未走批量 owner 服务、只有历史单对象接口、没有完整授权或没有回执计数，记录该组受阻并继续修复；禁止以旧路径冒充新路径。
+
+### 按顺序对比原身份、短句柄、B 预借
+
+在同一配置下运行 `exact-owner → exact-handles → exact-primed`。后两组都在 A 显式传 `RegisteredRailTransport(endpoint, exporter, owner_handles=replica)`，并将 `HISPARSE_REQUIRE_OWNER_HANDLES=1` 用作证据检查。只设置环境变量不会开启 v3。B 的 `owner.json` 顶层 `prime` 是现场编排开关，不传给构造函数。两端建立连接时协商能力，R5 provider 保持独立。按 [WRITE 接线测试](../../onload_tests/test_owner_gather.py) 完成如下流程。
+
+- B 的 `table.install` 返回本地 token。通过认证的准入消息传 `service.describe(token, refs)` 返回的记录，token 不跨网。A 单会话建立 `OwnerHandleTable(max_entries=...)`，用 `scope=replica.install(request_id,generation,records)` 安装，传输时透传相同的非空 request_id。后续新页 commit 后 B 追加，A 用 `replica.update(request_id,scope,revision,add=...,remove=...)` 按序更新，revision 从 1 开始。旧页退役先停分配，回收必须等待在途、解除导出和归还许可。A 结束用 `replica.revoke(request_id,scope)`，重连整体重新安装。
+- 仅 `prime=true` 在 B 从历史访问而非未来答案挑选少量完整热对象，按同一 token 每批至多 64 个调用 `service.prime_read_leases(token,refs)`。另做同预算随机选择的负对照。记录准备时间、物化、校验、注册、接纳、跳过和延迟回收。工作集超过窗口、整页优势不足时允许跳过，不得把零接纳当作已预热。
+- 逐组报告完整身份和 v3 的实际线上请求及回执字节、编解码 CPU、`owner_handle_{batches,objects,lookup_ns,queue_ns}`、B `owner_check_ns, owner_resolve_ns, owner_native_calls`、全热批比例与 A→B 控制调用数。编号逻辑字节不能当作 RPC 实测字节。标记元数据命中、Worker 免读、B 控制 RPC 消失三个独立结论。注入过期 scope、跨请求错配、编号调换、缺 delta、撤销竞态，不能产生错误 attention 或错误释放。
+
 
 ## 五、功能、故障与五路径对比
 
@@ -243,6 +347,7 @@ PY
 | `exact-split / exact-batch` | 精确模式冷读聚合，预算为零 |
 | `exact-selection / exact-union` | A 单选区副本对差集，B 无缓存，区分物化、重组与 H2D |
 | `exact-owner / exact-combined` | 前者只在 B 留源租约。后者 staged 用 A 差集，required 用 B 源租约。两路径分别运行 |
+| `exact-handles / exact-primed` | required 以 exact-owner 为基线，先压缩身份，再在 B 预算内预借整页，保持相同的精确 WR |
 | `exact-strict` | 256 B 验证块对照。检查实际索引、校验覆盖、额外元数据和对齐放大 |
 
 以同一路径跨 profile 的配对结果判断单项收益。`--group strategy` 接受不同策略，不能直接归因传输介质。纯路径对照另用 `residency_matched --group path` 的相同策略，禁用双端缓存与特殊优化，在 B 恢复相同读策略和完整性。为每个 profile 重新生成配置并排空切换 B，不能把 A 的 JSON 轮换当成 B 的开关已生效。按 B 导出的运行配置、原生计数和回执验证激活，尤其是读租约开关为零的对照组也要检查。
@@ -286,4 +391,4 @@ python3 -B -m onload_tests.residency_matched compare --group strategy \
 
 A、B 和所有实验合并后，**最终交付最多 50 个 UTF-8 纯文本文件，每个最多 5,000 行，每行最多 16 KiB**。中间原始数据只在现场私有临时区。不得归档二进制、perf.data、原始 trace、压缩包、编码二进制、地址、密钥、完整环境、可还原对象、原始业务数据。先用 [field_archive](field-archive.md) 做 plan/build/verify，给本轮探针、补丁和负结果预留文件名额，再核对整个交付目录。不可通过超长行、分目录或多包规避总限制。
 
-至少保留版本与变更摘要、可复现命令、环境和配置差异、覆盖/缺测表、回收证据、物理链路、分组逐轮结果、样本量与分位数、直方图、Top 慢样本及普通随机对照、分段与关键路径、热点函数/指令偏移、SPE 分类、等待和调度栈、丢样与时间关联质量、优化假设/反证/复测、原始输入摘要、干净基线可重放的脱敏文本补丁与撤销顺序。汇报中说明 R5 是否完整保存、两模式和各物理口通过情况、最佳策略的适用区间、内存/回收与性能代价、仍受阻的项及归档核查结果。不要传输任何文件，也不要要求用户手工执行下一轮。
+将同类探针汇总为紧凑的 JSONL 或表格，READ 和 WRITE 分列发起端、目标、硬件证据、源和目标分布、初始建立和稳态、撤销与异常清理。计入同一份 50 文件限额。至少保留版本与变更摘要、可复现命令、环境和配置差异、覆盖/缺测表、回收证据、物理链路、分组逐轮结果、样本量与分位数、直方图、Top 慢样本及普通随机对照、分段与关键路径、热点函数/指令偏移、SPE 分类、等待和调度栈、丢样与时间关联质量、优化假设/反证/复测、原始输入摘要、干净基线可重放的脱敏文本补丁与撤销顺序。汇报中说明 R5 是否完整保存、两模式和各物理口通过情况、最佳策略的适用区间、内存/回收与性能代价、仍受阻的项及归档核查结果。不要传输任何文件，也不要要求用户手工执行下一轮。

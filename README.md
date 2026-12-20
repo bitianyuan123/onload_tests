@@ -1,6 +1,6 @@
 # HiSparse on DataSystem
 
-**R9 最新联调**　[R5 完成后交给现场 Agent 的完整任务](docs/compat/r9-lease-field.md) · [A/B 读租约与冷读合批](docs/compat/r9-leases.md) · [48 组实测](docs/compat/r9-lease-results.jsonl) · [等待归因](docs/compat/r9-lease-waits.json)
+**R9 最新联调**　[B WRITE 与 A READ 的实现和边界](docs/compat/r9-direct-read-design.md) · [目录与取数对照](docs/compat/r9-metadata-events.jsonl) · [R5 完成后交给现场 Agent 的完整任务](docs/compat/r9-lease-field.md) · [A/B 读租约与冷读合批](docs/compat/r9-leases.md) · [48 组实测](docs/compat/r9-lease-results.jsonl) · [等待归因](docs/compat/r9-lease-waits.json)
 
 **R9 URMA 主存中转**　[外部源码与提交对照](docs/compat/r9-lab-review.md) · [合批、缓存和本地验证](docs/compat/r9-staged-design.md) · [92 组记录](docs/compat/r9-staged-cpu.csv) · [历史专项任务](docs/compat/r9-staged-field.md)
 
