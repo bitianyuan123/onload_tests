@@ -43,6 +43,17 @@ class FieldTests(TestCase):
                 summarize(steps[1:])
         self.assertEqual(*outputs)
 
+    def test_one_hot_row_with_moving_destinations(self):
+        previous = None
+        for step in range(-2, 66):
+            label, items, _ = probe._plan(step, 917, 8, 4, "onehot", 64, 584, 4)
+            current = {(m.page, src) for m in items for src, _ in m.pairs}
+            self.assertEqual(label, "onehot")
+            self.assertEqual(len(current), 32)
+            if previous:
+                self.assertEqual(previous & current, {(0, 917 % 64)})
+            previous = current
+
     def test_seal_grid_same_capacity_and_direction(self):
         shared = {"env": {"HISPARSE_READ_POLICY": 2, "HISPARSE_SPARSE_CHUNK_BYTES": 256}}
         for case in ("screen", "origin", "split"):

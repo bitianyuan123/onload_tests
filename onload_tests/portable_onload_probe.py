@@ -94,7 +94,7 @@ def _c4_bytes(data, poison):
 
 def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout=1):
     sticky = pattern == "sticky"
-    tail = pattern in ("burst", "spread", "phase")
+    tail = pattern in ("burst", "spread", "phase", "onehot")
     hot = pattern == "hot" or (pattern == "mixed" and step % 2 == 0)
     position = 0 if hot else step if pattern == "cold" else step // 2
     group = 0 if hot or sticky or tail else int(pattern == "mixed") + position % cold_groups
@@ -111,7 +111,9 @@ def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout
             i = obj * fanout + replica
             pairs = []
             for j in range(ranges):
-                if pattern == "phase":
+                if pattern == "onehot":
+                    offset = 0 if obj == j == 0 else 1 + (4 * step + j) % (rows - 1)
+                elif pattern == "phase":
                     t = max(0, step) % 64
                     if t < 16:
                         offset = j
@@ -184,14 +186,14 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
     _settings(config, writer_config, mode, device, hybrid)
     if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups, fanout))
             or type(seed) is not int or seed < 0 or type(warmup) is not int or warmup < 0
-            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed", "sticky", "burst", "spread", "phase")
+            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed", "sticky", "burst", "spread", "phase", "onehot")
             or (pattern == "sticky" and ranges < 2)):
         raise ValueError("invalid trace dimensions or seed")
     if layout not in ("linear", "c4") or (layout == "c4" and (page_rows, row_bytes) != (64, 584)):
         raise ValueError("use 64 x 584 for C4")
-    if pattern in ("burst", "spread", "phase") and (objects, ranges, fanout, page_rows) != (8, 4, 1, 64):
+    if pattern in ("burst", "spread", "phase", "onehot") and (objects, ranges, fanout, page_rows) != (8, 4, 1, 64):
         raise ValueError("tail comparison requires 8 objects, 4 ranges, fanout 1, 64 rows")
-    count = objects * (1 if pattern in ("hot", "sticky", "burst", "spread", "phase") else cold_groups + int(pattern == "mixed"))
+    count = objects * (1 if pattern in ("hot", "sticky", "burst", "spread", "phase", "onehot") else cold_groups + int(pattern == "mixed"))
     if layout == "c4":
         from hisparse_onload.layout import Segment
         physical = RowLayout(64, 37440, (Segment(0, 576, 576), Segment(36864, 8, 8)))
@@ -353,7 +355,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         if not np.array_equal(visible(), expected) or unchanged != tx.stats():
             raise AssertionError("all-hit step submitted a transfer or changed a slot")
         timing = {}
-        for group in ("all", "hot", "cold", "sticky", "burst", "spread", "phase"):
+        for group in ("all", "hot", "cold", "sticky", "burst", "spread", "phase", "onehot"):
             rows = [s for s in samples if group == "all" or s[0] == group]
             if rows:
                 metrics = ("call_ns", "thread_cpu_ns", "wall_ns", "submit_accounted_ns")
@@ -408,7 +410,7 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--mode", choices=("staged", "required"), required=True)
     parser.add_argument("--layout", choices=("linear", "c4"), default="linear")
-    parser.add_argument("--pattern", choices=("hot", "cold", "mixed", "sticky", "burst", "spread", "phase"), default="mixed")
+    parser.add_argument("--pattern", choices=("hot", "cold", "mixed", "sticky", "burst", "spread", "phase", "onehot"), default="mixed")
     for name, default in (("steps", 100), ("warmup", 10), ("seed", 1), ("objects", 4), ("ranges", 2), ("fanout", 1),
                           ("row-bytes", 576), ("page-rows", 64), ("cold-groups", 4)):
         parser.add_argument("--" + name, type=int, default=default)
