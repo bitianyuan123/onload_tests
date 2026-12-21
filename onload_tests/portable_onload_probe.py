@@ -94,7 +94,7 @@ def _c4_bytes(data, poison):
 
 def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout=1):
     sticky = pattern == "sticky"
-    tail = pattern in ("burst", "spread")
+    tail = pattern in ("burst", "spread", "phase")
     hot = pattern == "hot" or (pattern == "mixed" and step % 2 == 0)
     position = 0 if hot else step if pattern == "cold" else step // 2
     group = 0 if hot or sticky or tail else int(pattern == "mixed") + position % cold_groups
@@ -111,7 +111,17 @@ def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout
             i = obj * fanout + replica
             pairs = []
             for j in range(ranges):
-                if tail:
+                if pattern == "phase":
+                    t = max(0, step) % 64
+                    if t < 16:
+                        offset = j
+                    elif t < 32:
+                        offset = 4 * (t - 15) + j
+                    elif t < 48 or j < 2:
+                        offset = 32 + j
+                    else:
+                        offset = 4 * (t - 48) + j
+                elif tail:
                     k = obj * ranges + j
                     phase = step % 20 if step >= 0 else -1
                     cold = phase == 19 if pattern == "burst" else phase*32//20 <= k < (phase+1)*32//20
@@ -149,7 +159,20 @@ def row_accounting(route, selected, unique, width, pages, steps):
             or not page_hits * (requests // pages) <= hits <= requests - (pages - page_hits)
             or (hits == requests) != (shared_hits == distinct)):
         raise ValueError("inconsistent per-row hit evidence")
-    return dict(consumer_hit_ratio=hits / requests, unique_hit_ratio=shared_hits / distinct,
+    policy = {}
+    decisions = {name: count("row_policy_" + name) for name in ("hot", "serial", "parallel", "stream", "bypass")}
+    if sum(decisions.values()):
+        reread = count("row_reread_bytes")
+        duplicate = count("row_reread_unique_bytes")
+        if (sum(decisions.values()) != batches or decisions["hot"] != full
+                or not 0 <= duplicate <= min(reread, unique - shared_hits * width)
+                or reread > selected - hits * width or bool(decisions["bypass"]) != bool(duplicate)
+                or not count("row_overlap_batches") <= count("row_parallel_candidates") <= decisions["parallel"] + decisions["stream"]):
+            raise ValueError("inconsistent row scheduling evidence")
+        policy = dict(decisions=decisions, parallel_candidates=count("row_parallel_candidates"),
+                      overlapped=count("row_overlap_batches"), reread_bytes=reread,
+                      reread_unique_bytes=duplicate, skipped_admissions=count("row_admission_skipped"))
+    return dict(**policy, consumer_hit_ratio=hits / requests, unique_hit_ratio=shared_hits / distinct,
                 full_batch_hit_ratio=full / batches, full_page_item_hit_ratio=page_hits / pages,
                 cold_selected_bytes=selected - hits * width, cold_unique_bytes=unique - shared_hits * width,
                 fill_bytes=count("row_fill_bytes"), evictions=count("row_evictions"))
@@ -161,14 +184,14 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
     _settings(config, writer_config, mode, device, hybrid)
     if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups, fanout))
             or type(seed) is not int or seed < 0 or type(warmup) is not int or warmup < 0
-            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed", "sticky", "burst", "spread")
+            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed", "sticky", "burst", "spread", "phase")
             or (pattern == "sticky" and ranges < 2)):
         raise ValueError("invalid trace dimensions or seed")
     if layout not in ("linear", "c4") or (layout == "c4" and (page_rows, row_bytes) != (64, 584)):
         raise ValueError("use 64 x 584 for C4")
-    if pattern in ("burst", "spread") and (objects, ranges, fanout, page_rows) != (8, 4, 1, 64):
+    if pattern in ("burst", "spread", "phase") and (objects, ranges, fanout, page_rows) != (8, 4, 1, 64):
         raise ValueError("tail comparison requires 8 objects, 4 ranges, fanout 1, 64 rows")
-    count = objects * (1 if pattern in ("hot", "sticky", "burst", "spread") else cold_groups + int(pattern == "mixed"))
+    count = objects * (1 if pattern in ("hot", "sticky", "burst", "spread", "phase") else cold_groups + int(pattern == "mixed"))
     if layout == "c4":
         from hisparse_onload.layout import Segment
         physical = RowLayout(64, 37440, (Segment(0, 576, 576), Segment(36864, 8, 8)))
@@ -330,7 +353,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         if not np.array_equal(visible(), expected) or unchanged != tx.stats():
             raise AssertionError("all-hit step submitted a transfer or changed a slot")
         timing = {}
-        for group in ("all", "hot", "cold", "sticky", "burst", "spread"):
+        for group in ("all", "hot", "cold", "sticky", "burst", "spread", "phase"):
             rows = [s for s in samples if group == "all" or s[0] == group]
             if rows:
                 metrics = ("call_ns", "thread_cpu_ns", "wall_ns", "submit_accounted_ns")
@@ -385,7 +408,7 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--mode", choices=("staged", "required"), required=True)
     parser.add_argument("--layout", choices=("linear", "c4"), default="linear")
-    parser.add_argument("--pattern", choices=("hot", "cold", "mixed", "sticky", "burst", "spread"), default="mixed")
+    parser.add_argument("--pattern", choices=("hot", "cold", "mixed", "sticky", "burst", "spread", "phase"), default="mixed")
     for name, default in (("steps", 100), ("warmup", 10), ("seed", 1), ("objects", 4), ("ranges", 2), ("fanout", 1),
                           ("row-bytes", 576), ("page-rows", 64), ("cold-groups", 4)):
         parser.add_argument("--" + name, type=int, default=default)
