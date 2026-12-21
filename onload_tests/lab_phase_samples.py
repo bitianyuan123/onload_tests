@@ -21,7 +21,8 @@ import re
 import sys
 
 
-_LEAVES = {"c4_plan", "direct_visible", "scatter_host", "private_tail"}
+_LEAVES = {"c4_plan", "direct_visible", "scatter_host", "private_tail", "gpu_lookup_submit",
+           "gpu_native_submit", "gpu_wait_notice", "gpu_miss_export", "gpu_refill"}
 _SAMPLE = re.compile(r"^\s*(-?\d+)\s+(\d+)\.(\d{9}):\s+(\S+):\s+(?:0x)?[\da-fA-F]+\s+(.+)\s+\(.*\)\s*$")
 _EVENT = re.compile(r"(?:(?:cpu|cpu_core|cpu_atom|armv8_pmuv3_\d+)/)?"
                     r"(?:cycles|cpu-cycles|instructions|cache-misses|cache-references|branch-misses|"

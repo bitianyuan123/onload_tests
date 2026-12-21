@@ -36,6 +36,11 @@ class _Slice(C.Structure):
     _fields_ = [("segment", C.c_void_p), ("offset", C.c_uint64), ("size", C.c_uint64)]
 
 
+class _Split(C.Structure):
+    _fields_ = [("tails", C.c_void_p), ("workspace", C.c_void_p), ("logical_count", C.c_uint32),
+                ("capacity", C.c_uint32), ("extra_rows", C.c_uint32), ("plan_ns", C.c_uint64)]
+
+
 def _source_vector(sources):
     vector = _Slice * len(sources)
     entries = [b.native for b in sources]
@@ -77,6 +82,9 @@ def _load(path):
     lib.hso_lab_transfer_compact.argtypes = compact_args
     if hasattr(lib, "hso_lab_transfer_compact_timed"):
         lib.hso_lab_transfer_compact_timed.argtypes = [*compact_args, C.POINTER(u64)]
+        if hasattr(lib, "hso_lab_transfer_compact_split_timed"):
+            lib.hso_lab_transfer_compact_split_timed.argtypes = [*compact_args, C.POINTER(u64),
+                                                                  C.POINTER(_Split)]
     lib.hso_urma_coherent_cpu_acquire.argtypes = []
     lib.hso_urma_coherent_cpu_acquire.restype = None
     return lib
@@ -142,12 +150,15 @@ class Endpoint:
         self._args = (*self.options.values(), self._stats)
         self._submit = self.lib.hso_lab_transfer
         self.validation = None
+        self.split = None
         if self.compact:
             self._submit = self.lib.hso_lab_transfer_compact
             if hasattr(self.lib, "hso_lab_transfer_compact_timed"):
                 self._submit = self.lib.hso_lab_transfer_compact_timed
                 self.validation = C.c_uint64()
                 self._args += (C.byref(self.validation),)
+                if config.get("pool_split_bindings") and hasattr(self.lib, "hso_lab_transfer_compact_split_timed"):
+                    self.split = _Split()
         self.ctx, self._regions, self.lane = C.c_void_p(), {}, None
         info = C.create_string_buffer(128)
         eid = config["eid_index"]
@@ -260,8 +271,22 @@ class Endpoint:
             src = (_Slice * len(sources))(*((b.region.handle, b.offset, b.size) for b in sources))
             pieces = (_Range * len(ranges))(*((off, out, n, i, 0) for i, off, out, n in ranges))
             count = len(pieces)
-        native = perf_counter_ns()
-        rc = self._submit(self.lane, int(read), src, len(src), C.byref(dst), pieces, count, *self._args)
+        tails = getattr(sources, "tails", None) if self.split is not None else None
+        if tails is not None:
+            split = self.split
+            split.tails, split.logical_count = tails.ctypes.data, len(tails)
+            required = min(count * 2, 65536)
+            if split.capacity < required:
+                capacity_rows = 1 << (required - 1).bit_length()
+                self._pool_workspace = np.empty((capacity_rows, 4), dtype=np.uint32)
+                split.workspace = self._pool_workspace.ctypes.data
+                split.capacity = capacity_rows
+            native = perf_counter_ns()
+            rc = self.lib.hso_lab_transfer_compact_split_timed(
+                self.lane, int(read), src, len(src), C.byref(dst), pieces, count, *self._args, C.byref(split))
+        else:
+            native = perf_counter_ns()
+            rc = self._submit(self.lane, int(read), src, len(src), C.byref(dst), pieces, count, *self._args)
         finished = perf_counter_ns()
         if rc > 0:
             raise DrainError(f"URMA completion or acceptance unknown ({rc})")

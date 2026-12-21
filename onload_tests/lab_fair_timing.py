@@ -1,0 +1,340 @@
+"""Compare the same Worker steps through end-sync, or through a separate preattention fence."""
+
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+
+import numpy as np
+
+from . import lab_campaign, lab_review
+
+
+_PHASES = ("resolve_submit_ns", "plan_export_ns", "onload_ns", "attention_and_drain_ns")
+_DURATION = (*_PHASES, "wall_ns", "thread_cpu_ns", "incremental_write_ns")
+_EXTRA = ("native_copy_submit_ns", "stream_resolve_ns", "stream_onload_ns", "stream_attention_ns",
+          "gpu_refill_ns", "gpu_native_submit_ns", "gpu_wait_notice_ns", "gpu_lookup_submit_ns",
+          "gpu_miss_export_ns")
+_COUNTERS = ("gpu_hit_rows", "gpu_miss_rows", "gpu_notice_calls", "gpu_plan_bytes", "direct_bytes",
+             "gpu_status_calls", "gpu_kept_newest", "gpu_refill_rows", "direct_transfers", "direct_control_calls", "read_native_calls",
+             "read_worker_slot_batches", "direct_wr_count", "direct_cqe_count", "row_cache_hits",
+             "row_cache_misses", "read_selected_bytes")
+_Q = (50, 95, 99)
+_DRAWS = 2000
+
+
+def _check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def _quantiles(values):
+    size = values.shape[-1]
+    kth = [(q * size - 1) // 100 for q in _Q]
+    return np.partition(values, kth, axis=-1)[..., kth]
+
+
+def _stats(values):
+    return dict(zip(("p50", "p95", "p99"), _quantiles(values.ravel()).tolist()),
+                mean=float(values.mean()), maximum=int(values.max()))
+
+
+def _weights(n):
+    if n < 8:
+        return None
+    ids = np.random.default_rng(4090).integers(n, size=(_DRAWS, n))
+    return np.asarray([np.bincount(row, minlength=n) for row in ids])
+
+
+def _pooled_draws(values, weights):
+    # Invert the weighted CDF without materializing 2,000 copies of a long replay.
+    ordered = np.sort(values, axis=1)
+    population = np.sort(ordered.ravel())
+    ranks = (np.asarray(_Q) * population.size + 99) // 100
+    low = np.zeros((len(weights), len(ranks)), dtype=np.int64)
+    high = np.full_like(low, population.size - 1)
+    while (low < high).any():
+        mid = (low + high) // 2
+        pivot = population[mid]
+        counts = np.zeros_like(low)
+        for i, run in enumerate(ordered):
+            counts += np.searchsorted(run, pivot, side="right") * weights[:, i, None]
+        above = counts >= ranks
+        low = np.where(above, low, mid + 1)
+        high = np.where(above, mid, high)
+    return population[low]
+
+
+def _ci(draws):
+    ordered = np.sort(draws, axis=0)
+    return np.stack((ordered[len(draws) // 40], ordered[-1 - len(draws) // 40]), axis=-1).tolist()
+
+
+def _paired(first, second, weights):
+    paired = _quantiles(second) - _quantiles(first)
+    pooled = _quantiles(second.ravel()) - _quantiles(first.ravel())
+    result = dict(pooled_delta_ns=pooled.tolist(), mean_run_delta_ns=paired.mean(axis=0).tolist(),
+                  improved_pairs=(paired < 0).sum(axis=0).tolist())
+    if weights is not None:
+        result["mean_run_ci95_ns"] = _ci(weights @ paired / len(paired))
+        if first.size >= 1000:
+            result["pooled_ci95_ns"] = _ci(_pooled_draws(second, weights) - _pooled_draws(first, weights))
+    return result
+
+
+def _verify_schedule(path, schedule, s, info):
+    name = path.name
+    variant, switches = schedule["variants"][name]
+    if "args" in schedule:
+        from . import lab_row_pair
+        lab_row_pair.verify(argparse.Namespace(**schedule["args"]), variant, path, switches)
+        return
+    arm, place, *flags = lab_campaign.cases()[variant]
+    samples = schedule["steps"] if schedule["sequence"] == "decode" else schedule["iterations"]
+    placement = None if place == "memory" else "fixture" if schedule["fixture"] else place
+    _check(s["arm"] == arm and s["placement"] == placement and s["samples"] == samples
+           and s["device"] == ("cpu" if schedule["fixture"] else "cuda")
+           and schedule["flags"][name] == [arm, place, *flags], "worker case differs from schedule")
+    for field, flag, default in (("pipeline", "--pipeline", "sync"), ("tail_mode", "--tail", "commit"),
+                                 ("seal_every", "--seal-every", "0")):
+        expected = flags[flags.index(flag) + 1] if flag in flags else default
+        _check(str(s[field]) == expected, "worker policy differs from schedule")
+    lab_campaign._confirm_source(variant, info, schedule["ablate"], name)
+    lab_campaign._confirm_variant(info, switches)
+
+
+def _read(path, schedule, workload, series, timing, seen):
+    signature, info = lab_review.inspect(path)
+    s = json.loads((path / "summary.json").read_bytes())
+    _check(signature == workload and s["worker"] and s["timing"] in ("end_sync", "fenced")
+           and s["quantile"] == "nearest_rank", "not the same verified Worker workload")
+    _check((s["sequence"], s["timing"], s["diagnostic"]) == timing, "instrumentation differs from schedule")
+    _check(s["sequence"] in ("decode", "second"), "unsupported sequence")
+    _verify_schedule(path, schedule, s, info)
+    _check(not s.get("gc_trace", {}).get("dropped"), "dropped GC diagnostics")
+    active = info["active"]
+    _check(s["sequence"] != "decode" or s["samples"] >= 2, "decode needs at least two steps")
+    _check(series == dict(onload_p50=active["timings"]["onload_ns"]["p50"],
+                          onload_p99=active["timings"]["onload_ns"]["p99"],
+                          wall_p99=active["timings"]["wall_ns"]["p99"],
+                          with_write_p99=info["step_including_write_ns"]["p99"],
+                          cpu_mean=active["timings"]["thread_cpu_ns"]["mean"],
+                          sequence_per_step=info["critical_path_ns"] / s["samples"]),
+           "per-run report does not match the recorded steps")
+    raw = (path / "steps.jsonl").read_bytes()
+    identity = sha256(raw).digest()
+    _check(identity not in seen, "repeated steps file")
+    seen.add(identity)
+    rows = [json.loads(line) for line in raw.splitlines()[-active["samples"]:]]
+    _check(all(type(r[k]) is int and 0 <= r[k] < 1 << 60 for r in rows for k in _DURATION),
+           "invalid step duration")
+    columns = {k: np.asarray([r[k] for r in rows], dtype=np.int64) for k in _DURATION}
+    columns["pre_attention_ns"] = columns["wall_ns"] - columns["attention_and_drain_ns"]
+    columns["with_write_ns"] = columns["wall_ns"] + columns["incremental_write_ns"]
+    columns["newest"] = np.asarray([bool(r["newest"]) for r in rows])
+    for key in (*_EXTRA, *_COUNTERS):
+        if key not in active["totals"]:
+            continue
+        values = [r["metrics"].get(key, 0) for r in rows]
+        _check(all(type(v) is int and 0 <= v < 1 << 60 for v in values), "invalid metric")
+        if key in _EXTRA and key != "gpu_refill_ns" and any(key not in r["metrics"] for r in rows):
+            continue
+        columns[key] = np.asarray(values, dtype=np.int64)
+    if "gpu_cache_bytes" in active["totals"]:
+        sizes = [r["metrics"].get("gpu_cache_bytes", 0) for r in rows]
+        _check(all(type(v) is int and 0 <= v < 1 << 60 for v in sizes), "invalid GPU footprint")
+        columns["gpu_cache_capacity"] = np.asarray(sizes)
+    if "gpu_hit_rows" in columns:
+        for name in ("direct_transfers", "direct_bytes", "gpu_refill_rows"):
+            columns.setdefault(name, np.zeros_like(columns["wall_ns"]))
+    if s["arm"] == "native":
+        _check("native_copy_submit_ns" in columns and (columns["native_copy_submit_ns"] <= columns["onload_ns"]).all(),
+               "missing native submit evidence")
+    flags = s.get("runtime", {}).get("flags", {})
+    metadata = dict(arm=s["arm"], placement=s["placement"], source=s.get("direct_options", {}).get("source"),
+                    pipeline=s["pipeline"], tail_mode=s["tail_mode"], seal_every=s["seal_every"],
+                    device=s["device"], timing=s["timing"], diagnostic=s["diagnostic"], sequence=s["sequence"],
+                    keep_newest=flags.get("HISPARSE_LAB_KEEP_NEWEST"),
+                    gpu_cache_peak_bytes=s.get("gpu_directory", {}).get("cache_bytes"),
+                    gpu_hits=flags.get("HISPARSE_LAB_GPU_HITS"), actual_worker=s["worker"]["worker_revision"],
+                    mapped=s.get("mapped_confirmed"), export=s["export"], warmup=s["warmup"],
+                    policy=s.get("direct_policy"), gc_trace="gc_trace" in s,
+                    host_slab_bytes=s.get("direct_options", {}).get("slab_bytes"),
+                    row_cache_bytes=(s.get("row_cache") or {}).get("capacity_bytes"))
+    lifecycle = dict(critical_per_measured_step_ns=info["critical_path_ns"] / s["samples"],
+                     history_ns=s["history_ns"], release_ns=s["release_ns"],
+                     tail_drain_ns=s.get("tail_write", {}).get("drain_ns", 0))
+    if s.get("gpu_directory"):
+        lifecycle["gpu_directory_ns"] = s["gpu_directory"]["setup_ns"]
+    for key in ("direct_open_ns", "direct_prepare_ns", "sequence_wall_ns"):
+        if key in s:
+            lifecycle[key] = s[key]
+    return metadata, lifecycle, columns
+
+
+def _case(root, name, schedule, paired, timing, seen):
+    series = paired["cases"][name]
+    orders = schedule["orders"]
+    _check(len(series["rounds"]) == len(orders), "missing round summaries")
+    samples = []
+    settings = []
+    setup = []
+    for i, recorded in enumerate(series["rounds"]):
+        path = root / f"r{i:03d}" / name
+        meta, costs, cols = _read(path, schedule, paired["workload"], recorded, timing, seen)
+        settings.append(meta)
+        setup.append(costs)
+        samples.append(cols)
+    _check(all(meta == settings[0] for meta in settings), "runtime path changed between rounds")
+    for key in _COUNTERS:
+        if any(key in s for s in samples):
+            for s in samples:
+                if key not in s:
+                    s[key] = np.zeros_like(s["wall_ns"])
+    common = set.intersection(*(set(s) for s in samples))
+    arrays = {k: np.stack([s[k] for s in samples]) for k in sorted(common)}
+    n = arrays["wall_ns"].size
+    _check(n == series["active_steps"], "active step count mismatch")
+    timing_ns = {k: _stats(v) for k, v in arrays.items() if k.endswith("_ns")}
+    for key, stats in timing_ns.items():
+        stats["mean_run_quantiles"] = _quantiles(arrays[key]).mean(axis=0).tolist()
+    totals = {k: int(arrays[k].sum()) for k in _COUNTERS if k in arrays}
+    if "gpu_cache_capacity" in arrays:
+        settings[0]["gpu_cache_peak_bytes"] = int(arrays["gpu_cache_capacity"].max())
+    return arrays, dict(**settings[0], active_steps=n, active_ns=timing_ns, active_counts=totals,
+                        lifecycle_mean_ns={k: sum(x[k] for x in setup) / len(setup) for k in setup[0]})
+
+
+def _group(base, other, mask):
+    if not mask.any():
+        return None
+    keys = ("pre_attention_ns", "wall_ns", "with_write_ns")
+    return dict(steps=int(mask.sum()), contributing_rounds=int(mask.any(axis=1).sum()),
+                exploratory=int(mask.sum()) < 1000 or int(mask.any(axis=1).sum()) < 8,
+                mean_paired_delta_ns={k: float((other[k][mask] - base[k][mask]).mean()) for k in keys},
+                wall_ns=[_stats(x["wall_ns"][mask]) for x in (base, other)])
+
+
+def _compare(base, other, a, b, weights):
+    _check(base["wall_ns"].shape == other["wall_ns"].shape and np.array_equal(base["newest"], other["newest"]),
+           "selected cohorts differ")
+    keys = ("wall_ns", "with_write_ns", "pre_attention_ns", "onload_ns", "thread_cpu_ns")
+    effects = {k: _paired(base[k], other[k], weights) for k in keys}
+    masks = dict(history=~other["newest"], newest=other["newest"])
+    if "gpu_hit_rows" in other or "gpu_miss_rows" in other:
+        misses = other.get("gpu_miss_rows", np.zeros_like(other["wall_ns"]))
+        masks.update(gpu_all_hit=(other.get("gpu_hit_rows", 0) > 0) & (misses == 0),
+                     gpu_miss=misses > 0)
+    if "direct_transfers" in other:
+        masks.update(direct_transfer=other["direct_transfers"] > 0, no_direct_transfer=other["direct_transfers"] == 0)
+    groups = {k: _group(base, other, v) for k, v in masks.items() if v.any()}
+    return dict(same_tail_policy=(a["tail_mode"], a["seal_every"]) == (b["tail_mode"], b["seal_every"]),
+                effects=effects, candidate_cohorts=groups)
+
+
+def _native_gap(quantiles, weights):
+    if "native" not in quantiles:
+        return {}
+    reports = {}
+    for name, q in quantiles.items():
+        if not name.endswith(("-gpu", "-gpu-keep")):
+            continue
+        original = name.split("-gpu")[0]
+        if original not in quantiles:
+            continue
+        fields = reports[name] = {}
+        for k, candidate in q.items():
+            gap = quantiles[original][k] - quantiles["native"][k]
+            saved = quantiles[original][k] - candidate
+            fields[k] = {}
+            for i, p in enumerate(_Q):
+                d = gap[:, i].mean()
+                r = fields[k][f"p{p}"] = dict(initial_ns=float(d), saved_ns=float(saved[:, i].mean()))
+                if d <= 0 or weights is None:
+                    continue
+                denom = weights @ gap[:, i]
+                if np.any(denom <= 0):
+                    continue
+                r.update(fraction=float(saved[:, i].mean() / d),
+                         fraction_ci95=np.percentile((weights @ saved[:, i]) / denom, [2.5, 97.5]).tolist())
+    return reports
+
+
+def report(root, baseline=None, cases=None):
+    root = Path(root)
+    schedule = json.loads((root / "schedule.json").read_bytes())
+    raw = (root / "paired.json").read_bytes()
+    paired = json.loads(raw)
+    orders, known = schedule["orders"], paired["cases"]
+    _check(all(re.fullmatch("[a-zA-Z0-9_-]+", k) for k in known) and orders
+           and orders[0][0] == paired["baseline"]
+           and orders == lab_campaign.plan(orders[0], len(orders), known=known)
+           and set(orders[0]) == set(known), "missing or invalid paired schedule")
+    baseline = baseline or paired["baseline"]
+    cases = list(known) if cases is None else cases
+    _check(baseline in cases and set(cases) <= set(known) and len(set(cases)) == len(cases), "unknown or duplicate arm")
+    args = schedule.get("args", schedule)
+    timing = args["sequence"], "fenced" if args["fence"] else "end_sync", args["diagnose"]
+    seen = set()
+    base, summary = _case(root, baseline, schedule, paired, timing, seen)
+    result = {baseline: summary}
+    comparisons = {}
+    n = len(orders)
+    weights = _weights(n)
+    keys = ("wall_ns", "with_write_ns") + (("pre_attention_ns",) if timing[1] == "fenced" else ())
+    quantiles = {baseline: {k: _quantiles(base[k]) for k in keys}}
+    for name in cases:
+        if name == baseline:
+            continue
+        other, summary = _case(root, name, schedule, paired, timing, seen)
+        result[name] = summary
+        quantiles[name] = {k: _quantiles(other[k]) for k in keys}
+        comparisons[name] = _compare(base, other, result[baseline], summary, weights)
+    return dict(workload=paired["workload"], paired_sha256=sha256(raw).hexdigest(),
+                steps_sha256=sha256(b"".join(sorted(seen))).hexdigest(),
+                baseline=baseline, rounds=n, quantiles=["p50", "p95", "p99"], device=summary["device"],
+                preattention_completion_boundary=timing[1] == "fenced",
+                instrumented=timing[2] or timing[1] == "fenced" or any(s["gc_trace"] for s in result.values()),
+                p99_exploratory=n < 8 or base["wall_ns"].size < 1000,
+                scope=dict(primary="wall_ns through attention and drain; with_write adds the preceding mirror",
+                           active="decode excludes first step; second excludes warmup; means of run quantiles are separate",
+                           native="copy submit is a subset of onload; verification export is outside the wall",
+                           cpu="thread_cpu_ns excludes service threads and incremental write",
+                           onload_ns="host interval after export; native copy submission can be asynchronous",
+                           pre_attention_ns="resolve + export + onload; completion only with explicit fence",
+                           stream="CUDA event intervals can include host submission stalls",
+                           lifecycle="critical includes first decode step and final drain; sequence wall includes checks and warmup",
+                           pairing="candidate minus baseline; cohort wall_ns=[baseline,candidate] at candidate-selected ordinals",
+                           bootstrap="2000 matched round draws; seed 4090; mean-run and pooled quantile deltas differ"),
+                cases=result, candidate_minus_baseline=comparisons, native_gap=_native_gap(quantiles, weights))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--cases", nargs="+")
+    parser.add_argument("--baseline")
+    parser.add_argument("--out", type=Path)
+    a = parser.parse_args(argv)
+    try:
+        result = report(a.directory, a.baseline, a.cases)
+    except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, RuntimeError) as exc:
+        parser.error(f"invalid paired Worker evidence ({type(exc).__name__})")
+    chunks, width = [], 0
+    for token in json.JSONEncoder(allow_nan=False, separators=(",", ":")).iterencode(result):
+        if width + len(token) > 4096:
+            chunks.append("\n")
+            width = 0
+        chunks.append(token)
+        width += len(token)
+    text = "".join(chunks)
+    if a.out:
+        with a.out.open("x", encoding="utf-8") as out:
+            print(text, file=out)
+    else:
+        print(text)
+
+
+if __name__ == "__main__":
+    main()

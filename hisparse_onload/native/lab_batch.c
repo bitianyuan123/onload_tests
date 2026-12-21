@@ -327,3 +327,59 @@ int hso_lab_transfer_compact_timed(const hso_urma_lane *lane, uint32_t read_op, 
     return transfer(lane, read_op, sources, source_count, destination, NULL, rows, count, depth,
                     chain, cq_batch, max_sge, timeout_ms, stats, validate_ns);
 }
+
+int hso_lab_transfer_compact_split_timed(const hso_urma_lane *lane, uint32_t read_op,
+                                         const hso_urma_slice *sources, uint32_t source_count,
+                                         const hso_urma_slice *destination, const uint32_t *rows, uint32_t count,
+                                         uint32_t depth, uint32_t chain, uint32_t cq_batch,
+                                         uint32_t max_sge, uint32_t timeout_ms, uint64_t *stats,
+                                         uint64_t *validate_ns, hso_lab_split *split)
+{
+    if (read_op != 1 || !sources || !rows || !count || count > 65536 || source_count > 4096 ||
+        !split || !split->tails || !split->workspace || !split->logical_count ||
+        split->logical_count >= source_count || split->capacity < count || split->capacity > 65536)
+        return -EINVAL;
+    uint64_t start = monotonic_ns();
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t *row = rows + 4 * i;
+        uint32_t idx = row[0], off = row[1], dst = row[2], length = row[3];
+        if (idx >= split->logical_count || !length || length > UINT32_MAX - dst)
+            return -EINVAL;
+        uint64_t cut = sources[idx].size;
+        if ((uint64_t)off + length > cut) {
+            uint32_t tail = split->tails[idx];
+            if (tail < split->logical_count || tail >= source_count ||
+                (uint64_t)off + length - cut > sources[tail].size)
+                return -ERANGE;
+            if (off < cut) {
+                if (used == split->capacity)
+                    return -E2BIG;
+                uint32_t first = (uint32_t)(cut - off);
+                uint32_t *out = split->workspace + 4 * used++;
+                out[0] = idx;
+                out[1] = off;
+                out[2] = dst;
+                out[3] = first;
+                dst += first;
+                length -= first;
+                off = 0;
+            } else {
+                off -= (uint32_t)cut;
+            }
+            idx = tail;
+        }
+        if (used == split->capacity)
+            return -E2BIG;
+        uint32_t *out = split->workspace + 4 * used++;
+        out[0] = idx;
+        out[1] = off;
+        out[2] = dst;
+        out[3] = length;
+    }
+    split->extra_rows = used - count;
+    split->plan_ns = monotonic_ns() - start;
+    return hso_lab_transfer_compact_timed(lane, read_op, sources, source_count, destination,
+                                          split->workspace, used, depth, chain, cq_batch, max_sge,
+                                          timeout_ms, stats, validate_ns);
+}

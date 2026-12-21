@@ -179,6 +179,7 @@ class _Replay:
         if hasattr(reader.source, "private_batch"):
             source.private_batch = reader.source.private_batch
         reader.source, reader.tx = source, source.public
+        self.reader = reader
         reader.worker_copy, reader.worker_mirror = self.swap, self.mirror
         self.hot = self.runtime.hot.cache.unsqueeze(2)
         self.hot_meta.block_table = self.runtime.hot_block_table
@@ -217,6 +218,12 @@ class _Replay:
         if first:
             self.work.hot.zero_()
         else:
+            if self.reader.keep_newest:
+                _check(self.reader.kept_row is None, "unconsumed latest C4 row")
+                for base, size in ((0, 576), (36864, 8)):
+                    pos = base + offset * size
+                    self.device_cache[9, base:base + size].copy_(self.device_cache[0, pos:pos + size])
+                self.reader.kept_row = start - 1
             for pos, size in ((offset * 576, 576), (36864 + offset * 8, 8)):
                 self.device_cache[0, pos:pos + size].zero_()
 
@@ -311,14 +318,21 @@ def check_worker(summary, rows):
             for r in rows)):
         raise ValueError("missing SM89 workspace and timing evidence")
     join = summary.get("runtime", {}).get("flags", {}).get("HISPARSE_LAB_JOIN_NEWEST") == "1"
-    joined = sum(bool(r["newest"] and r["misses"]) for r in rows) if join else 0
-    if any(r["metrics"].get("read_joined_calls", 0) != int(bool(join and r["newest"] and r["misses"]))
+
+    def latest(r):
+        return r["newest"] - r["metrics"].get("gpu_kept_newest", 0)
+
+    def cold(r):
+        return r["metrics"].get("gpu_miss_rows", r["misses"])
+
+    joined = sum(bool(latest(r) and cold(r)) for r in rows) if join else 0
+    if any(r["metrics"].get("read_joined_calls", 0) != int(bool(join and latest(r) and cold(r)))
            for r in rows):
         raise ValueError("missing or unexpected joint Worker gather")
     if ds and (ev.get("worker_class") != "HiSparseConnectorWorker" or ev.get("hot_pages") != 9
                or not all(ev.get(k) is True for k in ("closed", "host_meta", "shared_store"))
                or ev.get("mirror_calls") != 8 + sum(r["step"] % 4 == 0 for r in rows)
-               or ev.get("swap_calls") != sum(bool(r["newest"]) + bool(r["misses"]) for r in rows) - joined):
+               or ev.get("swap_calls") != sum(bool(latest(r)) + bool(cold(r)) for r in rows) - joined):
         raise ValueError("Worker binding, calls or cleanup incomplete")
     if not ds and (ev.get("mirror_calls") or ev.get("swap_calls")):
         raise ValueError("unexpected DS access on a memory control")

@@ -388,6 +388,7 @@ class DirectGather:
         if getattr(consumer, "hybrid", False) and (not self.row_cache or direct_fill):
             raise ValueError("hybrid consumption requires mapped row cache without direct fill")
         self.bindings, self.pending = {}, {}
+        self.gpu_hits = None
         self.worker_slots = environ.get("HISPARSE_LAB_WORKER_SLOTS", "0") == "1"
         self.fast_refs = {} if self.worker_slots or (self.row_cache and self.row_cache.fast) else None
         self.consumers, self.next_slot = (consumer, second), 0
@@ -473,6 +474,8 @@ class DirectGather:
                 self.fast_refs[id(ref)] = binding
 
     def retire(self, page):
+        if self.gpu_hits and any(page is p for p, _ in self.gpu_hits.scope):
+            raise RuntimeError("cannot retire immutable history before the GPU directory closes")
         if page.users == 1:
             self.drain()
             if self.row_cache:
@@ -508,6 +511,8 @@ class DirectGather:
     def close(self):
         try:
             self.drain()
+            if self.gpu_hits:
+                self.gpu_hits.close()
             if self.fuse_h2d:
                 for consumer in (self._routes["off"] if self.auto else self.consumers):
                     if consumer is not None:
@@ -544,10 +549,16 @@ class DirectGather:
                 raise BufferError("fused C4 plan exceeds bypass capacity")
             offset = slot * capacity
             source = self.session.transfer(plan.refs, plan.ranges, offset=offset, capacity=capacity)
+        elif self.gpu_hits:
+            if self.gpu_hits.cuda and stream is not None and stream != self.gpu_hits.stream:
+                raise ValueError("C4 refill and native copy must share the directory stream")
+            offset = 0
+            source = self.session.transfer(plan.refs, plan.ranges, capacity=self.gpu_hits.scratch)
         else:
             offset = 0
             source = self.session.transfer(plan.refs, plan.ranges)
         visible = perf_counter_ns()
+        refill = None
         try:
             if getattr(consumer, "hybrid", False):
                 consumer.bind_cold(offset, plan.useful)
@@ -556,6 +567,8 @@ class DirectGather:
                 self.pending[slot] = (offset, source, dst)
             else:
                 counters = consumer.copy(source, dst, plan, stream)
+                if self.gpu_hits and self.gpu_hits.pending:
+                    refill = self.gpu_hits.install(source, plan, counters)
         except ops.DrainError:
             ops._quarantined.append((self, source, dst))
             raise
@@ -572,7 +585,9 @@ class DirectGather:
             self.next_slot ^= 1
         if self.trace is not None:
             self.trace.append(("direct_visible", begin, visible))
-            self.trace.append(("scatter_host", visible, perf_counter_ns()))
+            self.trace.append(("scatter_host", visible, refill[0] if refill else perf_counter_ns()))
+            if refill:
+                self.trace.append(("gpu_refill", *refill))
         if caching:
             if "row_cache_overlap_tiles" in metrics:
                 for name, value in counters.items():

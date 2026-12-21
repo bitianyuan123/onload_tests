@@ -26,6 +26,7 @@ from .test_lab_direct import KV, connected, setup_mock, store
 PAGE = mmap.PAGESIZE
 SIZES = (2 * PITCH + 333, PITCH + 501)
 BUDGET = sum((n + PAGE - 1) // PAGE * PAGE for n in SIZES)
+CHUNK = 64 * 1024
 CONFIG = dict(source="pool", pool_bytes=BUDGET, pool_isolated=True, max_pages=3, binding_cache_entries=2)
 Ref = namedtuple("Ref", "key size")
 
@@ -194,6 +195,124 @@ class PoolSession(unittest.TestCase):
             self.assertEqual(s.transfer(self.refs[:1], [(0, 5, 0, 1)]), bytes([1]))
             s.release_buffer()
 
+    def test_split_pool_crossing_read_retire_and_alias_protection(self):
+        boundary = CHUNK - PITCH - 98
+        x, y = self.refs[:2]
+        for compact in (False, True):
+            with self.subTest(compact=compact), self.session(
+                    pool_chunk_bytes=CHUNK, pool_split_bindings=True, compact_io=compact) as s:
+                s.prepare(self.pages[:1])
+                s.prepare(self.pages[1:2])
+                self.assertEqual(s.config["version"], 4)
+                self.assertIs(s.table[x].region, s.table[y].region)
+                self.assertEqual([b.size for b in s.table[y].parts], [boundary, PITCH - boundary])
+                self.assertEqual(s.stats()["direct_pool_registered_bytes"], SIZES[0])
+                self.assertEqual(s.stats()["direct_source_copy_bytes"], 0)
+                before = s.stats()["direct_control_calls"]
+                spans = np.array([[0, PITCH - 1, 0, 1], [1, boundary - 4, 1, 7],
+                                  [1, boundary, 8, 3], [1, 0, 11, 3]], dtype=np.uint32)
+                for _ in range(2):
+                    self.assertEqual(s.transfer([x, y], spans, offset=64, capacity=14), b"\1" + b"\2" * 13)
+                    self.assertRaises(DrainError, s.retire, y)
+                    s.release_buffer(64)
+                self.assertEqual(s.stats()["direct_metadata_hits"], 4)
+                self.assertEqual(s.stats()["direct_pool_split_transfers"], 2)
+                self.assertEqual(s.stats()["direct_pool_split_ranges"], 2)
+                self.assertEqual(s.stats()["direct_bytes"], 28)
+                for invalid in ((2, 0, 0, 1), (1, PITCH - 1, 0, 2), (1, 2**32 - 1, 0, 2)):
+                    self.assertRaises((ValueError, OSError), s.transfer, [x, y], np.array([invalid], dtype=np.uint32))
+                self.assertEqual(s.stats()["direct_control_calls"], before)
+                self.assertEqual(s.stats()["direct_transfers"], 2)
+                self.assertEqual(s.stats()["direct_pool_native_plans"], 2 if compact else 0)
+                self.assertEqual(s.stats()["direct_pool_native_plan_ns"] > 0, compact)
+                old = s.table[y]
+                s.retire(y)
+                self.assertRaises(KeyError, s.transfer, [x, y], spans)
+                s.prepare(self.pages[1:2])
+                self.assertGreater(s.table[y].ticket, old.ticket)
+                self.assertEqual(s.stats()["direct_pool_reused_bindings"], 1)
+                self.assertEqual(s.stats()["direct_pool_split_pages"], 2)
+                self.assertEqual(s.stats()["direct_imports"], 2)
+                self.assertEqual(s.transfer([y], [(0, 0, 0, PITCH)]), b"\2" * PITCH)
+                s.release_buffer()
+            self.assertEqual(self.owner.window_used, 0)
+            self.assertEqual(s.stats()["direct_pool_live_bytes"], 0)
+
+    def test_split_pool_budget_rejection_and_batch_coalescing(self):
+        with self.session(pool_chunk_bytes=CHUNK, pool_split_bindings=True, pool_bytes=CHUNK) as s:
+            s.prepare(self.pages[:1])
+            with self.assertRaisesRegex(ctl.Rejected, "BufferError"):
+                s.prepare(self.pages[1:2])
+            self.assertEqual(s.stats()["direct_pool_registered_bytes"], CHUNK)
+            self.assertEqual(s.transfer(self.refs[:1], [(0, 0, 0, 1)]), b"\1")
+            s.release_buffer()
+        with self.session(pool_chunk_bytes=CHUNK, pool_split_bindings=True) as s:
+            s.prepare(self.pages[:2])
+            self.assertEqual((s.stats()["direct_pool_split_pages"], s.stats()["direct_imports"]), (0, 1))
+            self.assertEqual(s.transfer(self.refs[:2], [(1, 0, 0, PITCH)]), b"\2" * PITCH)
+            s.release_buffer()
+
+    def test_256k_boundary_random_bytes_native_and_legacy_compact(self):
+        from hisparse_onload import lab_fabric
+
+        self.req.close()
+        chunk = 256 * 1024
+        data = mmap.mmap(-1, 3 * chunk)
+        base = ctypes.addressof(ctypes.c_ubyte.from_buffer(data))
+        self.kv.maps.append(SimpleNamespace(base=base, size=len(data), data=data))
+        self.kv.slots = iter(((2, 93), (2, chunk - 11007), (2, chunk + PITCH)))
+        rng = np.random.default_rng(711)
+        contents = [rng.bytes(PITCH) for _ in range(3)]
+        req = store(self.kv, self.ns).private_request()
+        self.addCleanup(req.close)
+        refs = [req.put(str(i), value) for i, value in enumerate(contents)]
+        pages = [(req.store._source_scope, ref) for ref in refs]
+        rows, expected = [], bytearray()
+        for i, off in [(1, 11000), (1, 11007), (1, 0), *rng.integers([0, 0], [3, PITCH - 584], (175, 2))]:
+            rows.append([i, off, len(expected), 584])
+            expected.extend(contents[i][off:off + 584])
+        raw = np.asarray(rows, dtype=np.uint32).tobytes()
+        immutable = np.frombuffer(raw, dtype=np.uint32).reshape(-1, 4)
+        extra = sum(int(i == 1 and off < 11007 < off + n) for i, off, _, n in rows)
+        original = lab_fabric._load
+
+        class Legacy:
+            def __init__(self, path):
+                self.lib = original(path)
+
+            def __getattr__(self, attr):
+                if attr == "hso_lab_transfer_compact_split_timed":
+                    raise AttributeError(attr)
+                return getattr(self.lib, attr)
+
+        for native in (False, True):
+            with self.subTest(native=native), patch.object(lab_fabric, "_load", original if native else Legacy), \
+                    patch.dict(os.environ, HISPARSE_LAB_FAST_BINDINGS="1"), self.session(
+                        pool_chunk_bytes=chunk, pool_bytes=chunk * 2, pool_split_bindings=True) as s:
+                s.prepare(pages[2:])
+                s.prepare(pages[1:2])
+                s.prepare(pages[:1])
+                self.assertEqual(s.stats()["direct_pool_accounted_bytes"], chunk * 2)
+                self.assertEqual(s.stats()["direct_pool_reused_bindings"], 1)
+                self.assertEqual(s.transfer(refs, immutable), expected)
+                s.release_buffer()
+                self.assertEqual(s.stats()["direct_pool_native_plans"], int(native))
+                self.assertEqual(s.stats()["direct_pool_split_ranges"], extra)
+                self.assertEqual(s.stats()["direct_borrowed_plan_calls"], int(native))
+                self.assertEqual(s.stats()["direct_wr_count"], s.stats()["direct_cqe_count"])
+                self.assertEqual(s.stats()["direct_bytes"], len(expected))
+                overflow = np.zeros((ctl.MAX_RANGES, 4), dtype=np.uint32)
+                overflow[:, 0] = 1
+                overflow[:, 1] = 11006
+                overflow[:, 2] = np.arange(ctl.MAX_RANGES) * 2
+                overflow[:, 3] = 2
+                self.assertRaises((OSError, BufferError), s.transfer, refs, overflow)
+                self.assertEqual(s.stats()["direct_transfers"], 1)
+                self.assertEqual(s.transfer(refs, immutable), expected)
+                s.release_buffer()
+                self.assertEqual(s.stats()["direct_pool_split_ranges"], 2 * extra)
+                self.assertEqual(immutable.tobytes(), raw)
+
     def test_budget_rejection_preserves_prior_lease(self):
         with self.session(pool_bytes=BUDGET - PAGE) as s:
             s.prepare(self.pages[:1])
@@ -243,6 +362,40 @@ class PoolContract(unittest.TestCase):
 
         for bad in (True, -1, PAGE + 1, BUDGET + PAGE):
             self.assertRaises(ValueError, settings, dict(CONFIG, pool_chunk_bytes=bad))
+
+    def test_version_negotiation_and_split_limits(self):
+        old = dict(CONFIG, pool_chunk_bytes=CHUNK)
+        cfg = dict(old, pool_split_bindings=True)
+        self.assertEqual(settings(old), settings(dict(old, pool_split_bindings=False)))
+        self.assertEqual(settings(cfg)["version"], 4)
+        for invalid in (dict(old, pool_split_bindings=1), dict(cfg, pool_chunk_bytes=0),
+                        dict(cfg, source="borrow"), dict(cfg, source="arena")):
+            self.assertRaises(ValueError, settings, invalid)
+        store = SimpleNamespace(durable=False, integrity_mode="standard")
+        owner = Owner(dict(cfg, owner_id="B"), store, self.endpoint, "read")
+        self.assertRaises(ValueError, owner.start, {"settings": settings(old), "mode": "read"})
+        self.endpoint.connect.assert_not_called()
+
+    def test_split_rejects_gaps_missing_tails_and_aliases_before_import(self):
+        cfg = dict(CONFIG, pool_split_bindings=True, pool_chunk_bytes=CHUNK)
+        first = descriptor(1, PAGE, PAGE)
+        second = descriptor(2, 2 * PAGE, PAGE)
+        for tail, right, link in (([2], second, PAGE - 4), ([0], second, PAGE - 4),
+                                  ([0, 2], second, PAGE - 4), ([True, 0], second, PAGE - 4),
+                                  ([2, 0], descriptor(2, 3 * PAGE), PAGE - 4),
+                                  ([2, 0], second, PAGE - 8), ([1, 0], second, PAGE - 4),
+                                  ([2, 0], second, PAGE)):
+            with self.subTest(tail=tail, link=link):
+                data = response([first, right], [[1, link, 1], [2, 0, 2]])
+                data["pool_tails"] = tail
+                self.assertRaises(ValueError, PoolImports(self.endpoint, cfg).install, data,
+                                  [Ref(1, 8), Ref(2, 8)], [], self.counts, Binding)
+        data = response([first], [[1, 0, 1]])
+        self.assertRaises(ValueError, PoolImports(self.endpoint, cfg).install, data,
+                          [Ref(1, 8)], [], self.counts, Binding)
+        data["pool_tails"] = [0]
+        self.assertRaises(ValueError, self.imports.install, data, [Ref(1, 8)], [], self.counts, Binding)
+        self.endpoint.imported.assert_not_called()
 
     def test_nonzero_chunk_relative_offsets(self):
         buf = mmap.mmap(-1, 32 * PAGE)

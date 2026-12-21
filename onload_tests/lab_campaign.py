@@ -30,6 +30,12 @@ def cases():
                       ("pool-read", "urma-read"), ("loop-pool-read", "urma-read")):
         base = (arm, "local" if name == "local" or name.startswith("loop-") else "remote")
         result[name] = base
+        if arm != "urma-write":
+            result[name + "-gpu"] = base
+            result[name + "-gpu-keep"] = base
+            result[name + "-s256"] = (*base, "--row-cache-bytes", "262144")
+            if arm == "urma-read":
+                result[name + "-d256"] = (*base, "--row-cache-bytes", "262144", "--mapped", "--row-cache-direct-fill")
         for policy in ("adaptive", "scale-span"):
             result[name + "-" + policy] = (*base, "--direct-policy", policy)
         for variant, extra in (("mapped", ("--mapped",)), ("event", ("--pipeline", "event")),
@@ -80,7 +86,8 @@ def args_for(a, name, out, env, *, direct_key=None):
     if a.fence:
         args.append("--fence")
     if arm in ("local-direct", "urma-read", "urma-write") and "--direct-policy" not in flags:
-        args.extend(["--direct-policy", a.policy])
+        exact = name.endswith(("-gpu", "-gpu-keep", "-d256", "-s256"))
+        args.extend(["--direct-policy", "exact" if exact else a.policy])
     return args + flags
 
 
@@ -173,6 +180,8 @@ def report(root, orders):
 
 def child_env(env):
     settings = dict(env)
+    for switch in ("HISPARSE_LAB_GPU_HITS", "HISPARSE_LAB_KEEP_NEWEST"):
+        settings.pop(switch, None)
     inherit = settings.get("HISPARSE_LAB_MULTI_OMP", "0")
     if inherit not in ("0", "1"):
         raise ValueError("HISPARSE_LAB_MULTI_OMP must be 0 or 1")
@@ -183,6 +192,8 @@ def child_env(env):
 
 _ABLATIONS = {
     "fast-bindings": ("HISPARSE_LAB_FAST_BINDINGS", "0", "1"),
+    "keep-newest": ("HISPARSE_LAB_KEEP_NEWEST", "0", "1"),
+    "gpu-hits": ("HISPARSE_LAB_GPU_HITS", "0", "1"),
     "worker-plan": ("HISPARSE_LAB_WORKER_SLOTS", "0", "1"),
     "shape": ("HISPARSE_LAB_HOIST_SHAPE", "0", "1"),
     "planner": ("HISPARSE_LAB_PLAN", "python", "native"),
@@ -194,11 +205,27 @@ _ABLATIONS = {
 
 def _variants(a):
     if not a.ablate:
-        return {name: (name, {}) for name in a.cases}
+        def switches(name):
+            if name.endswith(("-gpu", "-gpu-keep", "-s256", "-d256")) and a.policy != "exact":
+                raise ValueError("the fixed C4 cache cases require exact reads")
+            if name.endswith(("-s256", "-d256")):
+                return {"HISPARSE_LAB_ROW_ENGINE": "native", "HISPARSE_LAB_HYBRID": "0"}
+            if name.endswith("-gpu-keep"):
+                if a.sequence != "decode":
+                    raise ValueError("keeping newest requires decode")
+                return {"HISPARSE_LAB_GPU_HITS": "1", "HISPARSE_LAB_KEEP_NEWEST": "1"}
+            return {"HISPARSE_LAB_GPU_HITS": "1"} if name.endswith("-gpu") else {}
+        return {name: (name, switches(name)) for name in a.cases}
     if len(a.cases) != 1:
         raise ValueError("a paired ablation requires a single case")
     case = a.cases[0]
     arm, _, *flags = cases()[case]
+    if case.endswith(("-gpu", "-gpu-keep", "-s256", "-d256")):
+        raise ValueError("use a base case and --ablate gpu-hits")
+    if a.ablate == "keep-newest" and a.sequence != "decode":
+        raise ValueError("keeping newest requires decode")
+    if a.ablate in ("gpu-hits", "keep-newest") and (arm not in ("local-direct", "urma-read") or flags or a.policy != "exact"):
+        raise ValueError("GPU hits require unmodified exact local or READ")
     if a.ablate == "pool-chunk":
         if a.fixture or not case.startswith(("pool-read", "loop-pool-read")):
             raise ValueError("pool-chunk ablation requires pool-read or loop-pool-read, optionally with a suffix")
@@ -218,6 +245,8 @@ def _variants(a):
     if a.ablate == "tiles" and "tiled" not in flags:
         raise ValueError("select a tiled case to compare native splitting")
     common = {"HISPARSE_LAB_PLAN": "native"} if a.ablate in ("tiles", "worker-plan") else {}
+    if a.ablate == "keep-newest":
+        common["HISPARSE_LAB_GPU_HITS"] = "1"
     if a.ablate == "planner":
         common["HISPARSE_LAB_FUSED_TILES"] = "0"
     key, off, on = _ABLATIONS[a.ablate]
@@ -239,7 +268,9 @@ def _check_source_configs(paths, env, *, chunk=False):
     a, b = settings(base), settings(pool)
     if chunk and (a["pool_chunk_bytes"] != 0 or not b["pool_chunk_bytes"]):
         raise ValueError("pool-chunk requires a whole mapping baseline and positive candidate window")
-    allowed = {"pool_chunk_bytes"} if chunk else {"source", "version", "pool_bytes", "pool_isolated", "pool_chunk_bytes"}
+    allowed = {"pool_chunk_bytes", "pool_split_bindings", "version"}
+    if not chunk:
+        allowed.update(("source", "pool_bytes", "pool_isolated"))
     if any(a.get(k) != b.get(k) for k in (a.keys() | b.keys()) - allowed):
         raise ValueError("source comparison changed transport parameters")
 
@@ -248,8 +279,14 @@ def _confirm_source(case, run, ablate, variant=None):
     if case.startswith(("pool-", "loop-pool-")):
         if run["arm"] != "urma-read" or run["direct_options"]["source"] != "pool":
             raise ValueError("pool READ path was not exercised")
+        opts = run["direct_options"]
+        split = opts.get("pool_split_bindings", False)
+        if type(split) is not bool or opts.get("version", 3) != (4 if split else 3):
+            raise ValueError("pool protocol does not match the binding mode")
+        if split and not opts.get("pool_chunk_bytes"):
+            raise ValueError("split pool requires a chunk window")
         if ablate == "pool-chunk":
-            chunk = run["direct_options"]["pool_chunk_bytes"]
+            chunk = opts["pool_chunk_bytes"]
             if (variant == "candidate") != (chunk > 0):
                 raise ValueError("pool window setting was not propagated")
     elif ablate == "source" and run["direct_options"]["source"] != "arena":
@@ -261,6 +298,14 @@ def _confirm_variant(run, switches):
         return
     if any(run["runtime"]["flags"].get(key) != value for key, value in switches.items()):
         raise ValueError("ablation settings were not propagated")
+    if "HISPARSE_LAB_ROW_ENGINE" in switches:
+        cache = run.get("row_cache", {})
+        if (cache.get("capacity_rows") != 262144 // 584 or cache.get("engine") != "native"
+                or cache.get("policy") != "segmented" or bool(run.get("mapped_confirmed")) != cache.get("direct_fill")):
+            raise ValueError("missing native fixed C4 cache evidence")
+    if "HISPARSE_LAB_GPU_HITS" in switches:
+        if bool(run.get("gpu_directory")) != (switches["HISPARSE_LAB_GPU_HITS"] == "1"):
+            raise ValueError("GPU directory not exercised")
     if "HISPARSE_LAB_FAST_BINDINGS" in switches:
         enabled = int(switches["HISPARSE_LAB_FAST_BINDINGS"])
         final = run["direct_final"]

@@ -33,7 +33,7 @@ def _metrics(metrics):
               "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges",
               "read_worker_slot_batches", "read_joined_calls")
     selected = {k: metrics.get(k, 0) for k in fields}
-    selected.update((k, v) for k, v in metrics.items() if k.startswith(("direct_", "read_direct_", "row_cache_", "row_auto_")))
+    selected.update((k, v) for k, v in metrics.items() if k.startswith(("direct_", "read_direct_", "row_cache_", "row_auto_", "gpu_")))
     return selected
 
 
@@ -82,8 +82,9 @@ def replay(cfg, config, a):
             lab._check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
         if result["reclaim"]["remaining"]:
             raise RuntimeError("unreclaimed private versions")
-        if a.row_auto:
-            lab._check_gpu_submits(dict(result, device="cpu", pipeline=a.pipeline), rows)
+        if a.row_auto or "gpu_directory" in result:
+            lab._check_gpu_submits(dict(result, device="cpu", pipeline=a.pipeline,
+                                        worker=worker.evidence if worker else None, runtime=lab._runtime_profile(torch)), rows)
         _check_cache(result, 0 if a.row_auto and len(result["row_auto"]["routes"]) == 1 else a.row_cache_bytes)
         return dict(placement=a.placement, op=a.arm.removeprefix("urma-"), policy=a.direct_policy, source=cfg["source"],
                     worker=worker.evidence if worker else None,
@@ -123,6 +124,8 @@ def main(argv=None):
                         help="pool requires a dedicated disposable SHM pool and exercises READ only")
     parser.add_argument("--pool-bytes", type=int, help="exclusive SHM registration budget for --source pool")
     parser.add_argument("--pool-chunk-bytes", type=int, help="aligned pool window size, 0 registers full mappings")
+    parser.add_argument("--pool-split-bindings", action="store_true",
+                        help="allow a C4 page to span adjacent pool registrations (protocol 4)")
     args = parser.parse_args(argv)
     if not 2 <= args.steps <= 128 or not 0 <= args.seal_every <= 32 or args.seal_every and args.tail != "private":
         parser.error("expected 2..128 steps and 0..32 writes per private snapshot")
@@ -150,8 +153,10 @@ def main(argv=None):
         chunk = args.pool_chunk_bytes or 0
         if not 0 <= chunk <= args.pool_bytes or chunk % mmap.PAGESIZE:
             parser.error("--pool-chunk-bytes must be page-aligned and within --pool-bytes")
-    elif args.pool_bytes is not None or args.pool_chunk_bytes is not None:
-        parser.error("--pool-bytes and --pool-chunk-bytes require --source pool")
+        if args.pool_split_bindings and chunk < lab._PITCH:
+            parser.error("--pool-split-bindings requires a pool chunk covering at least one C4 object")
+    elif args.pool_bytes is not None or args.pool_chunk_bytes is not None or args.pool_split_bindings:
+        parser.error("pool registration options require --source pool")
     config = json.loads(Path(args.config).read_text())
     if (not all(ipaddress.ip_address(config[k]["host"]).is_loopback for k in ("local", "owner"))
             or config["local"] == config["owner"] or args.owner_id == args.consumer_id
@@ -184,6 +189,8 @@ def main(argv=None):
             cfg.update(tp_type="ctp", max_sge=6)
         if args.source == "pool":
             cfg.update(pool_bytes=args.pool_bytes, pool_isolated=True, pool_chunk_bytes=chunk)
+            if args.pool_split_bindings:
+                cfg["pool_split_bindings"] = True
         sources = (args.source,) if args.source else (("arena",) if args.site_shape else ("borrow", "arena"))
         policies = ("exact", "adaptive") if args.site_shape else ("exact", "adaptive", "scale-span")
         if args.row_cache_bytes or args.exact_only:
@@ -191,7 +198,8 @@ def main(argv=None):
         for source in sources:
             cfg.update(source=source)
             for policy in policies:
-                for mode in (("read",) if source == "pool" else ("read", "write")):
+                read_only = source == "pool" or os.getenv("HISPARSE_LAB_GPU_HITS") == "1"
+                for mode in (("read",) if read_only else ("read", "write")):
                     case = lab.arguments([*flags, "--arm", "urma-" + mode, "--direct-policy", policy])
                     record = replay(cfg, config, case)
                     if reference is not None and record["digest"] != reference:

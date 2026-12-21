@@ -39,13 +39,17 @@ def settings(cfg):
     if source not in ("borrow", "arena", "pool"):
         raise ValueError("source must be borrow, arena or pool")
     pool = pool_settings(cfg) if source == "pool" else {}
+    split = cfg.get("pool_split_bindings", False)
+    if type(split) is not bool or (split and pool.get("pool_chunk_bytes", 0) < PITCH):
+        raise ValueError("split READ requires a pool chunk at least as large as a C4 object")
     entries = cfg.get("binding_cache_entries", 0)
     if type(entries) is not int or not 0 <= entries <= 16:
         raise ValueError("invalid local binding cache size")
     tp_type, compact = cfg.get("tp_type", "rtp"), cfg.get("compact_io", True)
     if tp_type not in ("rtp", "ctp") or type(compact) is not bool:
         raise ValueError("invalid endpoint transport or compact_io")
-    return dict(version=3 if pool else 2, source=source, max_pages=pages, slab_bytes=size, tp_type=tp_type,
+    version = 4 if split else (3 if pool else 2)
+    return dict(version=version, source=source, max_pages=pages, slab_bytes=size, tp_type=tp_type,
                 compact_io=compact, **pool, **options(cfg))
 
 
@@ -128,6 +132,7 @@ class Binding:
     offset: int
     size: int
     lease: object = None
+    parts: tuple = ()
 
     def __post_init__(self):
         handle = getattr(self.region, "handle", None)
@@ -139,12 +144,58 @@ class Binding:
 
 class _BoundSources(tuple):
     @cached_property
+    def pool_plan(self):
+        return _pool_plan(self)
+
+    @cached_property
     def native(self):
         return _source_vector(self)
 
     @cached_property
     def ticket_bytes(self):
         return np.asarray([b.ticket for b in self], dtype=">u8").tobytes()
+
+
+def _pool_plan(sources):
+    if not any(b.parts for b in sources):
+        return None
+    physical = list(sources)
+    cuts = {}
+    for idx, binding in enumerate(sources):
+        if binding.parts:
+            first, tail = binding.parts
+            physical[idx] = first
+            cuts[idx] = (first.size, len(physical))
+            physical.append(tail)
+    if len(physical) > 4096:
+        raise BufferError("split pool plan exceeds physical source limit")
+    bound = _BoundSources(physical)
+    bound.tails = np.zeros(len(sources), dtype=np.uint32)
+    for i, (_, tail) in cuts.items():
+        bound.tails[i] = tail
+    bound.tails.flags.writeable = False
+    return bound, cuts
+
+
+def _pool_ranges(plan, sources, ranges):
+    physical, cuts = plan
+    rows = ranges.tolist() if isinstance(ranges, np.ndarray) else ranges
+    out = []
+    for idx, off, dst, length in rows:
+        if idx >= len(sources) or length <= 0 or off + length > sources[idx].size:
+            raise ValueError("range exceeds logical pool binding")
+        if idx in cuts:
+            cut, tail = cuts[idx]
+            if off >= cut:
+                idx, off = tail, off - cut
+            elif off + length > cut:
+                head = cut - off
+                out.append((idx, off, dst, head))
+                idx, off, dst, length = tail, 0, dst + head, length - head
+        out.append((idx, off, dst, length))
+    if len(out) > control.MAX_RANGES:
+        raise BufferError("split pool plan exceeds physical range limit")
+    return physical, out
 
 
 class _BindingCache:
@@ -448,6 +499,10 @@ class DirectSession:
         if self.pool:
             self.counts.update(pool_registered_bytes=0, pool_hits=0, pool_register_ns=0,
                                pool_resolve_ns=0, pool_import_ns=0, imports=0, owner_registrations=0)
+            if self.pool.split:
+                self.counts.update(pool_split_pages=0, pool_split_transfers=0, pool_split_ranges=0,
+                                   pool_reused_bindings=0, pool_plan_ns=0, pool_native_plans=0,
+                                   pool_native_plan_ns=0)
         try:
             if mode not in ("read", "write") or (self.pool and not self.read):
                 raise ValueError("invalid transfer mode or non-READ pool request")
@@ -586,8 +641,21 @@ class DirectSession:
         resolved = perf_counter_ns()
         compact = getattr(self.endpoint, "compact", False)
         ranges, size = _validate(sources, ranges, capacity, compact)
+        logical_count = len(sources)
+        plan = None
+        if self.pool and self.pool.split:
+            start = perf_counter_ns()
+            plan = sources.pool_plan if isinstance(sources, _BoundSources) else _pool_plan(sources)
+            if plan:
+                logical_ranges = len(ranges)
+                native_split = getattr(self.endpoint, "split", None)
+                if native_split is not None:
+                    sources = plan[0]
+                else:
+                    sources, ranges = _pool_ranges(plan, sources, ranges)
+            self.counts["pool_plan_ns"] += perf_counter_ns() - start
         self.counts["validate_ns"] += (lookup - started) + (perf_counter_ns() - resolved)
-        self.counts["metadata_hits"] += len(sources)
+        self.counts["metadata_hits"] += logical_count
         self.counts["lookup_ns"] += resolved - lookup
         try:
             if self.read:
@@ -614,6 +682,12 @@ class DirectSession:
         self.counts["peak_slots"] = max(len(self.active), self.counts["peak_slots"])
         self.counts["peak_inflight"] = max(stats.pop("peak_inflight"), self.counts["peak_inflight"])
         self.counts.update(stats)
+        if plan:
+            extra = len(ranges) - logical_ranges
+            if native_split is not None:
+                extra = native_split.extra_rows
+                self.counts.update(pool_native_plans=1, pool_native_plan_ns=native_split.plan_ns)
+            self.counts.update(pool_split_transfers=1, pool_split_ranges=extra)
         self.counts.update(transfers=1, transfer_ns=perf_counter_ns() - started)
         return self.slab[offset:offset + size]
 

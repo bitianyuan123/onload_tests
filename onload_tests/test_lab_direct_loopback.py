@@ -46,6 +46,22 @@ class LoopbackTest(TestCase):
                          ("urma-read", "exact", "tiled", 4))
         self.assertEqual((case.row_cache_bytes, case.row_cache_policy, case.admission_hits), (262144, "lru", 2))
 
+    def test_split_bindings_reach_provider_only_for_valid_pool(self):
+        flags = ["--source", "pool", "--pool-bytes", str(8 << 20), "--pool-split-bindings"]
+        with (patch.dict(os.environ, HISPARSE_UMDK_INCLUDE_DIR="mock", HISPARSE_LAB_HYBRID="0"),
+              patch.object(loopback, "setup_mock", return_value={}) as setup,
+              patch.object(loopback, "replay", return_value={"digest": "same"}) as replay,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            for invalid in (flags, ["--pool-split-bindings"], flags + ["--pool-chunk-bytes", "1"]):
+                with self.assertRaises(SystemExit):
+                    loopback.main([*self.flags, *invalid])
+            setup.assert_not_called()
+            loopback.main([*self.flags, *flags, "--pool-chunk-bytes", str(256 << 10), "--exact-only"])
+            replay.assert_called_once()
+            config, _, case = replay.call_args.args
+            self.assertEqual(case.arm, "urma-read")
+            self.assertIs(config["pool_split_bindings"], True)
+
     def test_joined_worker_simulation_uses_real_case_options(self):
         with patch.dict(os.environ, HISPARSE_LAB_JOIN_NEWEST="1"), redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

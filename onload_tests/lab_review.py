@@ -56,13 +56,19 @@ def _direct_report(rows, summary):
                          "direct_local_copy_ns", "direct_write_encode_ns", "direct_write_rpc_ns",
                          "direct_validate_ns", "direct_native_validate_ns", "direct_marshal_ns", "direct_native_ns", "direct_write_unpack_ns", "direct_slot_wait_ns",
                          "direct_scatter_gpu_ns", "read_scatter_gpu_ns", "read_tile_split_ns",
-                         "row_cache_plan_ns", "row_cache_assemble_ns",
+                         "gpu_lookup_submit_ns", "gpu_wait_notice_ns", "gpu_native_submit_ns", "gpu_refill_ns",
+                         "gpu_miss_export_ns", "row_cache_plan_ns", "row_cache_assemble_ns",
                          "gather_submit_ns", "gather_drain_release_ns") if k in totals}
     update = Counter()
     for row in rows:
         update.update(row.get("direct_update", {}))
     measures = dict(step_timing_ns=timings, incremental_totals=dict(update),
                     bytes_per_selected_byte=totals.get("direct_bytes", 0) / summary["selected_bytes"])
+    if "gpu_hit_rows" in totals:
+        n = totals["gpu_hit_rows"] + totals["gpu_miss_rows"]
+        measures.update(gpu_ordinary_hit_fraction=totals["gpu_hit_rows"]/n if n else None,
+                        gpu_no_transfer_steps=sum(not r["metrics"].get("direct_transfers") for r in rows),
+                        gpu_cache_fill_bytes=totals.get("gpu_refill_rows", 0)*584)
     if totals.get("row_cache_batches"):
         hits = totals.get("row_cache_hits", 0)
         measures.update(row_hit_fraction=hits / (hits + totals.get("row_cache_misses", 0)),
@@ -106,6 +112,14 @@ def _source_accounting(s):
                 imported_segments=closed.get("direct_imports", 0), pool_hits=closed.get("direct_pool_hits"),
                 pool_budget_bytes=s["direct_options"].get("pool_bytes"),
                 pool_chunk_bytes=s["direct_options"].get("pool_chunk_bytes", 0),
+                pool_split_bindings=s["direct_options"].get("pool_split_bindings", False),
+                pool_split_pages=closed.get("direct_pool_split_pages", 0),
+                pool_reused_bindings=closed.get("direct_pool_reused_bindings", 0),
+                pool_split_transfers=closed.get("direct_pool_split_transfers", 0),
+                pool_split_ranges=closed.get("direct_pool_split_ranges", 0),
+                pool_plan_ns=closed.get("direct_pool_plan_ns", 0),
+                pool_native_plans=closed.get("direct_pool_native_plans", 0),
+                pool_native_plan_ns=closed.get("direct_pool_native_plan_ns", 0),
                 pool_registered_bytes=closed.get("direct_pool_registered_bytes"),
                 pool_accounted_bytes=closed.get("direct_pool_accounted_bytes"),
                 pool_resolve_ns=closed.get("direct_pool_resolve_ns"),
@@ -206,7 +220,7 @@ def inspect(path, bpf=None):
     data.update(first=rows[0]["onload_ns"], active=_summarize(main),
                 p99_exploratory=len(main) < 1000, physical_urma_verified=None)
     data.update({k: s[k] for k in ("worker", "runtime", "pipeline", "tile_pages", "tail_mode", "seal_every",
-                                   "row_cache", "row_cache_after_close",
+                                   "row_cache", "row_cache_after_close", "gpu_directory",
                                    "tail_write", "critical_path_ns", "sequence_wall_ns",
                                    "write_profile", "direct_setup_profile") if k in s})
     critical = sum(r["incremental_write_ns"] + r["wall_ns"] for r in measured) + tail.get("drain_ns", 0)

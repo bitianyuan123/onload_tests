@@ -78,6 +78,15 @@ def _options(a, *, mock_direct=False):
     if a.arm == "lease" and not (0 <= a.lease_reserve_bytes <= a.window_bytes - _PITCH
                                   and a.window_bytes >= 2 * _PITCH and a.cache_bytes >= _PITCH):
         raise ProbeError("reserve at least one retained page and one working page")
+    gpu_hits = os.getenv("HISPARSE_LAB_GPU_HITS", "0")
+    if gpu_hits not in ("0", "1") or gpu_hits == "1" and (
+            not a.worker or a.arm not in ("local-direct", "urma-read") or a.mapped or a.pipeline != "sync"
+            or a.tail != "commit" or a.direct_policy != "exact" or a.row_cache_bytes
+            or a.device == "cuda" and not a.resolver_lib):
+        raise ProbeError("GPU hits require synchronous Worker, exact local/READ, commit and no CPU row cache")
+    keep = os.getenv("HISPARSE_LAB_KEEP_NEWEST", "0")
+    if keep not in ("0", "1") or keep == "1" and (gpu_hits != "1" or a.sequence != "decode"):
+        raise ProbeError("keeping the latest slot requires immutable GPU history and decode")
     join = os.getenv("HISPARSE_LAB_JOIN_NEWEST", "0")
     if join not in ("0", "1") or join == "1" and (
             not resident or a.sequence != "decode" or a.direct_policy != "exact"):
@@ -254,6 +263,8 @@ class Reader:
             from .lab_tail import SnapshotWriter
             self.tail = SnapshotWriter(a.seal_every)
         self.direct = None
+        self.keep_newest = os.getenv("HISPARSE_LAB_KEEP_NEWEST") == "1"
+        self.kept_row = None
         self.store = _store(a)
         self.tx = ops.PageTransfer(self.store, mapped=False, profile=True)
         if a.arm == "registered" and getattr(self.tx.host_cache, "fill_path", None) != "dualreg":
@@ -323,7 +334,8 @@ class Reader:
         self.direct.prepare(self.source.pages.values())
         finished = perf_counter_ns()
         fields = ("source", "max_pages", "slab_bytes", "chain", "depth", "cq_batch", "max_sge", "timeout_ms",
-                  "tp_type", "compact_io", "version", "binding_cache_entries", "pool_bytes", "pool_isolated", "pool_chunk_bytes")
+                  "tp_type", "compact_io", "version", "binding_cache_entries", "pool_bytes", "pool_isolated",
+                  "pool_chunk_bytes", "pool_split_bindings")
         return dict(direct_open_ns=prepared - opened, direct_prepare_ns=finished - prepared,
                     **({"row_auto": auto.snapshot()} if auto and not budget else {}),
                     direct_options=dict(overread_bps=self.a.overread_bps, planner=planner_backend(),
@@ -334,7 +346,7 @@ class Reader:
     def mirror(self, start, count):
         if self.handles and start >= 4096 and 65 in self.source.pages:
             self.handles.invalidate(self.source.pages[65].ref)
-        if self.direct and not self.tail and 65 in self.source.pages:
+        if self.direct and not self.tail and not self.keep_newest and 65 in self.source.pages:
             self.direct.retire(self.source.pages[65])
         if hasattr(self, "worker_mirror"):
             self.worker_mirror(start, count)
@@ -343,7 +355,7 @@ class Reader:
         if self.direct:
             if self.tail:
                 self.tail.append(self.source.pages[65], start - 4095)
-            else:
+            elif not self.keep_newest:
                 self.direct.prepare([self.source.pages[65]])
 
     def snapshot(self):
@@ -478,7 +490,14 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     work.sync()
     extra = Counter()
     rows, latest = ref["pairs"], ref["latest"]
+    newest = len(latest)
+    if reader and reader.keep_newest and step % 4 == 0:
+        if latest != [(reader.kept_row, 512)]:
+            raise ProbeError("missing latest C4 device row")
+        extra["gpu_kept_newest"] = 1
+        reader.kept_row = None
     native = a.arm == "native"
+    gpu = reader.direct.gpu_hits if reader and reader.direct else None
     trace = None
     if reader and reader.direct and a.diagnose:
         trace = reader.direct.trace = []
@@ -493,14 +512,20 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if events:
         events[1].record()
     resolved = perf_counter_ns()
-    if work.bound and a.arm != "hbm" and not native:
+    if work.bound and a.arm != "hbm" and not native and not gpu:
         rows = resolver.export(work.plan)
     exported = perf_counter_ns()
     if a.arm != "hbm":
+        if extra.get("gpu_kept_newest"):
+            latest = []
+        if gpu:
+            if latest and not reader.join_newest:
+                _copy(work, reader, a.arm, latest, blocks, extra)
+            rows = gpu.split(None if gpu.cuda else rows, extra, trace)
         joined = bool(latest and rows and reader and getattr(reader, "join_newest", False))
         if joined:
             extra["read_joined_calls"] = 1
-        else:
+        elif not gpu or reader.join_newest:
             _copy(work, reader, a.arm, latest, blocks, extra)
         if native:
             before_copy = perf_counter_ns()
@@ -536,14 +561,18 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if not torch.equal(out, baseline[step]) or not torch.isfinite(out).all():
         raise ProbeError("attention output differs from full history")
     if a.arm != "hbm":
-        if native:
+        if native or gpu and work.bound:
             rows = resolver.export(work.plan)
+        elif gpu:
+            rows = ref["pairs"]
+        if gpu and (gpu.pending or totals["gpu_hit_rows"] + totals["gpu_miss_rows"] != len(rows)):
+            raise ProbeError("GPU partition or cache admission mismatch")
         if rows != ref["pairs"] or not torch.equal(work.hot.cpu(), ref["hot"]):
             raise ProbeError("wrong C4 selection, values, scales, padding or newest row")
         if work.bound and any(t[0].tolist() != ref[k] for t, k in (
                 (work.tags, "tags"), (work.order, "order"), (work.output, "slots"))):
             raise ProbeError("invalid GPU tags, LRU or attention slots")
-        if reader and totals.get("read_selected_bytes") != (len(rows) + len(latest)) * 584:
+        if reader and totals.get("read_selected_bytes", 0) + totals.get("gpu_hit_rows", 0)*584 != (len(rows) + len(latest)) * 584:
             raise ProbeError("read volume does not match selected rows")
     if events:
         for key, left, right in zip(("resolve", "onload", "attention"), events, events[1:]):
@@ -551,7 +580,7 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     return dict(step=step, start_ns=start, end_ns=end, wall_ns=end - start, thread_cpu_ns=cpu,
                 **({"subphases": trace} if trace is not None else {}),
                 resolve_submit_ns=resolved-start, plan_export_ns=exported-resolved, onload_ns=gathered-exported,
-                attention_and_drain_ns=end-gathered, misses=len(rows), newest=len(latest), pages=len(ref["pages"]),
+                attention_and_drain_ns=end-gathered, misses=len(rows), newest=newest, pages=len(ref["pages"]),
                 output_sha256=digest(out), metrics=totals)
 
 
@@ -631,6 +660,19 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                 summary["a_replicas_initial"] = _placement(a, refs, True)
                 if a.arm in _RESIDENT:
                     summary.update(reader.prepare_direct())
+                    if os.getenv("HISPARSE_LAB_GPU_HITS") == "1":
+                        from hisparse_onload.lab_gpu_hits import GpuHits
+
+                        setup = perf_counter_ns()
+                        gpu = GpuHits(reader.direct, reader.source, work, resolver,
+                                      int(os.getenv("HISPARSE_LAB_GPU_BYTES", "262144")))
+                        if reader.direct.fuse_h2d:
+                            reader.direct.consumer.bind_slot(reader.direct.session.slab[:gpu.scratch])
+                        work.sync()
+                        summary["gpu_directory"] = dict(rows=gpu.capacity, cache_bytes=gpu.cache.numel(),
+                                                        scratch_bytes=gpu.scratch, setup_ns=perf_counter_ns()-setup,
+                                                        keep_newest=reader.keep_newest,
+                                                        backend="cuda" if gpu.cuda else "cpu_oracle")
                     summary["direct_setup_profile"] = _delta(summary["history_metrics"], reader.snapshot())
                 if a.placement == "replica":
                     for page in refs:
@@ -691,6 +733,8 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                 reader.check_live_keys()
                 if reader.direct:
                     refs = [p for k, p in reader.source.pages.items() if k != 65 or not reader.tail]
+                    if reader.direct.gpu_hits:
+                        reader.direct.gpu_hits.check_scope(reader.source)
                     summary["direct_final"] = reader.direct.session.stats()
                     if reader.direct.auto:
                         summary["row_auto"] = reader.direct.auto.snapshot()
@@ -775,6 +819,8 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
     hits, misses = totals.get("row_cache_hits", 0), totals.get("row_cache_misses", 0)
     cached = bool(totals.get("row_cache_tiles"))
     full = cached and hits > 0 and not misses
+    if "gpu_status_calls" in totals:
+        full = not totals.get("read_selected_bytes")
     moved = totals.get("direct_bytes", 0)
     if cached and (misses * 584 != moved or totals["row_cache_tiles"] != batches + totals.get("row_cache_full_tiles", 0)
                    or hits < 0 or misses < 0 or not 0 < (hits + misses) * 584 <= totals["read_selected_bytes"]):
@@ -786,7 +832,8 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
             or totals.get("direct_prepare_calls") or totals.get("direct_retire_calls")
             or totals.get("direct_source_copy_bytes") or totals.get("direct_owner_registrations")
             or totals.get("direct_imports") or totals.get("direct_pool_registered_bytes")
-            or totals.get("direct_pool_accounted_bytes")):
+            or totals.get("direct_pool_accounted_bytes") or totals.get("direct_pool_split_pages")
+            or totals.get("direct_pool_reused_bindings")):
         raise ProbeError("incomplete URMA evidence or unexpected SDK access in reader")
     if policy is not None:
         useful, extra = totals.get("read_direct_useful_bytes", 0), totals.get("read_direct_extra_bytes", 0)
@@ -803,6 +850,34 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
 
 
 def _check_gpu_submits(summary, rows=None):
+    directory = summary.get("gpu_directory")
+    flag = summary.get("runtime", {}).get("flags", {}).get("HISPARSE_LAB_GPU_HITS")
+    if bool(directory) != (flag == "1"):
+        raise ProbeError("missing GPU directory activation evidence")
+    if directory:
+        size = directory["cache_bytes"]
+        if (not rows or size != directory["rows"] // 64 * _PITCH or directory["rows"] % 64
+                or not 0 < directory["rows"] < 4096 or directory["scratch_bytes"] < 513 * 632
+                or size + directory["scratch_bytes"] != summary["direct_options"]["slab_bytes"]
+                or directory["backend"] != ("cuda" if summary["device"] == "cuda" else "cpu_oracle")
+                or summary["arm"] not in ("local-direct", "urma-read") or not summary.get("worker")):
+            raise ProbeError("invalid GPU directory scope")
+        keep = summary["runtime"]["flags"].get("HISPARSE_LAB_KEEP_NEWEST") == "1"
+        if keep != directory.get("keep_newest", False):
+            raise ProbeError("latest-slot configuration mismatch")
+        for row in rows:
+            m = row["metrics"]
+            kept = int(keep and row["step"] % 4 == 0)
+            if m.get("gpu_kept_newest", 0) != kept or kept > row["newest"]:
+                raise ProbeError("wrong device-local newest count")
+            hit, miss = m["gpu_hit_rows"], m["gpu_miss_rows"]
+            cold = (miss + row["newest"] - kept) * 584
+            if (min(hit, miss) < 0 or hit + miss != row["misses"] or m["gpu_status_calls"] != 1
+                    or m["gpu_plan_bytes"] != 4 + 8 * miss or m["gpu_notice_calls"] != int(miss > 0)
+                    or m.get("gpu_refill_rows", 0) != min(miss, directory["rows"])
+                    or m.get("read_selected_bytes", 0) != cold or m.get("direct_bytes", 0) != cold
+                    or m.get("direct_transfers", 0) != bool(miss) + row["newest"] - kept - m.get("read_joined_calls", 0)):
+                raise ProbeError("mismatched GPU hits, CPU notifications or physical reads")
     if "row_auto" in summary:
         from hisparse_onload.lab_row_auto import audit_steps
         if rows is None:
@@ -815,7 +890,7 @@ def _check_gpu_submits(summary, rows=None):
     mapped = summary.get("mapped_confirmed") is True
     fused = summary.get("runtime", {}).get("fuse_h2d", False) and not mapped
     batches = counts.get("row_cache_tiles", counts.get("direct_transfers", 0))
-    size = counts.get("direct_bytes", 0) + 584 * counts.get("row_cache_hits", 0) + counts["read_direct_descriptor_bytes"]
+    size = counts.get("direct_bytes", 0) + 584 * counts.get("row_cache_hits", 0) + counts.get("read_direct_descriptor_bytes", 0)
     overlap = counts.get("row_cache_overlap_tiles", 0)
     cutoff = (summary.get("row_cache") or {}).get("overlap_min", 0)
     if cutoff or overlap:
@@ -842,6 +917,11 @@ def _check_gpu_submits(summary, rows=None):
         raise ProbeError("C4 submit count or payload/descriptor byte mismatch")
 
 
+_POOL_SPLIT_COUNTERS = ("direct_pool_split_pages", "direct_pool_reused_bindings",
+                        "direct_pool_split_transfers", "direct_pool_split_ranges", "direct_pool_plan_ns",
+                        "direct_pool_native_plans", "direct_pool_native_plan_ns")
+
+
 def _check_pool_snapshot(options, stats, prepared, live):
     from hisparse_onload.lab_pool import pool_settings
 
@@ -853,7 +933,8 @@ def _check_pool_snapshot(options, stats, prepared, live):
     size = stats.get("direct_pool_registered_bytes", 0)
     accounted = stats.get("direct_pool_accounted_bytes", 0)
     hits = stats.get("direct_pool_hits", -1)
-    if (options.get("version") != 3
+    split = options.get("pool_split_bindings", False)
+    if (options.get("version") != (4 if split else 3)
             or stats.get("direct_source_copy_bytes") != 0 or stats.get("direct_arena_capacity_bytes") != 0
             or stats.get("direct_prepared_pages") != prepared or stats.get("direct_entries") != live
             or stats.get("direct_owner_lease_used_bytes") != live * _PITCH
@@ -865,6 +946,19 @@ def _check_pool_snapshot(options, stats, prepared, live):
             or not 0 < count <= prepared or stats.get("direct_imports") != count
             or hits < 0 or hits + count != prepared):
         raise ProbeError("missing SHM registration, copy, lease or import evidence")
+    if not split:
+        if any(stats.get(k) for k in _POOL_SPLIT_COUNTERS):
+            raise ProbeError("split evidence on a single-region binding")
+        return
+    if (options["pool_chunk_bytes"] < _PITCH
+            or any(type(stats.get(k)) is not int or stats[k] < 0 for k in _POOL_SPLIT_COUNTERS)):
+        raise ProbeError("missing split binding evidence or invalid chunk size")
+    pages, reused, transfers, ranges, plan_ns, native, native_ns = (stats[k] for k in _POOL_SPLIT_COUNTERS)
+    if (pages > prepared or reused > hits or (pages and count < 2)
+            or transfers > stats.get("direct_transfers", 0) or (transfers and not pages)
+            or (ranges and not transfers) or native > transfers or (native_ns and not native)
+            or plan_ns > stats.get("direct_validate_ns", 0)):
+        raise ProbeError("inconsistent split binding counters")
 
 
 def _check_direct_lifetime(summary):
@@ -875,20 +969,26 @@ def _check_direct_lifetime(summary):
             or (not local and closed.get("direct_registrations") != 1) or closed.get("direct_entries") != 0
             or closed.get("direct_closed") != 1 or summary.get("sdk_reads")):
         raise ProbeError("incomplete direct preparation, isolation or release evidence")
+    keep = summary.get("gpu_directory", {}).get("keep_newest", False)
+    if keep and (closed["direct_prepare_calls"] != 1 or summary["direct_final"].get("direct_retire_calls")
+                 or closed["direct_prepared_pages"] != 64):
+        raise ProbeError("unexpected preparation of write-only tail")
     opts = summary.get("direct_options", {})
     if opts.get("source") != "pool":
         return
     if summary.get("arm") != "urma-read":
         raise ProbeError("SHM pool evidence requires READ")
-    updates = summary["samples"] // 4 if summary["sequence"] == "decode" and summary["tail_mode"] == "commit" else 0
+    updates = summary["samples"] // 4 if not keep and summary["sequence"] == "decode" and summary["tail_mode"] == "commit" else 0
     final = summary["direct_final"]
     _check_pool_snapshot(opts, before, 64, 64)
     _check_pool_snapshot(opts, final, 64 + updates, 64 + int(updates > 0))
     _check_pool_snapshot(opts, closed, 64 + updates, 0)
+    counters = ("direct_pool_registered_bytes", "direct_pool_accounted_bytes",
+                "direct_pool_hits", "direct_owner_registrations")
+    if opts.get("pool_split_bindings"):
+        counters += _POOL_SPLIT_COUNTERS
     if (closed["direct_prepare_calls"] != 1 + updates or closed["direct_retire_calls"] != max(0, updates - 1)
-            or any(not before[k] <= final[k] == closed[k] for k in
-                   ("direct_pool_registered_bytes", "direct_pool_accounted_bytes",
-                    "direct_pool_hits", "direct_owner_registrations"))):
+            or any(not before[k] <= final[k] == closed[k] for k in counters)):
         raise ProbeError("unexpected SHM pool re-registration or version churn")
 
 
@@ -905,6 +1005,7 @@ def _runtime_profile(torch):
                     "HISPARSE_LAB_HOIST_SHAPE", "HISPARSE_LAB_PLAN", "HISPARSE_LAB_SLOW_SCATTER",
                     "HISPARSE_LAB_REUSE_ATTENTION", "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES",
                     "HISPARSE_LAB_LOCAL_BINDINGS", "HISPARSE_LAB_ROW_ENGINE", "HISPARSE_LAB_ROW_FILL",
+                    "HISPARSE_LAB_GPU_HITS", "HISPARSE_LAB_GPU_BYTES", "HISPARSE_LAB_KEEP_NEWEST",
                     "HISPARSE_LAB_JOIN_NEWEST", "HISPARSE_LAB_ROW_FAST", "HISPARSE_LAB_ROW_OVERLAP_MIN",
                     "HISPARSE_LAB_ROW_TEMPLATES", "HISPARSE_LAB_ROW_REUSE", "HISPARSE_LAB_HYBRID")})
 
@@ -960,7 +1061,8 @@ def run(a):
                       client=("bundled" if a.lab_client else "installed") if a.config else None,
                       timing="fenced" if a.fence else "end_sync", diagnostic=a.diagnose,
                       resolver="lab_cuda" if a.resolver_lib else "reference_plan",
-                      export=a.export if a.resolver_lib and a.arm not in ("native", "hbm") else None,
+                      export=("gpu-misses" if "gpu_directory" in result and a.resolver_lib else
+                              a.export if a.resolver_lib and a.arm not in ("native", "hbm") else None),
                       attention="lab_sm89" if a.attention_lib else "torch_reference",
                       route="staged" if a.arm in _DS else "memory", env=switches,
                       runtime=_runtime_profile(torch),

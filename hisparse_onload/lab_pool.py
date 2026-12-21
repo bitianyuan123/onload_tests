@@ -21,7 +21,13 @@ def pool_settings(cfg):
     chunk = cfg.get("pool_chunk_bytes", 0)
     if type(chunk) is not int or not 0 <= chunk <= limit or chunk % PAGESIZE:
         raise ValueError("pool_chunk_bytes must be zero or page-aligned within the registration budget")
-    return dict(pool_bytes=limit, pool_isolated=True, pool_chunk_bytes=chunk)
+    result = dict(pool_bytes=limit, pool_isolated=True, pool_chunk_bytes=chunk)
+    split = cfg.get("pool_split_bindings", False)
+    if type(split) is not bool or (split and not chunk):
+        raise ValueError("pool_split_bindings requires chunked READ registration")
+    if split:
+        result["pool_split_bindings"] = True
+    return result
 
 
 def _validate_page(lease, pitch):
@@ -64,8 +70,11 @@ class PoolExports:
         self.regions = {}
         self.size = 0
         self.chunk = cfg.get("pool_chunk_bytes", 0)
+        self.split = cfg.get("pool_split_bindings", False)
 
     def _plan(self, pages, pitch):
+        if self.split and pitch > self.chunk:
+            raise ValueError("split pool chunks must fit one logical object")
         groups = {}
         addresses = []
         for base, length, offset, guard in pages:
@@ -73,7 +82,12 @@ class PoolExports:
             if size != length:
                 raise ValueError("live SHM mapping length changed")
             unit = self.chunk or size
-            spans.append((offset // unit * unit, min(size, ((offset + pitch - 1) // unit + 1) * unit)))
+            start = offset // unit * unit
+            end = min(size, ((offset + pitch - 1) // unit + 1) * unit)
+            if self.split and start + unit < end:
+                spans.append((start, start + unit))
+                start += unit
+            spans.append((start, end))
             addresses.append(base + offset)
         missing = {}
         sizes = {base: r.size for base, (_, r) in self.regions.items()}
@@ -108,9 +122,15 @@ class PoolExports:
         slots = []
         for addr in addresses:
             start = starts[bisect_right(starts, addr) - 1]
-            if not 0 <= addr - start <= sizes[start] - pitch:
+            end = start + sizes[start]
+            tail = None
+            if not start <= addr < end:
                 raise ValueError("object outside registered segment")
-            slots.append((start, addr - start))
+            if addr + pitch > end:
+                if not self.split or addr + pitch - end > sizes.get(end, 0):
+                    raise ValueError("object outside registered segments")
+                tail = end
+            slots.append((start, addr - start, tail))
         return missing, slots
 
     def install(self, leases, pitch, live):
@@ -131,7 +151,11 @@ class PoolExports:
                 if region.size != length or not region.wire:
                     raise ValueError("bad pool registration")
             descriptors = [[idx, r.size, r.wire] for idx, r in added.values()]
-            bindings = [(*(self.regions.get(base) or added[base]), offset) for base, offset in slots]
+            bindings = [(*(self.regions.get(base) or added[base]), offset) for base, offset, _ in slots]
+            extra = {}
+            if self.split:
+                extra["pool_tails"] = [(self.regions.get(tail) or added[tail])[0] if tail else 0
+                                       for _, _, tail in slots]
         except BaseException:
             try:
                 for _, region in reversed(added.values()):
@@ -143,7 +167,7 @@ class PoolExports:
         self.regions.update(added)
         self.size += sum(r.size for _, r in added.values())
         return bindings, dict(segments=descriptors, pool_register_ns=perf_counter_ns() - validated,
-                              pool_resolve_ns=validated - started)
+                              pool_resolve_ns=validated - started, **extra)
 
     def close(self):
         for _, region in self.regions.values():
@@ -162,6 +186,8 @@ class PoolImports:
         self.regions = {}
         self.bases = {}
         self.size = self.high_ticket = 0
+        self.split = cfg.get("pool_split_bindings", False)
+        self.chunk = cfg.get("pool_chunk_bytes", 0)
 
     def install(self, response, refs, live, counts, binding_type):
         links, segments = response["bindings"], response["segments"]
@@ -169,6 +195,10 @@ class PoolImports:
                 or len(segments) > len(links) or len(self.regions) + len(segments) > self.max_segments
                 or response["source_copy_bytes"] != 0):
             raise ValueError("invalid pool prepare response")
+        tails = response.get("pool_tails") if self.split else [0] * len(links)
+        if (not isinstance(tails, list) or len(tails) != len(links)
+                or (not self.split and "pool_tails" in response)):
+            raise ValueError("invalid split binding list")
         sizes = {i: r.size for i, r in self.regions.items()}
         bases = self.bases.copy()
         for idx, size, wire in segments:
@@ -189,11 +219,22 @@ class PoolImports:
         spans = [(bases[slots[id(b.region)]] + b.offset, b.size) for b in live]
         last = self.high_ticket
         used = set()
-        for ref, (ticket, offset, idx) in zip(refs, links, strict=True):
+        reused = 0
+        for ref, (ticket, offset, idx), tail in zip(refs, links, tails, strict=True):
             if (type(ticket) is not int or not last < ticket < 1 << 64
                     or type(idx) is not int or idx not in sizes or type(offset) is not int
-                    or not 0 <= offset <= sizes[idx] - ref.size):
+                    or not 0 <= offset < sizes[idx] or type(tail) is not int or ref.size <= 0
+                    or (self.split and ref.size > self.chunk)):
                 raise ValueError("invalid pool object binding")
+            rest = offset + ref.size - sizes[idx]
+            if rest > 0:
+                if (not self.split or tail not in sizes or bases[idx] + sizes[idx] != bases[tail]
+                        or rest > sizes[tail]):
+                    raise ValueError("invalid pool continuation")
+                used.add(tail)
+            elif tail:
+                raise ValueError("unexpected pool continuation")
+            reused += idx in self.regions and (not tail or tail in self.regions)
             last = ticket
             used.add(idx)
             spans.append((bases[idx] + offset, ref.size))
@@ -208,8 +249,17 @@ class PoolImports:
         try:
             for idx, size, wire in segments:
                 added[idx] = self.endpoint.imported(wire, size, READ)
-            result = {ref: binding_type(ticket, self.regions.get(idx) or added[idx], offset, ref.size)
-                      for ref, (ticket, offset, idx) in zip(refs, links, strict=True)}
+            result = {}
+            for ref, (ticket, offset, idx), tail in zip(refs, links, tails, strict=True):
+                region = self.regions.get(idx) or added[idx]
+                binding = binding_type(ticket, region, offset, ref.size)
+                if tail:
+                    first_size = sizes[idx] - offset
+                    binding.parts = (binding_type(ticket, region, offset, first_size),
+                                     binding_type(ticket, self.regions.get(tail) or added[tail],
+                                                  0, ref.size - first_size))
+                    binding.native = None
+                result[ref] = binding
         except BaseException:
             try:
                 for region in reversed(added.values()):
@@ -225,6 +275,8 @@ class PoolImports:
         counts.update(pool_import_ns=perf_counter_ns() - start, pool_register_ns=response["pool_register_ns"],
                       pool_resolve_ns=response["pool_resolve_ns"], pool_hits=len(refs) - len(added),
                       imports=len(added), owner_registrations=len(added))
+        if self.split:
+            counts.update(pool_split_pages=sum(bool(i) for i in tails), pool_reused_bindings=reused)
         counts["pool_registered_bytes"] = self.size
         counts["pool_accounted_bytes"] = _account(sizes.values())
         return result

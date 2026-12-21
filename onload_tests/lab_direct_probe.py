@@ -17,7 +17,9 @@ def probe(store, session, mode, iterations):
     if source == "pool":
         from .lab_staged import _check_pool_snapshot
 
-        evidence.update(pool_bytes=session.config["pool_bytes"], pool_chunk_bytes=session.config["pool_chunk_bytes"])
+        evidence.update(pool_bytes=session.config["pool_bytes"], pool_chunk_bytes=session.config["pool_chunk_bytes"],
+                        pool_split_bindings=session.config.get("pool_split_bindings", False),
+                        version=session.config["version"])
 
     def add(i):
         req = store.private_request()
@@ -66,7 +68,8 @@ def probe(store, session, mode, iterations):
         session.retire(old)
         requests[0].close()
         session.prepare([add(3)])
-        check([refs[3]], [(0, 0, 0, 64)], pages[3][:64])
+        size = PITCH if evidence.get("pool_split_bindings") else 64
+        check([refs[3]], [(0, 0, 0, size)], pages[3][:size])
         if source == "pool":
             _check_pool_snapshot(session.config, session.stats(), 4, 3)
         try:
