@@ -417,8 +417,7 @@ class PageTransfer:
         if self.staged_cache is not None:
             result.update(self.staged_cache.stats())
         if self.tail_pool:
-            result.update(tail_capacity_bytes=self.tail_pool.capacity, tail_used_bytes=self.tail_pool.used,
-                          tail_peak_bytes=self.tail_pool.peak)
+            result.update(self.tail_pool.stats())
         return result
 
     def _record(self, direction, started, bound, copied, path, times, pages=1):

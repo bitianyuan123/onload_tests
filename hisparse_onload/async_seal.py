@@ -2,6 +2,7 @@
 
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from hashlib import sha256
 import os
 from time import perf_counter_ns
@@ -43,6 +44,53 @@ def _commit_scope(tx, lease, op_id, size):
     return ref, cost
 
 
+def _abort_group(entries):
+    with ExitStack() as cleanup:
+        for tail, lease, _ in entries:
+            cleanup.callback(tail.transfer.store.abort, lease)
+
+
+def _commit_group(entries, nx_pool, trace):
+    store = entries[0][0].transfer.store
+    begin = perf_counter_ns()
+    try:
+        try:
+            kwargs = {}
+            if trace is not None:
+                trace["start_ns"] = begin
+                kwargs["profile_out"] = trace["sdk"] = {}
+            refs = store.commit_sealed_batch([lease for _, lease, _ in entries], executor=nx_pool, **kwargs)
+        except (OSError, RuntimeError):
+            refs = []
+            for tail, lease, _ in entries:
+                ref = tail.transfer.store.query_commit(lease.op_id)
+                if (getattr(ref, "op_id", None) != lease.op_id or ref.size != tail.size
+                        or ref.digest != sha256(tail.data).hexdigest()):
+                    raise
+                refs.append(ref)
+            _abort_group(entries)
+        if len(refs) != len(entries):
+            raise RuntimeError("incomplete seal receipts")
+        pulls = {}
+        for ref, (tail, lease, _) in zip(refs, entries):
+            tx = tail.transfer
+            if ref.op_id != lease.op_id or ref.size != tail.size:
+                raise ValueError("mismatched seal receipt")
+            tx.store._check_ref(ref)
+            if getattr(tx, "pull", None) is not None:
+                pulls.setdefault(tx.pull, []).append((tx.store, ref))
+    except BaseException:
+        _abort_group(entries)
+        raise
+    committed = perf_counter_ns()
+    for pull, items in pulls.items():
+        pull.prepare_scoped(items)
+    prepared = perf_counter_ns() if pulls else committed
+    if trace is not None:
+        trace.update(commit_ns=committed, prepared_ns=prepared)
+    return refs, committed - begin, prepared - committed
+
+
 class DeferredSeals:
     def __init__(self):
         self.depth = int(os.getenv("HISPARSE_ASYNC_SEAL_DEPTH", "0"))
@@ -51,6 +99,23 @@ class DeferredSeals:
         self.workers = int(os.getenv("HISPARSE_ASYNC_SEAL_WORKERS", "1"))
         if self.depth not in (0, 1, 2, 4, 8, 16, 32, 64) or self.workers not in (1, 2, 4):
             raise ValueError("invalid async seal depth or worker count")
+        self.batch = int(os.getenv("HISPARSE_SEAL_BATCH_PAGES", "1"))
+        self.max_polls = int(os.getenv("HISPARSE_SEAL_BATCH_POLLS", "1"))
+        if (not 1 <= self.batch <= max(self.depth, 1) or not 1 <= self.max_polls <= 64
+                or (self.batch == 1 and (self.max_polls != 1 or os.getenv("HISPARSE_SEAL_MULTI_PUBLISH") == "1"))):
+            raise ValueError("invalid seal batch size, depth or poll limit")
+        self.nx_workers = int(os.getenv("HISPARSE_SEAL_NX_WORKERS", "1"))
+        if self.nx_workers not in (1, 2, 4, 8) or (self.nx_workers > 1 and (
+                self.batch < 2 or os.getenv("HISPARSE_SEAL_MULTI_PUBLISH") == "1")):
+            raise ValueError("parallel single-key NX requires grouped seals without multi-publish")
+        self.trace_limit = int(os.getenv("HISPARSE_SEAL_TRACE_LIMIT", "0"))
+        if not 0 <= self.trace_limit <= 4096 or (self.trace_limit and self.batch == 1):
+            raise ValueError("grouped seal trace limit must be in [0, 4096]")
+        self.trace = []
+        self._marks = {}
+        self.nx_pool = None
+        self.pending = []
+        self.age = 0
         self.jobs = deque()
         self.executor = None
         self.failure = None
@@ -63,13 +128,19 @@ class DeferredSeals:
         return mode == "staged" or (mode == "required" and self.allow_direct)
 
     def _complete(self, job):
-        future, tail, install = job
+        future, tail, install, position = job
         tx = tail.transfer
         start = perf_counter_ns() if tx.profile else 0
         try:
             while True:
                 try:
-                    ref, cost = future.result()
+                    if position is None:
+                        ref, cost = future.result()
+                    else:
+                        refs, cost, prepared = future.result()
+                        ref = refs[position]
+                        if position:
+                            cost = 0
                     break
                 except BaseException as exc:
                     if future.done():
@@ -78,10 +149,18 @@ class DeferredSeals:
             if ref.size != tail.size:
                 raise ValueError("decode seal size changed")
             install(ref)
+            if self.trace_limit:
+                marker = self._marks.pop(id(tail), None)
+                if marker is not None:
+                    marker["installed_ns"] = perf_counter_ns()
             if tx.profile:
                 with tx._lock:
                     tx._counts["seal_commit_ns"] += cost
                     tx._counts["seal_confirmed"] += 1
+                    if position == 0:
+                        tx._counts["seal_prepare_ns"] += prepared
+                        tx._counts["seal_batch_groups"] += 1
+                        tx._counts["seal_batch_pages"] += len(refs)
         except BaseException as exc:
             if self.failure is None:
                 self.failure = type(exc).__name__
@@ -91,7 +170,55 @@ class DeferredSeals:
                 with tx._lock:
                     tx._counts["seal_wait_ns"] += perf_counter_ns() - start
 
+    def _flush(self):
+        if not self.pending:
+            return
+        entries, self.pending = self.pending, []
+        self.age = 0
+        try:
+            if self.executor is None:
+                self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal")
+            if len(entries) == 1:
+                tail, lease, install = entries[0]
+                future = self.executor.submit(_commit_scope, tail.transfer, lease, lease.op_id, tail.size)
+            else:
+                if self.nx_workers > 1 and self.nx_pool is None:
+                    self.nx_pool = ThreadPoolExecutor(self.nx_workers, thread_name_prefix="kv-nx")
+                trace = None
+                if len(self.trace) < self.trace_limit:
+                    trace = dict(group=len(self.trace), submit_ns=perf_counter_ns(),
+                                 pages=[self._marks[id(tail)] for tail, _, _ in entries])
+                    self.trace.append(trace)
+                future = self.executor.submit(_commit_group, entries, self.nx_pool, trace)
+        except BaseException as exc:
+            self.failure = self.failure or type(exc).__name__
+            self.held -= sum(tail.size for tail, _, _ in entries)
+            _abort_group(entries)
+            raise
+        for i, (tail, _, install) in enumerate(entries):
+            self.jobs.append((future, tail, install, i if len(entries) > 1 else None))
+
+    def _fail(self, exc):
+        self.failure = self.failure or type(exc).__name__
+        if self.pending:
+            pending, self.pending = self.pending, []
+            self.held -= sum(tail.size for tail, _, _ in pending)
+            _abort_group(pending)
+        while self.jobs:
+            self._complete(self.jobs.popleft())
+
     def poll(self, *, drain=False, transfer=None):
+        try:
+            if self.pending:
+                self.age += 1
+                if self.age >= self.max_polls or drain:
+                    self._flush()
+            self._reap(drain, transfer)
+        except BaseException as exc:
+            self._fail(exc)
+            raise
+
+    def _reap(self, drain=False, transfer=None):
         for _ in range(len(self.jobs)):
             job = self.jobs.popleft()
             if (drain and (transfer is None or job[1].transfer is transfer)) or job[0].done():
@@ -99,35 +226,39 @@ class DeferredSeals:
             else:
                 self.jobs.append(job)
         if self.failure is not None:
-            while self.jobs:
-                self._complete(self.jobs.popleft())
             raise RuntimeError(f"private decode seal failed ({self.failure})")
 
-    def submit(self, tail, op_id, install):
+    def submit(self, tail, op_id, install, *, step_key=None):
         try:
-            self._submit(tail, op_id, install)
+            self._submit(tail, op_id, install, step_key)
         except BaseException as exc:
-            self.failure = self.failure or type(exc).__name__
-            while self.jobs:
-                self._complete(self.jobs.popleft())
+            self._fail(exc)
             raise
 
-    def _submit(self, tail, op_id, install):
+    def _submit(self, tail, op_id, install, step_key):
         if not self.accepts(tail) or not tail.complete:
             raise ValueError("asynchronous seal requires an eligible complete private tail")
         tx = tail.transfer
         store = tx.store
-        self.poll()
+        self._reap()
         start = perf_counter_ns() if tx.profile else 0
-        while self.jobs and (len(self.jobs) >= self.depth or self.held + tail.size > store.window_bytes // 4
-                             or store.window_bytes - store.window_used < tail.size):
+        if self.batch > 1:
+            domain = getattr(store, "sealed_batch_domain", None)
+            if domain is None or not callable(getattr(store, "commit_sealed_batch", None)):
+                raise NotImplementedError("seal grouping requires the private batch SDK")
+            if self.pending and self.pending[0][0].transfer.store.sealed_batch_domain != domain:
+                self._flush()
+        while (self.jobs or self.pending) and (
+                len(self.jobs) + len(self.pending) >= self.depth or self.held + tail.size > store.window_bytes // 4
+                or store.window_bytes - store.window_used < tail.size):
+            self._flush()
             before = perf_counter_ns() if tx.profile else 0
             wait((job[0] for job in self.jobs), return_when=FIRST_COMPLETED)
             if tx.profile:
                 with tx._lock:
                     tx._counts["seal_backpressure_ns"] += perf_counter_ns() - before
                     tx._counts["seal_backpressure_events"] += 1
-            self.poll()
+            self._reap()
         borrow = self.borrow and callable(getattr(store, "begin_sealed_write", None))
         if borrow:
             tail.data = memoryview(tail.data).toreadonly()
@@ -138,10 +269,6 @@ class DeferredSeals:
         try:
             if not borrow:
                 lease.view[:] = tail.data
-            if not inline:
-                if self.executor is None:
-                    self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal")
-                future = self.executor.submit(_commit_scope, tx, lease, op_id, tail.size)
         except BaseException:
             store.abort(lease)
             raise
@@ -149,15 +276,19 @@ class DeferredSeals:
             ref, cost = _commit_scope(tx, lease, op_id, tail.size)
             install(ref)
         else:
-            self.jobs.append((future, tail, install))
+            if len(self.trace) < self.trace_limit:
+                self._marks[id(tail)] = dict(step_key=step_key, queued_ns=perf_counter_ns())
+            self.pending.append((tail, lease, install))
             self.held += tail.size
+            if len(self.pending) >= self.batch:
+                self._flush()
         if tx.profile:
             with tx._lock:
                 counts = tx._counts
                 counts["seal_enqueue_ns"] += perf_counter_ns() - start
                 counts["seal_inline" if inline else "seal_submitted"] += 1
                 counts["seal_borrowed_bytes" if borrow else "seal_copy_bytes"] += tail.size
-                counts["seal_peak"] = max(counts["seal_peak"], len(self.jobs))
+                counts["seal_peak"] = max(counts["seal_peak"], len(self.jobs) + len(self.pending))
                 if inline:
                     counts["seal_commit_ns"] += cost
 
@@ -171,3 +302,6 @@ class DeferredSeals:
             if self.executor is not None:
                 self.executor.shutdown(wait=True)
                 self.executor = None
+            if self.nx_pool is not None:
+                self.nx_pool.shutdown(wait=True)
+                self.nx_pool = None

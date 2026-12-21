@@ -1,5 +1,6 @@
 """Incremental decode. Step t can select [0, prompt + t) and appends exactly one row per layer."""
 import hashlib
+import os
 from array import array
 from collections import Counter
 from time import perf_counter_ns
@@ -19,6 +20,7 @@ class Incremental:
         self.decode_steps = decode_steps
         super().__init__(*args, **kwargs)
         self.writes = WritePipeline()
+        self.fence_seals = os.getenv("HISPARSE_REPLAY_SEAL_FENCE") == "1"
         self.write_times = array("Q")
         self.write_groups = {"boundary": array("Q"), "partial": array("Q")}
         self.history_sdk = Counter()
@@ -147,12 +149,20 @@ class Incremental:
                     self.counts["decode_commits"] += 1
                     self.counts["decode_committed_bytes"] += receipt.size
 
-                self.writes.seals.submit(ref, op_id, install)
+                step_key = None
+                if self.writes.seals.trace_limit:
+                    selection = selections[k // len(self.layouts)]
+                    step_key = (selection.request_id, selection.step, layer, key[2])
+                self.writes.seals.submit(ref, op_id, install, step_key=step_key)
             if old is not None and not isinstance(old, PrivateTail):
                 state.sampled.pop(old.key, None)
                 state.writer.discard_ref(old, state.scope.discard)
                 self.counts["decode_superseded_objects"] += 1
         self.counts["decode_replace_discard_ns"] += perf_counter_ns() - end
+        if self.fence_seals and any(final for _, _, _, final, _ in changes):
+            start = perf_counter_ns()
+            self.writes.seals.drain()
+            self.counts["seal_fence_ns"] += perf_counter_ns() - start
 
     def _verify_appends(self, layer, selections):
         shape = self.shape
@@ -267,7 +277,12 @@ class Incremental:
         data["decode_source_peak_bytes"] = self.peak_count * self.decode_steps * self.layers * self.shape.row_bytes
         data["final_kv_bytes_per_request"] = self.final_bytes
         if self.store is not None:
-            for key, history in self.history_sdk.items():
+            if self.writes.seals.trace_limit:
+                data["seal_group_trace"] = self.writes.seals.trace
+            for key in ("write_metadata_ns", "write_owner_ns", "write_checksum_ns", *WRITE):
+                if key not in data["sdk"]:
+                    continue
+                history = self.history_sdk[key]
                 if history > data["sdk"][key]:
                     raise RuntimeError("scope write measurements exceed total")
                 data["decode_" + key] = data["sdk"][key] - history

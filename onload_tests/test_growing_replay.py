@@ -79,6 +79,28 @@ class GrowingTests(TestCase):
             self.assertLess(data["decode_write_metadata_ns"], data["sdk"]["write_metadata_ns"])
         self.assertEqual(len(traces), 1)
 
+    def test_seal_batching_with_and_without_foreground_fence(self):
+        spec = ReplaySpec(requests=2, steps=8, context_rows=16, layers=2, topk=4, hot_rows=4,
+                          pattern="window", locality_rows=4)
+        for fence in ("0", "1"):
+            with patch.dict(os.environ, HISPARSE_SEAL_BATCH_PAGES="4", HISPARSE_SEAL_NX_WORKERS="2",
+                            HISPARSE_ASYNC_SEAL_DEPTH="8", HISPARSE_REPLAY_SEAL_FENCE=fence, HISPARSE_SEAL_TRACE_LIMIT="3",
+                            HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_SEAL_BORROW="1", HISPARSE_TAIL_ARENA="1"):
+                data, _, _ = self.run_case(spec, "pool", "split-kv", 8192)
+            self.assertEqual(data["decode_commits"], 16)
+            self.assertEqual(data["decode_write_intent_verify_calls"], 4)
+            self.assertFalse(data.get("decode_write_receipt_set_keys"))
+            self.assertEqual(data["transfer"]["seal_batch_pages"], 16)
+            self.assertEqual(bool(data.get("seal_fence_ns")), fence == "1")
+            self.assertEqual(len(data["seal_group_trace"]), 3)
+            for group in data["seal_group_trace"]:
+                self.assertEqual(group["sdk"]["write_intent_verify_calls"], 1)
+                self.assertEqual(group["sdk"]["write_data_set_keys"], 4)
+                self.assertEqual(len({tuple(p["step_key"]) for p in group["pages"]}), 4)
+                for page in group["pages"]:
+                    self.assertTrue(page["queued_ns"] <= group["submit_ns"] <= group["start_ns"]
+                                    <= group["commit_ns"] <= group["prepared_ns"] <= page["installed_ns"])
+
     def test_aligned_end_commits_every_appended_byte(self):
         spec = ReplaySpec(requests=2, steps=8, context_rows=16, layers=2, topk=4, hot_rows=4,
                           pattern="window", locality_rows=4)

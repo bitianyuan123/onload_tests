@@ -211,3 +211,62 @@ class HiCacheTest(unittest.TestCase):
                          local_buffer_size=4 << 20, protocol="tcp", rdma_devices="", master_server_addr=addr)
             config = dict(backend="mooncake", mooncake=setup, window_bytes=65536, namespace="isolated")
             self._roundtrip(FORK, config)
+
+
+@unittest.skipIf(torch is None, "framework adapters need torch")
+@patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="512", HISPARSE_ASYNC_SEAL_DEPTH="4",
+            HISPARSE_SEAL_BATCH_PAGES="2", HISPARSE_SEAL_BORROW="1", HISPARSE_TAIL_ARENA="1",
+            HISPARSE_SEAL_NX_WORKERS="2", HISPARSE_PRIVATE_DATA_RECEIPT="1")
+class GroupedAdapterTests(unittest.TestCase):
+    def test_vllm_mirror_two_blocks(self):
+        from hisparse_onload import PageTransfer
+        from hisparse_onload.testing import fixture_store
+        path = Path(os.getenv("HISPARSE_VLLM_ROOT", ROOT / "vllm")) / "vllm/v1/hisparse"
+        if not (path / "external_source.py").is_file():
+            self.skipTest("requires vLLM R9 external source")
+        with patch.dict(sys.modules):
+            _source("vllm.v1.hisparse.plan_export", path / "plan_export.py")
+            module = _source("_seal_source", path / "external_source.py")
+            kv = NativeKVFixture()
+            tx = PageTransfer(fixture_store(4096, client=kv), profile=True)
+            source = module.SourceLayer(tx, page_rows=4, row_bytes=16, num_pages=16)
+            rows = torch.arange(128, dtype=torch.uint8).reshape(2, 4, 16)
+            try:
+                source.mirror(rows, [(0, 4, 3), (4, 8, 3)])
+                source.mirror(rows, [(3, 7, 1), (7, 11, 1)])
+                source.guard.poll_seals(drain=True)
+                self.assertEqual(tx.stats()["seal_batch_groups"], 1)
+                restored = torch.zeros_like(rows)
+                source.gather(restored, [(4 + i, i) for i in range(8)])
+                self.assertTrue(torch.equal(restored, rows))
+            finally:
+                source.close()
+            self.assertFalse(kv.objects or tx.store.window_used or tx.tail_pool.used)
+
+    def test_sglang_coordinator_two_layers(self):
+        from hisparse_onload import PageTransfer
+        path = FORK.parents[3] / "test/manual/mem_cache/test_hisparse_datasystem_cpu.py"
+        if not path.is_file():
+            self.skipTest("requires SGLang HiSparse coordinator fixture")
+        with patch.dict(sys.modules):
+            fixture = _source("_seal_coordinator", path)
+            case = fixture.TestHostOnload()
+            case.setUpClass()
+            case.setUp()
+            c = case.c
+            c.kv_layers[1] = c.kv_layers[0] + 40
+            c.transfer = PageTransfer(c.store, profile=True)
+            state = c.requests[0] = c._new_state("seal-test")
+            try:
+                for row in (0, 1):
+                    c._write_rows(state, row, [row], c.kv_layers, decode=True)
+                state.seals.drain()
+                self.assertEqual(c.transfer.stats()["seal_batch_groups"], 1)
+                for layer, tensor in c.kv_layers.items():
+                    c._apply_plan([(0, 0, 6), (0, 1, 7)], layer)
+                    self.assertTrue(torch.equal(tensor[6:8], tensor[:2]))
+            finally:
+                state.close()
+                c._write_pipeline.close()
+                case.doCleanups()
+            self.assertFalse(case.client.objects or c.store.window_used or c.transfer.tail_pool.used)

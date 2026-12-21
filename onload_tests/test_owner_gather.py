@@ -1242,6 +1242,13 @@ class DeviceGatherTests(unittest.TestCase):
     def test_growing_decode_batches_selected_rows_and_seals_private_tails(self):
         self._growing_case()
 
+    def test_required_grouped_seals_preserve_same_step_attention(self):
+        with patch.dict(os.environ, HISPARSE_SEAL_BATCH_PAGES="2", HISPARSE_TAIL_ARENA="1",
+                        HISPARSE_SEAL_NX_WORKERS="2", HISPARSE_PRIVATE_DATA_RECEIPT="1"):
+            data = self._growing_case()
+        self.assertEqual(data["transfer"]["seal_batch_groups"], 4)
+        self.assertEqual(data["decode_write_intent_verify_calls"], 4)
+
     def _growing_case(self):
         from .growing_replay import GrowingHistory
         from .replay_kv import KVShape

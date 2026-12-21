@@ -20,10 +20,10 @@ STAGED += _names("read_staged_", "acquire_batches acquire_pages submit_batches s
 STAGED += ("write_lease_base_pages", "write_lease_base_bytes")
 STAGED += _names("read_pipeline_", "service_ns submitted wait_ns window_retries")
 STAGED += _names("read_uva_", "batches pages spans selected_bytes plan_bytes fallbacks")
-TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_LEASES REQUIRE_OWNER_METADATA REQUIRE_OWNER_HANDLES PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
+TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_LEASES REQUIRE_OWNER_METADATA REQUIRE_OWNER_HANDLES PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW SEAL_BATCH_PAGES SEAL_TRACE_LIMIT SEAL_BATCH_POLLS SEAL_MULTI_PUBLISH SEAL_NX_WORKERS REPLAY_SEAL_FENCE TAIL_ARENA ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 STAGED_PIPELINE PACKED_SINGLETONS UVA_MIN_SPANS REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
 WRITE = _names("write_", """confirm_bytes confirm_calls confirm_ns indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
-metadata_prepare_ns queue_ns task_ns native_batch_calls native_fallback_groups
+metadata_prepare_ns queue_ns task_ns multi_publish_calls native_batch_calls native_fallback_groups
 data_receipts failed_groups intent_set_ns intent_set_calls intent_set_keys data_set_ns data_set_calls data_set_keys
 receipt_set_ns receipt_set_calls receipt_set_keys intent_verify_ns intent_verify_calls receipt_verify_ns receipt_verify_calls""")
 FALLBACK = _names("read_pack_fallback_", "non_cuda destinations empty overlap payload descriptors no_scatter quota oom")
@@ -54,11 +54,13 @@ RESOLVE = tuple("""resolve_calls resolve_keys resolve_unique_keys resolve_hits r
 resolve_manifest_hits resolve_manifest_fetch_keys resolve_manifest_fetch_calls resolve_manifest_get_keys resolve_manifest_get_calls
 live_manifest_bytes live_manifest_pages live_manifest_rejections retain_validation_calls retain_validation_ns retain_validation_keys
 read_packed_singleton_calls read_packed_singleton_keys read_reservations read_requested_refs read_joined_refs read_reordered_batches read_reordered_calls_saved""".split())
-SEAL = _names("seal_", "inline submitted confirmed copy_bytes borrowed_bytes peak commit_ns wait_ns enqueue_ns backpressure_ns backpressure_events")
+SEAL = _names("seal_", "inline submitted confirmed batch_groups batch_pages prepare_ns copy_bytes borrowed_bytes peak commit_ns wait_ns enqueue_ns backpressure_ns backpressure_events")
+SEAL += _names("tail_arena_", "bytes pinned_bytes allocations reuses fragmented")
+SEAL += ("write_tail_pinned_bytes", "read_tail_pinned_bytes", "write_tail_budget_bypasses")
 OBSERVE = ("attention_deferred", "seal_poll_ns") + _names("observe_", """ordinal batch main_cpu_ns process_cpu_ns voluntary_switches
 involuntary_switches gc_count gc_ns cuda_index_ns cuda_compute_ns cuda_attention_ns read_queue_ns read_wall_ns
 read_cpu_ns read_wait_ns read_workers cuda_skipped""")
-RUN = ("seal_poll_ns", "seal_release_ns", "read_worker_avoided_jobs", "read_worker_drains",
+RUN = ("seal_poll_ns", "seal_release_ns", "seal_fence_ns", "read_worker_avoided_jobs", "read_worker_drains",
        "read_worker_saved_drains", "read_worker_reused_events", "observe_samples", "attention_fences", "attention_deferred_layers", "attention_fence_layers",
        "event_reuse_hits", "event_reuse_misses", "idle_event_slots", "idle_pack_bytes")
 
@@ -141,6 +143,19 @@ def metrics(data, env):
         raise ValueError("sealed write borrow fell back to a copy")
     if env.get("HISPARSE_DIRECT_ASYNC_SEAL") and data.get("decode_commits") and not tx.get("seal_confirmed"):
         raise ValueError("no asynchronous direct seals confirmed")
+    if env.get("HISPARSE_SEAL_BATCH_PAGES", 1) > 1 and data.get("decode_commits"):
+        if not tx.get("seal_batch_groups") or tx["seal_batch_pages"] > tx["seal_confirmed"]:
+            raise ValueError("no confirmed grouped decode seals")
+        calls = data.get("decode_write_multi_publish_calls", 0)
+        if env.get("HISPARSE_SEAL_MULTI_PUBLISH"):
+            stages = 2 if env.get("HISPARSE_PRIVATE_DATA_RECEIPT") else 3
+            if calls != stages * tx["seal_batch_groups"]:
+                raise ValueError("wrong number of fixed-owner group publications")
+    if env.get("HISPARSE_TAIL_ARENA") and not tx.get("tail_arena_bytes"):
+        raise ValueError("missing tail arena")
+    if env.get("HISPARSE_TAIL_ARENA") == 2 and (
+            not tx.get("tail_arena_pinned_bytes") or not tx.get("write_tail_pinned_bytes")):
+        raise ValueError("pinned D2H tail writes inactive")
     limit = data.get("device_gather_limit", 0)
     rails = data.get("rail_profile", {})
     owner = {key: sum(rail.get(key, 0) for rail in rails.values()) for key in GATHER}
@@ -184,7 +199,7 @@ def metrics(data, env):
                    "read_scoped_batches", "read_scoped_pages", "read_host_cache_pages", "read_tail_pages",
                    "read_owner_batches", "read_owner_batch_pages", "read_owner_batch_ns", "read_sealing_pages",
                    "read_pack_fences", "read_pack_h2d_bytes", "read_pack_selected_bytes")})
-    result.update({k: data.get(k, 0) for k in ("publish_ns", "release_pool_ns", "placement_ns", "build_payload_ns")})
+    result.update({k: data.get(k, 0) for k in ("seal_fence_ns", "seal_release_ns", "seal_poll_ns", "publish_ns", "release_pool_ns", "placement_ns", "build_payload_ns")})
     if limit:
         result.update(owner, device_gather_limit=limit, objects_per_owner_call=pages / calls)
     prefix = "owner_sparse_" if limit else "read_sparse_"

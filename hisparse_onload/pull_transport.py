@@ -251,7 +251,7 @@ class PullTransport:
                 raise ops.DrainError("short row READ")
             self._check_versions(refs)
 
-    def _install(self, store, fresh):
+    def _install(self, store, fresh, *, owners=None):
         if not fresh:
             return
         if any(ref.durable or _identity(ref) in self.by_id for ref in fresh):
@@ -259,7 +259,10 @@ class PullTransport:
         if len({_identity(r) for r in fresh}) != len(fresh):
             raise PermissionError("ambiguous READ identity")
         started = perf_counter_ns()
-        versions = {ref: (store, store.cached_read_version(ref)) for ref in fresh}
+        versions = {}
+        for ref in fresh:
+            scope = store if owners is None else owners[ref]
+            versions[ref] = scope, scope.cached_read_version(ref)
         try:
             manifest = self.control.prepare(fresh)
             self.imports.install(manifest, fresh)
@@ -278,6 +281,25 @@ class PullTransport:
             fresh = [r for r in refs if r not in self._versions]
             if fresh:
                 self._install(store, fresh)
+                self._auto.update(fresh)
+
+    def prepare_scoped(self, items):
+        """Admit newly committed pages together, retaining each private scope's own read guard."""
+        owners = {}
+        with self._control, self._safe(), ExitStack() as guards:
+            for store, ref in items:
+                if ref in owners:
+                    raise ValueError("duplicate READ admission")
+                guards.enter_context(self._guards(store, (ref,)))
+                owners[ref] = store
+            fresh = []
+            for ref, scope in owners.items():
+                if ref in self._versions:
+                    self._check_versions((ref,), scope)
+                else:
+                    fresh.append(ref)
+            if fresh:
+                self._install(None, fresh, owners=owners)
                 self._auto.update(fresh)
 
     def retain(self, store, refs):

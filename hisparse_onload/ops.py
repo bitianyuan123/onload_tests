@@ -632,7 +632,29 @@ def _gather_planned(copies, stream):
     return _submit_cached(prepared, stream, copied)
 
 
-def _submit_cached(prepared, stream, copied):
+def write_pinned_rows(source, destination, src_layout, dst_layout, pairs, *, stream=None, allocation=None):
+    """Copy CUDA rows directly into an already pinned private tail."""
+    import torch
+
+    if (not _tensor(destination) or destination.device.type != "cpu" or destination.dtype != torch.uint8
+            or destination.ndim != 1 or not destination.is_contiguous() or not destination.is_pinned()):
+        raise ValueError("expected a pinned byte destination")
+    if not _tensor(source) or not source.is_cuda:
+        raise ValueError("expected a CUDA source")
+    src = _bytes(source, False)
+    if stream is None:
+        stream = torch.cuda.current_stream(src.device)
+    if stream.device != src.device:
+        raise ValueError("stream belongs to a different device")
+    spans = merge_adjacent_spans(compile_spans(src_layout, dst_layout, pairs, src.numel(), destination.numel()))
+    if not len(spans):
+        return Completion()
+    rows = spans.tolist()
+    return _submit_cached([(src, destination, rows)], stream, sum(size for _, _, size in rows),
+                          writing=True, allocation=allocation)
+
+
+def _submit_cached(prepared, stream, copied, *, writing=False, allocation=None):
     import torch
 
     if not prepared:
@@ -640,12 +662,13 @@ def _submit_cached(prepared, stream, copied):
     with torch.cuda.stream(stream):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("host-cache copies require eager CUDA execution")
-        minimum = _uva_min_spans()
+        minimum = 0 if writing else _uva_min_spans()
         if minimum:
             done = _uva_gather(prepared, stream, minimum, copied, path="host_cache")
             if done is not None:
                 return done
         event, release = _completion_event(stream)
+        keep = (prepared, stream, allocation) if writing else (prepared, stream)
         try:
             for src, dst, rows in prepared:
                 for start, target, size in rows:
@@ -655,10 +678,10 @@ def _submit_cached(prepared, stream, copied):
             try:
                 stream.synchronize()
             except BaseException as exc:
-                _quarantined.append((prepared, stream))
+                _quarantined.append(keep)
                 raise DrainError("host-cache copy could not be drained") from exc
             raise
-    done = Completion(event, (prepared, stream), release=release, path="host_cache")
+    done = Completion(event, keep, release=release, path="tail_pinned" if writing else "host_cache")
     if minimum:
         done.mapped_stats = dict(read_uva_fallbacks=1)
     done.copied_bytes = copied

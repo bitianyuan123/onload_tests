@@ -181,6 +181,19 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(depth in (0, 1, 2, 4, 8, 16, 32, 64) and env.get("HISPARSE_ASYNC_SEAL_WORKERS", 1) in (1, 2, 4)
                 and (not depth or ((arm != "required" or direct_seal) and rows > 1 and tail))
                 and (depth or ("HISPARSE_ASYNC_SEAL_WORKERS" not in env and not env.get("HISPARSE_SEAL_BORROW"))), "async seal requires eligible private tails")
+        group = env.get("HISPARSE_SEAL_BATCH_PAGES", 1)
+        trace_limit = env.get("HISPARSE_SEAL_TRACE_LIMIT", 0)
+        require(not trace_limit or (group > 1 and diagnostic and trace_limit <= 4096),
+                "seal groups can be traced only during diagnostic runs")
+        polls = env.get("HISPARSE_SEAL_BATCH_POLLS", 1)
+        nx = env.get("HISPARSE_SEAL_NX_WORKERS", 1)
+        multi = env.get("HISPARSE_SEAL_MULTI_PUBLISH", 0)
+        arena = env.get("HISPARSE_TAIL_ARENA", 0)
+        require(arena in (0, 1, 2) and (not arena or tail), "tail arena requires a budget")
+        require(1 <= group <= max(depth, 1) and 1 <= polls <= 64 and nx in (1, 2, 4, 8)
+                and (group > 1 or (polls == nx == 1 and not multi))
+                and (not multi or nx == 1) and (not env.get("HISPARSE_REPLAY_SEAL_FENCE") or depth),
+                "invalid grouped seal policy")
         if direct_seal:
             require(tail >= page * (work.layers * active + depth), "reserve room for pending direct seals")
         require(growing or not (tail or env.get("HISPARSE_WRITE_PIPELINE")), "write optimizations need decode_writeback")
@@ -193,6 +206,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(all(env.get(k, 0) in (0, 1) for k in TUNABLE if k not in (
             *counters.SPARSE_TUNING, *counters.STAGED_TUNING,
             "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
+            "HISPARSE_SEAL_TRACE_LIMIT", "HISPARSE_SEAL_BATCH_PAGES", "HISPARSE_SEAL_BATCH_POLLS", "HISPARSE_SEAL_NX_WORKERS", "HISPARSE_TAIL_ARENA",
             "HISPARSE_ASYNC_SEAL_WORKERS", "HISPARSE_ASYNC_SEAL_DEPTH", "HISPARSE_PACK_MAX_COPIES", "HISPARSE_PACK_REUSE_BYTES",
             "HISPARSE_UVA_MIN_SPANS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
             "HISPARSE_ASYNC_CLOSE_DEPTH", "HISPARSE_ASYNC_WRITE_BYTES")), "expected boolean switches")
