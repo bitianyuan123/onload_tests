@@ -7,7 +7,7 @@ from statistics import mean, stdev
 import sys
 from uuid import uuid4
 
-from . import residency_matrix as matrix
+from . import residency_matrix as matrix, read_replay
 from .field_archive import strict_json
 from .field_budget import Deferred, budget_args
 from .residency_matrix import require
@@ -19,8 +19,13 @@ MIN_SAMPLES = 1000
 
 
 def _scope(p, group):
-    require(group in ("path", "strategy") and tuple(p["arms"]) in (PAIR, matrix.ARMS),
-            "expected staged/required or all five arms")
+    if "pull-gpu" in p["arms"]:
+        require(group == "strategy" and any(tuple(p["arms"]) == local + routes
+                for routes in read_replay.MATRICES.values() for local in ((), matrix.ARMS[:3])),
+                "READ comparisons require --group strategy and a complete route set")
+    else:
+        require(group in ("path", "strategy") and tuple(p["arms"]) in (PAIR, matrix.ARMS),
+                "expected staged/required or all five arms")
     if group == "path":
         shared = p["policies"]["staged"]
         require(all(opts == shared for opts in p["policies"].values()),
@@ -29,8 +34,13 @@ def _scope(p, group):
 
 
 def plan(case="origin", *, five=False, group="path", workload=None, shared_policy=None, policies=None,
-         rounds=3, diagnostic=False, pinned_copy="vllm", system_interval_ms=0):
+         rounds=3, diagnostic=False, pinned_copy="vllm", system_interval_ms=0, read_matrix=None,
+         join_read=False, lazy_bar1=False):
     arms = matrix.ARMS if five else PAIR
+    if read_matrix:
+        arms = (matrix.ARMS[:3] if five else ()) + read_replay.MATRICES[read_matrix]
+    else:
+        require(not (join_read or lazy_bar1), "READ options need --read-matrix")
     work = dict(workload or {})
     work.setdefault("decode_writeback", True)
     if case in ("origin", "split"):
@@ -43,12 +53,24 @@ def plan(case="origin", *, five=False, group="path", workload=None, shared_polic
         pages = args["context_rows"] // args["page_rows"]
         env[TAIL] = reference["request_kv_bytes"] // pages * min(args["requests"], args["max_active"])
     shared, overrides = shared_policy or {}, policies or {}
-    require(set(overrides) <= set(arms) & set(matrix.ARMS[2:]), "unexpected policy arm")
+    require(set(overrides) <= set(arms) & set(matrix.DS_ARMS), "unexpected policy arm")
     combined = {}
     for arm in arms:
-        if arm in matrix.ARMS[2:]:
-            patch = overrides.get(arm, {})
-            combined[arm] = {**shared, **patch, "env": {**env, **shared.get("env", {}), **patch.get("env", {})}}
+        if arm in matrix.DS_ARMS:
+            source = {"pull-gpu": "required", "pull-host": "staged", "packed": "staged"}.get(arm, arm)
+            if read_matrix and arm == "ds-local":
+                source = "staged"
+            patch = overrides.get(arm, overrides.get(source, {}))
+            flags = {**env, **shared.get("env", {}), **patch.get("env", {})}
+            if read_matrix:
+                flags.setdefault("HISPARSE_READ_POLICY", 3)
+                flags.setdefault("HISPARSE_INTEGRITY_MODE", 1)
+                require(flags["HISPARSE_READ_POLICY"] == 3 and flags["HISPARSE_INTEGRITY_MODE"] == 1,
+                        "match exact reads and standard integrity on every READ comparison")
+                flags.update(HISPARSE_REPLAY_GPU_POOL=1, HISPARSE_PACKED_INTERVALS=int(arm == "packed"))
+                if arm == "pull-gpu":
+                    flags.update(HISPARSE_PREPARE_BAR1=int(not lazy_bar1), HISPARSE_PULL_JOIN=int(join_read))
+            combined[arm] = {**shared, **patch, "env": flags}
     p = matrix.plan(case, arms, work, combined, pinned_copy, diagnostic, rounds, system_interval_ms)
     _scope(p, group)
     return p
@@ -80,7 +102,9 @@ def _assess(p, result, group, cv_limit):
         variability[arm] = {}
         for row in rows:
             env = p["policies"].get(arm, {}).get("env", {})
-            if env.get("HISPARSE_READ_POLICY"):
+            if arm in read_replay.PULL:
+                require(row.get("pull_steady_bytes", 0) > 0, "missing steady READ bytes")
+            elif env.get("HISPARSE_READ_POLICY"):
                 prefix = "owner_sparse_" if arm == "required" else "read_sparse_"
                 if row.get("steady_all_hot"):
                     reasons.add("all_hot_no_steady_cold_evidence")
@@ -104,7 +128,7 @@ def _assess(p, result, group, cv_limit):
                 reasons.add("insufficient_distinct_batch_intervals")
             if row.get("steady_itl_samples", 0) < MIN_SAMPLES:
                 reasons.add("insufficient_steady_itls")
-            if arm in matrix.ARMS[2:] and p["workload"].get("decode_writeback"):
+            if arm in matrix.DS_ARMS and p["workload"].get("decode_writeback"):
                 signatures.add(_write_signature(row))
                 final_states.add((row.get("decode_unsealed_bytes", 0), row.get("decode_unsealed_shards", 0)))
         if len(rows) < 2:
@@ -120,7 +144,7 @@ def _assess(p, result, group, cv_limit):
             variability[arm][metric] = cv
             if cv > cv_limit:
                 reasons.add("unstable_trials")
-    if group == "path":
+    if group == "path" or "pull-gpu" in p["arms"]:
         require(len(signatures) <= 1, "actual write protocol or end state differs")
     elif len(final_states) > 1:
         reasons.add("inconsistent_unsealed_end_state")
@@ -136,6 +160,16 @@ def review(directory, group="path", cv_limit=5, *, result=None):
     for phase in ["check", *(f"r{i+1}" for i in range(p["rounds"]))]:
         pair = [strict_json((directory / f"{phase}-{arm}.json").read_bytes()) for arm in PAIR]
         left, right = [r["provenance"] for r in pair]
+        if "pull-gpu" in p["arms"]:
+            for arm in p["arms"]:
+                if arm not in matrix.DS_ARMS or arm == "ds-local":
+                    continue
+                other = strict_json((directory / f"{phase}-{arm}.json").read_bytes())
+                proof = other["provenance"]
+                require(left.get("store_client_id") and left["store_client_id"] == proof.get("store_client_id")
+                        and left["placement_id"] == proof["placement_id"]
+                        and other["holder_target"] == pair[0]["holder_target"],
+                        "READ comparison changed the common client, holder or placement")
         require(left["placement_id"] == right["placement_id"], "placement changed")
         # Diagnostic direct reads enable provider-specific control timing.
         if not p["diagnostic"]:
@@ -165,7 +199,7 @@ def trial_rows(directory, group, cv_limit):
         steady_active_batches steady_active_s steady_batch_tokens_per_s steady_batch_s steady_batch_samples
         steady_batch_p99_ms decode_active_s onload_p50_ms onload_p95_ms onload_p99_ms
         publish_ns release_pool_ns build_payload_ns placement_ns seal_submitted seal_confirmed seal_inline
-        seal_wait_ns seal_commit_ns seal_release_ns seal_poll_ns seal_fence_ns seal_backpressure_ns
+        seal_wait_ns seal_commit_ns seal_prepare_ns seal_release_ns seal_poll_ns seal_fence_ns seal_backpressure_ns
         seal_batch_groups seal_batch_pages read_native_calls read_native_ns sparse_copy_bytes
         owner_native_calls owner_native_ns device_rpc_ns owner_transfer_ns""".split())
     for index, (phase, arm) in enumerate(plan["jobs"]):
@@ -175,7 +209,9 @@ def trial_rows(directory, group, cv_limit):
         run = strict_json((directory / (name + ".json")).read_bytes())
         require(run["capture_id"] == matrix._hash([plan, name]), "foreign trial")
         metrics = result["trials"][arm][int(phase[1:]) - 1]
-        keep = {k: v for k, v in metrics.items() if k in fields or k.startswith(("decode_write_", "history_write_"))}
+        keep = {k: v for k, v in metrics.items() if k in fields or k.startswith((
+            "decode_write_", "history_write_", "batch_index_", "pull_", "gpu_target_", "gc_", "read_tail_",
+            "read_sealing_", "steady_itl_", "ttft_proxy_", "tpot_"))}
         row = dict(plan_id=report["plan_id"], status=report["status"], exclusions=report["exclusions"],
                    case=plan["case"], phase=phase, job=index, arm=arm, diagnostic=plan["diagnostic"],
                    env=plan["policies"].get(arm, {}).get("env", {}), metrics=keep)
@@ -206,6 +242,10 @@ def main(argv=None):
             continue
         cmd.add_argument("--case", choices=matrix.CASES, default="origin")
         cmd.add_argument("--five", action="store_true", help="add HBM, framework pinned and local DataSystem")
+        cmd.add_argument("--read-matrix", choices=tuple(read_replay.MATRICES),
+                         help="add GPU READ, plus packed staged and host READ in full mode")
+        cmd.add_argument("--join-read", action="store_true", help="one GPU READ plan per layer across request slots")
+        cmd.add_argument("--lazy-bar1", action="store_true", help="register the destination on first GPU READ")
         cmd.add_argument("--workload", type=Path)
         cmd.add_argument("--shared-policy", type=Path, help="one DataSystem policy shared by all routes")
         cmd.add_argument("--policies", type=Path, help="per-arm policy overrides in residency_matrix format")
@@ -215,6 +255,7 @@ def main(argv=None):
         cmd.add_argument("--system-interval-ms", type=int, default=0)
         if name == "run":
             budget_args(cmd)
+            read_replay.run_args(cmd)
             cmd.add_argument("--resume", action="store_true", help="reuse signed verification jobs after exit 75, before any timing jobs")
             for flag in ("config", "deployment-manifest", "evidence-key-file"):
                 cmd.add_argument("--" + flag, type=Path, required=True)
@@ -233,7 +274,8 @@ def main(argv=None):
             result = plan(a.case, five=a.five, group=a.group, workload=_input(a.workload),
                           shared_policy=_input(a.shared_policy), policies=_input(a.policies),
                           rounds=a.rounds, diagnostic=a.diagnostic, pinned_copy=a.pinned_copy,
-                          system_interval_ms=a.system_interval_ms)
+                          system_interval_ms=a.system_interval_ms, read_matrix=a.read_matrix,
+                          join_read=a.join_read, lazy_bar1=a.lazy_bar1)
             if a.command == "run":
                 require(0 <= a.max_cv_pct < 100, "invalid CV threshold")
                 result["trial_id"] = uuid4().hex

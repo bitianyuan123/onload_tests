@@ -41,6 +41,11 @@ class TestReplayEvidence(unittest.TestCase):
                   "rh2d_multirail": {"rails": ["private-a", "private-b"]}}
         result = self.evidence(direct)
         staged = self.evidence({**direct, "rh2d_mode": "staged"})
+        pull = self.evidence({**self.config, "read_transport": {"provider": "private-reader"}})
+        self.assertEqual(pull["store_client_id"], staged["store_client_id"])
+        self.assertNotEqual(pull["client_id"], staged["client_id"])
+        self.assertNotEqual(pull["route_config_id"], staged["route_config_id"])
+        self.assertNotEqual(pull["store_client_id"], self.evidence({**self.config, "namespace": "new"})["store_client_id"])
         for k in ("common_config_id", "placement_id", "software_id"):
             self.assertEqual(staged[k], result[k])
         self.assertNotEqual(before["common_config_id"], result["common_config_id"])

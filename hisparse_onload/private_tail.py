@@ -146,6 +146,7 @@ class PrivateTail:
                 raise
             if self.transfer.profile:
                 counts = dict(read_sealing_pages=1, read_sealing_bytes=done.copied_bytes) if self.complete else {}
+                counts["read_tail_selected_bytes"] = done.copied_bytes
                 if done.path == "host_cache":
                     counts["read_tail_pinned_bytes"] = done.copied_bytes
                 self.transfer._record("read", start, self.size, done.copied_bytes, "tail", counts)

@@ -50,7 +50,7 @@ class _Group:
 
 
 class Loopback:
-    def __init__(self, kv, store, *, staging, demand=False):
+    def __init__(self, kv, store, *, staging, demand=False, max_entries=128):
         self.kv, self.store = kv, store
         self.fail = 0
         self.live = True
@@ -60,7 +60,7 @@ class Loopback:
         self.offset = 0
         self.published = set()
         self.token = self.table.install("simulation", 1, store, [], is_live=self.published.__contains__)
-        opts = dict(max_bytes=4 << 20, max_registered_bytes=4 << 20, max_entries=128, max_segments=32,
+        opts = dict(max_bytes=4 << 20, max_registered_bytes=4 << 20, max_entries=max_entries, max_segments=32,
                     isolated=True)
         self.owner = OwnerReadPool(self.table, self.register, reserve_bytes=256, owner_id="B", **opts)
         self.allowed = {}

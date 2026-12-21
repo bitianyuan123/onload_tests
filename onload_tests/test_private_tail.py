@@ -47,6 +47,7 @@ class PrivateTailTests(TestCase):
         counters = self.tx.stats()
         self.assertEqual((counters["write_selected_bytes"], counters["write_tail_pages"],
                           counters["write_tail_flush_bytes"], counters["write_base_read_bytes"]), (8, 3, 8, 0))
+        self.assertEqual(counters["read_tail_selected_bytes"], 6)
         self.assertEqual(self.store.profile_snapshot()["commits"], 1)
 
     def test_shared_base_forks_and_overwrite_does_not_mutate_it(self):

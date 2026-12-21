@@ -543,9 +543,12 @@ class PageTransfer:
         if self.staged_cache is not None and self.lease_cache is None:
             self.staged_cache.clear(self.store, ref)
 
-    def prepare_reads(self, refs):
+    def prepare_reads(self, refs, *, origin=None):
         if self.pull is not None:
-            self.pull.prepare(self.store, refs)
+            if origin is None:
+                self.pull.prepare(self.store, refs)
+            else:
+                self.pull.prepare(self.store, refs, origin=origin)
 
     def retain_read_cache(self, refs):
         """Return a release callback for public versions shared by live prefix bindings."""
@@ -1289,7 +1292,7 @@ class PageTransfer:
             self.store.abort(write)
             raise
         if self.pull is not None and self._scope_binding:
-            self.prepare_reads([ref])
+            self.prepare_reads([ref], origin="write")
         if self.profile:
             times = {
                 "write_base_read_bytes": base_ref.size if base_ref is not None else 0,

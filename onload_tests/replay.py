@@ -12,6 +12,7 @@ from time import perf_counter_ns, process_time_ns, thread_time_ns
 from uuid import uuid4
 
 from .replay_workload import ReplaySpec, run_replay
+from . import read_replay
 
 
 CASES = {
@@ -43,9 +44,12 @@ def parser(argv):
     p.add_argument("--device", choices=("cuda", "cpu"), default="cpu")
     p.add_argument("--decode-writeback", action=argparse.BooleanOptionalAction, default=False,
                    help="append one freshly generated KV row after every request-layer and grow the visible history")
-    p.add_argument("--residency-arm", choices=("hbm", "pinned", "ds-local", "staged", "required"),
+    p.add_argument("--residency-arm", choices=("hbm", "pinned", "ds-local", "staged", "required", "packed", *read_replay.PULL),
                    help="collect steady batch-layer distributions with strict history placement")
     p.add_argument("--config", type=Path)
+    p.add_argument("--read-config", type=Path, help="private foreground read_transport overlay for a pull arm")
+    p.add_argument("--gpu-target-factory", help="shared CUDA target lease factory as module:callable")
+    p.add_argument("--prepare-bar1", action="store_true", help="pre-register the complete GPU READ slab at admission")
     p.add_argument("--mode", choices=("staged", "required"),
                    help="override only the DataSystem read route in this configuration")
     p.add_argument("--deployment-manifest", type=Path, help="site artifact, configuration and topology manifest")
@@ -128,6 +132,15 @@ def execute(a):
                   max_active=a.max_active, batch_size=a.batch_size, io_workers=a.io_workers, verify=a.verify, request_kv_bytes=initial_bytes,
                   max_active_history_bytes=min(a.requests, a.max_active) * initial_bytes)
     arm = a.residency_arm
+    pull = arm in read_replay.PULL
+    pooled = pull or bool(a.gpu_target_factory) or os.getenv("HISPARSE_REPLAY_GPU_POOL") == "1"
+    prepare_bar1 = a.prepare_bar1 or os.getenv("HISPARSE_PREPARE_BAR1") == "1"
+    if (a.read_config is not None and not pull) or (prepare_bar1 and arm != "pull-gpu"):
+        raise ValueError("select the matching READ arm")
+    if pull and (not a.decode_writeback or a.host_cache_bytes or a.io_workers != 1 or not a.cache_warmup_steps):
+        raise ValueError("READ needs a growing, uncached replay with one issuer and positive warmup")
+    if pooled and (a.backend != "datasystem" or a.device != "cuda"):
+        raise ValueError("target pooling requires CUDA DataSystem")
     if a.decode_writeback:
         final = shape.request_bytes(a.context_rows + a.steps, a.layers)
         result.update(decode_writeback=True, final_kv_bytes_per_request=final,
@@ -136,7 +149,7 @@ def execute(a):
     if arm:
         result["residency_arm"] = arm
         expected = ("local", None) if arm in ("hbm", "pinned") else (
-            "datasystem", "required" if arm == "required" else "staged")
+            "datasystem", "required" if arm in read_replay.DIRECT else "staged")
         if (a.backend, a.mode) != expected or a.device != "cuda":
             raise ValueError("residency comparison needs CUDA and matching backing and route")
         if arm == "hbm" and (a.local_memory != "auto" or a.local_copy):
@@ -190,6 +203,8 @@ def execute(a):
                 or (a.owner_id == a.consumer_id) != (arm == "ds-local")):
             raise ValueError("DataSystem replay requires a config and topology-matched owner/consumer IDs")
         config = resolve_client_options(json.loads(a.config.read_text()))
+        if arm:
+            config = read_replay.configure(config, arm, a.read_config)
         if config.get("host_cache"):
             raise ValueError("configure the replay cache via --host-cache-bytes using the same base SDK config for all arms")
         if arm == "ds-local":
@@ -198,7 +213,7 @@ def execute(a):
         config = {**config, "profile": True, "rh2d_mode": mode}
         if mode not in ("staged", "required"):
             raise ValueError("use an explicit staged or required route for performance comparisons")
-        if (mode == "required" and os.getenv("HISPARSE_READ_POLICY", "page") not in ("0", "page")
+        if (mode == "required" and not pull and os.getenv("HISPARSE_READ_POLICY", "page") not in ("0", "page")
                 and (config.get("rh2d_provider") != "multirail"
                      or not config.get("rh2d_multirail", {}).get("device_gather_limit"))):
             raise ValueError("sparse required trials need the owner device gather protocol")
@@ -216,6 +231,20 @@ def execute(a):
         if os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1" or "expected_owner_id" in effective:
             effective = dict(effective, expected_owner_id=a.owner_id)
         store = open_store(effective)
+        if pull:
+            channel = getattr(store, "_hisparse_pull", None)
+            if (channel is None or not getattr(store, "_hisparse_pull_foreground", False)
+                    or channel.demand_prepare or (channel.staging is None) != (arm == "pull-gpu")):
+                if channel is not None:
+                    channel.close()
+                raise ValueError("READ arm requires pre-admission and a matching foreground transport")
+            cap = read_replay.capacity(vars(a), shape.page_bytes, shape.row_bytes)
+            try:
+                channel.imports.check_capacity(cap["objects"], cap["payload_bytes"])
+            except BaseException:
+                channel.close()
+                raise
+            result["read_capacity"] = cap
         if getattr(store, "rh2d_mode", "staged") != mode:
             raise ValueError("installed SDK or bridge does not support the requested route")
     elif a.config or a.owner_id or a.consumer_id:
@@ -254,23 +283,32 @@ def execute(a):
                     warmup_steps=a.cache_warmup_steps, sample_placement=a.sample_worker_placement,
                     configured_fill=a.host_cache_fill, measure_cpu=a.measure_fill_cpu or bool(arm) or a.decode_writeback,
                     reuse_window_bytes=a.reuse_window_bytes,
+                    **(dict(gpu_target_slots=min(a.requests, a.max_active), gpu_target_factory=a.gpu_target_factory,
+                            prepare_bar1=prepare_bar1) if pooled else {}),
                     **({"decode_steps": a.steps} if a.decode_writeback else {}),
                     **({"max_active": min(a.max_active, a.requests)} if a.local_copy == "vllm" else {}))
-    from hisparse_onload import pinned_budget_stats
-    initial_budget = pinned_budget_stats()
-    provenance = collect_evidence(config={} if arm and store is None else config,
-                                  manifest_path=a.deployment_manifest, key_file=a.evidence_key_file, store=store)
-    if a.measure_fill_cpu or arm or a.decode_writeback:
-        session_start = perf_counter_ns()
-        cpu_start, main_start = process_time_ns(), thread_time_ns()
+    from .r9_gc import replay_gc
     try:
+        if pooled:
+            result["holder_target"] = bool(a.gpu_target_factory)
+        if arm in ("staged", "required", "packed", *read_replay.PULL):
+            from hisparse_onload.session import negotiate
+            result["read_capabilities"] = asdict(negotiate(data.transfer, a.device))
+        from hisparse_onload import pinned_budget_stats
+        initial_budget = pinned_budget_stats()
+        provenance = collect_evidence(config={} if arm and store is None else config,
+                                      manifest_path=a.deployment_manifest, key_file=a.evidence_key_file, store=store)
+        if a.measure_fill_cpu or arm or a.decode_writeback:
+            session_start = perf_counter_ns()
+            cpu_start, main_start = process_time_ns(), thread_time_ns()
         with a.layer_trace.open("x", encoding="utf-8") if a.layer_trace else nullcontext() as trace:
             def write_layer(event):
                 trace.write(json.dumps({"run_id": run_id, **event}, allow_nan=False) + "\n")
                 trace.flush()
 
-            replay = run_replay(spec, data, max_active=a.max_active, batch_size=a.batch_size,
-                                row_trace=row_trace, layer_trace=write_layer if trace else None)
+            with replay_gc(result):
+                replay = run_replay(spec, data, max_active=a.max_active, batch_size=a.batch_size,
+                                    row_trace=row_trace, layer_trace=write_layer if trace else None)
     finally:
         data.close()
     if a.measure_fill_cpu or arm or a.decode_writeback:
@@ -301,6 +339,8 @@ def execute(a):
         f"rail_{i}": {key: value - before.get(rail, {}).get(key, 0) for key, value in after[rail].items()}
         for i, rail in enumerate(dict.fromkeys([*names, *sorted(after)])) if rail in after
     }
+    if pull:
+        read_replay.pull_metrics(stats, arm, os.environ)
     capacity = {k: replay[k] for k in ("trace_id", "observed_peak_active", "completed_requests", "generated_tokens")}
     capacity.update({k: stats.get(k) for k in ("owner_checked_pages", "owner_only_pages_at_admission",
                                              "consumer_replica_pages_after_read", "post_read_checked_pages")})

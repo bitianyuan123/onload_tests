@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import islice
 from threading import Lock, local
-from time import perf_counter_ns, process_time_ns, thread_time_ns
+from time import monotonic_ns, perf_counter_ns, process_time_ns, thread_time_ns
 
 import numpy as np
 import torch
@@ -25,6 +25,10 @@ from .residency_counters import GATHER, OWNER_PHASE, STAGED_PHASE
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
 LAYOUTS = ("linear", "padded", "plane-major", "head-major", "split-kv")
+_PULL_PHASE = ("pull_selected_bytes", "pull_unique_bytes", "pull_demand_prepare_calls", "read_pull_staged_pages",
+               "read_pull_staged_selected_bytes", "pull_joined_calls", "pull_joined_scopes", "pull_calls",
+               *("pull_" + lane + "_" + name for lane in ("gpu", "staged")
+                 for name in ("bytes", "wrs", "completions", "batches", "sges", "posts")))
 
 
 @dataclass(frozen=True)
@@ -151,7 +155,8 @@ class ReplayKV:
     def __init__(self, shape, *, context_rows, layers, hot_rows, device="cpu", store=None,
                  owner_id=None, consumer_id=None, verify=True, local_pinned=False, local_copy="packed", io_workers=1,
                  cache_bytes=0, admission_hits=2, hint="none", warmup_steps=0, sample_placement=False,
-                 group_lookahead=True, configured_fill=None, measure_cpu=False, reuse_window_bytes=0):
+                 group_lookahead=True, configured_fill=None, measure_cpu=False, reuse_window_bytes=0,
+                 gpu_target_factory=None, prepare_bar1=False, gpu_target_slots=0):
         if min(context_rows, layers, hot_rows) <= 0:
             raise ValueError("context, layers and hot slots must be positive")
         if io_workers < 1:
@@ -169,6 +174,7 @@ class ReplayKV:
         if self.direct:
             _validate_direct_destination(self.device, owner_id)
         self.shape, self.context_rows, self.layers, self.hot_rows = shape, context_rows, layers, hot_rows
+        self._history_pages = (context_rows + shape.page_rows - 1) // shape.page_rows
         self.initial_pages = (context_rows + shape.page_rows - 1) // shape.page_rows
         self.max_rows = context_rows + getattr(self, "decode_steps", 0)
         if local_copy not in ("packed", "spans"):
@@ -204,6 +210,7 @@ class ReplayKV:
         self.cache_quarantined = False
         self.hint, self.warmup_steps, self.sample_placement = hint, warmup_steps, sample_placement
         self.phase_counts = defaultdict(Counter)
+        self._pull_snapshot = None
         self.phase_latencies = defaultdict(lambda: array("Q"))
         self.measure_cpu = measure_cpu
         if configured_fill is not None:
@@ -222,6 +229,16 @@ class ReplayKV:
                                          allow_required_hits=self.direct, group_lookahead=group_lookahead)
         else:
             self.transfer = PageTransfer(store, profile=True) if store is not None else None
+        self.gpu_targets = None
+        if gpu_target_slots or gpu_target_factory is not None or prepare_bar1:
+            from .replay_targets import GpuTargetPool
+            if self.transfer is None or self.device.type != "cuda":
+                raise ValueError("fixed GPU targets require a CUDA store replay")
+            if self.device.index is not None and self.device.index != torch.cuda.current_device():
+                raise ValueError("fixed GPU targets require the current CUDA device")
+            self.gpu_targets = GpuTargetPool(
+                self.transfer, slots=gpu_target_slots, shape=(layers, hot_rows, 2, shape.heads, shape.head_dim),
+                dtype=DTYPES[shape.dtype], factory=gpu_target_factory, prepare_bar1=prepare_bar1)
         self.sdk_start = store.profile_snapshot() if store is not None else {}
         self.cpu_query = torch.linspace(-0.5, 0.5, shape.head_dim)
         self.query = self.cpu_query.to(self.device)
@@ -251,6 +268,10 @@ class ReplayKV:
         self.publish_pool = (ThreadPoolExecutor(self.publish_workers, thread_name_prefix="kv-publish")
                              if self.publish_workers > 1 else None)
         self.threads = local()
+        self.join_gpu_read = os.getenv("HISPARSE_PULL_JOIN", "0") == "1"
+        if self.join_gpu_read and (not self.direct or not self.transfer.pull_foreground or self.pool is not None
+                                   or self.gpu_targets is None or self.cache is not None or self.transfer.row_cache):
+            raise ValueError("joined GPU READ needs one submitting thread, a shared target and no cache")
 
     def _check_placement(self, state, refs, initial):
         if not self.owner_id:
@@ -314,13 +335,16 @@ class ReplayKV:
     def admit(self, request_id):
         if request_id in self.requests:
             raise ValueError("request is already resident")
-        hot = torch.empty((self.layers, self.hot_rows, 2, self.shape.heads, self.shape.head_dim),
-                          dtype=DTYPES[self.shape.dtype], device=self.device)
         scope = self.store.private_request() if self.store is not None else None
         if scope is not None and not hasattr(scope, "max_close_batch_size"):
             self.close_batch_size = 1
-        state = _Request(scope, hot)
+        state = _Request(scope, None)
         try:
+            if self.gpu_targets is None:
+                state.hot = torch.empty((self.layers, self.hot_rows, 2, self.shape.heads, self.shape.head_dim),
+                                        dtype=DTYPES[self.shape.dtype], device=self.device)
+            else:
+                state.hot = self.gpu_targets.acquire(request_id)
             if self.local_pinned and self.local_copy == "packed":
                 state.packed = torch.empty((self.hot_rows, self.shape.row_bytes), dtype=torch.uint8, pin_memory=True)
                 state.packed_device = torch.empty_like(state.packed, device=self.device)
@@ -331,6 +355,12 @@ class ReplayKV:
             else:
                 self._write_history(state, request_id)
         except BaseException as admission_error:
+            if self.gpu_targets is not None and state.hot is not None:
+                if isinstance(admission_error, DrainError):
+                    self.gpu_targets.quarantine()
+                    _quarantined.append(state)
+                    raise
+                self.gpu_targets.release(request_id)
             if scope is not None:
                 self._close_scope(request_id, state, admission_error)
             raise
@@ -354,7 +384,7 @@ class ReplayKV:
         with self._placement_lock:
             self._check_placement(state, state.pages.values(), True)
         if state.scope is not None and self.transfer.pull is not None:
-            self.transfer.for_store(state.scope.store).prepare_reads(state.pages.values())
+            self.transfer.for_store(state.scope.store).prepare_reads(state.pages.values(), origin="history")
 
     def _publish_unbatched(self, state, request_id, n):
         for layer in range(self.layers):
@@ -391,13 +421,13 @@ class ReplayKV:
         return count
 
     def _fill(self, state, layer, selection, stream, scoped=None):
+        if not selection.misses:
+            return 0
         pages = defaultdict(list)
         for row, slot in selection.misses:
             page, offset = divmod(row, self.shape.page_rows)
             pages[page].append((offset, slot))
-        if not pages:
-            return 0
-        dest = state.hot[layer]
+        dest = state.hot[layer] if self.gpu_targets is None else self.gpu_targets.target(selection.request_id, layer)
         if state.packed is not None:
             count = self._pack_local(state, layer, pages)
             packed = state.packed_device[:count]
@@ -414,6 +444,8 @@ class ReplayKV:
                     if isinstance(source, PrivateTail):
                         source.gather_batch([(source, dest, src_layout, dst_layout, pairs)], stream=stream)
                         continue
+                    if i == 0 and self.transfer.pull_foreground and page >= self._history_pages:
+                        self.counts["sealed_read_rows"] += len(pairs)
                     items.append((source, dest, src_layout, dst_layout, pairs))
                     if self.owner_id and len(state.sampled) < 16:
                         state.sampled[source.key] = source
@@ -425,7 +457,7 @@ class ReplayKV:
                 else:
                     gather_rows(source, dest, src_layout, dst_layout, pairs, stream=stream).wait()
         if items:
-            transfer = self.transfer.for_store(state.scope.store)
+            transfer = getattr(state, "writer", None) or self.transfer.for_store(state.scope.store)
             request_id = str(selection.request_id)
             if scoped is None:
                 transfer.gather_batch(items, stream=stream, request_id=request_id)
@@ -439,7 +471,10 @@ class ReplayKV:
         reads = []
         try:
             pages = sum(self._fill(self.requests[s.request_id], layer, s, stream, reads) for s in selections)
-            gather_scoped(reads, stream=stream)
+            if self.join_gpu_read:
+                self.transfer.pull.gather_scoped(self.transfer, reads, self.gpu_targets.slab, stream)
+            else:
+                gather_scoped(reads, stream=stream)
             return pages
         except DrainError:
             for selection in selections:
@@ -587,10 +622,15 @@ class ReplayKV:
             self.transfer.for_store(state.scope.store).prefetch(r for r in refs if not isinstance(r, PrivateTail))
 
     def _pack_indices(self, plan, selections):
+        if self.gpu_targets is not None:
+            return self.gpu_targets.pack_indices(plan[0], selections)
         for i, selection in enumerate(selections):
             plan[0, i] = selection.slots
 
     def _select_indexed(self, layer, selections, indices, out):
+        if self.gpu_targets is not None:
+            self.gpu_targets.select(layer, indices, out)
+            return 1
         for selection, rows, dst in zip(selections, indices[0], out, strict=True):
             torch.index_select(self.requests[selection.request_id].hot[layer], 0, rows, out=dst)
         return len(selections)
@@ -699,15 +739,20 @@ class ReplayKV:
             detail["phase"] = "onload"
             if self.transfer is not None or self.local_pinned:
                 before = self._transfer_counters()
-        phase = None
+        phase = diagnostic_after = None
         if self.warmup_steps or self.sample_placement:
             early = [s.step < self.warmup_steps for s in selections]
             phase = "initial" if all(early) else "later" if not any(early) else "mixed_steps"
-            phase_before = self._phase_counters()
+            pull = self.transfer is not None and self.transfer.pull_foreground
+            phase_before = (before if before is not None else self._pull_snapshot) if pull else None
+            if phase_before is None:
+                phase_before = self._phase_counters()
             if self.sample_placement:
                 self._sample_replicas(layer_id, selections, phase)
         if self.measure_cpu:
             cpu_start, main_start = process_time_ns(), thread_time_ns()
+        if detail is not None and not device_history:
+            detail["onload_start_ns"] = monotonic_ns()
         start = perf_counter_ns()
         self._next_layer_hints(layer_id, selections)
         batch_fill = getattr(self, "_fill_batch", None)
@@ -715,7 +760,8 @@ class ReplayKV:
             pages = 0
         elif batch_fill is not None:
             pages = batch_fill(layer_id, selections, stream)
-        elif self.pool is None and self.transfer is not None and self.transfer.scoped_reads and len(selections) > 1:
+        elif self.join_gpu_read or (self.pool is None and self.transfer is not None
+                                    and self.transfer.scoped_reads and len(selections) > 1):
             pages = self._fill_scoped(layer_id, selections, stream)
         elif self.pool is None:
             try:
@@ -727,29 +773,47 @@ class ReplayKV:
             pages = self._fill_parallel(layer_id, selections, stream, observation)
         self.counts["issued_shards"] += pages * len(self.layouts)
         self.counts["referenced_shard_bytes"] += pages * self.shape.page_bytes
+        topk = unique = misses = 0
         for s in selections:
-            self.counts["topk_rows"] += len(s.rows)
-            self.counts["unique_selected_rows"] += len(set(s.rows))
-            self.counts["miss_rows"] += 0 if device_history else len(s.misses)
+            topk += len(s.rows)
+            unique += len(set(s.rows))
+            if not device_history:
+                misses += len(s.misses)
+        self.counts["topk_rows"] += topk
+        self.counts["unique_selected_rows"] += unique
+        self.counts["miss_rows"] += misses
         onload_ns = 0 if device_history else perf_counter_ns() - start
+        if detail is not None and not device_history:
+            detail["onload_end_ns"] = monotonic_ns()
         if phase:
             tally = self.phase_counts[phase]
             if self.measure_cpu:
-                tally["process_onload_cpu_ns"] += process_time_ns() - cpu_start
-                tally["main_thread_onload_cpu_ns"] += thread_time_ns() - main_start
+                process_ns, main_ns = process_time_ns() - cpu_start, thread_time_ns() - main_start
+                tally["process_onload_cpu_ns"] += process_ns
+                tally["main_thread_onload_cpu_ns"] += main_ns
+                if detail is not None:
+                    detail.update(process_onload_cpu_ns=process_ns, main_thread_onload_cpu_ns=main_ns)
             tally["batch_layers"] += 1
             tally["request_layers"] += len(selections)
-            tally["selected_rows"] += sum(len(set(s.rows)) for s in selections)
-            misses = 0 if device_history else sum(len(s.misses) for s in selections)
+            tally["selected_rows"] += unique
             tally["hbm_miss_rows"] += misses
             tally["selected_bytes"] += misses * self.shape.row_bytes
             tally["shard_demands"] += pages * len(self.layouts)
-            after = self._phase_counters()
-            for key in ("host_cache_hit_pages", "host_cache_hit_selected_bytes", "read_host_cache_pages",
-                        "read_host_cache_selected_bytes", "read_rh2d_pages", "read_sparse_pages",
+            if pull and before is not None:
+                diagnostic_after = after = self._transfer_counters()
+            elif pull and not pages:
+                after = phase_before
+            else:
+                after = self._phase_counters()
+            if pull:
+                self._pull_snapshot = after
+            for key in ("read_selected_bytes", "host_cache_hit_pages", "host_cache_hit_selected_bytes", "read_host_cache_pages",
+                        "read_host_cache_selected_bytes", "read_rh2d_pages", "read_rh2d_selected_bytes",
+                        "read_tail_pages", "read_tail_selected_bytes", "read_sparse_pages",
                         "read_sparse_bytes", "read_sparse_saved_bytes"):
                 tally[key] += after.get(key, 0) - phase_before.get(key, 0)
-            for key in OWNER_PHASE if self.direct else STAGED_PHASE:
+            keys = _PULL_PHASE if pull else OWNER_PHASE if self.direct else STAGED_PHASE
+            for key in keys:
                 if key in after:
                     tally[key] += after[key] - phase_before.get(key, 0)
             if misses:
@@ -758,9 +822,11 @@ class ReplayKV:
         self.onload_samples["with_misses" if pages else "all_hits"].append(onload_ns)
         if detail is not None:
             detail.update(phase="attention", onload_ns=onload_ns, issued_shards=pages * len(self.layouts),
-                          selected_onload_bytes=0 if device_history else sum(len(s.misses) for s in selections) * self.shape.row_bytes)
+                          selected_onload_bytes=misses * self.shape.row_bytes)
             if before is not None:
-                detail["transfer_deltas"] = dict(self._transfer_counters() - before)
+                if diagnostic_after is None:
+                    diagnostic_after = self._transfer_counters()
+                detail["transfer_deltas"] = dict(diagnostic_after - before)
         start = perf_counter_ns()
         measure = self.measure_cpu or detail is not None
         completed = False
@@ -818,11 +884,24 @@ class ReplayKV:
     def release(self, request_id):
         self._flush_pending()
         state = self.requests[request_id]
+        if self.gpu_targets is None:
+            return self._release_request(request_id, state)
+        try:
+            self._release_request(request_id, state)
+        except BaseException:
+            self.gpu_targets.quarantine()
+            raise
+        if state.quarantined:
+            self.gpu_targets.quarantine()
+        else:
+            self.gpu_targets.release(request_id)
+
+    def _release_request(self, request_id, state):
         if self.lifecycle and request_id in self.lifecycle.pending:
             try:
                 self.lifecycle.history_ready(request_id, cleanup=True)
             except BaseException as error:
-                if request_id in self.lifecycle.pending:
+                if request_id in self.lifecycle.pending or isinstance(error, DrainError):
                     _quarantined.append((self.lifecycle, state))
                     del self.requests[request_id]
                 else:
@@ -906,8 +985,10 @@ class ReplayKV:
         finally:
             if self.publish_pool is not None:
                 self.publish_pool.shutdown(wait=True)
-            if (self.transfer is not None and not self.cache_quarantined
-                    and (self.transfer.pull is not None or self.transfer.row_cache is not None)):
+            if self.gpu_targets is not None:
+                self.gpu_targets.close()
+            elif (self.transfer is not None and not self.cache_quarantined
+                  and (self.transfer.pull is not None or self.transfer.row_cache is not None)):
                 self.transfer.close_reads()
             elif self.cache is not None and not self.cache_quarantined:
                 self.cache.close()
@@ -953,6 +1034,8 @@ class ReplayKV:
         scratch = (self.shape.row_bytes + 8) * self.hot_rows * self.peak_count if (
             self.local_pinned and self.local_copy == "packed"
         ) else 0
+        if self.gpu_targets is not None:
+            stats["gpu_target"] = self.gpu_targets.report.copy()
         return {
             **stats, "row_cache": row_cache.stats() if row_cache is not None else None,
             "host_cache": self.cache.stats() if self.cache is not None else None, "cache_phases": phases,
@@ -969,7 +1052,8 @@ class ReplayKV:
             "peak_local_source_bytes": per_request * self.peak_count if self.store is None else 0,
             "peak_pool_source_bytes": per_request * self.peak_count if self.store is not None else 0,
             "live_local_source_bytes": per_request * len(self.requests) if self.store is None else 0,
-            "peak_hot_slot_bytes": self.peak_count * self.hot_rows * self.layers * self.shape.row_bytes,
+            "peak_hot_slot_bytes": (self.gpu_targets.size if self.gpu_targets is not None else
+                                    self.peak_count * self.hot_rows * self.layers * self.shape.row_bytes),
             "hot_shape_per_request": [self.layers, self.hot_rows, 2, self.shape.heads, self.shape.head_dim],
             "source_segments_by_object": [[[s.offset, s.stride, s.length] for s in src.segments] for src, _ in self.layouts],
             "page_bytes": self.shape.page_bytes, "max_object_bytes": self.shape.max_object_bytes,

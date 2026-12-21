@@ -33,6 +33,7 @@ class ReadResult:
     by_rail: dict
     native_plan: bool = False
     plan_ns: int = 0
+    timing: dict | None = None
 
 
 def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold,
@@ -98,7 +99,7 @@ class RegisteredReadSession:
 
     def __init__(self, group, *, rails, source_bytes, destination_bytes, generation, is_live,
                  wait_reusable, max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1,
-                 stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy"):
+                 stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy", _timing=None):
         self._rails = tuple(rails)
         if (isinstance(rails, (str, bytes)) or not 1 <= len(self._rails) <= 256
                 or any(type(name) is not str or not name for name in self._rails)
@@ -142,6 +143,10 @@ class RegisteredReadSession:
             self._native_plan = plan
         elif planner != "python":
             raise ValueError("expected python or native READ planner")
+        timing = os.getenv("HISPARSE_READ_TIMING", "0") if _timing is None else _timing
+        if timing not in ("0", "1"):
+            raise ValueError("expected HISPARSE_READ_TIMING=0 or 1")
+        self._timing = timing == "1"
         self._live = is_live
         self._reuse = wait_reusable
         self._group = group
@@ -206,7 +211,13 @@ class RegisteredReadSession:
         """Use (src, dst, n) for one extent or (index, src, dst, n) for a tuple of extents."""
         if type(generation) is not int or generation != self._generation or type(fanout) is not bool:
             raise PermissionError("wrong READ generation")
+        timing = None
+        if self._timing:
+            timing = dict(post_ns=0, cq_wait_ns=0, cq_process_ns=0, cq_wait_calls=0)
+            lock_start = perf_counter_ns()
         with self._lock:
+            if timing is not None:
+                timing["session_lock_ns"] = perf_counter_ns() - lock_start
             self._check()
             deadline = monotonic() + self._timeout
             started = perf_counter_ns()
@@ -214,10 +225,14 @@ class RegisteredReadSession:
             plan_ns = perf_counter_ns() - started
             if self._next + len(requests) > 1 << 64:
                 raise OverflowError("rotate exhausted READ session")
+            if timing is not None:
+                reuse_start = perf_counter_ns()
             self._fence(deadline)
+            if timing is not None:
+                timing["reuse_ns"] = perf_counter_ns() - reuse_start
             self._check()
             try:
-                result = self._transfer(requests, deadline, plan_ns)
+                result = self._transfer(requests, deadline, plan_ns, timing)
             except BaseException as exc:
                 self._quarantine()
                 raise DrainError("READ could not be confirmed, retain both registrations and source lease") from exc
@@ -228,7 +243,18 @@ class RegisteredReadSession:
                 self._next_rail = (self._next_rail + 1) % len(self._rails)
             return result
 
-    def _transfer(self, requests, deadline, plan_ns):
+    def _queue_snapshot(self):
+        snapshot = getattr(self._group, "queue_stats", None)
+        if snapshot is not None:
+            try:
+                counts = snapshot()
+            except RuntimeError:  # Group opened without queue statistics.
+                return None
+            if isinstance(counts, dict):
+                return counts
+
+    def _transfer(self, requests, deadline, plan_ns, timing):
+        before = self._queue_snapshot() if timing is not None else None
         if len(self._rails) == 1:
             waiting = {self._rails[0]: deque(requests)}
         else:
@@ -261,10 +287,14 @@ class RegisteredReadSession:
                         pending[self._next] = wr
                         batch.append((rail, self._next, wr.src_sges, remote))
                         self._next += 1
+                    if timing is not None:
+                        start = perf_counter_ns()
                     try:
                         accepted, reason = self._group.post_chain(batch)
                     except PostRejected as exc:
                         accepted, reason = 0, str(exc)
+                    if timing is not None:
+                        timing["post_ns"] += perf_counter_ns() - start
                     if (type(accepted) is not int or not 0 <= accepted <= n
                             or (accepted == n and reason is not None)
                             or (accepted < n and type(reason) is not str)):
@@ -278,7 +308,13 @@ class RegisteredReadSession:
                 if not queue:
                     del waiting[rail]
             if pending:
+                if timing is not None:
+                    start = perf_counter_ns()
                 events = self._group.wait_completions(timeout_s=self._remaining(deadline))
+                if timing is not None:
+                    received = perf_counter_ns()
+                    timing["cq_wait_ns"] += received - start
+                    timing["cq_wait_calls"] += 1
                 if not events:
                     raise DrainError("empty READ completion batch")
                 for event in events:
@@ -294,11 +330,24 @@ class RegisteredReadSession:
                     sges += len(wr.src_sges)
                     moved[event.rail] = moved.get(event.rail, 0) + event.completed_bytes
                     credits[event.rail] -= 1
+                if timing is not None:
+                    timing["cq_process_ns"] += perf_counter_ns() - received
+        if timing is not None:
+            start = perf_counter_ns()
         if completed and self._group.wait_visible(timeout_s=self._remaining(deadline)) is not None:
             raise DrainError("READ data visibility unknown")
+        if timing is not None:
+            timing["visible_ns"] = perf_counter_ns() - start
+            if before is not None:
+                after = self._queue_snapshot()
+                if after is not None and "poll_calls" in after and "empty_polls" in after:
+                    polls = after["poll_calls"] - before.get("poll_calls", 0)
+                    empty = after["empty_polls"] - before.get("empty_polls", 0)
+                    timing.update(cq_polls=polls, cq_empty=empty, cq_nonempty=polls - empty,
+                                  cq_activity_waits=after.get("activity_waits", 0) - before.get("activity_waits", 0))
         self._remaining(deadline)
         return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, moved,
-                                     self._planned_natively, plan_ns)
+                                     self._planned_natively, plan_ns, timing)
 
     @property
     def rails(self):
@@ -334,6 +383,10 @@ def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_
     from collections.abc import Mapping
     from .urma_read_queue import open_registered_read_group
 
+    timing = os.getenv("HISPARSE_READ_TIMING", "0")
+    if timing == "1" and stats is None:
+        from .urma_owner import OwnerQueueStats
+        stats = OwnerQueueStats()
     group = open_registered_read_group(
         reg, source_bytes=source_bytes, rails=rails, read_library=read_library, post_chain=post_chain,
         cq_batch=cq_batch, spin_polls=spin_polls, stats=stats)
@@ -343,7 +396,8 @@ def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_
             group, rails=group.read_rails, source_bytes=source_bytes, destination_bytes=destination_bytes,
             generation=generation, is_live=is_live, wait_reusable=wait_reusable, max_wr_bytes=max_wr_bytes,
             queue_depth=queue_depth, max_dst_sge=max_dst_sge, post_chain=post_chain,
-            stripe_threshold_bytes=stripe_threshold_bytes, timeout_s=timeout_s, batch_routing=batch_routing)
+            stripe_threshold_bytes=stripe_threshold_bytes, timeout_s=timeout_s, batch_routing=batch_routing,
+            _timing=timing)
     except BaseException:
         group.release()
         raise

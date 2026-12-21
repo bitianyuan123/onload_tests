@@ -16,21 +16,35 @@ def _identity(ref):
 
 
 def _target_key(target, stream):
+    if ops._tensor(target) and target.is_cuda and target.is_contiguous():
+        return target.device, target.data_ptr(), target.nbytes, stream.cuda_stream
     flat = ops._bytes(target, True)
     if ops._tensor(flat):
         return flat.device, flat.data_ptr(), len(flat), stream.cuda_stream
     return "host", flat.ctypes.data, len(flat), None
 
 
-def _compile(items, *, direct):
+def _location(target):
+    if ops._tensor(target) and target.is_cuda and target.is_contiguous() and not (
+            target.is_conj() or target.is_neg() or target.is_quantized):
+        return str(target.device), target.data_ptr(), target.nbytes
+    buf = ops._bytes(target, True)
+    return ((str(buf.device), buf.data_ptr(), len(buf)) if ops._tensor(buf)
+            else ("cpu", buf.ctypes.data, len(buf)))
+
+
+def _compile(items, *, direct, slab=None):
+    if slab is not None:
+        slab_device, base, size = _location(slab)
     segments, regions, sources, targets = [], [], {}, {}
     selected = 0
     for ref, dst, source, target, pairs in items:
         info = targets.get(id(dst))
         if info is None:
-            buf = ops._bytes(dst, True)
-            device, origin = ((str(buf.device), buf.data_ptr()) if ops._tensor(buf) else ("cpu", buf.ctypes.data))
-            info = targets[id(dst)] = dst, device, origin, len(buf)
+            device, origin, length = _location(dst)
+            if slab is not None and (device != slab_device or origin < base or origin + length > base + size):
+                raise ValueError("READ destination outside the target slab")
+            info = targets[id(dst)] = dst, device, origin, length
         _, device, origin, limit = info
         spans = compile_spans(source, target, pairs, ref.size, limit)
         if not len(spans):
@@ -41,6 +55,11 @@ def _compile(items, *, direct):
             regions.append((device, origin + to, origin + to + n))
             parts.append((start, n))
             selected += n
+        if slab is not None:
+            offset = origin - base
+            for run in runs:
+                run[1] += offset
+            dst = slab
         segments.append((ref, dst, source, target, pairs, runs if direct else spans))
     regions.sort()
     if any(a == b and end > start for (a, _, end), (b, start, _) in zip(regions, regions[1:])):
@@ -181,6 +200,8 @@ class PullTransport:
         self.foreground = _Lane("staged" if staging is not None else "gpu", self)
         self.background = _Lane("fill", self)
         self.by_id, self._versions, self._auto = {}, {}, set()
+        self._scope_refs = {}
+        self._pins = {} if callable(getattr(type(control), "prepare_private", None)) else None
         self._users, self._counts = Counter(), Counter()
         self._lock, self._control = Lock(), Lock()
         self.poisoned = self.closed = False
@@ -194,6 +215,8 @@ class PullTransport:
                       completions=result.completions, transfer_ns=ns, batches=1,
                       wr_plan_ns=getattr(result, "plan_ns", 0),
                       native_plans=int(getattr(result, "native_plan", False)))
+        if getattr(result, "timing", None):
+            fields.update(result.timing)
         fields.update({f"rail_{i}_bytes": result.by_rail.get(rail, 0) for i, rail in enumerate(rails)})
         self._add(**{name + "_" + k: v for k, v in fields.items()})
 
@@ -229,12 +252,19 @@ class PullTransport:
 
     def _check_versions(self, refs, scope=None):
         for ref in refs:
-            owner, version = self._versions[ref]
+            try:
+                owner, version = self._versions[ref]
+            except KeyError:
+                raise PermissionError("READ source was not prepared at admission") from None
             if (scope is not None and scope is not owner) or version != owner.cached_read_version(ref):
                 raise PermissionError("stale or foreign READ grant")
 
     @contextmanager
     def _guards(self, store, refs):
+        if self._pins is not None:
+            # Private grants protect the A-side object through B's retirement acknowledgement.
+            yield
+            return
         held = ExitStack()
         try:
             for ref in refs:
@@ -278,47 +308,83 @@ class PullTransport:
                 raise ops.DrainError("short row READ")
             self._check_versions(refs)
 
-    def _install(self, store, fresh, *, owners=None):
+    def _install(self, store, fresh, *, owners=None, origin=None):
         if not fresh:
             return
-        if any(ref.durable or _identity(ref) in self.by_id for ref in fresh):
+        if origin not in (None, "history", "write"):
+            raise ValueError("unknown READ preparation phase")
+        identities = {_identity(r): r for r in fresh}
+        if any(ref.durable or key in self.by_id for key, ref in identities.items()):
             raise PermissionError("invalid or conflicting READ identity")
-        if len({_identity(r) for r in fresh}) != len(fresh):
+        if len(identities) != len(fresh):
             raise PermissionError("ambiguous READ identity")
         started = perf_counter_ns()
-        versions = {}
-        for ref in fresh:
-            scope = store if owners is None else owners[ref]
-            versions[ref] = scope, scope.cached_read_version(ref)
+        versions, pins = {}, {}
         try:
-            manifest = self.control.prepare(fresh)
+            for ref in fresh:
+                scope = store if owners is None else owners[ref]
+                if self._pins is not None:
+                    if not hasattr(scope, "_source_scope"):
+                        raise PermissionError("private READ needs a request scope")
+                    pins[ref] = scope.acquire_cached_read_guard(ref)
+                versions[ref] = scope, scope.cached_read_version(ref)
+        except BaseException:
+            for guard in pins.values():
+                guard.release()
+            raise
+        if pins:
+            self._pins.update(pins)
+        try:
+            posted = perf_counter_ns()
+            if self._pins is not None:
+                manifest = self.control.prepare_private([(versions[r][0], r) for r in fresh])
+            else:
+                manifest = self.control.prepare(fresh)
+            received = perf_counter_ns()
             self.imports.install(manifest, fresh)
+            installed = perf_counter_ns()
+            with self.foreground.lock, self.background.lock:
+                self._versions.update(versions)
+                self.by_id.update(identities)
+                for ref, (scope, _) in versions.items():
+                    self._scope_refs.setdefault(id(scope), {})[ref] = None
         except BaseException as error:
             self._poison()
             raise ops.DrainError("READ prepare failed, reconcile remote tickets before reuse") from error
-        with self.foreground.lock, self.background.lock:
-            self._versions.update(versions)
-            self.by_id.update((_identity(ref), ref) for ref in fresh)
-        self._add(prepare_calls=1, prepared_objects=len(fresh), prepare_ns=perf_counter_ns() - started)
+        now = perf_counter_ns()
+        elapsed = now - started
+        with self._lock:
+            counts = self._counts
+            counts.update(prepare_calls=1, prepared_objects=len(fresh), prepare_ns=elapsed,
+                          prepare_rpc_ns=received - posted, import_ns=installed - received,
+                          prepare_publish_ns=now - installed)
+            counts["live_objects"] = len(self._versions)
+            counts["peak_objects"] = max(counts["peak_objects"], len(self._versions))
+            if origin:
+                counts[origin + "_prepare_calls"] += 1
+                counts[origin + "_prepared_objects"] += len(fresh)
+                counts[origin + "_prepare_ns"] += elapsed
 
-    def prepare(self, store, refs):
+    def prepare(self, store, refs, *, origin=None):
         refs = tuple(dict.fromkeys(refs))
         with self._control, self._safe(), self._guards(store, refs):
             self._check_versions((r for r in refs if r in self._versions), store)
             fresh = [r for r in refs if r not in self._versions]
             if fresh:
-                self._install(store, fresh)
+                self._install(store, fresh, origin=origin)
                 self._auto.update(fresh)
 
-    def prepare_scoped(self, items):
+    def prepare_scoped(self, items, *, origin=None):
         """Admit newly committed pages together, retaining each private scope's own read guard."""
-        owners = {}
+        owners, groups = {}, {}
+        for store, ref in items:
+            if ref in owners:
+                raise ValueError("duplicate READ admission")
+            groups.setdefault(id(store), (store, []))[1].append(ref)
+            owners[ref] = store
         with self._control, self._safe(), ExitStack() as guards:
-            for store, ref in items:
-                if ref in owners:
-                    raise ValueError("duplicate READ admission")
-                guards.enter_context(self._guards(store, (ref,)))
-                owners[ref] = store
+            for store, refs in groups.values():
+                guards.enter_context(self._guards(store, refs))
             fresh = []
             for ref, scope in owners.items():
                 if ref in self._versions:
@@ -326,7 +392,7 @@ class PullTransport:
                 else:
                     fresh.append(ref)
             if fresh:
-                self._install(None, fresh, owners=owners)
+                self._install(None, fresh, owners=owners, origin=origin)
                 self._auto.update(fresh)
 
     def retain(self, store, refs):
@@ -353,6 +419,7 @@ class PullTransport:
     def _retire(self, refs):
         if not refs:
             return
+        started = perf_counter_ns()
         try:
             with self.foreground.lock, self.background.lock:
                 retiring = set(refs)
@@ -364,16 +431,29 @@ class PullTransport:
                 tickets = self.imports.retire(refs)
                 for ref in refs:
                     self._auto.discard(ref)
-                    del self.by_id[_identity(ref)], self._versions[ref]
+                    scope_key = id(self._versions[ref][0])
+                    selected = self._scope_refs[scope_key]
+                    del selected[ref], self.by_id[_identity(ref)], self._versions[ref]
+                    if not selected:
+                        del self._scope_refs[scope_key]
+            posted = perf_counter_ns()
             self.control.retire(tickets)
+            if self._pins is not None:
+                for ref in refs:
+                    self._pins.pop(ref).release()
         except BaseException as exc:
             self._poison()
             raise ops.DrainError("READ retirement unconfirmed") from exc
-        self._add(retire_calls=1, retired_objects=len(refs))
+        now = perf_counter_ns()
+        with self._lock:
+            self._counts.update(retire_calls=1, retired_objects=len(refs), retire_ns=now - started,
+                                retire_rpc_ns=now - posted)
+            self._counts["live_objects"] = len(self._versions)
 
     def discard(self, scope, ref=None):
         with self._control, self._safe():
-            matching = [r for r, (s, _) in self._versions.items() if scope is s and (ref is None or ref == r)]
+            refs = self._scope_refs.get(id(scope), ())
+            matching = list(refs) if ref is None else ([ref] if ref in refs else [])
             if any(self._users[r] for r in matching):
                 raise BufferError("cannot retire a shared READ grant")
             self._retire(matching)
@@ -409,10 +489,8 @@ class PullTransport:
         control = self._control if self.demand_prepare else nullcontext()
         with control, self.foreground.lock, self._safe(), self._guards(transfer.store, union), (
                 request_scope(request_id) if request_id is not None else nullcontext()):
-            missing = [r for r in union if r not in self._versions]
+            missing = [r for r in union if r not in self._versions] if self.demand_prepare else None
             if missing:
-                if not self.demand_prepare:
-                    raise PermissionError("READ source was not prepared at admission")
                 self._install(transfer.store, missing)
                 self._auto.update(missing)
                 self._add(demand_prepare_calls=1)
@@ -430,8 +508,47 @@ class PullTransport:
             self._add(selected_bytes=selected, unique_bytes=unique, plan_ns=prepared - started,
                       lookup_and_queue_ns=checked - prepared, calls=1)
             if transfer.profile:
+                extra[f"read_{path}_selected_bytes"] = selected
                 transfer._record("read", started, sum(row[0].size for row in segments), selected,
                                  path, extra, pages=len(segments))
+
+    def gather_scoped(self, transfer, reads, slab, stream):
+        """Submit one layer into slices of the same slab, retaining separate per-scope grants."""
+        if (self.staging is not None or self.demand_prepare or slab is None or transfer.pull is not self
+                or not transfer.pull_foreground or transfer.rh2d_mode != "required"):
+            raise ValueError("batched READ requires prepared direct sources and a common target")
+        started = perf_counter_ns()
+        items, owners = [], {}
+        for scoped, _, item in reads:
+            if (scoped.pull is not self or scoped._lock is not transfer._lock or not scoped.pull_foreground
+                    or scoped.rh2d_mode != "required" or owners.setdefault(item[0], scoped.store) is not scoped.store):
+                raise PermissionError("mixed READ session or foreign scope")
+            items.append(item)
+        segments, union, selected = _compile(items, direct=True, slab=slab)
+        if not segments:
+            return
+        unique = sum(n for ranges in union.values() for _, n in ranges)
+        planned = perf_counter_ns()
+        with self.foreground.lock, self._safe(), ExitStack() as guards:
+            scopes = {}
+            for ref in union:
+                scopes.setdefault(owners[ref], []).append(ref)
+            for scope, refs in scopes.items():
+                guards.enter_context(self._guards(scope, refs))
+                if any(r not in self._versions for r in refs):
+                    raise PermissionError("READ source was not prepared at admission")
+                self._check_versions(refs, scope)
+            checked = perf_counter_ns()
+            count, _ = self._direct(segments, stream)
+            if count != selected:
+                raise ops.DrainError("short batched GPU READ")
+            for scope, refs in scopes.items():
+                self._check_versions(refs, scope)
+            self._add(selected_bytes=selected, unique_bytes=unique, plan_ns=planned - started,
+                      lookup_and_queue_ns=checked - planned, calls=1, joined_calls=1, joined_scopes=len(scopes))
+            if transfer.profile:
+                transfer._record("read", started, sum(row[0].size for row in segments), selected, "rh2d",
+                                 dict(read_rh2d_selected_bytes=selected), pages=len(segments))
 
     def _direct(self, segments, stream):
         from .bridge import _rh2d_destination

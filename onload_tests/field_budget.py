@@ -66,7 +66,7 @@ def inspect(directory):
     totals = Counter()
     captures = []
     for phase, arm in plan["jobs"]:
-        if arm not in ("hbm", "pinned", "ds-local", "staged", "required") or phase not in (
+        if arm not in ("hbm", "pinned", "ds-local", "staged", "required", "packed", "pull-host", "pull-gpu") or phase not in (
                 "check", "r1", "r2", "r3", "r4", "r5"):
             raise ValueError("unknown job")
         planned[arm] += 1

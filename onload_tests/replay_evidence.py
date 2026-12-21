@@ -12,17 +12,18 @@ import sys
 from .residency_counters import TUNING
 
 
-ROUTE_FIELDS = ("rh2d_mode", "rh2d_provider", "rh2d_multirail")
+ROUTE_FIELDS = ("rh2d_mode", "rh2d_provider", "rh2d_multirail", "read_transport")
 SOFTWARE_FIELDS = ("worker_a_sha256", "worker_b_sha256", "driver_version", "cuda_runtime_version",
                    "ub_version", "provider_build", "bindings_build")
 DEPLOYMENT_FIELDS = ("worker_a_common_flags_sha256", "worker_b_common_flags_sha256",
                      "topology_id", "placement_id", "observer_profile_id")
 _DIGEST = re.compile(r"[a-fA-F0-9]{64}\Z")
-_SHARED_REPLAY_VARIABLES = ("HISPARSE_REPLAY_BATCH_INDEX", "HISPARSE_REPLAY_HBM_UPLOAD_BYTES",
+_SHARED_REPLAY_VARIABLES = ("HISPARSE_REPLAY_GC_POLICY", "HISPARSE_READ_TIMING", "HISPARSE_REPLAY_GC_TRACE",
+                            "HISPARSE_REPLAY_BATCH_INDEX", "HISPARSE_REPLAY_HBM_UPLOAD_BYTES",
                             "HISPARSE_REPLAY_OBSERVE_EVERY", "HISPARSE_REPLAY_FENCE_LAYERS",
                             "DATASYSTEM_CLIENT_URMA_EVENT_MODE")
 _TUNING_VARIABLES = (
-    *_SHARED_REPLAY_VARIABLES, *TUNING,
+    *_SHARED_REPLAY_VARIABLES, *TUNING, "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN",
     "HISPARSE_LIVE_MANIFEST_BYTES", "HISPARSE_SCOPED_READS", "HISPARSE_PRIVATE_TAIL_BYTES",
     "HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
     "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_WRITE_PIPELINE",
@@ -96,7 +97,8 @@ def _runtime_identity(store):
                "hisparse_onload.ops", "yr.datasystem.kv_client", "yr.datasystem.lib.libds_client_py")
     code = {name: _module_sha(name) for name in modules if store is not None or not name.startswith("yr.")}
     for name in ("replay_lifecycle", "resident_kv", "residency_matrix", "growing_replay",
-                 "residency_counters", "residency_matched", "replay_observe", "system_observe"):
+                 "residency_counters", "residency_matched", "replay_observe", "system_observe",
+                 "read_replay", "replay_targets", "r9_gc", "portable_onload_probe"):
         code[name] = _file_sha(Path(__file__).with_name(name + ".py"))
     if store is not None:
         code["active_sdk"] = _module_sha(type(store).__module__)
@@ -111,7 +113,8 @@ def _runtime_identity(store):
     code["copy_library"] = _file_sha(native) if native else None
     # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
-    for name in ("private_tail", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
+    for name in ("pull_transport", "pull_native", "private_read", "pull_control", "read_segments", "bar1_read",
+                 "urma_pull", "urma_read_queue", "urma_read_segments", "private_tail", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
                  "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill", "packed_reads",
                  "direct_pipeline", "write_pipeline", "owner_gather", "prefix_snapshot", "sparse_reads", "owner_metadata"):
         source = base / (name + ".py")
@@ -191,6 +194,8 @@ def collect_evidence(*, config, manifest_path=None, key_file=None, store=None):
             flags = {k: v for k, v in deployment.items() if k not in ("topology_id", "placement_id")}
             environment = {k: os.environ.get(k) for k in _TUNING_VARIABLES}
             affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+            service = {k: v for k, v in config.items() if k not in ROUTE_FIELDS}
+            result["store_client_id"] = _sealed(key, "store-client", [service, flags, affinity])
             result["client_id"] = _sealed(key, "client", [config, flags, affinity])
             result["common_config_id"] = _sealed(key, "common", [config, flags, environment, affinity])
     except (OSError, TypeError, ValueError):

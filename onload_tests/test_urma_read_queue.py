@@ -201,6 +201,35 @@ class TestRegisteredReadQueue(unittest.TestCase):
         self.assertEqual(row["rail_bytes"], [29 * 2336] * 2)
         self.assertTrue(row["multi_sge_observed"])
 
+    def test_timing_separates_wait_calls_from_native_polls_and_resets_per_read(self):
+        from hisparse_onload.urma_pull import open_read_session
+        reg = OwnerRegistration({"a": self.capsule()}, 30, Mock(), Mock(return_value=None), Mock(return_value=None))
+        with patch.dict(os.environ, HISPARSE_READ_TIMING="1"):
+            session = open_read_session(
+                reg, rails=("a",), source_bytes=30, read_library=self.lib, max_wr_bytes=4,
+                generation=7, is_live=lambda g: g == 7, wait_reusable=lambda **kw: None,
+                queue_depth=2, post_chain=2, spin_polls=2, cq_batch=4)
+        self.addCleanup(session.close)
+        self.lib.test_skip_polls(3)
+        for expected in ((1, 4, 3, 1, 1), (1, 1, 0, 1, 0)):
+            r = session.read([(0, 0, 8)], generation=7)
+            self.assertEqual((r.posts, r.wrs, r.completions), (1, 2, 2))
+            self.assertEqual(tuple(r.timing[k] for k in (
+                "cq_wait_calls", "cq_polls", "cq_empty", "cq_nonempty", "cq_activity_waits")), expected)
+            for key in ("session_lock_ns", "reuse_ns", "post_ns", "cq_wait_ns", "cq_process_ns", "visible_ns"):
+                self.assertGreaterEqual(r.timing[key], 0)
+        self.assertEqual(session.queue_stats()["poll_calls"], 5)
+        reg.wait_activity.assert_called_once()
+
+    def test_invalid_timing_releases_registration(self):
+        from hisparse_onload.urma_pull import open_read_session
+        reg = OwnerRegistration({"a": self.capsule()}, 30, Mock(), Mock(return_value=None), Mock(return_value=None))
+        with patch.dict(os.environ, HISPARSE_READ_TIMING="yes"), self.assertRaisesRegex(ValueError, "TIMING"):
+            open_read_session(
+                reg, rails=("a",), source_bytes=30, read_library=self.lib, max_wr_bytes=4,
+                generation=7, is_live=lambda g: g == 7, wait_reusable=lambda **kw: None, queue_depth=2)
+        reg.release.assert_called_once()
+
     def test_session_from_import_to_multi_queue_fence(self):
         from hisparse_onload.urma_pull import open_read_session
         reg = dict(bindings={"a": self.capsule(), "b": self.capsule(2)}, destination_bytes=30,

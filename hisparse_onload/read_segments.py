@@ -1,6 +1,6 @@
 """Session-scoped READ capabilities for an isolated DataSystem SHM pool."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right, insort
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -69,6 +69,48 @@ class _Pool:
         self._segments = []
         self._sizes = []
         self._live = {}
+        self._keys, self._ranges = set(), {}
+
+    def check_capacity(self, objects, payload_bytes):
+        if objects > self._max_entries or payload_bytes > self._max_bytes:
+            raise BufferError("increase the authorized READ object or payload limit before replay")
+
+    def _check_extents(self, spans):
+        for index, batch in spans.items():
+            current = self._ranges.get(index, ())
+            end = 0
+            batch.sort()
+            for pos, size in batch:
+                left = bisect_left(current, (pos,))
+                if (pos < end or (left and sum(current[left - 1]) > pos)
+                        or (left < len(current) and current[left][0] < pos + size)):
+                    raise ValueError("overlapping READ extents")
+                end = pos + size
+
+    def _add_extents(self, refs, spans):
+        self._keys.update(r.key for r in refs)
+        for index, batch in spans.items():
+            current = self._ranges.setdefault(index, [])
+            if not current or current[-1] < batch[0]:
+                current.extend(batch)
+            elif len(batch) * 8 > len(current):
+                current.extend(batch)
+                current.sort()
+            else:
+                for extent in batch:
+                    insort(current, extent)
+
+    def _remove_extents(self, spans):
+        for index, batch in spans.items():
+            current = self._ranges[index]
+            if len(batch) == len(current):
+                del self._ranges[index]
+            elif len(batch) * 8 > len(current):
+                removed = set(batch)
+                self._ranges[index] = [entry for entry in current if entry not in removed]
+            else:
+                for extent in batch:
+                    del current[bisect_left(current, extent)]
 
     def _check(self):
         if self._unsafe:
@@ -80,7 +122,8 @@ class _Pool:
         self._check()
         if not refs or any(type(r.size) is not int or r.size < 1 or r.durable for r in refs):
             raise ValueError("expected nonempty immutable in-memory READ objects")
-        if len(set(r.key for r in refs)) != len(refs):
+        keys = {r.key for r in refs}
+        if len(keys) != len(refs) or not keys.isdisjoint(self._keys):
             raise ValueError("prepare each object only once")
         if len(refs) + len(self._live) > self._max_entries or sum(r.size for r in refs) + self._used > self._max_bytes:
             raise BufferError("live READ payload limit exceeded")
@@ -139,12 +182,15 @@ class OwnerReadPool(_Pool):
         self._metadata, self._register = metadata, register
         self._reserve, self._chunk, self._owner = reserve_bytes, chunk_bytes, owner_id
         self._starts, self._guards = [], []
+        self._ordered = None
         self._generation = 1 + randbits(62)
 
     def _plan(self, mappings, refs):
-        existing = sorted((base, base + n, guard, i) for i, (base, n, guard) in enumerate(
-            zip(self._starts, self._sizes, self._guards)))
-        starts = [x[0] for x in existing]
+        if self._ordered is None:
+            existing = sorted((base, base + n, guard, i) for i, (base, n, guard) in enumerate(
+                zip(self._starts, self._sizes, self._guards)))
+            self._ordered = existing, [x[0] for x in existing]
+        existing, starts = self._ordered
         planned, slots = [], [None] * len(refs)
         for i, ((base, length, offset, guard), ref) in enumerate(zip(mappings, refs)):
             unit = self._chunk or length
@@ -194,6 +240,7 @@ class OwnerReadPool(_Pool):
             if reader.window_used + size + self._reserve > reader.window_bytes:
                 raise BufferError("insufficient owner READ window")
             if self._owner is not None:
+                location_start = perf_counter_ns()
                 locations = reader._reader.get_object_locations
                 for start in range(0, len(batch), 64):
                     refs = [ref for _, ref in batch[start:start+64]]
@@ -202,7 +249,10 @@ class OwnerReadPool(_Pool):
                                                      for (n, ids), ref in zip(info, refs)):
                         raise PermissionError("owner needs exclusive local residency")
                     self._counts["location_batches"] += 1
+                self._counts["owner_location_ns"] += perf_counter_ns() - location_start
+            lease_start = perf_counter_ns()
             acquired = reader.acquire_scoped_reads(batch)
+            self._counts["owner_lease_ns"] += perf_counter_ns() - lease_start
             self._counts["acquire_batches"] += 1
             if len(acquired) != len(indices):
                 for lease in acquired:
@@ -220,9 +270,6 @@ class OwnerReadPool(_Pool):
             self._limit(refs)
             if self._generation + len(refs) >= 1 << 63:
                 raise OverflowError("rotate READ session")
-            current = {r.key for r, *_ in self._live.values()}
-            if any(r.key in current for r in refs):
-                raise ValueError("duplicate active READ object")
             started = perf_counter_ns()
             resolved, permits = self._metadata.acquire(
                 (t for t, _, _ in items), ((r.key, r.size, r.digest) for r in refs),
@@ -235,8 +282,8 @@ class OwnerReadPool(_Pool):
                 self._acquire(resolved, leases)
                 acquired = perf_counter_ns()
                 mappings = [_mapping(lease, r.size) for lease, r in zip(leases, refs)]
-                _check_segments([(addr, r.size) for r, addr, _, _ in self._live.values()] +
-                                [(base + off, r.size) for (base, _, off, _), r in zip(mappings, refs)])
+                spans = {0: [(base + off, r.size) for (base, _, off, _), r in zip(mappings, refs)]}
+                self._check_extents(spans)
                 new, slots = self._plan(mappings, refs)
                 planned = perf_counter_ns()
                 descriptors, total = [], self._registered
@@ -265,6 +312,9 @@ class OwnerReadPool(_Pool):
                     if self._unsafe:
                         _quarantined.append((self, leases, permits, pending))
                 raise
+            self._add_extents(refs, spans)
+            if new:
+                self._ordered = None
             self._starts.extend(x for x, _, _ in new)
             self._sizes.extend(n for _, n, _ in new)
             self._guards.extend(g for _, _, g in new)
@@ -274,6 +324,8 @@ class OwnerReadPool(_Pool):
                 self._live[ticket] = (ref, self._starts[index] + offset, lease, permit)
                 self._used += ref.size
             self._generation += len(refs)
+            self._counts["peak_registered_bytes"] = max(self._counts["peak_registered_bytes"], self._registered)
+            self._counts["peak_live_bytes"] = max(self._counts["peak_live_bytes"], self._used)
             self._counts.update(prepare_batches=1, registrations=len(pending), source_copy_bytes=0,
                                 owner_acquire_ns=acquired - started, owner_plan_ns=planned - acquired,
                                 owner_register_ns=perf_counter_ns() - planned)
@@ -283,12 +335,17 @@ class OwnerReadPool(_Pool):
         if (any(type(t) is not int or t not in self._live for t in tickets)
                 or len(set(tickets)) != len(tickets)):
             raise PermissionError("invalid READ retirement")
+        removed = []
         for ticket in tickets:
-            ref, _, lease, permit = self._live[ticket]
+            ref, addr, lease, permit = self._live[ticket]
             self._release(self._live, lease.release)
             self._release(self._live, permit.release)
             self._used -= ref.size
+            removed.append((addr, ref.size))
+            self._keys.remove(ref.key)
             del self._live[ticket]
+        if removed:
+            self._remove_extents({0: removed})
 
     def retire(self, tickets):
         with self._lock:
@@ -303,6 +360,7 @@ class OwnerReadPool(_Pool):
             self._release_segments(self._segments)
             self._retire(tuple(self._live))
             self._starts.clear()
+            self._ordered = None
             self._sizes.clear()
             self._guards.clear()
             self._registered = 0
@@ -382,10 +440,7 @@ class ReadPoolImports(_Pool):
                     or not isinstance(links, list) or len(links) != len(refs)
                     or len(segments) + len(self._segments) > self._max_segments):
                 raise ValueError("invalid READ manifest")
-            keys = {r.key for r in self._live}
-            if any(r.key in keys for r in refs):
-                raise ValueError("READ object already active")
-            sizes = self._sizes.copy()
+            sizes = self._sizes.copy() if segments else self._sizes
             plan = []
             for index, size, wire, binary in segments:
                 if (type(index) is not int or index != len(sizes) or type(size) is not int or size < 1
@@ -400,8 +455,6 @@ class ReadPoolImports(_Pool):
             if sum(charge(n) for _, n in plan) + self._registered > self._max_registered:
                 raise BufferError("READ import budget exceeded")
             spans = {}
-            for binding in self._live.values():
-                spans.setdefault(binding.index, []).append((binding.offset, binding.size))
             generation = self._generation
             for (t, i, off, key, size, digest), ref in zip(links, refs):
                 if (type(t) is not int or not generation < t < 1 << 63 or type(i) is not int
@@ -412,8 +465,7 @@ class ReadPoolImports(_Pool):
                 generation = t
             if any(i not in spans for i in range(len(self._segments), len(sizes))):
                 raise ValueError("unexpected unused READ import")
-            for ranges in spans.values():
-                _check_segments(ranges)
+            self._check_extents(spans)
             started = perf_counter_ns()
             pending = []
             try:
@@ -421,7 +473,7 @@ class ReadPoolImports(_Pool):
                 for wire, size in plan:
                     region = self._create(self._import, (wire, size), size, pending, total)
                     total += region.registered_bytes
-                if isinstance(self._import, NativeReadPoolImporter):
+                if pending and isinstance(self._import, NativeReadPoolImporter):
                     _check_segments((r.base, r.size) for r in self._segments + pending)
             except BaseException:
                 if not self._unsafe:
@@ -429,6 +481,7 @@ class ReadPoolImports(_Pool):
                 raise
             self._segments.extend(pending)
             self._registered = total
+            self._add_extents(refs, spans)
             self._sizes, self._generation = sizes, generation
             for ref, (ticket, i, offset, *_) in zip(refs, links):
                 self._live[ref] = ReadSlice(self._segments[i], offset, ref.size, ticket, i)
@@ -510,8 +563,15 @@ class ReadPoolImports(_Pool):
                 raise PermissionError("unknown READ object")
             if any(self._borrowed[r] for r in refs):
                 raise BufferError("drain READ sessions before retirement")
-            self._used -= sum(r.size for r in refs)
-            return tuple(self._live.pop(r).generation for r in refs)
+            spans, tickets = {}, []
+            for ref in refs:
+                binding = self._live.pop(ref)
+                self._keys.remove(ref.key)
+                self._used -= binding.size
+                tickets.append(binding.generation)
+                spans.setdefault(binding.index, []).append((binding.offset, binding.size))
+            self._remove_extents(spans)
+            return tuple(tickets)
 
     def close(self):
         with self._lock:
@@ -523,5 +583,7 @@ class ReadPoolImports(_Pool):
             self._release_segments(self._segments)
             self._sizes.clear()
             self._live.clear()
+            self._keys.clear()
+            self._ranges.clear()
             self._used = self._registered = 0
             self._closed = True

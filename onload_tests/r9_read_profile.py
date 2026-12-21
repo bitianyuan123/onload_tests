@@ -1,0 +1,80 @@
+"""Bounded, numeric summaries of the actual slow READ layers in a diagnostic replay."""
+import argparse
+from collections import Counter, defaultdict
+import heapq
+import json
+from pathlib import Path
+
+from .read_replay import check, PULL
+from .replay_diagnose import diagnose
+
+
+_COUNTERS = """bytes batches wrs sges posts completions transfer_ns wr_plan_ns session_lock_ns reuse_ns
+post_ns cq_wait_ns cq_process_ns visible_ns cq_wait_calls cq_polls cq_empty cq_nonempty cq_activity_waits""".split()
+_HOST = """onload_ns planning_ns attention_ns writeback_ns process_onload_cpu_ns main_thread_onload_cpu_ns
+attention_index_ns attention_compute_submit_ns attention_wait_ns seal_poll_ns""".split()
+_OTHER = """pull_plan_ns pull_lookup_and_queue_ns pull_copy_ns pull_bind_ns pull_binds pull_bind_hits
+pull_joined_calls pull_joined_scopes read_tail_selected_bytes read_sealing_bytes""".split()
+
+
+def profile(run, trace):
+    arm = run["residency_arm"]
+    check(arm in PULL and run["decode_writeback"], "use a growing READ diagnostic run")
+    prefix = "pull_gpu_" if arm == "pull-gpu" else "pull_staged_"
+    origin = run["replay"]["run_start_ns"]
+    warm = run["host_cache_policy"]["warmup_steps"]
+    tx = run["data"]["transfer"]
+    check(tx.get(prefix + "cq_wait_calls", 0) > 0, "repeat with HISPARSE_READ_TIMING=1")
+    totals, phases, slow = Counter(), defaultdict(Counter), []
+    ordinal = 0
+
+    def checked():
+        nonlocal ordinal
+        for row in trace:
+            yield row
+            if row["event"] != "layer_end":
+                continue
+            ordinal += 1
+            delta = row["transfer_deltas"]
+            fields = {k: delta[prefix + k] for k in _COUNTERS if prefix + k in delta}
+            totals.update(fields)
+            fields.update({k: delta[k] for k in _OTHER if k in delta})
+            fields.update({k: row[k] for k in _HOST if k in row})
+            check(all(type(n) is int and n >= 0 for n in fields.values()), "invalid timing")
+            requested = row["selected_onload_bytes"]
+            selected = delta.get("pull_selected_bytes", 0)
+            check(requested == selected + delta.get("read_tail_selected_bytes", 0)
+                  and fields.get("bytes", 0) == (selected if arm == "pull-gpu" else delta.get("pull_unique_bytes", 0))
+                  and fields.get("wrs", 0) == fields.get("completions", 0), "layer demand or completion drift")
+            if any(r["step"] < warm for r in row["requests"]):
+                continue
+            name = "remote" if selected else "tail_only" if requested else "hbm_hit"
+            phases[name].update(fields, samples=1, requested_bytes=requested)
+            if selected:
+                sample = dict(ordinal=ordinal, layer=row["layer"], start_offset_ns=row["start_ns"] - origin,
+                              request_count=len(row["requests"]), requested_bytes=requested, **fields)
+                item = (fields["onload_ns"], ordinal, sample)
+                if len(slow) < 12:
+                    heapq.heappush(slow, item)
+                elif item > slow[0]:
+                    heapq.heapreplace(slow, item)
+
+    diagnose(run, checked(), limit=1)
+    check(all(totals[k] == tx.get(prefix + k, 0) for k in _COUNTERS), "trace and session totals differ")
+    check(slow and phases["remote"]["bytes"] == run["data"]["cache_phases"]["later"][prefix + "bytes"],
+          "missing steady READ evidence")
+    return dict(arm=arm, layers=ordinal, diagnostic_only=True, steady_totals=phases,
+                slowest_remote_layers=[x[2] for x in sorted(slow, reverse=True)])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--result", required=True, type=Path)
+    parser.add_argument("--trace", required=True, type=Path)
+    args = parser.parse_args()
+    with args.trace.open() as stream:
+        print(json.dumps(profile(json.loads(args.result.read_bytes()), map(json.loads, stream)), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

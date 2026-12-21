@@ -38,6 +38,26 @@ class SessionTests(unittest.TestCase):
     def read(self, spans=((0, 0, 32),)):
         return self.session.read(spans, generation=1)
 
+    def test_timing_optional_without_queue_statistics(self):
+        for enabled in ("0", "1"):
+            with patch.dict("os.environ", HISPARSE_READ_TIMING=enabled):
+                session = RegisteredReadSession(
+                    self.group, rails=("a", "b"), source_bytes=128, destination_bytes=96, generation=1,
+                    is_live=lambda g: g == 1, wait_reusable=self.fence, max_wr_bytes=4, queue_depth=2,
+                    stripe_threshold_bytes=12)
+            with patch("hisparse_onload.urma_pull.perf_counter_ns", side_effect=range(100)) as clock:
+                r = session.read([(0, 0, 4)], generation=1)
+            if enabled == "0":
+                self.assertIsNone(r.timing)
+                self.assertEqual(clock.call_count, 2)  # Existing plan timer only.
+                self.group.queue_stats.assert_not_called()
+            else:
+                self.assertNotIn("cq_polls", r.timing)
+                self.assertEqual(r.timing["cq_wait_calls"], 1)
+                for key in ("session_lock_ns", "reuse_ns", "post_ns", "cq_wait_ns", "cq_process_ns", "visible_ns"):
+                    self.assertEqual(r.timing[key], 1)
+            session.close()
+
     def test_credit_and_order(self):
         r = self.read()
         self.assertEqual((r.wrs, r.completions, r.by_rail), (8, 8, {"a": 16, "b": 16}))

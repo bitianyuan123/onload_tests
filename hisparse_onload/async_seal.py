@@ -7,6 +7,7 @@ from hashlib import sha256
 import os
 from time import perf_counter_ns
 
+from .ops import DrainError
 from .private_tail import PrivateTail
 
 
@@ -40,7 +41,11 @@ def _commit(store, lease, op_id, size):
 def _commit_scope(tx, lease, op_id, size):
     ref, cost = _commit(tx.store, lease, op_id, size)
     if getattr(tx, "pull", None) is not None:
-        tx.prepare_reads([ref])
+        start = perf_counter_ns()
+        tx.prepare_reads([ref], origin="write")
+        if tx.profile:
+            with tx._lock:
+                tx._counts["seal_prepare_ns"] += perf_counter_ns() - start
     return ref, cost
 
 
@@ -84,7 +89,7 @@ def _commit_group(entries, nx_pool, trace):
         raise
     committed = perf_counter_ns()
     for pull, items in pulls.items():
-        pull.prepare_scoped(items)
+        pull.prepare_scoped(items, origin="write")
     prepared = perf_counter_ns() if pulls else committed
     if trace is not None:
         trace.update(commit_ns=committed, prepared_ns=prepared)
@@ -120,6 +125,7 @@ class DeferredSeals:
         self.inflight = 0
         self.executor = None
         self.failure = None
+        self._drain_failed = False
         self.held = 0
 
     def accepts(self, base):
@@ -146,6 +152,7 @@ class DeferredSeals:
             else:
                 refs, cost, prepared = result
         except BaseException as exc:
+            self._drain_failed |= isinstance(exc, DrainError)
             self.failure = self.failure or type(exc).__name__
             refs = None
 
@@ -240,7 +247,8 @@ class DeferredSeals:
             else:
                 self.jobs.append(job)
         if self.failure is not None:
-            raise RuntimeError(f"private decode seal failed ({self.failure})")
+            error = DrainError if self._drain_failed else RuntimeError
+            raise error(f"private decode seal failed ({self.failure})")
 
     def submit(self, tail, op_id, install, *, step_key=None):
         try:

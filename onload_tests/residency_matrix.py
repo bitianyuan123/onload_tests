@@ -15,9 +15,12 @@ from uuid import uuid4
 
 from . import residency_counters as counters
 from .field_budget import Budget, Deferred, budget_args
+from . import read_replay
 from .replay_workload import ReplaySpec, _quantiles, request_latency_samples
 
 ARMS = ("hbm", "pinned", "ds-local", "staged", "required")
+ALL_ARMS = (*ARMS, "packed", *read_replay.PULL)
+DS_ARMS = ALL_ARMS[2:]
 COMMON = dict(requests=32, steps=80, layers=4, context_rows=512, page_rows=16, heads=2, head_dim=32,
               topk=8, hot_rows=16, layout="linear", dtype="float16", pattern="hotspot", hotspot_fraction=0.9,
               cache_warmup_steps=8, seed=2026, max_active=4, batch_size=4)
@@ -27,7 +30,7 @@ CASES = dict(origin={}, split=dict(layout="split-kv"),
                         cache_warmup_steps=1),
              capacity=dict(requests=8, steps=12, layers=40, context_rows=65536, page_rows=256, heads=8,
                            head_dim=128, hot_rows=64, topk=16, cache_warmup_steps=2))
-TUNABLE = counters.TUNING + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
+TUNABLE = counters.TUNING + read_replay.OPTIONS + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
            "HISPARSE_SCOPED_READS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
            "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_BATCH_ACQUIRE",
            "HISPARSE_DIRECT_DEPTH", "HISPARSE_DIRECT_CONCURRENT",
@@ -57,14 +60,14 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
     require(type(system_interval_ms) is int and
             (system_interval_ms == 0 or (diagnostic and 20 <= system_interval_ms <= 5000)),
             "system observation requires --diagnostic and 20..5000 ms")
-    require(arms and len(arms) == len(set(arms)) and set(arms) <= set(ARMS), "invalid residency arms")
+    require(arms and len(arms) == len(set(arms)) and set(arms) <= set(ALL_ARMS), "invalid residency arms")
     require(rounds in (1, 3, 5) and pinned_copy in ("vllm", "packed", "spans"), "invalid protocol")
     policies, workload = policies or {}, workload or {}
     require(set(workload) <= set(COMMON) | {"miss_count", "locality_rows", "repeats", "decode_writeback"},
             "invalid workload fields")
     growing = workload.get("decode_writeback", CASES[case].get("decode_writeback", False))
     require(type(growing) is bool, "expected boolean decode_writeback")
-    require(set(policies) <= set(ARMS[2:]), "tune only DataSystem arms")
+    require(set(policies) <= set(DS_ARMS), "tune only DataSystem arms")
     args = {**COMMON, **CASES[case], **workload}
     work = spec(args)
     for field in ("heads", "head_dim", "page_rows", "batch_size", "max_active", "cache_warmup_steps"):
@@ -83,13 +86,14 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
     active = min(work.requests, args["max_active"])
     tuning = {}
     for arm in arms:
-        if arm not in ARMS[2:]:
+        if arm not in DS_ARMS:
             continue
         opts = {**DEFAULTS, **policies.get(arm, {})}
         require(opts.keys() == DEFAULTS.keys(), "unexpected policy field")
         env = opts["env"]
         require(isinstance(env, dict) and env.keys() <= set(TUNABLE) and
                 all(type(v) is int and v >= 0 for v in env.values()), "invalid tuning environment")
+        read_replay.validate_policy(arm, opts, growing)
         if case == "screen" and growing and rows > 1:
             opts["env"] = env = {"HISPARSE_PRIVATE_TAIL_BYTES": active * work.layers * page, **env}
         require(env.get("HISPARSE_DIRECT_DEPTH", 1) in (1, 2, 4, 8), "unsupported direct depth")
@@ -159,7 +163,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
             require(arm == "required" and env.get("HISPARSE_DIRECT_DEPTH", 1) == 1,
                     "owner handles require required mode and batch device gather")
         if acquire or submit or budget or ranges or retained or entries != 512:
-            require(arm in ("ds-local", "staged") and not opts["host_cache_bytes"] and not env.get("HISPARSE_READ_PROMOTE_RANGES")
+            require(arm in ("ds-local", "staged", "packed") and not opts["host_cache_bytes"] and not env.get("HISPARSE_READ_PROMOTE_RANGES")
                     and (not (acquire or submit) or env.get("HISPARSE_BATCH_ACQUIRE", 1)),
                     "staged tuning requires a separate strategy without host cache or worker promotion")
         overlap = env.get("HISPARSE_CACHE_OVERLAP")
@@ -170,7 +174,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                     "overlap requires cache capacity and disabled group lookahead")
         if env.get("HISPARSE_SCOPED_READS"):
             require(arm != "required" and env.get("HISPARSE_BATCH_ACQUIRE", 1)
-                    and (not policy or (arm in ("ds-local", "staged") and not opts["host_cache_bytes"]
+                    and (not policy or (arm in ("ds-local", "staged", "packed") and not opts["host_cache_bytes"]
                                         and not env.get("HISPARSE_READ_PROMOTE_RANGES")))
                     and (not opts["host_cache_bytes"] or (overlap and opts["host_cache_fill"] != "dualreg")),
                     "scoped reads need staged batch acquire and compatible cache")
@@ -181,9 +185,9 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         tail = env.get("HISPARSE_PRIVATE_TAIL_BYTES", 0)
         depth = env.get("HISPARSE_ASYNC_SEAL_DEPTH", 0)
         direct_seal = env.get("HISPARSE_DIRECT_ASYNC_SEAL", 0)
-        require(not direct_seal or (depth and arm == "required"), "direct seal requires required and async depth")
+        require(not direct_seal or (depth and arm in read_replay.DIRECT), "direct seal requires required and async depth")
         require(depth in (0, 1, 2, 4, 8, 16, 32, 64) and env.get("HISPARSE_ASYNC_SEAL_WORKERS", 1) in (1, 2, 4)
-                and (not depth or ((arm != "required" or direct_seal) and rows > 1 and tail))
+                and (not depth or ((arm not in read_replay.DIRECT or direct_seal) and rows > 1 and tail))
                 and (depth or ("HISPARSE_ASYNC_SEAL_WORKERS" not in env and not env.get("HISPARSE_SEAL_BORROW"))), "async seal requires eligible private tails")
         group = env.get("HISPARSE_SEAL_BATCH_PAGES", 1)
         trace_limit = env.get("HISPARSE_SEAL_TRACE_LIMIT", 0)
@@ -201,7 +205,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         if direct_seal:
             require(tail >= page * (work.layers * active + depth), "reserve room for pending direct seals")
         require(growing or not (tail or env.get("HISPARSE_WRITE_PIPELINE")), "write optimizations need decode_writeback")
-        if growing and arm == "required":
+        if growing and arm in read_replay.DIRECT:
             require(work.context_rows % rows == 0 and (rows == 1 or tail >= page * work.layers * active),
                     "direct replay needs page-aligned history and room for all private tails")
         if env.get("HISPARSE_DIRECT_DEPTH", 1) > 1:
@@ -235,6 +239,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         jobs.extend([[f"r{i+1}", a] for a in order])
     return dict(schema=1, case=case, arms=arms, workload=args, policies=tuning, pinned_copy=pinned_copy,
                 diagnostic=diagnostic, rounds=rounds, jobs=jobs, row_bytes=width, request_kv_bytes=size,
+                **({"read_capacity": read_replay.capacity(args, page, width)} if set(arms).intersection(read_replay.PULL) else {}),
                 history_bytes=active * maximum, hot_bytes=active * work.layers * work.hot_rows * width,
                 **(dict(system_interval_ms=system_interval_ms) if system_interval_ms else {}),
                 **(dict(final_kv_bytes_per_request=maximum,
@@ -246,9 +251,9 @@ def flags(p, phase, arm):
     if arm == "pinned":
         values.update(local_memory="pinned", local_copy=p["pinned_copy"])
     if arm in p["policies"]:
-        values.update(backend="datasystem", mode="required" if arm == "required" else "staged")
+        values.update(backend="datasystem", mode="required" if arm in read_replay.DIRECT else "staged")
         values.update({k: v for k, v in p["policies"][arm].items() if k != "env"})
-        if p["diagnostic"]:
+        if p["diagnostic"] and "pull-gpu" not in p["arms"]:
             values["sample_worker_placement"] = True
     args = []
     for k, v in values.items():
@@ -342,7 +347,7 @@ def validate(run, p, phase, arm):
         require(data["decode_written_rows"] == written and data["decode_written_bytes"] == written * p["row_bytes"]
                 and data["final_kv_bytes_per_request"] == p["final_kv_bytes_per_request"]
                 and data["decode_source_peak_bytes"] == p["decode_source_bytes"], "missing incremental writeback")
-        if arm in ARMS[2:]:
+        if arm in DS_ARMS:
             require(data.get("decode_commits", 0) + data.get("decode_tail_updates", 0)
                     == written * (2 if args["layout"] == "split-kv" else 1)
                     and data["transfer"]["write_selected_bytes"] == data["decode_written_bytes"]
@@ -372,7 +377,7 @@ def validate(run, p, phase, arm):
     else:
         opts = p["policies"][arm]
         policy = run["host_cache_policy"]
-        require(run["backend"] == "datasystem" and run["mode"] == ("required" if arm == "required" else "staged")
+        require(run["backend"] == "datasystem" and run["mode"] == ("required" if arm in read_replay.DIRECT else "staged")
                 and run["io_workers"] == opts["io_workers"] and run["host_cache_fill"] == opts["host_cache_fill"]
                 and policy["capacity_bytes"] == opts["host_cache_bytes"]
                 and policy["admission_hits"] == opts["host_cache_admission_hits"] and policy["hint"] == opts["host_cache_hint"]
@@ -407,7 +412,15 @@ def validate(run, p, phase, arm):
         if arm == "ds-local":
             require(data["post_read_checked_pages"] == data["consumer_replica_pages_after_read"],
                     "missing sampled local placement")
-        if arm == "required":
+        if "pull-gpu" in p["arms"] and arm != "ds-local":
+            cap = run.get("read_capabilities", {})
+            expected = {"staged": "rounds", "required": "owner", "packed": "packed"}.get(arm, "pull")
+            require(cap.get("route") == run["mode"] and cap.get("intervals") == expected
+                    and cap.get("device") == "cuda" and cap.get("backend") == "datasystem"
+                    and cap.get("host_fill") == "none" and not cap.get("durable"), "unexpected decode read protocol")
+            if arm not in read_replay.PULL:
+                require(not any(k.startswith("pull_") and v for k, v in transfer.items()), "unexpected READ control activity")
+        if arm in read_replay.DIRECT:
             direct = transfer.get("read_rh2d_pages", 0)
             require(direct > 0 and direct + transfer.get("read_host_cache_pages", 0)
                     + (transfer.get("read_tail_pages", 0) if growing else 0) == data["issued_shards"],
@@ -436,8 +449,16 @@ def validate(run, p, phase, arm):
                   selected_bytes=data["selected_onload_bytes"])
     result.update(_decode_metrics(replay, warm, work["layers"], timings["samples"]))
     result.update({k: data.get(k, 0) for k in counters.RUN})
-    if arm in ARMS[2:]:
+    if "pull-gpu" in p["arms"]:
+        for name in ("batches", "gather_calls", "h2d_calls", "h2d_bytes", "pack_ns", "submit_ns",
+                     "scratch_bytes", "device_scratch_bytes"):
+            result["batch_index_" + name] = data.get("batch_index_" + name, 0)
+    if arm in DS_ARMS:
         result.update(counters.metrics(data, opts["env"]))
+        result.update(read_replay.target_evidence(run, arm, opts["env"]))
+        if arm in read_replay.PULL:
+            require(run.get("read_capacity") == p["read_capacity"], "READ capacity plan drift")
+            result.update(read_replay.pull_metrics(data, arm, opts["env"]))
         key = "owner_sparse_pages" if arm == "required" else "read_sparse_pages"
         later = data["cache_phases"]["later"]
         result["sparse_steady_pages"] = later.get(key, 0)
@@ -477,7 +498,7 @@ def validate(run, p, phase, arm):
                 for name in ("p50", "p95", "p99"):
                     if name != "p99" or n >= 256:
                         result[f"{group}_{name}_ms"] = q[name] / 1e6
-        if arm in ARMS[2:]:
+        if arm in DS_ARMS:
             for key in ("decode_commits", "decode_tail_updates", "decode_committed_bytes",
                         "decode_unsealed_bytes", "decode_unsealed_shards"):
                 result[key] = data.get(key, 0)
@@ -499,6 +520,10 @@ def validate(run, p, phase, arm):
         for name in ("p50", "p95", "p99"):
             if name != "p99" or len(values) >= 256:
                 result[f"{metric}_{name}_ms"] = q[name]
+    if run.get("replay_gc"):
+        gc = run["replay_gc"]
+        require(not gc["trace"] or p["diagnostic"], "GC tracing requires a diagnostic replay")
+        result.update(gc_setup_ns=gc["setup_ns"], gc_restore_ns=gc["restore_ns"], gc_policy=gc["policy"])
     require(all(math.isfinite(x) and x >= 0 for x in result.values()), "invalid timing")
     return result
 
@@ -526,7 +551,7 @@ def compare(directory):
                     run["gpu"], run["torch"], _hash(run["source_layouts"]), metrics["samples"], d["residency_timings"]["shadow_miss_rows"]))
         if arm != "hbm":
             payload.add((d["miss_rows"], d["selected_onload_bytes"]))
-        if arm in ARMS[2:]:
+        if arm in DS_ARMS:
             sdk.add((proof["software_id"], run["window_bytes"]))
         require(identities.setdefault(arm, proof) == proof and len(shared) == 1 and len(payload) <= 1
                 and len(sdk) <= 1, "trace, schedule, payload, software, deployment or policy drift")
@@ -543,8 +568,8 @@ def compare(directory):
             rows[arm].append(metrics)
     medians = {arm: {k: median(r[k] for r in trials) for k in trials[0]} for arm, trials in rows.items()}
     deltas = {}
-    for i, a in enumerate(ARMS):
-        for b in ARMS[i+1:]:
+    for i, a in enumerate(ALL_ARMS):
+        for b in ALL_ARMS[i+1:]:
             if a not in rows or b not in rows:
                 continue
             pair = {}
@@ -603,7 +628,7 @@ def _resume_inputs(a, p):
     affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
     return _sealed(key, "resume-inputs-v1", [p, getattr(a, "group", None), a.consumer_id, a.owner_id,
                    str(a.out.resolve()), _file_sha(a.deployment_manifest), config, env, affinity, libraries,
-                   sys.executable, sys.version, sources])
+                   sys.executable, sys.version, sources, read_replay.transport_inputs(a, p)])
 
 
 def _prefix_tag(a, p, inputs, count, peak):
@@ -674,6 +699,9 @@ def _jobs(a, p, budget):
 
 
 def run(a, p):
+    read_replay.transport_inputs(a, p)
+    require(p["diagnostic"] or not any(os.getenv(key) == "1" for key in
+            ("HISPARSE_REPLAY_GC_TRACE", "HISPARSE_READ_TIMING")), "GC and READ timing need --diagnostic")
     if p["policies"]:
         require(a.config and a.consumer_id and a.owner_id and a.consumer_id != a.owner_id,
                 "provide the private config and distinct A/B worker IDs")
@@ -687,6 +715,10 @@ def run(a, p):
         if arm in p["policies"]:
             owner = a.consumer_id if arm == "ds-local" else a.owner_id
             cmd += ["--config", a.config, "--consumer-id", a.consumer_id, "--owner-id", owner]
+            if arm in read_replay.PULL:
+                cmd += ["--read-config", getattr(a, arm.replace("-", "_") + "_config")]
+            if getattr(a, "gpu_target_factory", None) and p["policies"][arm]["env"].get("HISPARSE_REPLAY_GPU_POOL"):
+                cmd += ["--gpu-target-factory", a.gpu_target_factory]
         if p["diagnostic"]:
             cmd += ["--layer-trace", a.out / (name + ".jsonl")]
         env = {k: v for k, v in os.environ.items() if k not in TUNABLE}
@@ -717,6 +749,7 @@ def main(argv=None):
     for k in ("config", "workload", "policies", "deployment-manifest", "evidence-key-file", "out"):
         parser.add_argument("--" + k, type=Path)
     parser.add_argument("--consumer-id")
+    read_replay.run_args(parser)
     parser.add_argument("--owner-id")
     parser.add_argument("--system-interval-ms", type=int, default=0)
     a = parser.parse_args(argv)

@@ -1,0 +1,195 @@
+"""Independent receipt checks for A-initiated READ in growing-history replays."""
+
+import json
+import re
+from pathlib import Path
+
+PULL = ("pull-host", "pull-gpu")
+DIRECT = ("required", "pull-gpu")
+OPTIONS = ("HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN")
+MATRICES = {"direct": ("staged", "required", "pull-gpu"),
+            "full": ("staged", "packed", "pull-host", "required", "pull-gpu")}
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def transport_config(path):
+    cfg = json.loads(path.read_bytes())
+    check(isinstance(cfg, dict) and set(cfg) == {"read_transport"}, "use an isolated read_transport overlay")
+    reader = cfg["read_transport"]
+    check(isinstance(reader, dict) and reader.get("foreground", "read") == "read"
+          and isinstance(reader.get("provider"), str) and reader["provider"], "missing foreground READ provider")
+    return reader
+
+
+def configure(config, arm, path):
+    if arm not in PULL:
+        check(path is None and "read_transport" not in config, "use a dedicated pull-host or pull-gpu arm")
+        return config
+    check(path is not None and not config.get("durable") and "row_cache" not in config,
+          "READ needs a transport overlay and volatile, uncached private history")
+    options = {k: v for k, v in config.items() if k not in ("rh2d_provider", "rh2d_multirail", "read_transport")}
+    return dict(options, read_transport=transport_config(path))
+
+
+def transport_inputs(args, plan):
+    paths = {}
+    for arm in PULL:
+        path = getattr(args, arm.replace("-", "_") + "_config", None)
+        check((arm in plan["arms"]) == bool(path), f"provide {arm} config only for a planned READ arm")
+        if path:
+            paths[arm] = transport_config(path)
+    factory = getattr(args, "gpu_target_factory", None)
+    if factory:
+        check("pull-gpu" in paths, "holder requires a GPU READ comparison")
+    return dict(paths=paths, factory=factory)
+
+
+def validate_policy(arm, opts, growing):
+    env = opts["env"]
+    if arm in PULL:
+        check(growing and env.get("HISPARSE_READ_POLICY") == 3 and env.get("HISPARSE_INTEGRITY_MODE") == 1
+              and not opts["host_cache_bytes"] and opts["io_workers"] == 1
+              and not any(env.get(k) for k in ("HISPARSE_PACKED_INTERVALS", "HISPARSE_SCOPED_READS",
+                          "HISPARSE_REQUIRE_OWNER_HANDLES", "HISPARSE_REQUIRE_OWNER_LEASES",
+                          "HISPARSE_REQUIRE_OWNER_METADATA", "HISPARSE_STAGED_PIPELINE"))
+              and env.get("HISPARSE_REPLAY_GPU_POOL") == 1, "READ requires exact standard, a fixed target and one issuer")
+    if arm == "packed":
+        check(env.get("HISPARSE_PACKED_INTERVALS") == 1, "packed comparison requires packed intervals")
+    check(arm == "pull-gpu" or not any(env.get(k) for k in OPTIONS[1:]), "GPU READ controls on another arm")
+
+
+def capacity(workload, page_bytes, row_bytes):
+    active = min(workload["max_active"], workload["requests"])
+    layers = workload["layers"] * active
+    pages = (workload["context_rows"] + workload["steps"]) // workload["page_rows"] * layers
+    return dict(objects=pages * (2 if workload["layout"] == "split-kv" else 1),
+                payload_bytes=pages * page_bytes, hot_bytes=layers * workload["hot_rows"] * row_bytes)
+
+
+def _number(values, name, default=0):
+    n = values.get(name, default)
+    check(type(n) is int and n >= 0, f"missing or negative {name}")
+    return n
+
+
+def _lane(tx, lane, expected):
+    size, batches, posts, wrs, sges, completions = (
+        _number(tx, lane + "_" + k) for k in ("bytes", "batches", "posts", "wrs", "sges", "completions"))
+    check(size == expected and 0 < batches <= posts <= wrs <= sges <= size and wrs == completions,
+          "incomplete READ transfer, WR, SGE or completion accounting")
+    return batches
+
+
+def target_evidence(run, arm, env):
+    target = run["data"].get("gpu_target")
+    check(bool(target) == bool(env.get("HISPARSE_REPLAY_GPU_POOL")), "target pool activation drift")
+    if not target:
+        return {}
+    requests = run["workload"]["requests"]
+    slots = min(requests, run["max_active"])
+    check(target["slots"] == slots and target["acquisitions"] == requests and 0 < target["peak_slots"] == run["replay"]["observed_peak_active"] <= slots
+          and target["reuses"] == requests - target["peak_slots"] and target["bytes"] == run["data"]["peak_hot_slot_bytes"]
+          and target["pre_registered"] is bool(env.get("HISPARSE_PREPARE_BAR1"))
+          and target["holder"] is run["holder_target"], "unexpected allocation, lifetime or holder")
+    adm, active, closed = (target[k] for k in ("admission", "active", "after_close"))
+    if arm == "pull-gpu":
+        count = _number(active, "pull_bar1_registrations")
+        check(count > 0 and _number(active, "pull_bar1_windows") > 0
+              and _number(active, "pull_bar1_registered_bytes") >= target["bytes"]
+              and _number(closed, "pull_bar1_windows", None) == 0
+              and _number(closed, "pull_bar1_registered_bytes", None) == 0,
+              "missing active or released BAR1 mapping")
+        if target["pre_registered"]:
+            check(_number(adm, "pull_bar1_registrations") == count and target["prepare_ns"] > 0,
+                  "late BAR1 registration in a prepared run")
+    elif any(_number(s, "pull_bar1_windows") or _number(s, "pull_bar1_registrations") for s in (adm, active, closed)):
+        raise ValueError("A-side BAR1 READ registration on a control arm")
+    return {"gpu_target_" + k: _number(target, k) for k in
+            ("allocation_ns", "prepare_ns", "release_ns", "holder_release_ns", "drain_ns", "bytes", "slots", "reuses")}
+
+
+def pull_metrics(data, arm, env):
+    gpu = arm == "pull-gpu"
+    tx, sdk = data["transfer"], data["sdk"]
+    lane = "pull_gpu" if gpu else "pull_staged"
+    other = "pull_staged" if gpu else "pull_gpu"
+    path = "read_rh2d" if gpu else "read_pull_staged"
+    check(not data.get("rail_profile") and not data.get("device_gather_limit") and not data.get("configured_rail_count")
+          and not data.get("consumer_replica_pages_after_read") and not data.get("host_cache") and not data.get("row_cache")
+          and not any(sdk.get(k) for k in ("read_native_calls", "materializations", "materialized_bytes", "resolve_calls"))
+          and not any(tx.get(k) for k in ("pull_demand_prepare_calls", "read_owner_batches", "read_owner_batch_pages",
+                     "read_rh2d_fallback_pages", "read_host_cache_pages", "read_sparse_fallback_pages",
+                     "read_pull_staged_pages" if gpu else "read_rh2d_pages"))
+          and not any(v for k, v in tx.items() if k.startswith((other + "_", "pull_fill_"))),
+          "READ mixed with WRITE, SDK materialization, fallback or demand prepare")
+    history, committed = data["created_objects"], data.get("decode_commits", 0)
+    check(_number(tx, "pull_history_prepared_objects") == history
+          and _number(tx, "pull_write_prepared_objects") == committed
+          and _number(tx, "pull_prepared_objects") == _number(tx, "pull_retired_objects") == history + committed
+          and _number(tx, "pull_live_objects", None) == 0 and _number(tx, "pull_retire_calls") > 0
+          and _number(tx, "pull_prepare_calls") == _number(tx, "pull_history_prepare_calls")
+          + _number(tx, "pull_write_prepare_calls") > 0, "incomplete READ grant lifecycle")
+    selected = _number(tx, "pull_selected_bytes")
+    unique = _number(tx, "pull_unique_bytes")
+    tail = _number(tx, "read_tail_selected_bytes")
+    check(0 < unique <= selected == _number(tx, path + "_selected_bytes")
+          and selected + tail == data["selected_onload_bytes"]
+          and _number(tx, path + "_pages") + _number(tx, "read_tail_pages") == data["issued_shards"]
+          and _number(tx, "read_sealing_bytes") <= tail, "unaccounted direct or private-tail demand")
+    sealed_rows = _number(data, "sealed_read_rows")
+    misses = _number(data, "miss_rows")
+    check(misses > 0 and not data["selected_onload_bytes"] % misses, "invalid READ row width")
+    sealed_bytes = sealed_rows * data["selected_onload_bytes"] // misses
+    check(sealed_bytes <= selected and (not sealed_bytes or committed > 0), "invalid sealed READ payload")
+    total = selected if gpu else unique
+    _lane(tx, lane, total)
+    rail_key = re.compile(lane + r"_rail_[0-9]+_bytes").fullmatch
+    rails = {k: _number(tx, k) for k in tx if rail_key(k)}
+    check(sum(rails.values()) == total, "READ rail byte mismatch")
+    if gpu:
+        check(not tx.get("pull_copy_ns") and
+              _number(tx, "pull_joined_calls") == (_number(tx, "pull_calls") if env.get("HISPARSE_PULL_JOIN") in (1, "1") else 0),
+              "GPU READ was staged or join policy inactive")
+    later = data["cache_phases"]["later"]
+    steady = _number(later, "pull_selected_bytes")
+    check(0 < steady <= selected and 0 < _number(later, "pull_unique_bytes") <= steady
+          and _number(later, path + "_pages") > 0 and not later.get("pull_demand_prepare_calls")
+          and steady + _number(later, "read_tail_selected_bytes") == later["selected_bytes"],
+          "no verified steady READ or incomplete steady delivery")
+    _lane(later, lane, steady if gpu else later["pull_unique_bytes"])
+    metrics = {k: _number(tx, k) for k in ("read_tail_pages", "read_tail_selected_bytes",
+                                          "read_sealing_pages", "read_sealing_bytes")}
+    metrics.update(rails)
+    for prefix, fields in (("pull_", """prepare_calls prepared_objects prepare_ns prepare_rpc_ns import_ns
+            prepare_publish_ns live_objects peak_objects history_prepare_calls history_prepared_objects
+            history_prepare_ns write_prepare_calls write_prepared_objects write_prepare_ns demand_prepare_calls
+            binds bind_ns bind_hits bind_remaps selected_bytes unique_bytes plan_ns lookup_and_queue_ns copy_ns
+            calls joined_calls joined_scopes retire_calls retired_objects retire_ns retire_rpc_ns
+            bar1_window_hits bar1_registrations"""),
+            (lane + "_", """bytes wrs sges posts completions transfer_ns batches wr_plan_ns native_plans""")):
+        for field in fields.split():
+            metrics[prefix + field] = _number(tx, prefix + field)
+    for field in """session_lock_ns reuse_ns post_ns cq_wait_ns cq_process_ns visible_ns cq_wait_calls
+                    cq_polls cq_empty cq_nonempty cq_activity_waits""".split():
+        name = lane + "_" + field
+        if name in tx:
+            metrics[name] = _number(tx, name)
+    metrics.update(pull_history_selected_bytes=selected - sealed_bytes, pull_sealed_selected_bytes=sealed_bytes,
+                   pull_steady_bytes=later[lane + "_bytes"], pull_rail_count=len(rails),
+                   pull_nonempty_rails=sum(bool(v) for v in rails.values()),
+                   pull_bytes_per_unique=total / unique, pull_wr_per_post=tx[lane + "_wrs"] / tx[lane + "_posts"],
+                   pull_sge_per_wr=tx[lane + "_sges"] / tx[lane + "_wrs"])
+    if lane + "_cq_polls" in tx:
+        check(_number(tx, lane + "_cq_polls") == _number(tx, lane + "_cq_empty") + _number(tx, lane + "_cq_nonempty"),
+              "READ CQ polling totals differ")
+    return metrics
+
+
+def run_args(parser):
+    parser.add_argument("--gpu-target-factory", metavar="module:factory")
+    parser.add_argument("--pull-gpu-config", type=Path, help="private read_transport overlay for GPU READ")
+    parser.add_argument("--pull-host-config", type=Path, help="private read_transport overlay for staged READ")
