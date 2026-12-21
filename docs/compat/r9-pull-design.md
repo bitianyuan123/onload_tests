@@ -1,5 +1,7 @@
 # HiSparse R9 融合主线设计与证据
 
+> 更新　p2r23 已验证 A 主动 READ 至 GPU 的单口硬件路径。R9 新增同上下文 non_pin 注册与有界窗口复用。[详细设计和验证范围](r9-bar1-read.md) · [封页验收后执行](r9-bar1-field.md)
+
 [行缓存 p99 与 C++ 优化](r9-row-engine.md) · [CPU 配对数据](r9-row-cost.md) · [现场测试与优化](r9-pull-field.md)
 
 [本机页与行缓存设计](r9-row-design.md) · [等容量回放](r9-row-history.md) · [现场 Agent 完整任务](r9-pull-field.md) · [B 端借读](r9-pull-shm.md) · [授权与退役](r9-pull-control.md) · [原生注册和提交](r9-pull-native.md) · [异步回填](r9-pull-cache.md) · [基线逐段分析](r9-decode-read.md)
@@ -50,7 +52,7 @@ flowchart LR
 | 原生 staged packed | 可能仍有位置查询或 Worker 调用，按实际计数 | 按对象聚合多段，检查中间缓冲、pack 和 H2D | 有现成 SDK、无法长期固定 B 对象 |
 | A READ staged | 已授权时本地算偏移，无 B 取数请求 | B 原 SHM → A 同一块 URMA 注册、CUDA 锁页的紧凑区 → HBM。无 A 整页 CPU 复制，仍有 PCIe 读 | A 主存能当 READ 目的，较多消费者共享一行 |
 | B WRITE required | 冷批请求 B 执行 WRITE，保留短句柄与批量优化 | B → A HBM，实际是否重排和复制由 provider 记录 | 已有直通路径的首要对照 |
-| A READ required | 同一代次的就绪授权只在 A 查询，设备完成仍需等待 | B 原 SHM → A 本地 GPU，A DRAM 不承接 payload | 现场证实 GPU 能当本地 READ 目的和消费流可见后使用 |
+| A READ required | 同一代次的就绪授权只在 A 查询，设备完成仍需等待 | B 原 SHM → A 本地 GPU，A DRAM 不承接 payload | 单口 p2r23 已验证，框架热槽及消费流仍须单独验收 |
 | 两种 required + 后台 READ | 冷批控制同各自前台。后台读命中本地授权，命中 A DRAM 时只换入所需行 | 额外整页 READ → 双注册槽，之后可重复使用 | 高复用、HBM 反复逐出且链路有空闲 |
 
 初始目标“CPU 零拷贝”限定为 KV payload 不经软件另拷一份。身份描述符、SGE 和索引仍由 CPU 处理。GPU READ 避开 A 的 DRAM 写和再读，省去前台 H2D 提交，有机会降低时延。两条路线都可能受 PCIe 速度限制。散布目的、重复源、小 WR 固定开销、GPU 映射成本和消费屏障都可能抵消收益。比较时还要看本地 pinned 算子是否能以一次 UVA kernel 完成 gather。

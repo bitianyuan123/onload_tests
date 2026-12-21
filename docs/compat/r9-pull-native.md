@@ -1,5 +1,7 @@
 # R9 共享内存注册与接收端主动 READ
 
+> 更新　p2r23 已验证 A 主动 READ 至 GPU 的单口硬件路径。R9 新增同上下文 non_pin 注册与有界窗口复用。[详细设计和验证范围](r9-bar1-read.md) · [封页验收后执行](r9-bar1-field.md)
+
 [现场任务](r9-pull-field.md) · [实际 B089 SDK 探针](r9-pull-shm.md) · [后台回填](r9-pull-cache.md) · [前期 READ 路径分析](r9-direct-read-design.md) · [本轮提交耗时](r9-read-submit.jsonl)
 
 ## 演进范围
@@ -11,7 +13,7 @@
 | B 局部 SDK 读取和 SHM 地址 | 见[实际 B089 实例结果](r9-pull-shm.md)，注册与 DMA 由 CPU 模拟 |
 | 真实 C API、SGE、WR 链、反序 CQE | B089 与当前 UMDK 头文件分别编译，使用进程内软件模拟设备执行 |
 | A 的本地 CPU 槽位 | 新增只允许本地访问的 URMA 注册，持有已有 CUDA 锁页张量。开发机模拟锁页，未测物理 DMA |
-| A 的 GPU 目的 | 可借用现场提供的本地设备 slice。仍需证明目标可写、CQE 状态及 CUDA 消费流可见，不能从 B WRITE 或反向 READ 推断可用性 |
+| A 的 GPU 目的 | 支持现场提供已注册 slice，另可提供授权 BAR1 映射并由 R9 负责注册。p2r23 已通过单口方向探针，R9 的真实目标、CQE 和消费流仍待验 |
 
 ## 交互和权限
 

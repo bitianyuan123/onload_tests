@@ -1,5 +1,7 @@
 # R9 · B 发起 WRITE 与 A 发起 READ
 
+> 更新　p2r23 已验证 A 主动 READ 至 GPU 的单口硬件路径。R9 新增同上下文 non_pin 注册与有界窗口复用。[详细设计和验证范围](r9-bar1-read.md) · [封页验收后执行](r9-bar1-field.md)
+
 > 本文保留此前基线。当前融合分支已接通主动 READ 换入与后台回填，参见[最新设计与验证边界](r9-pull-design.md)和[当前现场执行任务](r9-pull-field.md)。沿用本文工具时使用新任务固定的提交。
 
 [两级聚合与多源接口](r9-urma-aggregation.md) · [现场任务](r9-lease-field.md) · [双 Worker 记录](r9-metadata-events.jsonl) · [精确读取](r9-exact-reads.md) · [租约与冷读合批](r9-leases.md) · [UB 环境](rh2d-environment.md)
@@ -13,7 +15,7 @@ A 是推理节点，B 是持有不可变历史 KV 的节点。目标是在本机
 | B WRITE | B 的 Jetty 向导入的 A GPU 段发 WRITE | A GPU BAR1 映射对应的 HBM | 现场交付 v2，`10_urma/01_feasibility_and_architecture.md` 第 7 节及 `05_testing_and_results.md`，A 侧 CUDA 验证。具体 provider 和新协议还需重验 | `required` 的现有方向。保留 v1–v3，跨对象聚合用可选 v4 |
 | 历史反向 READ | B 发 READ，远端源是 A GPU | B DRAM | 同一交付中的 rread | 验证了相反的数据流，无法据此认定 A 的 GPU 能当本地 READ 目的 |
 | A READ 主存 | A 发 READ，远端源是 B DRAM | A 注册主存 | 有通用主存 READ 先例。本轮只有 CPU 模拟与 C ABI 验证 | 独立探针。可进一步接双注册窗口，再 H2D |
-| A READ GPU | A 发 READ，远端源是 B DRAM | A 本地 GPU 映射 | 本轮只有调度、注册契约、C 提交及 mock。未证明设备、驱动、映射与消费流支持 | 独立实验，不允许自动替换 WRITE 或降级到主存 |
+| A READ GPU | A 发 READ，远端源是 B DRAM | A 本地 GPU 映射 | p2r23 在 A 上用 BAR1 用户映射完成单口 non_pin 注册和 D2H 验证。R9 实际消费流待验 | 独立实验，不允许自动替换 WRITE 或降级到主存 |
 
 现场包中的物理机编号只用于现场核对。请按动作识别角色。UB.MEM 的可映射能力、主存间性能、DMA-BUF 可导出、远端 GPU 可写，均不能单独证明本地 GPU 可作为 UDMA READ 的目的。历史数据和版本依赖见 [环境复原](rh2d-environment.md)。严禁将 BAR1/MMIO 路径当作普通主存尝试 pin 后再回退。
 

@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**R9 主动 READ 直达 GPU**　[现场穿刺结论、注册和性能对照](docs/compat/r9-bar1-read.md) · [封页验收后的现场任务](docs/compat/r9-bar1-field.md)
+
 **R9 写回专项**　[现场约 295 ms 的来源](docs/compat/r9-seal-evidence.md) · [批量封页、尾页池和开发机实测](docs/compat/r9-private-seals.md) · [现场 Agent 完整任务](docs/compat/r9-pull-field.md)
 
 [行缓存 p99 与 C++ 优化](docs/compat/r9-row-engine.md) · [CPU 配对数据](docs/compat/r9-row-cost.md) · [现场测试与优化](docs/compat/r9-pull-field.md)

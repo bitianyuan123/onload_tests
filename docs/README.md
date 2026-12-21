@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+**R9 主动 READ 直达 GPU**　[现场穿刺结论、注册和性能对照](compat/r9-bar1-read.md) · [封页验收后的现场任务](compat/r9-bar1-field.md)
+
 **R9 写回专项**　[现场约 295 ms 的来源](compat/r9-seal-evidence.md) · [批量封页、尾页池和开发机实测](compat/r9-private-seals.md) · [现场 Agent 完整任务](compat/r9-pull-field.md)
 
 **R9 最新复核**　[现场归档 a529585](compat/r9-a529585-evidence.md) · [现场补丁](compat/r9-field-fixes.md) · [动态行调度、READ 计划和封页](compat/r9-adaptive.md) · [本地复验](compat/r9-adaptive-results.md) · [现场 Agent 任务](compat/r9-pull-field.md)
