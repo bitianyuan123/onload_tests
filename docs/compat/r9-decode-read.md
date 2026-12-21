@@ -1,5 +1,7 @@
 # R9 持续 decode 的查表、取数与 GPU 换入
 
+接续版本见[私有页授权和持续 GPU READ](r9-private-decode-read.md)与[现场测试任务](r9-bar1-field.md)。
+
 > 本文保留此前基线。当前融合分支已接通主动 READ 换入与后台回填，参见[最新设计与验证边界](r9-pull-design.md)和[当前现场执行任务](r9-pull-field.md)。沿用本文工具时使用新任务固定的提交。
 
 [现场完整任务](r9-lease-field.md) · [Worker 查表](r9-worker-read.md) · [RH2D 规划与授权](r9-owner-read.md) · [GPU 同输入对照](r9-hbm-path.md) · [128 步原始计数](r9-decode-128.jsonl)

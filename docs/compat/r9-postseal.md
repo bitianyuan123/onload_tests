@@ -1,5 +1,7 @@
 # R9 封页复核与下一轮性能实验
 
+接续版本见[私有页授权和持续 GPU READ](r9-private-decode-read.md)与[现场测试任务](r9-bar1-field.md)。
+
 **结论**　保留 `g4d1` 为持续 decode 的写回基线。先验 A 端主动 READ 的数据落点，再用同轨迹比较读路径。另用短回放隔离历史 KV 发布成本。现场封页归档没有源码补丁，策略依赖运行时配置。归档没有执行 R9 BAR1 READ。
 
 [现场接续任务](r9-bar1-field.md) · [BAR1 实现与硬件证据](r9-bar1-read.md) · [归档复算工具](../../onload_tests/r9_seal_archive.py) · [异步封页代码](../../hisparse_onload/async_seal.py)
