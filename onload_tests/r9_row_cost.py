@@ -202,6 +202,7 @@ def run(mode, pattern, cache, *, steps=256, warmup=16, move_targets=False, plane
                   library_sha256=sha256(Path(library._name).read_bytes()).hexdigest() if library else None,
                   env_engine=os.getenv("HISPARSE_ROW_ENGINE"), native_batches=native_batches,
                   queue={k: diff.get("pull_staged_" + k, 0) for k in ("wrs", "sges", "posts", "completions")},
+                  native_unpack_calls=diff.get("row_native_unpack_calls", 0),
                   evictions=diff.get("row_evictions", 0),
                   per_batch_ns={k: round(v/steps, 1) for k, v in diff.items()
                                 if k.endswith("_ns") and k.startswith(("row_", "pull_")) and v})

@@ -21,7 +21,7 @@ class RowCache:
     def __init__(self, tx, *, capacity_bytes, slot_bytes, admission_hits=None,
                  protected_percent=75, history_entries=8192, reuse_window_bytes=None,
                  background_read=None, overlap_granule_bytes=0, engine=None, slot_segments=None,
-                 staged_overlap_granule_bytes=0):
+                 staged_overlap_granule_bytes=0, native_unpack=None):
         direct = tx.rh2d_mode == "required"
         granule = overlap_granule_bytes
         if (type(granule) is not int or granule < 0 or granule & (granule - 1)
@@ -60,6 +60,12 @@ class RowCache:
             self.engine = _hisparse_rows
         elif engine != "python":
             raise ValueError("expected a python or native row engine")
+        if native_unpack is None:
+            native_unpack = (self.engine is not None and tx.pull is None and
+                             os.getenv("HISPARSE_ROW_NATIVE_UNPACK", "0") == "1")
+        if type(native_unpack) is not bool or (native_unpack and (self.engine is None or tx.pull is not None)):
+            raise ValueError("native unpack requires packed transport and the native row engine")
+        self.unpack = self.engine.unpack if native_unpack else None
         self.planes = None if slot_segments is None else row_io.plane_layout(slot_segments, slots, slot_bytes)
         self.scratch = min(256, max(1, slots // 8)) if not direct and admission_hits > 1 else 0
         if slots <= self.scratch:
@@ -325,7 +331,7 @@ class RowCache:
                         if self.pull is not None:
                             self.pull.read_rows(self.slab, parts, request_id=request_id)
                         else:
-                            counts.update(row_io.fill_packed(tx, self.slab, parts))
+                            counts.update(row_io.fill_packed(tx, self.slab, parts, self.unpack))
                     finally:
                         if ticket is not None:
                             self.staged_overlap.finish(ticket, counts, perf_counter_ns())

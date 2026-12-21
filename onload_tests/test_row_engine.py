@@ -156,3 +156,22 @@ class RowEngineTests(TestCase):
             self.assertEqual(stats["row_staged_conflicts"], 1)
         release()
         tx.close_reads()
+
+    @skipUnless(find_spec("_hisparse_rows"), "build HISPARSE_WITH_ROW_ENGINE")
+    def test_packed_placement_and_errors(self):
+        import _hisparse_rows as native
+
+        dst = bytearray(b"........")
+        valid = (b"123456", 32, ((3, 4), (21, 2)), [(21, 0, 2), (5, 6, 2), (3, 3, 2)])
+        self.assertEqual(native.unpack(dst, [valid]), 6)
+        self.assertEqual(dst, b"56.12.34")
+        for bad in ((b"12345", *valid[1:]), (b"1234567", *valid[1:]),
+                    (*valid[:3], [(3, 7, 4), (21, 0, 2)]),
+                    (*valid[:3], [(3, 0, 1), (5, 1, 2), (21, 3, 2)]),
+                    (memoryview(dst)[:6], *valid[1:])):
+            with self.assertRaises(ValueError):
+                native.unpack(dst, [bad])
+        with self.assertRaises(ValueError):
+            cached(engine="python", native_unpack=True)
+        with self.assertRaises(ValueError):
+            cached(engine="native", native_unpack=True)

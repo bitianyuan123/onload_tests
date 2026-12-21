@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
@@ -215,6 +216,67 @@ PyObject *remap(PyObject *, PyObject *args) {
     return out.release();
 }
 
+class Buffer {
+    Py_buffer view{};
+public:
+    Buffer(PyObject *o, int flags) {
+        if (PyObject_GetBuffer(o, &view, flags) != 0) throw Error{};
+    }
+    ~Buffer() { PyBuffer_Release(&view); }
+    Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
+    char *data() const { return static_cast<char *>(view.buf); }
+    U64 size() const { return static_cast<U64>(view.len); }
+};
+
+// All parts are disjoint by construction. Only adjacent source segments may share a range.
+PyObject *unpack(PyObject *, PyObject *args) {
+    PyObject *target, *pages;
+    if (!PyArg_ParseTuple(args, "OO", &target, &pages)) return nullptr;
+    Buffer out(target, PyBUF_WRITABLE);
+    U64 moved = 0;
+    std::vector<ByteSpan> parts;
+    for (Py_ssize_t i = 0; i < count(pages); ++i) {
+        auto page = at(pages, i);
+        Buffer src(at(page, 0), PyBUF_SIMPLE);
+        U64 bound = number(at(page, 1));
+        auto ranges = at(page, 2), entries = at(page, 3);
+        auto x = reinterpret_cast<std::uintptr_t>(src.data());
+        auto y = reinterpret_cast<std::uintptr_t>(out.data());
+        require(x <= y ? y - x >= src.size() : x - y >= out.size(), "aliased packed buffers");
+        parts.clear();
+        for (Py_ssize_t j = 0; j < count(entries); ++j) {
+            auto part = at(entries, j);
+            parts.push_back({number(at(part, 0)), number(at(part, 1)), number(at(part, 2))});
+        }
+        std::sort(parts.begin(), parts.end(), [](auto a, auto b) { return a.source < b.source; });
+        U64 end = 0, packed = 0;
+        std::size_t next = 0;
+        for (Py_ssize_t j = 0; j < count(ranges); ++j) {
+            auto range = at(ranges, j);
+            U64 start = number(at(range, 0)), n = number(at(range, 1));
+            require(n && start >= end && start + n <= bound && n <= src.size() - packed,
+                    "invalid packed interval or length");
+            end = start + n;
+            while (start < end) {
+                require(next < parts.size(), "missing packed slot");
+                auto &part = parts[next++];
+                require(part.source == start && part.size && part.size <= end - start &&
+                        part.destination + part.size <= out.size(), "invalid packed row target");
+                start += part.size;
+                part.source = packed;
+                packed += part.size;
+            }
+        }
+        require(packed && packed == src.size() && next == parts.size(), "incomplete packed payload");
+        for (const auto &part : parts)
+            std::memcpy(out.data() + part.destination, src.data() + part.source, part.size);
+        moved += packed;
+    }
+    return PyLong_FromUnsignedLongLong(moved);
+}
+
+
 template<PyCFunction F>
 PyObject *checked(PyObject *self, PyObject *args) {
     try { return F(self, args); }
@@ -226,6 +288,7 @@ PyObject *checked(PyObject *self, PyObject *args) {
 PyMethodDef methods[] = {
     {"plan", checked<plan>, METH_O, nullptr},
     {"partition", checked<partition>, METH_VARARGS, nullptr},
+    {"unpack", checked<unpack>, METH_VARARGS, nullptr},
     {"remap", checked<remap>, METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}
 };

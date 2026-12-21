@@ -141,7 +141,7 @@ def transfers(slots, stride, planes=None):
             yield previous.ref, start, target, length
 
 
-def fill_packed(tx, slab, parts):
+def fill_packed(tx, slab, parts, unpack=None):
     grouped = {}
     for ref, start, dst, n in parts:
         grouped.setdefault(ref, []).append((start, dst, n))
@@ -151,7 +151,7 @@ def fill_packed(tx, slab, parts):
     size = sum(n for _, _, _, n in parts)
     if size > tx.store.window_bytes and len(parts) > 1:
         mid = len(parts) // 2
-        return fill_packed(tx, slab, parts[:mid]) + fill_packed(tx, slab, parts[mid:])
+        return fill_packed(tx, slab, parts[:mid], unpack) + fill_packed(tx, slab, parts[mid:], unpack)
     output = memoryview(ops._bytes(slab, True)).cast("B")
     started = perf_counter_ns()
     with ExitStack() as cleanup:
@@ -159,17 +159,24 @@ def fill_packed(tx, slab, parts):
         for lease in leases:
             cleanup.callback(tx._release_read, lease)
         received = perf_counter_ns()
-        moved = 0
+        moved, packed = 0, []
         for (ref, ranges), lease in zip(requests, leases, strict=True):
             if tuple(lease.ranges) != ranges:
                 raise ValueError("inexact or incomplete packed READ")
+            if unpack is not None:
+                packed.append((lease.view, ref.size, ranges, grouped[ref]))
+                continue
             src = memoryview(lease.view).cast("B")
             mapping = RangeMap(ranges, len(src), ref.size)
             for offset, dest, size in grouped[ref]:
                 pos = mapping.offset(offset, size)
                 output[dest:dest+size] = src[pos:pos+size]
                 moved += size
-    return Counter(read_sparse_raw_cold_bytes=moved, read_sparse_planned_bytes=moved,
+        if unpack is not None:
+            moved = unpack(output, packed)
+            if moved != sum(part[-1] for part in parts):
+                raise ValueError("short native row unpack")
+    return Counter(row_native_unpack_calls=int(unpack is not None), read_sparse_raw_cold_bytes=moved, read_sparse_planned_bytes=moved,
                    row_sdk_copy_bytes=moved, row_sdk_get_ns=received-started,
                    row_sdk_copy_release_ns=perf_counter_ns()-received)
 
