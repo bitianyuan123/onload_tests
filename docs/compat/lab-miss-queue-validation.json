@@ -1,0 +1,250 @@
+{
+  "repository": "bitianyuan123/onload_tests",
+  "branch": "codex/hisparse-lab-pool-read",
+  "code": "ae753ae1e0816aaa44934eb47565ab6a5fa4f8ee",
+  "scope": "CPU Worker reference, physical GPU and URMA unavailable. No hardware timings.",
+  "builds": {
+    "native": "Release, C++17, Python 3.13 + 3.11 planner, single-job, UMDK headers and stub",
+    "arm64": "Armv9-A cross compile lab_notify, lab_c4_plan, lab_refill, lab_batch and lab_c4_rows; LDAPR/STLR/YIELD in host poll assembly",
+    "cuda": "SM89, offline compile and link nvcc 12.8 and 13.0. 12.8 used temporary glibc math declaration compatibility includes. Queue + gate ABI: 2 passed, 11 device cases skipped per build.",
+    "ctest": "host_copy passed for CPU and CUDA builds",
+    "mock_urma": "lab_urma_check.sh passed (300 plan pairs, CQE failures, OOO, endpoint lifecycle)"
+  },
+  "command": "python -B -m pytest -p no:cacheprovider -q -rs onload_tests/test_lab*.py onload_tests/test_{packed_reads,write_pipeline,cache_groups}.py",
+  "suites": {
+    "b089": {
+      "sdk_revision": "a6a85130efbbafa4f3455691986e394bf471041f",
+      "passed": 332,
+      "skipped": 22,
+      "subtests_passed": 232
+    },
+    "mainline": {
+      "sdk_revision": "a752d93c62b68345120607ee5621987c4ad1583e",
+      "passed": 332,
+      "skipped": 22,
+      "subtests_passed": 232
+    },
+    "r9-b089": {
+      "sdk_revision": "e4abc8c60d0808ece9b27cb0b581005e8e406cff",
+      "passed": 333,
+      "skipped": 21,
+      "subtests_passed": 232
+    },
+    "r9-mainline": {
+      "sdk_revision": "3cc528f1c426a578e22ccb9f16acde42eea6710b",
+      "passed": 333,
+      "skipped": 21,
+      "subtests_passed": 232
+    }
+  },
+  "cpu_replays": [
+    {
+      "case": "final",
+      "round": "r000",
+      "sequence": "decode",
+      "cache_rows": 448,
+      "samples": 128,
+      "warmup": 0,
+      "backend": "cpu_oracle",
+      "planner": "miss_plan",
+      "notifications_including_warmup": 5,
+      "cold_steps_including_warmup": [
+        1,
+        2,
+        3,
+        5,
+        7
+      ],
+      "measured": {
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_status_calls": 0,
+        "gpu_notice_calls": 5,
+        "gpu_service_cpu_ns": 853134,
+        "gpu_kept_newest": 33,
+        "direct_bytes": 401792,
+        "direct_transfers": 5
+      },
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "steps_sha256": "c15bb261928005ad3732af9ca791770f0508b4c1187f8a5e31241a3afe898fb9",
+      "paired_sha256": "a2aff959900e08f162e7ce5c9ee8c3663e463897697634332804b6676dcb6b1b"
+    },
+    {
+      "case": "final",
+      "round": "r001",
+      "sequence": "decode",
+      "cache_rows": 448,
+      "samples": 128,
+      "warmup": 0,
+      "backend": "cpu_oracle",
+      "planner": "miss_plan",
+      "notifications_including_warmup": 5,
+      "cold_steps_including_warmup": [
+        1,
+        2,
+        3,
+        5,
+        7
+      ],
+      "measured": {
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_status_calls": 0,
+        "gpu_notice_calls": 5,
+        "gpu_service_cpu_ns": 912574,
+        "gpu_kept_newest": 33,
+        "direct_bytes": 401792,
+        "direct_transfers": 5
+      },
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "steps_sha256": "b9f08c3621d8ca84f1d8c129f85c3da4e6521b8e43e91bee0c4ea8cdc4705f4d",
+      "paired_sha256": "a2aff959900e08f162e7ce5c9ee8c3663e463897697634332804b6676dcb6b1b"
+    },
+    {
+      "case": "hot",
+      "round": "r000",
+      "sequence": "second",
+      "cache_rows": 448,
+      "samples": 16,
+      "warmup": 3,
+      "backend": "cpu_oracle",
+      "planner": "miss_plan",
+      "notifications_including_warmup": 1,
+      "cold_steps_including_warmup": [
+        2
+      ],
+      "measured": {
+        "gpu_hit_rows": 1728,
+        "gpu_miss_rows": 0,
+        "gpu_status_calls": 0,
+        "gpu_notice_calls": 0,
+        "gpu_service_cpu_ns": 0,
+        "gpu_kept_newest": 0,
+        "direct_bytes": 0,
+        "direct_transfers": 0
+      },
+      "output_sha256": "91055ad87910036beb0dd36ea8c9bcb2c543d396b66f81638b0ad28061dfceeb",
+      "steps_sha256": "7cf0cd74cc6d2628c013ca741c54dd9a7ad9a38f1c0b91acefed95775a74699e",
+      "paired_sha256": "9d2afb36116b229fffcc7cb781a2558dc6c4821402e2a81c743d299c06bc6b6c"
+    },
+    {
+      "case": "stress",
+      "round": "r000",
+      "sequence": "decode",
+      "cache_rows": 64,
+      "samples": 128,
+      "warmup": 0,
+      "backend": "cpu_oracle",
+      "planner": "miss_plan",
+      "notifications_including_warmup": 128,
+      "cold_steps_including_warmup": "all 128",
+      "measured": {
+        "gpu_hit_rows": 0,
+        "gpu_miss_rows": 14101,
+        "gpu_status_calls": 0,
+        "gpu_notice_calls": 128,
+        "gpu_service_cpu_ns": 20623018,
+        "gpu_kept_newest": 33,
+        "direct_bytes": 8234984,
+        "direct_transfers": 128
+      },
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "steps_sha256": "05ff110dea762faa80b7a55d389849bab8993a760794986515b1b57fe36a0f3b",
+      "paired_sha256": "2d2cb011f5f3730f95c6e8e9ed79617a52968439cd6f0e1e019787d6c95986b5"
+    }
+  ],
+  "real_workers": [
+    {
+      "sdk": "b089",
+      "workers": 2,
+      "physical_hosts": 1,
+      "source": "pool",
+      "transport": "mock_urma",
+      "steps": 128,
+      "planner": "miss_plan",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "source_copy_bytes": 0,
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "counters": {
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_status_calls": 0,
+        "gpu_notice_calls": 5,
+        "direct_transfers": 5,
+        "direct_bytes": 401792,
+        "direct_wr_count": 721,
+        "direct_cqe_count": 721
+      }
+    },
+    {
+      "sdk": "b089",
+      "workers": 2,
+      "physical_hosts": 1,
+      "source": "arena",
+      "transport": "mock_urma",
+      "steps": 128,
+      "planner": "miss_plan",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "source_copy_bytes": 2396160,
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "counters": {
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_status_calls": 0,
+        "gpu_notice_calls": 5,
+        "direct_transfers": 5,
+        "direct_bytes": 401792,
+        "direct_wr_count": 721,
+        "direct_cqe_count": 721
+      }
+    },
+    {
+      "sdk": "b089",
+      "workers": 2,
+      "physical_hosts": 1,
+      "source": "local",
+      "transport": "local_lease",
+      "steps": 128,
+      "planner": "miss_plan",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "source_copy_bytes": null,
+      "reclaim": {
+        "versions": 96,
+        "keys": 288,
+        "clients": 2,
+        "live_sample": 6,
+        "remaining": 0
+      },
+      "counters": {
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_status_calls": 0,
+        "gpu_notice_calls": 5,
+        "direct_transfers": 5,
+        "direct_bytes": 401792,
+        "direct_wr_count": 0,
+        "direct_cqe_count": 0
+      }
+    }
+  ],
+  "field_prompt": {
+    "shell_blocks_checked": 6,
+    "schedules_dry_run": 13,
+    "remote_sessions_main": {
+      "arena": 16,
+      "pool": 40
+    }
+  }
+}

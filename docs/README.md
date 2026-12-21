@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+**hisparse-lab · 缺行通知与 CUDA Graph**　[设计及限制](compat/lab-miss-queue.md) · [本地验证](compat/lab-miss-queue-validation.json) · [现场 Agent 任务](compat/lab-miss-queue-field.md)
+
 **hisparse-lab 行缓存 v8**　[慢步归因、合并换入与冷热重叠](compat/lab-row-tail-v8.md) · [配对回放与慢步证据](compat/lab-row-v8-validation.json)
 
 **hisparse-lab 动态行缓存 v7**　[本机成本与动态选择](compat/lab-row-auto-v7.md) · [配对与双 Worker 验证](compat/lab-row-v7-validation.json) · [现场任务与多轮优化，HTTPS](compat/lab-row-cache-field-v7.md)

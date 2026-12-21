@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**hisparse-lab · 缺行通知与 CUDA Graph**　[设计及限制](docs/compat/lab-miss-queue.md) · [本地验证](docs/compat/lab-miss-queue-validation.json) · [现场 Agent 任务](docs/compat/lab-miss-queue-field.md)
+
 **hisparse-lab · V8 封存后执行**　[阶段总结与 GPU 驻留设计](docs/compat/lab-v71-review.md) · [V7.1 复核数据](docs/compat/lab-archive-v71-stats.json) · [同轮计时与汇总](docs/compat/lab-fair-timing.md) · [原池跨段读取](docs/compat/lab-pool-v71.md) · [开发机验证](docs/compat/lab-v71-validation.json) · [现场 Agent 完整任务](docs/compat/lab-v71-field.md)
 
 **hisparse-lab · V8 在执行的固定任务**　[现场 Agent 提示与 HTTPS 固定版本](docs/compat/lab-v3-next-field.md) · [V3 瓶颈与优化设计](docs/compat/lab-v3-next.md) · [Lab 与 R9 源码对照](docs/compat/lab-r9-read-parity.md) · [双 Worker 与 CPU 验证](docs/compat/lab-after-v3-validation.json)
