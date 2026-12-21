@@ -242,9 +242,9 @@ class Incremental:
     def release(self, request_id):
         state = self.requests[request_id]
         try:
-            if self.writes.seals.depth:
+            if self.writes.seals.depth and state.scope:
                 start = perf_counter_ns()
-                self.writes.seals.drain()
+                self.writes.seals.drain(transfer=state.writer)
                 self.counts["seal_release_ns"] += perf_counter_ns() - start
         finally:
             super().release(request_id)

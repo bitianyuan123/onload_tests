@@ -1,7 +1,7 @@
 """Seal append-only decode pages off the caller thread, install receipts on the caller."""
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from hashlib import sha256
 import os
 from time import perf_counter_ns
@@ -91,10 +91,10 @@ class DeferredSeals:
                 with tx._lock:
                     tx._counts["seal_wait_ns"] += perf_counter_ns() - start
 
-    def poll(self, *, drain=False):
+    def poll(self, *, drain=False, transfer=None):
         for _ in range(len(self.jobs)):
             job = self.jobs.popleft()
-            if drain or job[0].done():
+            if (drain and (transfer is None or job[1].transfer is transfer)) or job[0].done():
                 self._complete(job)
             else:
                 self.jobs.append(job)
@@ -121,9 +121,13 @@ class DeferredSeals:
         start = perf_counter_ns() if tx.profile else 0
         while self.jobs and (len(self.jobs) >= self.depth or self.held + tail.size > store.window_bytes // 4
                              or store.window_bytes - store.window_used < tail.size):
-            self._complete(self.jobs.popleft())
-            if self.failure:
-                self.poll()
+            before = perf_counter_ns() if tx.profile else 0
+            wait((job[0] for job in self.jobs), return_when=FIRST_COMPLETED)
+            if tx.profile:
+                with tx._lock:
+                    tx._counts["seal_backpressure_ns"] += perf_counter_ns() - before
+                    tx._counts["seal_backpressure_events"] += 1
+            self.poll()
         borrow = self.borrow and callable(getattr(store, "begin_sealed_write", None))
         if borrow:
             tail.data = memoryview(tail.data).toreadonly()
@@ -157,8 +161,8 @@ class DeferredSeals:
                 if inline:
                     counts["seal_commit_ns"] += cost
 
-    def drain(self):
-        self.poll(drain=True)
+    def drain(self, transfer=None):
+        self.poll(drain=True, transfer=transfer)
 
     def close(self):
         try:

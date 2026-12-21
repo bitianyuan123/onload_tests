@@ -54,7 +54,7 @@ RESOLVE = tuple("""resolve_calls resolve_keys resolve_unique_keys resolve_hits r
 resolve_manifest_hits resolve_manifest_fetch_keys resolve_manifest_fetch_calls resolve_manifest_get_keys resolve_manifest_get_calls
 live_manifest_bytes live_manifest_pages live_manifest_rejections retain_validation_calls retain_validation_ns retain_validation_keys
 read_packed_singleton_calls read_packed_singleton_keys read_reservations read_requested_refs read_joined_refs read_reordered_batches read_reordered_calls_saved""".split())
-SEAL = _names("seal_", "inline submitted confirmed copy_bytes borrowed_bytes peak commit_ns wait_ns enqueue_ns")
+SEAL = _names("seal_", "inline submitted confirmed copy_bytes borrowed_bytes peak commit_ns wait_ns enqueue_ns backpressure_ns backpressure_events")
 OBSERVE = ("attention_deferred", "seal_poll_ns") + _names("observe_", """ordinal batch main_cpu_ns process_cpu_ns voluntary_switches
 involuntary_switches gc_count gc_ns cuda_index_ns cuda_compute_ns cuda_attention_ns read_queue_ns read_wall_ns
 read_cpu_ns read_wait_ns read_workers cuda_skipped""")

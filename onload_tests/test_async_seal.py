@@ -102,3 +102,48 @@ class SealTests(TestCase):
         self.assertEqual(refs[0].op_id, "tiny")
         self.assertEqual(self.tx.stats()["seal_inline"], 1)
         self.assertFalse(self.store.window_used)
+
+    def test_backpressure_waits_for_any_worker_and_drain_is_scoped(self):
+        slow, fast, release, ready = Event(), Event(), Event(), Event()
+        finished = []
+        other = self.tx.for_store(self.writer)
+        commit = self.writer.commit
+
+        def delayed(lease):
+            if lease.op_id == "slow":
+                slow.set()
+                if not release.wait(5):
+                    raise TimeoutError
+            if lease.op_id == "fast":
+                fast.set()
+                if not ready.wait(5):
+                    raise TimeoutError
+            return commit(lease)
+
+        def install(ref):
+            finished.append(ref.op_id)
+
+        from concurrent.futures import wait
+        def unblock(*args, **kwargs):
+            ready.set()
+            return wait(*args, **kwargs)
+
+        with patch.object(self.writer, "commit", delayed), patch("hisparse_onload.async_seal.wait", unblock):
+            try:
+                tail = self.tail("slow")
+                tail.transfer = other
+                self.queue.submit(tail, "slow", install)
+                self.assertTrue(slow.wait(2))
+                self.queue.submit(self.tail("fast"), "fast", install)
+                self.assertTrue(fast.wait(2))
+                self.queue.submit(self.tail("new"), "new", install)
+                self.queue.drain(transfer=self.tx)
+                self.assertEqual(finished, ["fast", "new"])
+                self.assertEqual(self.queue.held, 4)
+                self.assertEqual(self.tx.stats()["seal_backpressure_events"], 1)
+            finally:
+                ready.set()
+                release.set()
+                self.queue.close()
+        self.assertEqual(finished, ["fast", "new", "slow"])
+        self.assertFalse(self.store.window_used)
