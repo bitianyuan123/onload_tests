@@ -1,8 +1,10 @@
-# 现场 Agent 完整任务 · R9 行缓存 p99、C++ 规划、注册区直填和冷热行并行
+# 现场 Agent 完整任务 · R9 从 a529585 迁移，定位封页长尾、稳态取数与动态行调度
 
 你负责 A、B 双机上的独立开发和验收。收到任务后直接执行，持续进行假设、修改、对照复测、保留或回滚和独立复验。现场 A 是有 GPU 的推理节点，B 是历史 KV 的远端 DRAM 池。长期主线为 `onload_tests/codex/hisparse-r9-compat`，包含 staged 和 RH2D。hisparse-lab 由另一位开发者负责，不切换、不修改、不合并其工作树。已有人在做 A 发起的 GPU READ 穿刺，先找该工作的当前状态和可信交付，避免干扰运行或重复修改驱动。
 
-**本轮核心任务是第 4.2 节和第 5 节。** 第 4.1 节提供共用配置和线性对照。先读[本轮原生优化](r9-row-engine.md)、[成本与反例](r9-row-cost.md)、[页身份与行缓存设计](r9-row-design.md)、[回放与数据口径](r9-row-history.md)。已有同版本、同设备方向证据可复用，先确认环境和授权未变。先用当前可用的两臂跑通短测，再补方向和容量。把第 6 节的独立优化与复验做到现场归档。
+**从现场 a529585 终验归档接续，不要整轮重跑旧矩阵。** 先看[历史重算](r9-a529585-evidence.md)、[现场修复](r9-field-fixes.md)、[本轮设计](r9-adaptive.md)和[开发机反例](r9-adaptive-results.md)。旧正式矩阵 hot 指访问分布，all_hit_unchanged 只验证空计划。该轮未验证后来的持租 A READ、逐行 DRAM 缓存和本轮 C++ 优化。10 GiB 只有容量证据。优先复用掌握私有 provider、部署和权限的原会话，新会话按第 1–3 节恢复。
+
+本轮先回答两个问题。五路 DS 三臂中，各轮最慢 80 个批间隔合计 720/720 落在封页步。优先按第 5 节做短封页对照，判断异步化是否把时延转移到回收或新请求。保留集 staged P2 相比 P0 少物化约 89%，却native 调用总量为 P0 的 2.42 倍，P0 还形成 A 端副本。固定写策略后按第 4.1–4.3 节做真正的 READ、聚合、原生计划和动态旁路对照。首轮每类用最小可运行两臂，不能等待所有硬件通过再开始。按第 6、7 节完成独立优化、复验和现场留档。
 
 ## 工作边界和优先级
 
@@ -24,7 +26,7 @@ mkdir -m 700 "$RUN_ROOT"
 export OUT="$RUN_ROOT/evidence"
 mkdir "$OUT"
 branch=codex/hisparse-r9-compat
-code=7c45b1bc21f525300838f7a360e385391e565812
+code=55c9030df0df394fc7eab0ddb25f5289a013f2c7
 vcode=bc0c5ce6da5296238aff340b3981d209461cc10c
 flavor=${DS_FLAVOR:-b089}
 case "$flavor" in
@@ -71,20 +73,23 @@ cmake -S hisparse_onload/native -B "$RUN_ROOT/urma-native" \
   -DURMA_INCLUDE_DIR="$URMA_INCLUDE_DIR" -DURMA_LIBRARY="$URMA_LIBRARY"
 cmake --build "$RUN_ROOT/urma-native" --target hisparse_urma_writes -j2
 export R9_URMA_LIB="$RUN_ROOT/urma-native/libhisparse_urma_writes.so"
-for sym in register_read_pool import_read_pool unimport_read_pool register_read_local bind_read_pool post_read_vector_chain poll_many; do
+for sym in bind_gpu_slot register_read_pool import_read_pool unimport_read_pool register_read_local bind_read_pool post_read_vector_chain poll_many; do
   nm -D --defined-only "$R9_URMA_LIB" | grep -E " hso_urma_${sym}$"
 done
 export HISPARSE_URMA_INCLUDE_DIR="$URMA_INCLUDE_DIR"
 cmake -S hisparse_onload/native -B "$RUN_ROOT/row-native" -DCMAKE_BUILD_TYPE=Release \
   -DHISPARSE_WITH_ROW_ENGINE=ON -DPython3_EXECUTABLE="$(command -v python3)"
-cmake --build "$RUN_ROOT/row-native" -j2 --target _hisparse_rows hisparse_copy test_host_copy
+cmake --build "$RUN_ROOT/row-native" -j2 --target _hisparse_rows _hisparse_read_plan hisparse_copy test_host_copy
 ctest --test-dir "$RUN_ROOT/row-native" --output-on-failure
 export PYTHONPATH="$RUN_ROOT/row-native:$PYTHONPATH"
-export HISPARSE_ROW_ENGINE=python HISPARSE_ROW_NATIVE_UNPACK=0
-python3 -B -c 'import _hisparse_rows as r; print(r.__file__); assert r.ABI == 1 and callable(r.unpack)'
-HISPARSE_ROW_ENGINE=native HISPARSE_ROW_NATIVE_UNPACK=1 \
+export HISPARSE_ROW_ENGINE=python HISPARSE_ROW_NATIVE_UNPACK=0 HISPARSE_READ_PLANNER=python
+python3 -B -c 'import _hisparse_rows as r, _hisparse_read_plan as w; print(r.__file__,w.__file__); assert r.ABI == 1 and callable(w.plan) and all(callable(getattr(r,k)) for k in ("unpack","features","reserve","publish","admit","transfers","separate_slots","separate_targets"))'
+HISPARSE_READ_PLANNER=native HISPARSE_ROW_ENGINE=native HISPARSE_ROW_NATIVE_UNPACK=1 \
   python3 -B -m pytest -q -rs onload_tests/test_row_engine.py onload_tests/test_row_cache.py \
-  onload_tests/test_row_overlap.py onload_tests/test_r9_row_cost.py onload_tests/test_row_compare.py
+  onload_tests/test_row_overlap.py onload_tests/test_r9_row_cost.py onload_tests/test_row_compare.py \
+  onload_tests/test_adaptive_rows.py onload_tests/test_native_read_plan.py onload_tests/test_async_seal.py \
+  onload_tests/test_r9_adaptive_field.py onload_tests/test_owner_gather.py onload_tests/test_host_cache_transport.py
+python3 -B -m onload_tests.r9_row_primitives --loops 500 --trials 6 > "$OUT/primitives.jsonl"
 HISPARSE_ROW_ENGINE=native HISPARSE_OPS_LIBRARY="$RUN_ROOT/row-native/libhisparse_copy.so" \
   python3 -B -m onload_tests.r9_row_cost --mode pull packed --cache rows --planes --move-targets \
   --steps 100 --warmup 20 --pattern burst spread > "$OUT/cpu-tail-check.jsonl"
@@ -104,6 +109,12 @@ python3 -B -m onload_tests.r9_shm_owner_check --config "$DS_B_LOCAL" --owner-id 
 ```
 
 对照[真实 SHM 检查说明](r9-pull-shm.md)。确认完整载荷只读视图可借用，切片、错版本、已释放租约拒绝，四页在 B、无 A 镜像。CPU 模拟注册范围只作容量规划。实际 MR 锁页用设备计数、进程与内核指标交叉验证。
+
+### 现场私有 provider 和配套环境
+
+- 按[现场补丁与部署说明](r9-field-fixes.md)核查 A/B 的实际 import 路径和进程加载库。C 端已内置 GPU slot 绑定，不要叠加旧 stash。私有 dualreg_site/server_b.py 不在公共仓库；先做反向检查，只有确实先做整对象校验再切片的 provider 才能按文档补丁改记 verified。保留 strict 的错账拒绝和未验证负例。旧档按 256 B 向上对齐的 9,216→12,288 B 需保留为 1.33×。不得通过将 raw 改成 planned 绕过 exact 校验。本次 exact+standard 的 provider 必须按真实选中区间返回，无法满足时隔离旧版对照。
+- 实测 A 设备、B 设备、应用和 Worker 生效环境。逐进程检查 DS_UB_DEV_NAME。旧现场客户端明确 pin 到已验证设备后消除了 bonding 默认选择造成的 status 4。新环境按实际枚举选择，不硬套设备名。切 rail 后先排空并重启本任务 server_b，首个 session_init 携带目标全部口。校验两端 read policy、integrity、认证和 API 版本。Worker 重启后刷新 placement ID 并等就绪。B 可用系统 python3。
+- 旧双口 required 只见 rail_1 完成 384 WR。双口可配置与双口同时出流分列。每个口独立运行，再用足够大的可分片请求核对两口均有完成字节、CQE 和匹配硬件计数。保留实际物理口标签映射的脱敏版本。单次 SIGBUS 未定因，先核对共享段容量、驻留、生命周期和映射撤销时序。
 
 ## 2　先证明方向和可见性
 
@@ -355,7 +366,112 @@ fi
 
 诊断轮保留慢样本索引、各批实际缺行和跨页数、计时边界及各阶段原始差分。以完整试次为单位分层重采样，分别汇报 p50/p95/p99、慢批比例、提交线程和全进程 CPU、按 0/1/2/3～8/9～31/32+ 个冷行分组的条件分布。至少保留 p99 对应的真实慢样本。比较同一批样本中的独占阶段，避免各阶段 p99 相加。决选关闭逐步记录，至少 5 对独立进程，每次 ≥1,000 个有效步。启动时间异常时先出短测和定位，不能以 40 步宣称 p99 有效。
 
+### 4.3　原生 READ、动态准入与并行独立对照
+
+第 4.2 节的 `c4_base`、`row_variants` 和 `compare_r9` 在同一个 shell 中使用。先保留一对无池和同路径行池，避免无变化的对照反复启动。每种路径独立生成标定文件，可用同名环境变量 `R9_COST_TABLE` 指定本机 JSON，格式为 arm 名到 [Costs 参数](r9-adaptive.md) 的字典。缺省值只供试通流程。每次复测使用新 tag 和输出目录。
+
+```bash
+cd "$RUN_ROOT/core"
+schedule_cases() {
+  local tag=$1 sample=$2 sg=$3 dg=$4 reread=$5
+  row_variants "$tag" native 1 0 "$sg" "$dg"
+  local i arm cfg
+  for ((i=0;i<${#arms[@]};i+=3)); do
+    arm=${arms[i+1]}
+    cfg=${arms[i+2]}
+    if [[ "$arm" != *-rows ]]; then continue; fi
+    python3 -B - "$cfg" "$arm" "$sample" "$reread" <<'PY'
+import json, os, sys
+from pathlib import Path
+path, arm, sample, reread = sys.argv[1:]
+c = json.loads(Path(path).read_bytes())
+table = os.environ.get("R9_COST_TABLE")
+cost = json.loads(Path(table).read_bytes())[arm] if table else {}
+direct = c["rh2d_mode"] == "required"
+cost.update(scratch_slots=0 if direct else 32, sample_every=int(sample),
+            max_reread_bytes=int(reread) if direct else 0)
+c["row_cache"]["adaptive"] = cost
+Path(path).write_text(json.dumps(c))
+PY
+  done
+}
+run_schedule() {
+  local tag=$1 pattern=$2 n=$3
+  shift 3
+  compare_r9 "$tag" --layout c4 --row-bytes 584 --page-rows 64 --objects 8 --ranges 4 \
+    --fanout 1 --seed 917 --pattern "$pattern" --steps "$n" --warmup 20 --budget-seconds 480 "$@"
+  local log
+  for log in "$OUT/$tag/"*-rows-steps.jsonl; do
+    if [[ -f "$log" ]]; then
+      python3 -B -m onload_tests.r9_row_diagnose "$log" > "${log%.jsonl}-diagnosis.json"
+    fi
+  done
+}
+sg=${VERIFIED_HOST_GRANULE:-0}
+dg=${VERIFIED_GPU_GRANULE:-0}
+row_variants wr-ref native 1 0 0 0
+export HISPARSE_READ_PLANNER=python
+run_schedule wr-python phase 128 --diagnostic
+export HISPARSE_READ_PLANNER=native
+run_schedule wr-native phase 128 --diagnostic --reverse
+schedule_cases fixed-scratch 1 0 0 0
+run_schedule fixed-scratch phase 128 --diagnostic
+schedule_cases admit-only 16 0 0 0
+run_schedule admit-only phase 128 --diagnostic --reverse
+schedule_cases adaptive 16 "$sg" "$dg" 0
+run_schedule adaptive phase 128 --diagnostic
+run_c4_pair adaptive-tail 100 --diagnostic --budget-seconds 480
+if [[ -n "${DS_WRITE_CACHE:-}${DS_PULL_CACHE:-}" ]]; then
+  run_schedule uncapped-control onehot 128 --diagnostic
+  schedule_cases capped 16 "$sg" "$dg" 1168
+  run_schedule capped onehot 128 --diagnostic --reverse
+fi
+```
+
+1. `phase` 每 64 步切换固定热集、连续扫描、新热集、半热半冷，目的槽每步移动。检查新热点几步后真正命中。补 hot、sticky 和跨请求 fanout。onehot 保持相邻两步仅 1 个共同源行，另外 31 行连续扫描，核查实际行池命中数。上限组必须加同样输入的 0 B 组。如果没有触发 bypass，就写未触发。GPU READ 尚未通时用 B WRITE 加主存后台 READ 测混合。
+2. 先用 `wr-python` 与 `wr-native` 单独确认 WR、SGE、post、CQE、各 rail 字节、输出一致，`pull_staged_native_plans`、`pull_gpu_native_plans` 或 `pull_fill_native_plans` 与对应实际 batches 相等。若只跑 packed 或 B WRITE 前台，不得声称测过原生 READ。检查 NumPy 输入兼容回退。再固定引擎和布局，比较相同临时槽预算的固定准入、动态准入、固定并行、动态并行及限额重读。
+3. 用独立训练 seed 和固定 CPU/GPU 频率，分别按冷行数、连续区间数、扇出、页数扫固定字节，再固定区间数扫字节。拟合 `cold_fixed_ns + run_ns × R + bytes × 1000 / cold_bytes_per_us`。热路径用全热条件和独立 DMA 事件估计，额外流提交、粒度检查与两路 join 计入 overlap_ns。按每个实际新增入池行估算 admission_ns。系数非负，带宽至少 1 B/µs，保存每臂参数、样本范围、残差与 A/A 噪声。冻结参数后更换 seed 和访问阶段，不要在留出数据上调参。
+4. 检查各模式 `row_policy_ns` 决策开销、`row_source_runs/row_cold_runs`、`row_policy_stream/sample/reheat/no_room/bypass`、`row_reread_bytes/row_reread_unique_bytes`、`row_parallel_candidates`、实际重叠和保护区冲突。归档时展开缩写，写出各计数器原名。决策估计值不要与实测相加。`row_e2e_ns` 含内部冷调用，`row_nested_read_ns` 单列。对触发旁路的批逐批验证原始 HBM miss、热行重读上限、逻辑扇出、唯一源字节、额外后台流量和零回退。默认与 staged 组要求热行重读为 0。
+5. 对每个候选做控制变量优化，保留收益、反例及不适合的负载。特别复核单行路径和热点突变。所有组合先做逐步诊断，决选改为无逐步记录的独立进程。真实 GPU timeline 未证明重叠时只报并行尝试次数。若短测仍以 Python 为主，先看命中步骤的 guard、计划、描述符和 CUDA 提交，再看冷步的分组、地址翻译、WR 编排、ctypes 到 post 和 CQ 循环。按真实开销选择下一处原生改造，保留过期版本、错误代次、无效 CQ 和回收测试。
+
 ## 5　覆盖实际 HiSparse 工作负载
+
+### 优先执行的封页复验
+
+这项可先于新 READ provider 的接通，在隔离的旧 WRITE 与 staged 服务上运行。新进程加载新代码与现场修复。先复现原策略，再固定保留集 P0 或 P2。不要把两者的 Worker 本地副本条件混用。通过部署清单与 A/B Worker 实际状态确认配置，使用独立 shell，避免第 4 节设置污染。下例的 `DS_BASE`、`MANIFEST`、`EVIDENCE_KEY`、`A_ID`、`B_ID` 沿用已验收五路径的私有输入，重新核对当前有效版本。私钥和身份参数永不进入交付。
+
+```bash
+cd "$RUN_ROOT/core"
+mkdir -p -m 700 "$RUN_ROOT/private"
+# R9_SHARED 为旧版已有的单份 shared-policy JSON，不能传整份 plan 或双臂 policies。
+seal_grid() {
+  local tag=$1 case_name=$2 rounds=$3 workload=${4:-}
+  local dir="$RUN_ROOT/private/seals-$tag" item out
+  local args=(--case "$case_name") shared=()
+  if [[ -n "$workload" ]]; then args+=(--workload "$workload"); fi
+  if [[ -n "${R9_SHARED:-}" ]]; then shared+=(--shared-policy "$R9_SHARED"); fi
+  python3 -B -m onload_tests.r9_seal_grid "${args[@]}" "${shared[@]}" --out "$dir"
+  for item in ${R9_SEAL_CASES:-sync d16w2}; do
+    out="$OUT/$tag-$item"
+    local opts=("${args[@]}" --group strategy --rounds "$rounds" --policies "$dir/$item.json")
+    python3 -B -m onload_tests.residency_matched plan "${opts[@]}" > "$out-plan.json"
+    python3 -B -m onload_tests.residency_matched run "${opts[@]}" --out "$out" \
+      --config "$DS_BASE" --consumer-id "$A_ID" --owner-id "$B_ID" \
+      --deployment-manifest "$MANIFEST" --evidence-key-file "$EVIDENCE_KEY" \
+      --budget-seconds "${R9_SEAL_BUDGET:-600}" > "$out-review.json"
+    python3 -B -m onload_tests.residency_matched compare --group strategy --out "$out" > "$out-recheck.json"
+    python3 -S tools/r9_batch_tail.py "$out"/r[0-9]*-*.json > "$out-tail.jsonl"
+  done
+}
+seal_grid boundary-smoke screen 1
+```
+
+- 先用 P0 确认可执行，或设置匹配 B 的 `R9_SHARED`。成功后换新标签执行 `R9_SEAL_CASES="sync d4 d16 d16w2 d16w2borrow" seal_grid seal-screen screen 1`。只对通过的方案扩大到 `origin`，传与旧轮相同的 workload 文件。先做短轮，再按实测耗时提高 R9_SEAL_BUDGET，预算退出 75 时保留已完成数据并继续未完成项，禁止强杀带在途写的服务。正式测试交替方案先后、至少 5 对、使用独立保留集。若共享 read policy 为 P2，必须先确认 B 端策略和校验签名匹配。
+- 原 shape 同为 4 个请求、4 层、每页 4096 B。同步与异步保持相同的 128 KiB 尾页池，窗口同时容纳读和最多 16 个待提交页。确认每轮 seal_submitted 与 seal_confirmed 相同、seal_inline 无意外、借用组 seal_copy_bytes 为零，核对 seal_peak、seal_poll_ns、seal_wait_ns、seal_backpressure_ns/events、seal_release_ns、最终排空、CPU 核时、故障恢复和最坏未提交字节。不要用异步提交返回时刻代替持久化或可见性完成时间。
+- 批间隔工具只处理无轮转、同一批满载、启用写回且可由 token 时间戳准确还原的轮次。其他日程改用逐批 trace，不能伪造缺失的时间戳。比较普通步和封页步时同时看真实 HBM 缺行、最慢 1% 中的封页比例及端到端吞吐。特别检查多 worker 时慢任务占住队首、单请求释放等待其他请求、单步集中 16 次操作、尾页回读与最后一次退出成本。
+- 若等待被转移到 CPU 或释放阶段，先定位究竟是 SDK 提交、写元数据、锁竞争还是数据面。再独立试验借用只读尾页、按原接口批量写、延后非关键回收。持久性、写回确认和完整页可见性不得改变。安全地验证丢回执、写失败与请求顺序交叉后，再将保留的写策略用于同条件五路决选。
+
+
 
 本轮还需验证 CPU 规划、H2D 和真实设备并行。按主瓶颈选择实验，避免全笛卡尔积。每个新增变量都要有相同轨迹的对照，记录未跑项和原因。优先向模型靠拢。
 
