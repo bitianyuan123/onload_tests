@@ -354,8 +354,8 @@ struct Cache {
         }
     }
 
-    bool remap(int n) {
-        int k = 0;
+    bool remap(int n, Span *out, bool split, int &hot) {
+        int k = 0, last = n;
         for (int start = 0, end; start < count; start = end) {
             end = start + 1;
             while (end < count && rows[end].page == rows[start].page) ++end;
@@ -368,11 +368,17 @@ struct Cache {
                     if (k >= n || spans[k].source != old) return false;
                     do {
                         if (spans[k].size != bytes) return false;
-                        spans[k++].source = src;
+                        spans[k].source = src;
+                        if (out) {
+                            int dest = !split ? k : a.hit ? hot++ : --last;
+                            out[dest] = spans[k];
+                        }
+                        ++k;
                     } while (k < n && spans[k].source == old);
                 }
             }
         }
+        if (split && k == n) std::reverse(out + last, out + n);
         return k == n;
     }
 
@@ -463,14 +469,17 @@ PyObject *create(PyObject *, PyObject *args) {
     }
 }
 
+template<bool Into>
 PyObject *prepare(PyObject *, PyObject *args) {
     PyObject *handle, *ids, *ranges, *spans;
-    int slot, payload;
-    if (!PyArg_ParseTuple(args, "OO!OOii", &handle, &PyTuple_Type, &ids, &ranges, &spans, &slot, &payload))
+    int slot, payload, cutoff = 0;
+    PyObject *dest = nullptr;
+    if (!PyArg_ParseTuple(args, Into ? "OO!OOiiOi" : "OO!OOii", &handle, &PyTuple_Type, &ids, &ranges, &spans,
+                          &slot, &payload, &dest, &cutoff))
         return nullptr;
     Cache *c = get(handle);
     if (!c) return nullptr;
-    Buffer wire, scatter;
+    Buffer wire, scatter, output;
     if (!wire.get(ranges) || !scatter.get(spans)) return nullptr;
     auto np = PyTuple_GET_SIZE(ids);
     auto nr = wire.view.len / sizeof(Range), ns = scatter.view.len / sizeof(Span);
@@ -480,6 +489,16 @@ PyObject *prepare(PyObject *, PyObject *args) {
         wire.view.len % sizeof(Range) || scatter.view.len % sizeof(Span) ||
         reinterpret_cast<uintptr_t>(wire.view.buf) % alignof(Range))
         return invalid("malformed range or scatter buffers");
+    if (Into) {
+        if (PyObject_GetBuffer(dest, &output.view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT))
+            return nullptr;
+        const auto &v = output.view;
+        if (v.ndim != 2 || v.shape[1] != 3 || v.itemsize != 8 || v.len != scatter.view.len
+            || (std::strcmp(v.format, "l") && std::strcmp(v.format, "q"))
+            || reinterpret_cast<uintptr_t>(v.buf) % alignof(Span)
+            || cutoff < 0 || cutoff > MaxRows || (cutoff && !c->mapped))
+            return invalid("invalid C4 descriptor destination or hot threshold");
+    }
     try {
         ++c->epoch;
         for (int i = 0; i < np; ++i) {
@@ -506,9 +525,19 @@ PyObject *prepare(PyObject *, PyObject *args) {
         return nullptr;
     }
     c->plan();
-    if (!c->remap(int(ns))) {
+    int hot = 0;
+    bool split = cutoff && c->cold && c->count - c->cold >= cutoff;
+    if (!c->remap(int(ns), static_cast<Span *>(output.view.buf), split, hot)) {
         c->cancel();
         return invalid("scatter does not match exact row plan");
+    }
+    if (Into) {
+        auto result = Py_BuildValue("(y#y#iiiiiii)",
+                                    reinterpret_cast<char *>(c->sourcePages), Py_ssize_t(c->numSources * sizeof(int)),
+                                    reinterpret_cast<char *>(c->ranges), Py_ssize_t(c->nr * sizeof(Range)),
+                                    hot, c->offset, c->cold, c->admitted, int(c->placed), int(c->cached), c->reused);
+        if (!result) c->cancel();
+        return result;
     }
     auto result = Py_BuildValue("(y#y#y#iiiiii)",
                                 reinterpret_cast<char *>(c->sourcePages), Py_ssize_t(c->numSources * sizeof(int)),
@@ -602,7 +631,8 @@ PyObject *stats(PyObject *, PyObject *handle) {
 }
 
 PyMethodDef methods[] = {
-    {"create", create, METH_VARARGS, nullptr}, {"prepare", prepare, METH_VARARGS, nullptr},
+    {"create", create, METH_VARARGS, nullptr}, {"prepare", prepare<false>, METH_VARARGS, nullptr},
+    {"prepare_into", prepare<true>, METH_VARARGS, nullptr},
     {"commit", commit, METH_VARARGS, nullptr}, {"cancel", abortPlan, METH_O, nullptr},
     {"release", release, METH_VARARGS, nullptr}, {"retire", retire, METH_VARARGS, nullptr},
     {"configure", configure, METH_VARARGS, nullptr},

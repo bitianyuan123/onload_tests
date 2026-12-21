@@ -29,7 +29,7 @@ class RowPairTest(unittest.TestCase):
 
     def test_single_variable(self):
         for ablate, name in (("engine", "s256"), ("fill", "d256"), ("hybrid", "m256"),
-                             ("templates", "s256"), ("reuse", "l128")):
+                             ("templates", "s256"), ("reuse", "l128"), ("fast", "s256"), ("overlap", "d256"), ("join", "s256")):
             with self.subTest(ablate=ablate):
                 schedule = self.schedule(name, "--ablate", ablate)
                 self.assertEqual(schedule["orders"], [["control", "candidate"], ["candidate", "control"]])
@@ -155,7 +155,8 @@ class RowPairTest(unittest.TestCase):
         self.assertEqual(delta["active"]["row_auto_decision_ns"], 30)
 
     def test_reject_incompatible_arms_before_launch(self):
-        for args in ("m0 --ablate hybrid", "s256 --hybrid", "d256 --ablate hybrid",
+        for args in ("s256 --ablate overlap", "m256 --overlap 513", "m256 --overlap 8 --hybrid",
+                     "m0 --ablate hybrid", "s256 --hybrid", "d256 --ablate hybrid",
                      "d256 --ablate reuse", "s256 --ablate fill", "d256 --fill packed --engine python",
                      "s256 --ablate engine --templates 1", "s256 --ablate engine --engine python",
                      "s256 --ablate engine --ablate templates", "s256 l256 --ablate templates",

@@ -302,10 +302,15 @@ def check_worker(summary, rows):
             r["metrics"].get("attention_validate_ns", 0) <= 0 or r["metrics"].get("attention_submit_ns", 0) <= 0
             for r in rows)):
         raise ValueError("missing SM89 workspace and timing evidence")
+    join = summary.get("runtime", {}).get("flags", {}).get("HISPARSE_LAB_JOIN_NEWEST") == "1"
+    joined = sum(bool(r["newest"] and r["misses"]) for r in rows) if join else 0
+    if any(r["metrics"].get("read_joined_calls", 0) != int(bool(join and r["newest"] and r["misses"]))
+           for r in rows):
+        raise ValueError("missing or unexpected joint Worker gather")
     if ds and (ev.get("worker_class") != "HiSparseConnectorWorker" or ev.get("hot_pages") != 9
                or not all(ev.get(k) is True for k in ("closed", "host_meta", "shared_store"))
                or ev.get("mirror_calls") != 8 + sum(r["step"] % 4 == 0 for r in rows)
-               or ev.get("swap_calls") != sum(bool(r["newest"]) + bool(r["misses"]) for r in rows)):
+               or ev.get("swap_calls") != sum(bool(r["newest"]) + bool(r["misses"]) for r in rows) - joined):
         raise ValueError("Worker binding, calls or cleanup incomplete")
     if not ds and (ev.get("mirror_calls") or ev.get("swap_calls")):
         raise ValueError("unexpected DS access on a memory control")

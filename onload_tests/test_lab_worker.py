@@ -130,6 +130,22 @@ class WorkerIntegration(unittest.TestCase):
                     check_worker(summary, rows)
         self.assertEqual(len(hashes), 1)
 
+    def test_join_newest_is_one_swap_not_two(self):
+        results = []
+        for enabled in ("0", "1"):
+            with patch.dict(os.environ, HISPARSE_LAB_JOIN_NEWEST=enabled):
+                summary, rows, _ = lab.run(self.args("local-direct", "--row-cache-bytes", "262144"))
+            check_worker(summary, rows)
+            self.assertEqual(summary["worker"]["swap_calls"], 8 if int(enabled) else 11)
+            self.assertEqual(summary["totals"].get("read_joined_calls", 0), 3 * int(enabled))
+            counts = summary["totals"]
+            self.assertEqual(counts["direct_bytes"], 584 * counts["row_cache_misses"])
+            results.append((summary["output_sha256"], counts["row_cache_hits"] + counts["row_cache_misses"]))
+        self.assertEqual(results[0], results[1])
+        rows[3]["metrics"].pop("read_joined_calls")
+        with self.assertRaisesRegex(ValueError, "joint"):
+            check_worker(summary, rows)
+
     def test_read_write_and_reclaim(self):
         hashes = set()
         with TemporaryDirectory() as tmp, ExitStack() as stack:

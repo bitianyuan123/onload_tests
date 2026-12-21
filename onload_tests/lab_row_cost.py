@@ -8,17 +8,17 @@ from statistics import fmean
 
 
 _READ = ("read_direct_plan_ns", "read_tile_split_ns", "row_cache_plan_ns", "read_direct_visible_ns",
-         "row_cache_assemble_ns", "read_direct_descriptors_ns", "gather_submit_ns", "gather_drain_release_ns")
+         "row_cache_assemble_ns", "row_cache_overlap_wait_ns", "read_direct_descriptors_ns", "gather_submit_ns", "gather_drain_release_ns")
 _PARTS = (*_READ, "read_other_ns", "framework_outside_direct_ns", "onload_outside_framework_ns")
 _NESTED = ("read_ns", "direct_transfer_ns", "direct_lookup_ns", "direct_local_copy_ns", "direct_post_ns",
            "direct_poll_ns", "direct_write_rpc_ns", "direct_slot_wait_ns", "read_scatter_gpu_ns",
-           "direct_scatter_gpu_ns", "stream_onload_ns", "row_auto_decision_ns")
+           "row_cache_hot_gpu_ns", "direct_scatter_gpu_ns", "stream_onload_ns", "row_auto_decision_ns")
 _ROUTES = tuple(f"row_auto_{name}_tiles" for name in ("off", "compact", "mapped", "direct", "hybrid"))
 _TRAFFIC = ("read_selected_bytes", "direct_bytes", "direct_transfers", "direct_local_copy_bytes",
             "row_cache_hits", "row_cache_misses", "row_cache_fill_copy_bytes", "row_cache_hit_copy_bytes",
             "row_cache_reused_bytes", "row_cache_direct_rows", "read_direct_h2d_bytes", "read_direct_h2d_calls",
             "direct_wr_count", "direct_sge_count", "direct_post_calls", "direct_cqe_count",
-            "row_auto_bypass_rows", *_ROUTES)
+            "row_cache_overlap_tiles", "row_cache_overlap_selected_bytes", "row_auto_bypass_rows", *_ROUTES)
 _WALL = ("onload_ns", "wall_ns", "thread_cpu_ns", "attention_and_drain_ns", "incremental_write_ns")
 
 
@@ -52,6 +52,8 @@ def _cost(s, phase):
                 raise ValueError("inactive path reported " + k)
             t[k] = 0
 
+    if not (cache or {}).get("overlap_min") or not t.get("row_cache_overlap_tiles"):
+        zero("row_cache_overlap_wait_ns", "row_cache_overlap_tiles", "row_cache_overlap_selected_bytes")
     if auto:
         if auto.get("routes") == ["off"]:
             zero("row_auto_decision_ns")
@@ -176,6 +178,61 @@ def report(root):
     return result
 
 
+def tail_slice(rows):
+    if not rows:
+        raise ValueError("empty tail population")
+    by_latency = sorted(rows, key=lambda r: r["onload_ns"])
+    rank = (99 * len(rows) + 99) // 100
+    cutoff = by_latency[rank - 1]["onload_ns"]
+    tail = [r for r in by_latency if r["onload_ns"] >= cutoff]
+
+    def summarize(group):
+        if not group:
+            return None
+        parts = []
+        for r in group:
+            m = r["metrics"]
+            read = _num(m["read_ns"])
+            row = {key: _num(m.get(key, 0)) for key in _READ}
+            row["read_other_ns"] = _subtract(read, *row.values())
+            row["framework_outside_direct_ns"] = _subtract(_num(m["framework_gather_ns"]), read)
+            row["onload_outside_framework_ns"] = _subtract(_num(r["onload_ns"]), m["framework_gather_ns"])
+            parts.append(row)
+        return dict(n=len(group), onload_ns=fmean(r["onload_ns"] for r in group),
+                    newest_steps=sum(bool(r["newest"]) for r in group),
+                    one_cold_row_steps=sum(r["metrics"].get("row_cache_misses") == 1 for r in group),
+                    multi_tile_steps=sum(r["metrics"].get("row_cache_tiles", 0) > 1 for r in group),
+                    exclusive_means_ns={k: fmean(p[k] for p in parts) for k in _PARTS})
+
+    return dict(n=len(rows), p99_ns=cutoff, tail=summarize(tail),
+                newest=summarize([r for r in rows if r["newest"]]),
+                history_only=summarize([r for r in rows if not r["newest"]]),
+                slowest=[dict(run=r["run"], step=r["step"], onload_ns=r["onload_ns"], newest=r["newest"],
+                              hits=r["metrics"].get("row_cache_hits"), cold=r["metrics"].get("row_cache_misses"))
+                         for r in reversed(tail[-16:])])
+
+
+def tail_report(root, report):
+    result = {}
+    for name in report["effective"]:
+        active = []
+        for i in range(report["pairs"]):
+            path = root / f"r{i:03d}" / name / "steps.jsonl"
+            raw = [json.loads(line) for line in path.read_text().splitlines()]
+            rows = [dict(r, run=i) for r in raw if not r["warmup"]]
+            if len(rows) != report["samples_per_round"]["measured"]:
+                raise ValueError("incomplete recorded step series")
+            active.extend(rows[-report["samples_per_round"]["active"]:])
+        result[name] = tail_slice(active)
+    for name, data in report["candidates"].items():
+        pooled = data["active_pooled_p99"]["onload"]
+        if (result[name]["p99_ns"] != pooled["candidate_ns"]
+                or result[report["baseline"]]["p99_ns"] != pooled["baseline_ns"]):
+            raise ValueError("step records do not reproduce pooled p99")
+    return result
+
+
+
 def _fmt(value):
     return "n/a" if value is None else f"{value:.3f}"
 
@@ -216,14 +273,19 @@ def display(result):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory", type=Path)
+    p.add_argument("--tails", action="store_true", help="reconstruct the slowest active steps from raw timing records")
     p.add_argument("--json", action="store_true", help="include all per-pair deltas in machine-readable form")
     args = p.parse_args(argv)
     try:
         data = report(args.directory)
+        if args.tails:
+            data["tails"] = tail_report(args.directory, data)
         if args.json:
             print(json.dumps(data, allow_nan=False))
         else:
             display(data)
+            if args.tails:
+                print(json.dumps(data["tails"], allow_nan=False))
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError, OSError) as exc:
         p.error(f"incomplete or inconsistent lab_row_pair result: {exc}")
 

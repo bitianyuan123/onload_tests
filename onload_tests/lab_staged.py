@@ -75,7 +75,17 @@ def _options(a):
     if a.arm == "lease" and not (0 <= a.lease_reserve_bytes <= a.window_bytes - _PITCH
                                   and a.window_bytes >= 2 * _PITCH and a.cache_bytes >= _PITCH):
         raise ProbeError("reserve at least one retained page and one working page")
+    join = os.getenv("HISPARSE_LAB_JOIN_NEWEST", "0")
+    if join not in ("0", "1") or join == "1" and (
+            not resident or a.sequence != "decode" or a.direct_policy != "exact"):
+        raise ProbeError("joining the newest row requires resident exact decode")
     hybrid = os.getenv("HISPARSE_LAB_HYBRID", "0")
+    overlap = int(os.getenv("HISPARSE_LAB_ROW_OVERLAP_MIN", "0"))
+    if not 0 <= overlap <= 512 or overlap and (
+            not a.row_cache_bytes or not a.mapped or not direct or hybrid == "1"
+            or a.row_auto or os.getenv("HISPARSE_LAB_ROW_ENGINE") == "python"
+            or os.getenv("HISPARSE_LAB_ROW_FAST") == "0"):
+        raise ProbeError("overlap requires fixed, mapped, native URMA row caching without hybrid")
     if hybrid not in ("0", "1") or (hybrid == "1" and
             (not a.row_cache_bytes or not a.mapped or a.row_cache_direct_fill or a.device != "cuda")):
         raise ProbeError("hybrid requires mapped CUDA row caching without direct fill")
@@ -232,6 +242,7 @@ class Reader:
     def __init__(self, a, work, pairs, pins):
         self.a, self.work, self.handles = a, work, None
         self.reclaim_keys = []
+        self.join_newest = os.getenv("HISPARSE_LAB_JOIN_NEWEST") == "1"
         self.tail = None
         if a.tail == "private":
             from .lab_tail import SnapshotWriter
@@ -478,13 +489,17 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
         rows = resolver.export(work.plan)
     exported = perf_counter_ns()
     if a.arm != "hbm":
-        _copy(work, reader, a.arm, latest, blocks, extra)
+        joined = bool(latest and rows and reader and getattr(reader, "join_newest", False))
+        if joined:
+            extra["read_joined_calls"] = 1
+        else:
+            _copy(work, reader, a.arm, latest, blocks, extra)
         if native:
             before_copy = perf_counter_ns()
             work.bound.copy()
             extra["native_copy_submit_ns"] = perf_counter_ns() - before_copy
         else:
-            _copy(work, reader, a.arm, rows, blocks, extra)
+            _copy(work, reader, a.arm, [*latest, *rows] if joined else rows, blocks, extra)
     if events:
         events[2].record()
     if a.fence:
@@ -673,6 +688,7 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                         summary["row_auto"] = reader.direct.auto.snapshot()
                     if reader.direct.row_cache:
                         summary["row_cache"] = dict(reader.direct.row_cache.snapshot(), policy=a.row_cache_policy,
+                                                    join_enabled=reader.join_newest,
                                                     hybrid=bool(getattr(reader.direct.consumer, "hybrid", False)),
                                                     admission_hits=a.admission_hits, direct_fill=a.row_cache_direct_fill)
                 summary.update(a_replicas_final=_placement(a, refs), window_bytes=reader.store.window_bytes,
@@ -792,6 +808,15 @@ def _check_gpu_submits(summary, rows=None):
     fused = summary.get("runtime", {}).get("fuse_h2d", False) and not mapped
     batches = counts.get("row_cache_tiles", counts.get("direct_transfers", 0))
     size = counts.get("direct_bytes", 0) + 584 * counts.get("row_cache_hits", 0) + counts["read_direct_descriptor_bytes"]
+    overlap = counts.get("row_cache_overlap_tiles", 0)
+    cutoff = (summary.get("row_cache") or {}).get("overlap_min", 0)
+    if cutoff or overlap:
+        hot = counts.get("row_cache_overlap_selected_bytes", 0)
+        if (not mapped or not cutoff or not 0 <= overlap <= counts.get("direct_transfers", 0)
+                or counts.get("read_lab_mapped_launches") != batches + overlap
+                or not overlap * cutoff * 584 <= hot <= counts["read_selected_bytes"] - counts.get("direct_bytes", 0)
+                or bool(hot) != bool(overlap) or hot % 584):
+            raise ProbeError("unconfirmed overlap on a mixed C4 tile")
     if (summary.get("row_cache") or {}).get("hybrid"):
         cold = counts.get("direct_bytes", 0)
         transfers = counts.get("direct_transfers", 0)
@@ -871,6 +896,7 @@ def _runtime_profile(torch):
                     "HISPARSE_LAB_HOIST_SHAPE", "HISPARSE_LAB_PLAN", "HISPARSE_LAB_SLOW_SCATTER",
                     "HISPARSE_LAB_REUSE_ATTENTION", "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES",
                     "HISPARSE_LAB_LOCAL_BINDINGS", "HISPARSE_LAB_ROW_ENGINE", "HISPARSE_LAB_ROW_FILL",
+                    "HISPARSE_LAB_JOIN_NEWEST", "HISPARSE_LAB_ROW_FAST", "HISPARSE_LAB_ROW_OVERLAP_MIN",
                     "HISPARSE_LAB_ROW_TEMPLATES", "HISPARSE_LAB_ROW_REUSE", "HISPARSE_LAB_HYBRID")})
 
 

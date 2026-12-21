@@ -191,12 +191,17 @@ class C4Consumer:
         self.device = device
         self.plan = torch.empty((_MAX_ROWS * 2, 3), dtype=torch.int64, pin_memory=True)
         self.host = self.plan.numpy()
+        self.prepared = None
         if not mapped:
             self.device_plan = torch.empty_like(self.plan, device=device)
             self.payload = torch.empty(_MAX_ROWS * (576 + 512), dtype=torch.uint8, device=device)
         self.done = torch.cuda.Event(blocking=True)
         self.timing = None
         self.window = self.window_words = None
+
+    def descriptor_target(self, count):
+        self.prepared = self.host[:count]
+        return self.prepared
 
     def bind_cold(self, offset, nbytes):
         if (not self.hybrid or self._cold is not None or type(offset) is not int or type(nbytes) is not int
@@ -260,7 +265,7 @@ class C4Consumer:
                 raise ValueError("C4 payload and descriptors exceed their reserved slot")
             self.window_words[(delta + plan.payload)//8:(delta + total)//8].reshape(size, 3)[:] = plan.scatter
             source = self.window[delta:delta+total]
-        else:
+        elif plan.scatter is not getattr(self, "prepared", None):
             self.host[:size] = plan.scatter
         prepared = perf_counter_ns()
         with torch.cuda.device(dst.device), torch.cuda.stream(stream):
@@ -383,6 +388,7 @@ class DirectGather:
         if getattr(consumer, "hybrid", False) and (not self.row_cache or direct_fill):
             raise ValueError("hybrid consumption requires mapped row cache without direct fill")
         self.bindings, self.pending = {}, {}
+        self.fast_refs = {} if self.row_cache and self.row_cache.fast else None
         self.consumers, self.next_slot = (consumer, second), 0
         self.trace = None
         self.native = self.fused_tiles = None
@@ -445,20 +451,23 @@ class DirectGather:
                     if entry[0] is not scope:
                         raise ValueError("ambiguous private page scope")
                     continue
-                additions[ref] = scope, scope.acquire_cached_read_guard(ref)
+                additions[ref] = scope, scope.acquire_cached_read_guard(ref), ref
             if additions:
                 if hasattr(self.session, "prepare_scoped"):
-                    self.session.prepare_scoped([(scope, ref) for ref, (scope, _) in additions.items()])
+                    self.session.prepare_scoped([(scope, ref) for ref, (scope, _, _) in additions.items()])
                 else:
-                    self.session.prepare([(scope._source_scope, ref) for ref, (scope, _) in additions.items()])
+                    self.session.prepare([(scope._source_scope, ref) for ref, (scope, _, _) in additions.items()])
         except ops.DrainError:
             ops._quarantined.append((self, additions))
             raise
         except BaseException:
-            for _, guard in additions.values():
+            for _, guard, _ in additions.values():
                 guard.release()
             raise
         self.bindings.update(additions)
+        if self.fast_refs is not None:
+            for ref, binding in additions.items():
+                self.fast_refs[id(ref)] = binding
 
     def retire(self, page):
         if page.users == 1:
@@ -466,7 +475,9 @@ class DirectGather:
             if self.row_cache:
                 self.row_cache.retire(page.ref)
             self.session.retire(page.ref)
-            _, guard = self.bindings.pop(page.ref)
+            _, guard, original = self.bindings.pop(page.ref)
+            if self.fast_refs is not None:
+                self.fast_refs.pop(id(original), None)
             guard.release()
 
     def _finish(self, slot):
@@ -504,9 +515,11 @@ class DirectGather:
         except BaseException as exc:
             ops._quarantined.append(self)
             raise ops.DrainError("owner release has not been confirmed") from exc
-        for _, guard in self.bindings.values():
+        for _, guard, _ in self.bindings.values():
             guard.release()
         self.bindings.clear()
+        if self.fast_refs is not None:
+            self.fast_refs.clear()
 
     def _copy(self, plan, dst, stream):
         async_copy = self.pipeline != "sync"
@@ -515,7 +528,11 @@ class DirectGather:
         self._finish(slot)
         begin = perf_counter_ns()
         caching = self.row_cache and (not self.auto or self.auto.current != "off")
-        if caching:
+        if caching and self.row_cache.fast:
+            metrics = {}
+            source, plan, offset = self.row_cache.stage(self.session, plan, slot, self.fuse_h2d, metrics,
+                                                        consumer, dst, stream)
+        elif caching:
             metrics = Counter()
             source, plan, offset = self.row_cache.stage(self.session, plan, slot, self.fuse_h2d, metrics)
         elif async_copy or self.row_cache:
@@ -554,7 +571,12 @@ class DirectGather:
             self.trace.append(("direct_visible", begin, visible))
             self.trace.append(("scatter_host", visible, perf_counter_ns()))
         if caching:
-            counters.update(metrics)
+            if "row_cache_overlap_tiles" in metrics:
+                for name, value in counters.items():
+                    metrics[name] = metrics.get(name, 0) + value
+                counters = metrics
+            else:
+                counters.update(metrics)
             counters.update(read_direct_ranges=len(plan.ranges), read_direct_planned_bytes=plan.useful,
                             read_direct_useful_bytes=plan.useful)
         else:
@@ -571,19 +593,35 @@ class DirectGather:
             raise ValueError("expected a contiguous C4 byte view")
         groups, tails, pages = [], [], {}
         tx = None
+        checked_src = checked_target = C4
+        fast = self.fast_refs
+        refs = []
         for transfer, request, item in reads:
             ref, destination, src, target, pairs = item
-            if (request is not None or dst is not destination
-                    or (src is not C4 and src != C4) or (target is not C4 and target != C4)):
+            if request is not None or dst is not destination:
                 raise ValueError("invalid Lab C4 layout")
+            if src is not checked_src or target is not checked_target:
+                if src != C4 or target != C4:
+                    raise ValueError("invalid Lab C4 layout")
+                checked_src, checked_target = src, target
             if isinstance(ref, PrivateTail) and transfer is ref and ref.transfer.store._parent is self.store:
                 tails.append((ref, item))
                 continue
-            binding = self.bindings.get(ref)
+            binding = fast.get(id(ref)) if fast is not None else None
+            if binding is None:
+                binding = self.bindings.get(ref)
             if binding is None or binding[0] is not transfer.store:
                 raise ValueError("invalid or retired Lab C4 binding")
             tx = transfer
-            groups.append((pages.setdefault(ref, len(pages)) if self.native else ref, pairs))
+            if fast is not None:
+                idx = pages.setdefault(id(binding[2]), len(pages))
+                if idx == len(refs):
+                    refs.append(binding[2])
+                groups.append((idx, pairs))
+            else:
+                groups.append((pages.setdefault(ref, len(pages)) if self.native else ref, pairs))
+        if fast is not None:
+            pages = refs
         if groups:
             if self.native:
                 plan = _compiled(pages, groups, dst.numel(), self.policy, self.overread_bps, self.slow,

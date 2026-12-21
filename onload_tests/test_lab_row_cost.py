@@ -146,5 +146,22 @@ class RowCostTest(unittest.TestCase):
             cost._cost(s, s)
 
 
+class TailTest(unittest.TestCase):
+    def test_nearest_rank_and_exclusive_means(self):
+        from .lab_row_cost import tail_slice
+        data = [dict(run=0, step=i, onload_ns=i+20, newest=int(i % 4 == 0),
+                     metrics=dict(framework_gather_ns=i+10, read_ns=i+5,
+                                  row_cache_plan_ns=i, row_cache_misses=1)) for i in range(1, 101)]
+        tail = tail_slice(data)
+        self.assertEqual(tail["p99_ns"], 119)
+        self.assertEqual(tail["tail"]["n"], 2)
+        self.assertEqual(tail["tail"]["newest_steps"], 1)
+        self.assertEqual(tail["tail"]["one_cold_row_steps"], 2)
+        self.assertEqual(sum(tail["tail"]["exclusive_means_ns"].values()), 119.5)
+        data[-1]["metrics"]["read_ns"] = 200
+        with self.assertRaises(ValueError):
+            tail_slice(data)
+
+
 if __name__ == "__main__":
     unittest.main()

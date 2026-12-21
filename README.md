@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**hisparse-lab 行缓存 v8**　[慢步归因、合并换入与冷热重叠](docs/compat/lab-row-tail-v8.md) · [配对回放与慢步证据](docs/compat/lab-row-v8-validation.json)
+
 **hisparse-lab 动态行缓存 v7**　[本机成本与动态选择](docs/compat/lab-row-auto-v7.md) · [配对与双 Worker 验证](docs/compat/lab-row-v7-validation.json) · [现场任务与多轮优化，HTTPS](docs/compat/lab-row-cache-field-v7.md)
 
 **hisparse-lab 行缓存 v6**　[设计与性能边界](docs/compat/lab-row-cache-v6.md) · [CPU 和双 Worker 验证](docs/compat/lab-row-v6-validation.json) · [现场验收与多轮优化](docs/compat/lab-row-cache-field-v6.md)

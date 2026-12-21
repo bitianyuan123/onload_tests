@@ -47,6 +47,8 @@ def _switch(name, default):
 class C4RowCache:
     """One issuing thread. A held row cannot be recycled until its consumer event drains."""
 
+    fast = False
+
     def __init__(self, slab_bytes, budget, windows, *, mapped, admission_hits=1, direct_fill=False, policy="segmented"):
         if (type(budget) is not int or not _ROW <= budget < slab_bytes or windows not in (1, 2)
                 or (direct_fill and not mapped) or policy not in ("lru", "segmented") or admission_hits not in (1, 2)):
@@ -336,6 +338,8 @@ def row_cache(slab_bytes, budget, windows, *, mapped, admission_hits, direct_fil
     layout = C4RowCache(slab_bytes, budget, windows, mapped=mapped, admission_hits=admission_hits,
                         direct_fill=direct_fill, policy=policy)
     if native is None:
+        if _switch("FAST", False) or int(environ.get("HISPARSE_LAB_ROW_OVERLAP_MIN", "0")):
+            raise RuntimeError("fast C4 rows and hot overlap require the native extension")
         return layout
     return NativeRowCache(native, layout, policy, fill)
 
@@ -353,8 +357,16 @@ class NativeRowCache:
                  | ((fill == "packed") << 3) | (self.templates_enabled << 4) | (self.reuse << 5))
         self.state = native.create(self.limit, layout.base, self.window, len(layout.holds), layout.threshold, flags)
         self.ids, self.free, self.views = {}, [], {}
+        self.recent = []
         self.buffer = self.slab = None
         self.failed = False
+        self.fast = _switch("FAST", hasattr(native, "prepare_into"))
+        self.overlap = int(environ.get("HISPARSE_LAB_ROW_OVERLAP_MIN", "0"))
+        if self.fast and not hasattr(native, "prepare_into"):
+            raise RuntimeError("rebuild the native C4 row extension for direct descriptors")
+        if not 0 <= self.overlap <= 512 or self.overlap and not (self.fast and self.mapped):
+            raise ValueError("C4 overlap requires native mapped rows with direct descriptors")
+        self.outputs = [np.empty((1026, 3), np.int64) for _ in layout.holds] if self.fast else []
 
     def configure(self, route):
         if route not in ("off", "compact", "mapped", "direct", "hybrid"):
@@ -377,7 +389,33 @@ class NativeRowCache:
                 self.free.pop()
         return uid
 
-    def stage(self, session, plan, slot, fused, metrics):
+    def _mixed(self, session, gpu, hot, consumer, dst, stream, offset, capacity):
+        from .lab_ranges import C4Plan
+
+        if not hasattr(consumer, "submit") or getattr(consumer, "hybrid", False):
+            raise ValueError("overlap needs a mapped consumer with a completion event")
+        size = (hot // 2) * _ROW
+        head = C4Plan((), (), gpu.scatter[:hot], gpu.payload, size, 0)
+        gpu.scatter = gpu.scatter[hot:]
+        gpu.selected -= size
+        try:
+            submitted = consumer.submit(self.slab, dst, head, stream)
+        except BaseException as error:
+            ops._quarantined.append((self, session, consumer, dst, stream))
+            raise ops.DrainError("unconfirmed hot scatter submission") from error
+        start = perf_counter_ns()
+        try:
+            session.transfer(gpu.refs, gpu.ranges, offset=offset, capacity=capacity)
+        finally:
+            visible = perf_counter_ns()
+            try:
+                elapsed = consumer.finish()
+            except BaseException as error:
+                ops._quarantined.append((self, session, consumer, dst, stream))
+                raise ops.DrainError("unconfirmed hot scatter during cold transfer") from error
+        return submitted, visible - start, perf_counter_ns() - visible, elapsed
+
+    def stage(self, session, plan, slot, fused, metrics, consumer=None, dst=None, stream=None):
         from .lab_ranges import C4Plan
 
         started = perf_counter_ns()
@@ -390,12 +428,31 @@ class NativeRowCache:
             self.buffer = self.slab.numpy()
         if self.slab is not session.slab or plan.payload != plan.useful:
             raise ValueError("expected the original slab and an exact C4 plan")
-        try:
-            ids = tuple(map(self.ids.__getitem__, plan.refs))
-        except KeyError:
-            ids = tuple(self._page(ref) for ref in plan.refs)
-        result = self.native.prepare(self.state, ids, plan.ranges, np.ascontiguousarray(plan.scatter, np.int64),
-                                     slot, plan.payload)
+        into = self.fast and consumer is not None
+        ids = None
+        if into:
+            for previous, keys in self.recent:
+                if previous == plan.refs:
+                    ids = keys
+                    break
+        if ids is None:
+            try:
+                ids = tuple(map(self.ids.__getitem__, plan.refs))
+            except KeyError:
+                ids = tuple(self._page(ref) for ref in plan.refs)
+            if into:
+                self.recent.insert(0, (list(plan.refs), ids))
+                if len(self.recent) > 4:
+                    self.recent.pop()
+        original = np.ascontiguousarray(plan.scatter, np.int64)
+        if into:
+            n = len(original)
+            target = (consumer.descriptor_target(n) if not fused and hasattr(consumer, "descriptor_target")
+                      else self.outputs[slot][:n])
+            result = self.native.prepare_into(self.state, ids, plan.ranges, original, slot, plan.payload,
+                                              target, self.overlap)
+        else:
+            result = self.native.prepare(self.state, ids, plan.ranges, original, slot, plan.payload)
         active = False
         try:
             indices, wire, desc, offset, cold, admitted, placed, cached, reused = result
@@ -405,7 +462,7 @@ class NativeRowCache:
                 ranges = np.frombuffer(wire, np.uint32).reshape(-1, 4)
             else:
                 refs, ranges = [], []
-            scatter = np.frombuffer(desc, np.int64).reshape(-1, 3)
+            scatter = target if into else np.frombuffer(desc, np.int64).reshape(-1, 3)
             source = self.slab
             if not self.mapped:
                 source = self.views.get(offset)
@@ -413,15 +470,27 @@ class NativeRowCache:
                     source = self.views[offset] = self.slab[offset:offset+plan.payload]
             gpu = C4Plan(refs, ranges, scatter, source.numel(), plan.selected, cold * _ROW)
             ready = perf_counter_ns()
-            if cold:
-                session.transfer(refs, ranges, offset=offset, capacity=capacity)
+            if into and desc:
+                prior, transfer_ns, wait_ns, elapsed = self._mixed(
+                    session, gpu, desc, consumer, dst, stream, offset, capacity)
+                active = True
+                metrics.update(prior)
+                metrics.update(row_cache_overlap_tiles=1, row_cache_overlap_wait_ns=wait_ns,
+                               row_cache_overlap_selected_bytes=(desc // 2) * _ROW)
+                if elapsed is not None:
+                    metrics["row_cache_hot_gpu_ns"] = elapsed
+                visible = perf_counter_ns()
             else:
-                session.reserve_buffer(offset, capacity)
-            active = True
-            visible = perf_counter_ns()
+                if cold:
+                    session.transfer(refs, ranges, offset=offset, capacity=capacity)
+                else:
+                    session.reserve_buffer(offset, capacity)
+                active = True
+                visible = perf_counter_ns()
+                transfer_ns = visible-ready
             self.native.commit(self.state, self.buffer)
             hot = plan.useful // _ROW - cold
-            metrics.update(read_direct_visible_ns=visible-ready, read_submits=int(bool(cold)),
+            metrics.update(read_direct_visible_ns=transfer_ns, read_submits=int(bool(cold)),
                            read_waits=int(bool(cold)), row_cache_plan_ns=ready-started,
                            row_cache_assemble_ns=perf_counter_ns()-visible, row_cache_tiles=1,
                            row_cache_full_tiles=int(not cold), row_cache_hits=hot, row_cache_misses=cold,
@@ -449,6 +518,7 @@ class NativeRowCache:
         key = self.ids.get(ref)
         if key is not None:
             self.native.retire(self.state, key)
+            self.recent.clear()
             self.free.append(key)
             del self.ids[ref]
 
@@ -465,6 +535,8 @@ class NativeRowCache:
     def snapshot(self):
         rows, held, peak, inserted, evicted, invalidated, size = self.native.stats(self.state)
         return dict(engine="native", fill=self.fill, templates_enabled=self.templates_enabled,
+                    fast_enabled=self.fast, overlap_min=self.overlap,
+                    descriptor_scratch_bytes=sum(t.nbytes for t in self.outputs),
                     reuse_enabled=self.reuse, rows=rows, held_rows=held, pages=len(self.ids), peak_rows=peak,
                     capacity_rows=self.limit, capacity_bytes=self.limit * _ROW, window_bytes=self.window,
                     inserted=inserted, evicted=evicted, invalidated=invalidated, native_metadata_bytes=size)

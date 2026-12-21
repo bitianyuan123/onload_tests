@@ -19,9 +19,13 @@ _SWITCHES = {
     "templates": ("HISPARSE_LAB_ROW_TEMPLATES", "0", "1"),
     "hybrid": ("HISPARSE_LAB_HYBRID", "0", "1"),
     "reuse": ("HISPARSE_LAB_ROW_REUSE", "0", "1"),
+    "join": ("HISPARSE_LAB_JOIN_NEWEST", "0", "1"),
+    "fast": ("HISPARSE_LAB_ROW_FAST", "0", "1"),
+    "overlap": ("HISPARSE_LAB_ROW_OVERLAP_MIN", "0", "1"),
 }
 _EFFECTIVE = {"engine": "engine", "fill": "fill", "templates": "templates_enabled",
-              "hybrid": "hybrid", "reuse": "reuse_enabled"}
+              "hybrid": "hybrid", "reuse": "reuse_enabled", "fast": "fast_enabled",
+              "overlap": "overlap_min", "join": "join_enabled"}
 _AUTO_FLAGS = dict(HISPARSE_LAB_ROW_ENGINE="native", HISPARSE_LAB_ROW_FILL="interleaved",
                    HISPARSE_LAB_HYBRID="0", HISPARSE_LAB_ROW_REUSE="1", HISPARSE_LAB_ROW_TEMPLATES="1")
 _AUTO_TILES = {r: f"row_auto_{r}_tiles" for r in ("off", *CACHED)}
@@ -51,7 +55,7 @@ def _auto_options(a):
         raise ValueError("compare aK with fixed variants, not a switch ablation")
     if all(name.startswith("a") for name in a.variants):
         for key, (flag, _, _) in _SWITCHES.items():
-            if getattr(a, key) not in (None, _AUTO_FLAGS[flag], "auto"):
+            if getattr(a, key) not in (None, _AUTO_FLAGS.get(flag), "auto"):
                 raise ValueError(f"--{key} conflicts with aK, use --row-routes to select candidates")
     if os.getenv("HISPARSE_LAB_PLAN") == "python":
         raise ValueError("automatic routing requires the native C4 planner")
@@ -72,11 +76,12 @@ def _cases(a):
         if os.getenv("HISPARSE_LAB_PLAN") == "python":
             raise ValueError("comparing cache defaults requires the native C4 planner")
         variant(a.variants[0])
-        return {label: (a.variants[0], {spec[0]: flags[key] for key, spec in _SWITCHES.items()})
+        return {label: (a.variants[0], {spec[0]: flags[key] for key, spec in _SWITCHES.items() if key in flags})
                 for label, flags in (
                     ("control", dict(engine="python", templates="1", reuse="0", hybrid="0", fill="interleaved")),
                     ("candidate", dict(engine="native", templates="1", reuse="1", hybrid="0", fill="interleaved")))}
-    fixed = {"engine": {"fill": "interleaved", "templates": "0", "reuse": "0"},
+    fixed = {"fast": {"engine": "native"}, "overlap": {"engine": "native", "fast": "1", "hybrid": "0"},
+             "engine": {"fill": "interleaved", "templates": "0", "reuse": "0", "fast": "0"},
              "fill": {"engine": "native"}, "reuse": {"engine": "native"},
              "templates": {"engine": a.engine or "python", "reuse": "0"}}.get(a.ablate, {})
     for key, (flag, off, on) in _SWITCHES.items():
@@ -89,7 +94,9 @@ def _cases(a):
             raise ValueError(f"--ablate {a.ablate} requires --{key} {fixed[key]}")
         value = fixed.get(key, value if value is not None else os.environ.get(flag))
         if value is not None:
-            if value not in (off, on) and not (key == "engine" and value == "auto"):
+            extra = ((key == "overlap" and value.isdecimal() and 0 <= int(value) <= 512)
+                     or (key == "engine" and value == "auto"))
+            if value not in (off, on) and not extra:
                 raise ValueError(f"unexpected setting for {flag}")
             common[flag] = value
     if a.ablate:
@@ -111,6 +118,10 @@ def _cases(a):
             continue
         if not budget and a.hybrid is None:
             switches["HISPARSE_LAB_HYBRID"] = "0"
+        if switches.get("HISPARSE_LAB_ROW_FAST") == "1":
+            if switches.get("HISPARSE_LAB_ROW_ENGINE") == "python":
+                raise ValueError("direct descriptor output requires a native row cache")
+            switches["HISPARSE_LAB_ROW_ENGINE"] = "native"
         if switches.get("HISPARSE_LAB_HYBRID") == "1" and (not budget or not mapped or direct):
             raise ValueError("hybrid requires an mK variant with K > 0")
         if switches.get("HISPARSE_LAB_ROW_REUSE") == "1":
@@ -154,8 +165,10 @@ def _verify_switches(cache, totals, switches):
     for key, field in _EFFECTIVE.items():
         requested = switches.get(_SWITCHES[key][0])
         if requested is not None and requested != "auto":
-            expected = (requested == "1") if key in ("templates", "hybrid", "reuse") else requested
-            if cache.get(field) != expected:
+            expected = (requested == "1") if key in ("templates", "hybrid", "reuse", "fast", "join") else requested
+            if key == "overlap":
+                expected = int(requested)
+            if cache.get(field, 0 if key in ("fast", "overlap") else None) != expected:
                 raise ValueError(f"row cache did not activate {key}={requested}")
     if cache.get("engine") not in ("native", "python") or cache.get("fill") not in ("interleaved", "packed"):
         raise ValueError("missing engine or fill path evidence")
@@ -246,6 +259,7 @@ _COUNTERS = ("read_selected_bytes", "direct_bytes", "direct_transfers", "direct_
              "row_cache_hits", "row_cache_misses", "row_cache_admissions", "row_cache_direct_rows",
              "row_cache_hit_copy_bytes", "row_cache_reused_bytes", "row_cache_fill_copy_bytes", "row_cache_plan_reuses",
              "row_cache_shape_reuses", "row_cache_plan_ns", "row_cache_assemble_ns",
+             "read_joined_calls", "row_cache_overlap_tiles", "row_cache_overlap_wait_ns", "row_cache_overlap_selected_bytes",
              "direct_wr_count", "direct_sge_count",
              "direct_post_calls", "direct_cqe_count", "direct_poll_calls", "direct_empty_polls",
              "read_direct_h2d_bytes", "read_lab_hybrid_cold_bytes", *_AUTO_TILES.values(),
@@ -282,7 +296,8 @@ def _summarize_traffic(result, measurements, ablate):
                 deltas[phase][metric] = (mean(y - x for x, y in values)
                                          if all(x is not None and y is not None for x, y in values) else None)
         comparison["mean_paired_traffic_delta"] = deltas
-        counter = {"fill": "row_cache_direct_rows", "templates": "row_cache_template_reuses",
+        counter = {"join": "read_joined_calls", "overlap": "row_cache_overlap_tiles",
+                   "fill": "row_cache_direct_rows", "templates": "row_cache_template_reuses",
                    "hybrid": "read_lab_hybrid_cold_bytes", "reuse": "row_cache_reused_bytes"}.get(ablate)
         if counter:
             applied = sum(run["measured"][counter] > 0 for run in runs)
@@ -307,6 +322,9 @@ def main(argv=None):
     p.add_argument("--fill", choices=("interleaved", "packed"))
     p.add_argument("--templates", choices=("0", "1"))
     p.add_argument("--reuse", choices=("0", "1"), help="reuse scratch contents with the native compact engine")
+    p.add_argument("--join", choices=("0", "1"), help="submit newest and historical C4 rows in one Worker call")
+    p.add_argument("--fast", choices=("0", "1"), help="write native row descriptors directly to the consumer")
+    p.add_argument("--overlap", help="mapped hot-row threshold for overlapping an URMA cold read (0..512)")
     p.add_argument("--hybrid", action="store_const", const="1", help="copy cold rows to the device for mK")
     p.add_argument("--sequence", choices=("decode", "second"), default="decode")
     p.add_argument("--pipeline", choices=("sync", "event", "tiled"), default="sync")
@@ -371,7 +389,7 @@ def main(argv=None):
                               budget_bytes=auto["budget_bytes"], epoch=auto["epoch"],
                               routes=auto["routes"], requested_routes=a.row_routes.split(",") if a.row_routes else None)
             else:
-                actual = {key: cache[field] for key, field in _EFFECTIVE.items()} if cache else {}
+                actual = {key: cache.get(field, 0) for key, field in _EFFECTIVE.items()} if cache else {}
             if effective.setdefault(label, actual) != actual:
                 raise ValueError("row cache path changed between rounds")
             slab.add(summaries[label]["direct_options"]["slab_bytes"])
@@ -379,7 +397,10 @@ def main(argv=None):
                 raise ValueError("unmatched host slab sizes")
         if a.ablate or a.compare_defaults:
             expected = {"engine", "reuse"} if a.compare_defaults else {a.ablate}
-            if {k for k in _EFFECTIVE if effective["control"][k] != effective["candidate"][k]} != expected:
+            compared = set(_EFFECTIVE)
+            if a.compare_defaults:
+                compared.remove("fast")
+            if {k for k in compared if effective["control"][k] != effective["candidate"][k]} != expected:
                 raise ValueError("the two cache paths must differ only by the requested switches")
         checked = lab_review.compare([root / n for n in order])
         for label, run in zip(order, checked["runs"], strict=True):
