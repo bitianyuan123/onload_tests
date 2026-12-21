@@ -2,9 +2,11 @@
 
 你负责 A、B 双机上的独立开发和验收。收到任务后直接执行，持续进行假设、修改、对照复测、保留或回滚和独立复验。现场 A 是有 GPU 的推理节点，B 是历史 KV 的远端 DRAM 池。长期主线为 `onload_tests/codex/hisparse-r9-compat`，包含 staged 和 RH2D。hisparse-lab 由另一位开发者负责，不切换、不修改、不合并其工作树。已有人在做 A 发起的 GPU READ 穿刺，先找该工作的当前状态和可信交付，避免干扰运行或重复修改驱动。
 
-**从现场 a529585 终验归档接续，不要整轮重跑旧矩阵。** 先看[历史重算](r9-a529585-evidence.md)、[现场修复](r9-field-fixes.md)、[本轮设计](r9-adaptive.md)和[开发机反例](r9-adaptive-results.md)。旧正式矩阵 hot 指访问分布，all_hit_unchanged 只验证空计划。该轮未验证后来的持租 A READ、逐行 DRAM 缓存和本轮 C++ 优化。10 GiB 只有容量证据。优先复用掌握私有 provider、部署和权限的原会话，新会话按第 1–3 节恢复。
+**本轮优先闭环写回。** 先看[295 ms 原始计数对账](r9-seal-evidence.md)、[协议、代码和本机对照](r9-private-seals.md)。再按需读[旧轮重算](r9-a529585-evidence.md)、[现场修复](r9-field-fixes.md)、[读取优化](r9-adaptive.md)和[开发机反例](r9-adaptive-results.md)。从现场 a529585 的部署接续，使用独立目录和下方固定提交。优先复用原会话的部署、私有 provider 和权限信息。新会话自行恢复，不能等待操作者提供历史记忆。
 
-本轮先回答两个问题。五路 DS 三臂中，各轮最慢 80 个批间隔合计 720/720 落在封页步。优先按第 5 节做短封页对照，判断异步化是否把时延转移到回收或新请求。保留集 staged P2 相比 P0 少物化约 89%，却native 调用总量为 P0 的 2.42 倍，P0 还形成 A 端副本。固定写策略后按第 4.1–4.3 节做真正的 READ、聚合、原生计划和动态旁路对照。首轮每类用最小可运行两臂，不能等待所有硬件通过再开始。按第 6、7 节完成独立优化、复验和现场留档。
+归档中五路 DS 三臂最慢的 80 个批间隔合计 720/720 落在封页步。合并两组保留集后，18 个远端计时轮中，边界比普通步平均长 295.858 ms，16 个串行 commit 可解释 292.829 ms。这个数字是待复核的旧回放结果。不能将其当作一次 RPC、每个 token 的代价或异步化后的必得收益。先完成第 1 节，在原有 staged 和 B WRITE 上优先执行第 5 节。将减少确认次数、真正多键发布、隐藏等待、消除尾页复制分开测。检查等待是否转移到下一层、首次读取、反压、回收或下个请求。除写回外，固定写策略后按第 2–4 节继续 READ、聚合、原生计划、动态旁路对照，再执行第 6、7 节的自主优化与独立复验。
+
+上一轮 hot 指访问分布，all_hit_unchanged 只验证空计划，10 GiB 短轮没有封页。旧保留集 staged P2 相比 P0 少物化约 89%，native 调用总量却为 P0 的 2.42 倍，P0 还形成 A 端副本。不能用这些结果替代新版持租 A READ、逐行缓存、跨请求封页或 pinned 直写的实测。
 
 ## 工作边界和优先级
 
@@ -26,12 +28,12 @@ mkdir -m 700 "$RUN_ROOT"
 export OUT="$RUN_ROOT/evidence"
 mkdir "$OUT"
 branch=codex/hisparse-r9-compat
-code=55c9030df0df394fc7eab0ddb25f5289a013f2c7
+code=ed77138064bbeeb2b6d44dfb96e33ab03ccc173e
 vcode=bc0c5ce6da5296238aff340b3981d209461cc10c
 flavor=${DS_FLAVOR:-b089}
 case "$flavor" in
-  b089) dcode=5c50cdd14138aab4a429ae292067805af2327e1b ;;
-  mainline) dcode=b308c674a2b5cb76638d71e210535fcbfdf1f168 ;;
+  b089) dcode=e4abc8c60d0808ece9b27cb0b581005e8e406cff ;;
+  mainline) dcode=3cc528f1c426a578e22ccb9f16acde42eea6710b ;;
   *) exit 2 ;;
 esac
 checkout_r9() {
@@ -436,42 +438,91 @@ fi
 
 ## 5　覆盖实际 HiSparse 工作负载
 
-### 优先执行的封页复验
+### 5.1　先分离写入和确认成本
 
-这项可先于新 READ provider 的接通，在隔离的旧 WRITE 与 staged 服务上运行。新进程加载新代码与现场修复。先复现原策略，再固定保留集 P0 或 P2。不要把两者的 Worker 本地副本条件混用。通过部署清单与 A/B Worker 实际状态确认配置，使用独立 shell，避免第 4 节设置污染。下例的 `DS_BASE`、`MANIFEST`、`EVIDENCE_KEY`、`A_ID`、`B_ID` 沿用已验收五路径的私有输入，重新核对当前有效版本。私钥和身份参数永不进入交付。
+不必等新的 GPU READ provider。检查实际进程使用的 Worker、SDK、pybind、owner 路由、Master 模式和校验策略。下例使用既有五路径的私有 `DS_BASE`、`MANIFEST`、`EVIDENCE_KEY`、`A_ID`、`B_ID`。重新核验这些配置与新版本的匹配。私钥、身份文件和原始配置留在现场私有目录。首轮单独开 shell，恢复第 1 节的路径和匹配运行库，清除其他试验的环境变量。使用明确指向 A reader 和 B writer 的非持久配置。若旧配置含自定义 provider，纯写探针只保留必须的 SDK 连接、安全、布局与完整性参数。两机均确认 owner 位于 B。重复一组 owner 在 A 的本地对照，目录分开。
 
 ```bash
 cd "$RUN_ROOT/core"
-mkdir -p -m 700 "$RUN_ROOT/private"
-# R9_SHARED 为旧版已有的单份 shared-policy JSON，不能传整份 plan 或双臂 policies。
+mkdir -p -m 700 "$RUN_ROOT/private" "$RUN_ROOT/seal-probes"
+python3 -B - <<'PY'
+import yr.datasystem.hisparse as h
+from yr.datasystem.kv_client import KVClient
+from hisparse_onload.pull_transport import PullTransport
+assert callable(h._PrivateStore.commit_sealed_batch)
+assert hasattr(KVClient, "set_immutable_group") and hasattr(KVClient, "supports_immutable_group")
+assert callable(PullTransport.prepare_scoped)
+print(h.__file__)
+PY
+python3 -B -m pytest -q -rs onload_tests/test_seal_groups.py onload_tests/test_async_seal.py \
+  onload_tests/test_tail_arena.py onload_tests/test_growing_replay.py onload_tests/test_owner_gather.py
+python3 -BS -m unittest tools.test_r9_seal_evidence
+probe_writer() {
+  local label=$1
+  shift
+  python3 -B -m onload_tests.r9_seal_probe --config "$DS_BASE" --pages 16 --page-bytes 4096 \
+    --rounds 7 "$@" > "$RUN_ROOT/seal-probes/$label.jsonl"
+}
+probe_writer original --group 1
+probe_writer receipt --group 1 --receipt
+probe_writer verify4 --group 4 --receipt
+probe_writer nx4 --group 4 --workers 4 --receipt
+probe_writer nx16 --group 16 --workers 4 --receipt
+```
+
+1. 首先读服务端实际配置。**B089 默认分布式 Master 明确禁止 NX MultiPublish**。此时以兼容 NX 为主，另用隔离命名空间做一次预期拒绝测试，验证失败后无可见错误版本、无在途租约和漏删。不得去掉 NX、修改原部署的 Master 模式或把拒绝当成链路失败。已经可用的单主测试集群、新版 Worker 在绑定与服务能力验证通过后，追加 `probe_writer multi4 --group 4 --receipt --multi` 与 `probe_writer multi16 --group 16 --receipt --multi`。需要时使用 DataSystem 测试环境的 `test_kv_cache_client.TestKVClientMethods.test_hisparse_fixed_owner_sealed_group`。B089 既有单主部署设置 `HISPARSE_TEST_SEAL_GROUP=single`。新版要求同一提交的完整依赖，开发机旧二进制存在 ThreadPool/HixlTransport ABI 差异。
+2. 每组预热 1 次再计时，核对每轮 16 项独立作用域、同名操作、16 项读取校验、0 残留窗口。保留每轮 wall_ns、process_cpu_ns、记录字节、`write_{intent,data,receipt}_set_{keys,calls,ns}`、`write_{intent,receipt}_verify_{calls,ns}`、`write_confirm_{calls,bytes,ns}`、`write_multi_publish_calls`。严格校验下，旧三键、两键、两键 4 页批回读、两键 16 页批回读各为 80、48、36、33 个 SDK 调用。真正两键 MultiPublish 的 4/16 页组分别为 12/3。不能把 SDK 调用数直接当网络包数。标准或抽样校验另有数据确认。每次变更都要记录实际协议、落点和复制量。
+3. 分别从 A 的 submit/等待和 B 的 create/publish/目录更新定位原约 3–4 ms 子操作的构成。用同一标记串联 SDK、pybind、Worker、Master 及实际传输，关联 RPC 排队、服务处理、响应、futex 被唤醒到重新运行、GIL 和 CPU 亲和性。对比同 owner 的批量 get、逐键 NX、受限并发和原生多键。没有可关联的下层时间时单列未解释部分。纯写探针不含生成 KV、D2H、attention 与释放，不能据此报告 TPOT 或现场模型收益。
+
+### 5.2　同条件回放 staged 和 required
+
+使用通过旧验收的 B WRITE 与 staged 服务，先固定共享读策略。不要混用 P0 和 P2 的本地副本。下列函数只在现场受控工作目录产生中间文件。更换新标签重试，禁止覆盖已有轮次。`R9_SHARED` 只放读策略，去掉所有封页、尾页模式和私有收据开关。若模板里有 `HISPARSE_NATIVE_NX_BATCH=1`，先单独固定为 0，避免旧的 GIL 外串行分片改变 NX 并发度。
+
+```bash
+cd "$RUN_ROOT/core"
 seal_grid() {
   local tag=$1 case_name=$2 rounds=$3 workload=${4:-}
   local dir="$RUN_ROOT/private/seals-$tag" item out
-  local args=(--case "$case_name") shared=()
+  local args=(--case "$case_name") shared=() extra=() diagnose=()
   if [[ -n "$workload" ]]; then args+=(--workload "$workload"); fi
   if [[ -n "${R9_SHARED:-}" ]]; then shared+=(--shared-policy "$R9_SHARED"); fi
-  python3 -B -m onload_tests.r9_seal_grid "${args[@]}" "${shared[@]}" --out "$dir"
-  for item in ${R9_SEAL_CASES:-sync d16w2}; do
-    out="$OUT/$tag-$item"
-    local opts=("${args[@]}" --group strategy --rounds "$rounds" --policies "$dir/$item.json")
+  if [[ "${R9_SEAL_TRACE:-0}" != 0 ]]; then
+    extra+=(--trace-limit "$R9_SEAL_TRACE")
+    diagnose+=(--diagnostic)
+  fi
+  python3 -B -m onload_tests.r9_seal_grid --extended "${args[@]}" "${shared[@]}" "${extra[@]}" --out "$dir"
+  for item in ${R9_SEAL_CASES:-sync g4d1}; do
+    out="$RUN_ROOT/$tag-$item"
+    local opts=("${args[@]}" --group strategy --rounds "$rounds" --policies "$dir/$item.json" "${diagnose[@]}")
     python3 -B -m onload_tests.residency_matched plan "${opts[@]}" > "$out-plan.json"
     python3 -B -m onload_tests.residency_matched run "${opts[@]}" --out "$out" \
       --config "$DS_BASE" --consumer-id "$A_ID" --owner-id "$B_ID" \
       --deployment-manifest "$MANIFEST" --evidence-key-file "$EVIDENCE_KEY" \
       --budget-seconds "${R9_SEAL_BUDGET:-600}" > "$out-review.json"
     python3 -B -m onload_tests.residency_matched compare --group strategy --out "$out" > "$out-recheck.json"
-    python3 -S tools/r9_batch_tail.py "$out"/r[0-9]*-*.json > "$out-tail.jsonl"
+    python3 -BS tools/r9_batch_tail.py "$out"/r[0-9]*-*.json > "$out-tail.jsonl"
   done
 }
 seal_grid boundary-smoke screen 1
+R9_SEAL_CASES="one g4fence g4 g4nx" R9_SEAL_TRACE=64 seal_grid boundary-diag screen 1
 ```
 
-- 先用 P0 确认可执行，或设置匹配 B 的 `R9_SHARED`。成功后换新标签执行 `R9_SEAL_CASES="sync d4 d16 d16w2 d16w2borrow" seal_grid seal-screen screen 1`。只对通过的方案扩大到 `origin`，传与旧轮相同的 workload 文件。先做短轮，再按实测耗时提高 R9_SEAL_BUDGET，预算退出 75 时保留已完成数据并继续未完成项，禁止强杀带在途写的服务。正式测试交替方案先后、至少 5 对、使用独立保留集。若共享 read policy 为 P2，必须先确认 B 端策略和校验签名匹配。
-- 原 shape 同为 4 个请求、4 层、每页 4096 B。同步与异步保持相同的 128 KiB 尾页池，窗口同时容纳读和最多 16 个待提交页。确认每轮 seal_submitted 与 seal_confirmed 相同、seal_inline 无意外、借用组 seal_copy_bytes 为零，核对 seal_peak、seal_poll_ns、seal_wait_ns、seal_backpressure_ns/events、seal_release_ns、最终排空、CPU 核时、故障恢复和最坏未提交字节。不要用异步提交返回时刻代替持久化或可见性完成时间。
-- 批间隔工具只处理无轮转、同一批满载、启用写回且可由 token 时间戳准确还原的轮次。其他日程改用逐批 trace，不能伪造缺失的时间戳。比较普通步和封页步时同时看真实 HBM 缺行、最慢 1% 中的封页比例及端到端吞吐。特别检查多 worker 时慢任务占住队首、单请求释放等待其他请求、单步集中 16 次操作、尾页回读与最后一次退出成本。
-- 若等待被转移到 CPU 或释放阶段，先定位究竟是 SDK 提交、写元数据、锁竞争还是数据面。再独立试验借用只读尾页、按原接口批量写、延后非关键回收。持久性、写回确认和完整页可见性不得改变。安全地验证丢回执、写失败与请求顺序交叉后，再将保留的写策略用于同条件五路决选。
+| 目的 | 首选对照，按需通过 R9_SEAL_CASES 传入 | 判断 |
+|---|---|---|
+| 复现旧长尾与删减独立收据 | sync、d1sync | 对照 4 请求 × 4 层 × 4 KiB，页内与满页分开。先记录 history、decode 与回收。对齐旧轨迹后再比较累计量 |
+| 异步、单页借用和组提交 | d16、d16w2、d16w2borrow、one、g4、g4fence | one 是单线程借用逐页提交。g4 保持相同提交池并每 4 页成组。g4fence 在每个满页层末排空，保留提交成本，测等待隐藏量 |
+| 兼容模式首选 | g4、g4d1、g4nx、g4nxfence、g16nx | 从三键到两键、单线程到 4 线程、4 页到 16 页。评估更大的组是否推迟发送。观察核时增幅和吞吐 |
+| 允许多键 NX 时 | g4d1、g4multi、g4multifence、g16multi | 核对实际 MultiPublish 调用与 B 计数。不可在不支持时静默换路径 |
+| 预分配 | g4nx、g4nxhost、g4nxpin，或 g4multi 对应 host/pin | 核对锁页限额、实际 CUDA pinned、槽位复用、尾页 D2H 直写以及额外 CPU 复制。普通 host 可能更慢 |
 
+- 每种方案先过正确性与故障门槛。必须覆盖同名跨请求、同键重试、不同内容冲突、丢回执、半组失败、错误 owner、准备授权失败、P/D 交接、取消、仍有引用时回收、窗口不足、被借用槽位不能覆盖、单慢线程和读未完成。A READ 另要确认按组 prepare 后各作用域独立撤销，常驻对象不重新授权。GPU 必须实际通过 `test_tail_arena.py` 的 CUDA 测试。不能把跳过计为通过。
+- 诊断轮按 `data.seal_group_trace` 关联组号和 `step_key=[request,step,layer,plane]`。时间戳均为本进程单调 ns。用 submit 减 queued 得组装等待，start 减 submit 得线程池等待，commit 减 start 得提交服务时间，prepared 减 commit 得授权准备，installed 减 prepared 得调用线程观察到完成的滞后。每组 sdk 保存本组各写阶段，不能重复加到总时延。仅多页组记录，实际记录最多 R9_SEAL_TRACE 组。单页按逐层事件和 SDK 累计分析。禁止把原始大 JSON 直接放入交付目录。
+- 128 KiB 是原 shape 的等额尾页预算。核对 `seal_submitted == seal_confirmed`、`seal_inline`、`seal_batch_groups/pages`、`seal_copy_bytes`、`seal_borrowed_bytes`、`seal_peak`、`seal_wait_ns`、`seal_fence_ns`、`seal_backpressure_ns/events`、`seal_release_ns`、`tail_arena_*`、`write_tail_pinned_bytes` 以及排空、回收和新请求首步。应用不同预算时确保留出活跃页和在途页、CoW 及设备临时内存。严禁把异步入队成功当作持久化完成。以真实计数判断生效。
+- 区分同相和错相。先复现 512 行起步、16 行一页、4 层、4 请求同相、80 步，再改并发 1/4/16、层数、页行数、K/V 双对象、C4 存储行数和压缩倍率。现有 required 回放要求对齐历史，不能用非对齐 CoW 冒充直通。错相用真实适配器或补充有每请求起始步差的调度器。跨过至少两个满页边界，并覆盖请求在边界前后退出、释放是否阻塞下一批。10 GiB 旧轮只有 12 步、256 行页，不能作为封页证据。
+- 诊断轮关闭重型采样后才能正式复测。先短筛，例 `R9_SEAL_CASES="sync d1sync g4d1 g4nx g16nx" seal_grid seal-screen screen 1`。再用 `R9_SEAL_CASES="sync g4d1" seal_grid seal-final-a origin 3`，后续新标签反向交替。按第 6 节做 A/A 与留出集。预算退出 75 时保留完成数据，按单项重跑未完成组，禁止杀死持有租约的进程。批间隔脚本仅适用于满载同批、无轮转且可还原时间戳的轮次。其他调度使用逐批 trace。正式判定同时看提交总工作量、可见等待、下一请求、资源成本及端到端 p99。
+- 原始五操作串行归档才用 `tools/r9_seal_evidence.py`。新轮禁止把累计异步服务时间直接除以 80 后归为前台阻塞。保留最慢步及其前后各两步、普通步对照、分组时间线和不利结果，按第 7 节脱敏精简。随后继续下方全链路工作。
 
+### 5.3　读取、框架与容量
 
 本轮还需验证 CPU 规划、H2D 和真实设备并行。按主瓶颈选择实验，避免全笛卡尔积。每个新增变量都要有相同轨迹的对照，记录未跑项和原因。优先向模型靠拢。
 
