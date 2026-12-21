@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import random
 from types import SimpleNamespace
 from unittest import TestCase
@@ -156,6 +157,30 @@ class RowCacheTests(TestCase):
         self._read([(0, [(1, 1)])])
         self._read([(1, [(1, 2)])])
         self.assertEqual(self.session.stats()["direct_transfers"], 3)
+
+    def test_partial_publication_blocks_reuse_until_close(self):
+        class FailSecondInsert(OrderedDict):
+            def __setitem__(self, key, value):
+                if len(self) == 1:
+                    raise MemoryError("queue insertion failed")
+                super().__setitem__(key, value)
+
+        for mapped in (False, True):
+            with self.subTest(mapped=mapped):
+                self._new(2, mapped=mapped, direct=mapped, policy="lru")
+                self.cache.queues = FailSecondInsert(), self.cache.queues[1]
+                with self.assertRaises(MemoryError):
+                    self._read([(0, [(0, 0), (1, 1)])])
+                self.assertFalse(self.session.active)
+                self.assertFalse(self.cache.free)
+                before = self.session.stats()
+                for page, row in ((1, 2), (0, 0)):
+                    with self.assertRaisesRegex(RuntimeError, "incomplete row cache publication"):
+                        self._read([(page, [(row, 0)])])
+                self.assertEqual(self.session.stats(), before)
+                self.gather.close()
+                state = self.cache.snapshot()
+                self.assertEqual((state["rows"], state["pages"], state["held_rows"]), (0, 0, 0))
 
     def test_options_and_all_hot_evidence(self):
         with self.assertRaises(ValueError):

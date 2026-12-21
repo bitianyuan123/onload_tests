@@ -58,6 +58,7 @@ class C4RowCache:
         self.holds = [set() for _ in range(windows)]
         self.unused = 0
         self.free = []
+        self.publication_failed = False
         self.stats = Counter()
 
     def _touch(self, slot):
@@ -177,6 +178,8 @@ class C4RowCache:
         from .lab_ranges import C4Plan
 
         started = perf_counter_ns()
+        if self.publication_failed:
+            raise RuntimeError("incomplete row cache publication; close the session")
         if self.holds[slot] or (not self.mapped and plan.payload + (24 * len(plan.scatter) if fused else 0) > self.window):
             raise BufferError("busy row slots or insufficient C4 staging space")
         key = None
@@ -242,8 +245,12 @@ class C4RowCache:
                     self.templates.popitem(last=False)
                 self.templates[key] = tuple(p[0] for p in hot), scatter[:, 0].copy(), None if self.mapped else copies
             inserted = len(reservations)
-            self._publish(reservations)
-            reservations.clear()
+            try:
+                self._publish(reservations)
+                reservations.clear()
+            except BaseException:
+                self.publication_failed = True
+                raise
             if not self.mapped:
                 self.release(slot)
             metrics.update(read_direct_visible_ns=visible-ready, read_submits=int(bool(cold)), read_waits=int(bool(cold)),
@@ -260,7 +267,8 @@ class C4RowCache:
             if active:
                 session.release_buffer(offset)
             self.release(slot)
-            self.free.extend(r[0] for r in reversed(reservations))
+            if not self.publication_failed:
+                self.free.extend(r[0] for r in reversed(reservations))
             raise
 
     def release(self, slot):
