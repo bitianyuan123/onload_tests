@@ -75,6 +75,10 @@ def _options(a):
     if a.arm == "lease" and not (0 <= a.lease_reserve_bytes <= a.window_bytes - _PITCH
                                   and a.window_bytes >= 2 * _PITCH and a.cache_bytes >= _PITCH):
         raise ProbeError("reserve at least one retained page and one working page")
+    hybrid = os.getenv("HISPARSE_LAB_HYBRID", "0")
+    if hybrid not in ("0", "1") or (hybrid == "1" and
+            (not a.row_cache_bytes or not a.mapped or a.row_cache_direct_fill or a.device != "cuda")):
+        raise ProbeError("hybrid requires mapped CUDA row caching without direct fill")
     if a.row_cache_bytes:
         if not resident or a.direct_policy != "exact" or a.row_cache_bytes < 584:
             raise ProbeError("row cache needs a resident exact arm and at least 584 bytes")
@@ -632,6 +636,7 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                     summary["direct_final"] = reader.direct.session.stats()
                     if reader.direct.row_cache:
                         summary["row_cache"] = dict(reader.direct.row_cache.snapshot(), policy=a.row_cache_policy,
+                                                    hybrid=bool(getattr(reader.direct.consumer, "hybrid", False)),
                                                     admission_hits=a.admission_hits, direct_fill=a.row_cache_direct_fill)
                 summary.update(a_replicas_final=_placement(a, refs), window_bytes=reader.store.window_bytes,
                                peak_window_bytes=reader.store.peak_window_bytes)
@@ -734,6 +739,17 @@ def _check_gpu_submits(summary):
     fused = summary.get("runtime", {}).get("fuse_h2d", False) and not mapped
     batches = counts.get("row_cache_tiles", counts.get("direct_transfers", 0))
     size = counts.get("direct_bytes", 0) + 584 * counts.get("row_cache_hits", 0) + counts["read_direct_descriptor_bytes"]
+    if (summary.get("row_cache") or {}).get("hybrid"):
+        cold = counts.get("direct_bytes", 0)
+        transfers = counts.get("direct_transfers", 0)
+        if (not mapped or counts.get("read_lab_hybrid_tiles") != batches
+                or counts.get("read_direct_fused_h2d_calls", 0)
+                or counts.get("read_lab_hybrid_calls", 0) != transfers
+                or counts.get("read_direct_h2d_calls", 0) != transfers
+                or counts.get("read_lab_hybrid_cold_bytes", 0) != cold
+                or counts.get("read_direct_h2d_bytes", 0) != cold):
+            raise ProbeError("hybrid H2D must copy only the cold payload once per cold tile")
+        return
     if (counts.get("read_direct_h2d_calls", 0) != (0 if mapped else (1 if fused else 2) * batches)
             or counts.get("read_direct_fused_h2d_calls", 0) != (batches if fused else 0)
             or counts.get("read_direct_h2d_bytes", 0) != (0 if mapped else size)):
@@ -801,7 +817,8 @@ def _runtime_profile(torch):
                     "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "HISPARSE_LAB_MULTI_OMP",
                     "HISPARSE_LAB_HOIST_SHAPE", "HISPARSE_LAB_PLAN", "HISPARSE_LAB_SLOW_SCATTER",
                     "HISPARSE_LAB_REUSE_ATTENTION", "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES",
-                    "HISPARSE_LAB_LOCAL_BINDINGS")})
+                    "HISPARSE_LAB_LOCAL_BINDINGS", "HISPARSE_LAB_ROW_ENGINE", "HISPARSE_LAB_ROW_FILL",
+                    "HISPARSE_LAB_ROW_TEMPLATES", "HISPARSE_LAB_ROW_REUSE", "HISPARSE_LAB_HYBRID")})
 
 
 def run(a):

@@ -318,6 +318,7 @@ class ConsumerSubmitTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         c.submit(slab[:plan.payload], dst, plan, stream)
                     c.kernel.assert_not_called()
+                    c.bind_slot(slab)
                 stats = c.submit(source, dst, plan, stream)
                 self.assertEqual(stats["read_direct_h2d_calls"], calls)
                 self.assertEqual(stats.get("read_direct_fused_h2d_calls", 0), int(calls == 1))

@@ -68,6 +68,16 @@ def _direct_report(rows, summary):
         measures.update(row_hit_fraction=hits / (hits + totals.get("row_cache_misses", 0)),
                         full_batch_fraction=totals.get("row_cache_full_batches", 0) / totals["row_cache_batches"],
                         skipped_source_bytes=hits * 584)
+        cold = totals.get("row_cache_misses", 0)
+        direct = totals.get("row_cache_direct_rows", 0)
+        local = totals.get("direct_local_copy_bytes", 0)
+        fill = totals.get("row_cache_fill_copy_bytes", 0)
+        repack = totals.get("row_cache_hit_copy_bytes", 0)
+        saved = totals.get("row_cache_reused_bytes", 0)
+        measures.update(host_payload_copy_bytes=local + fill + repack,
+                        retained_bytes=saved, retained_fraction=saved / (saved + repack) if saved + repack else None,
+                        direct_fill_fraction=direct / cold if cold else None,
+                        wr_per_cold_row=totals["direct_wr_count"] / cold if cold and totals.get("direct_wr_count") else None)
     useful = totals.get("read_direct_useful_bytes", 0)
     if useful:
         measures.update(unique_useful_bytes=useful, overread_bytes=totals["direct_bytes"] - useful,

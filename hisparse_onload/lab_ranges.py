@@ -167,6 +167,8 @@ def plan_c4(groups, destination_bytes, policy, *, overread_bps=500):
 
 
 class C4Consumer:
+    hybrid = False
+
     def __init__(self, device, mapped):
         import torch
 
@@ -175,6 +177,17 @@ class C4Consumer:
         if self.kernel is None:
             raise NotImplementedError(f"missing {name} in HISPARSE_OPS_LIBRARY")
         self.mapped = mapped
+        self.hybrid = mapped and environ.get("HISPARSE_LAB_HYBRID") == "1"
+        if self.hybrid:
+            import ctypes as C
+
+            self.hybrid_kernel = getattr(ops._native(), "hisparse_copy_hybrid", None)
+            if self.hybrid_kernel is None:
+                raise NotImplementedError("rebuild HISPARSE_OPS_LIBRARY with hisparse_copy_hybrid")
+            ptr, size = C.c_void_p, C.c_size_t
+            self.hybrid_kernel.argtypes = [ptr, ptr, ptr, size, ptr, ptr, size, size]
+            self.payload = torch.empty(_MAX_ROWS * 584, dtype=torch.uint8, device=device)
+            self._cold = None
         self.device = device
         self.plan = torch.empty((_MAX_ROWS * 2, 3), dtype=torch.int64, pin_memory=True)
         self.host = self.plan.numpy()
@@ -184,6 +197,12 @@ class C4Consumer:
         self.done = torch.cuda.Event(blocking=True)
         self.timing = None
         self.window = self.window_words = None
+
+    def bind_cold(self, offset, nbytes):
+        if (not self.hybrid or self._cold is not None or type(offset) is not int or type(nbytes) is not int
+                or offset < 0 or offset % 8 or not 0 <= nbytes <= self.payload.numel() or nbytes % 584):
+            raise ValueError("invalid or already bound C4 cold prefix")
+        self._cold = offset, nbytes
 
     def bind_slot(self, window):
         if window is None:
@@ -217,6 +236,12 @@ class C4Consumer:
     def submit(self, source, dst, plan, stream, *, wait=False):
         import torch
 
+        cold_bytes = 0
+        if self.hybrid:
+            cold, self._cold = self._cold, None
+            if cold is None or cold[1] != plan.useful or sum(cold) > plan.payload:
+                raise ValueError("missing or inconsistent C4 cold prefix")
+            cold_offset, cold_bytes = cold
         if not (source.device.type == "cpu" and source.dtype == torch.uint8 and source.ndim == 1
                 and source.numel() == plan.payload and source.is_contiguous() and source.is_pinned()
                 and dst.device == self.device):
@@ -229,11 +254,12 @@ class C4Consumer:
         fused = self.window is not None
         total = plan.payload + size * 24
         if fused:
-            if (source.data_ptr() != self.window.data_ptr() or plan.payload % 8
-                    or total > min(self.window.numel(), self.payload.numel())):
+            delta = source.data_ptr() - self.window.data_ptr()
+            if (delta < 0 or delta % 8 or plan.payload % 8
+                    or total > min(self.window.numel() - delta, self.payload.numel())):
                 raise ValueError("C4 payload and descriptors exceed their reserved slot")
-            self.window_words[plan.payload//8:total//8].reshape(size, 3)[:] = plan.scatter
-            source = self.window[:total]
+            self.window_words[(delta + plan.payload)//8:(delta + total)//8].reshape(size, 3)[:] = plan.scatter
+            source = self.window[delta:delta+total]
         else:
             self.host[:size] = plan.scatter
         prepared = perf_counter_ns()
@@ -261,7 +287,11 @@ class C4Consumer:
                         descriptors.copy_(self.plan[:size], non_blocking=True)
                 if self.timing:
                     launch = perf_counter_ns()
-                status = self.kernel(data.data_ptr(), dst.data_ptr(), descriptors.data_ptr(), size, stream.cuda_stream)
+                if cold_bytes:
+                    status = self.hybrid_kernel(data.data_ptr(), dst.data_ptr(), descriptors.data_ptr(), size,
+                                                stream.cuda_stream, self.payload.data_ptr(), cold_offset, cold_bytes)
+                else:
+                    status = self.kernel(data.data_ptr(), dst.data_ptr(), descriptors.data_ptr(), size, stream.cuda_stream)
                 if status:
                     raise RuntimeError(f"CUDA C4 scatter failed ({status})")
                 if self.timing:
@@ -281,6 +311,10 @@ class C4Consumer:
                         read_direct_descriptors_ns=prepared - start, read_direct_descriptor_bytes=24 * size,
                         read_direct_h2d_bytes=0 if self.mapped else plan.payload + size * 24,
                         read_direct_h2d_calls=0 if self.mapped else (1 if fused else 2))
+        if self.hybrid:
+            counters.update(read_direct_h2d_calls=int(bool(cold_bytes)), read_direct_h2d_bytes=cold_bytes,
+                            read_lab_hybrid_calls=int(bool(cold_bytes)), read_lab_hybrid_cold_bytes=cold_bytes,
+                            read_lab_hybrid_tiles=1)
         if fused:
             counters["read_direct_fused_h2d_calls"] = 1
         if self.timing:
@@ -338,13 +372,15 @@ class DirectGather:
         self.pipeline, self.tile_pages = pipeline, tile_pages
         self.row_cache = None
         if row_cache_bytes:
-            from .lab_row_cache import C4RowCache
+            from .lab_row_cache import row_cache
 
             if policy != "exact":
                 raise ValueError("C4 row caching requires exact reads")
-            self.row_cache = C4RowCache(session.config["slab_bytes"], row_cache_bytes,
+            self.row_cache = row_cache(session.config["slab_bytes"], row_cache_bytes,
                                         1 if pipeline == "sync" else 2, mapped=getattr(consumer, "mapped", False),
                                         admission_hits=admission_hits, direct_fill=direct_fill, policy=row_cache_policy)
+        if getattr(consumer, "hybrid", False) and (not self.row_cache or direct_fill):
+            raise ValueError("hybrid consumption requires mapped row cache without direct fill")
         self.bindings, self.pending = {}, {}
         self.consumers, self.next_slot = (consumer, second), 0
         self.trace = None
@@ -457,6 +493,8 @@ class DirectGather:
             source = self.session.transfer(plan.refs, plan.ranges)
         visible = perf_counter_ns()
         try:
+            if getattr(consumer, "hybrid", False):
+                consumer.bind_cold(offset, plan.useful)
             if async_copy and hasattr(consumer, "submit"):
                 counters = consumer.submit(source, dst, plan, stream)
                 self.pending[slot] = (offset, source, dst)

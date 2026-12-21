@@ -12,12 +12,40 @@ from unittest.mock import patch
 
 import torch
 
+from hisparse_onload.lab_local import HostConsumer
+
 from . import lab_staged as lab
 from .lab_review import _check_placement, _source_accounting
 from .lab_direct_owner import owner_store
 from .staged_c4_sweep import settings
 from .test_lab_direct import connected, setup_mock
-from .test_lab_ranges import _CPUConsumer
+
+
+class _HostReplay(HostConsumer):
+    hybrid = False
+
+    def __init__(self, device, mapped):
+        self.mapped = mapped
+
+
+def _metrics(metrics):
+    fields = ("direct_transfers", "direct_bytes", "direct_wr_count", "direct_sge_count", "direct_cqe_count",
+              "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges")
+    selected = {k: metrics.get(k, 0) for k in fields}
+    selected.update((k, v) for k, v in metrics.items() if k.startswith(("direct_", "read_direct_", "row_cache_")))
+    return selected
+
+
+def _check_cache(result, budget):
+    if bool(result.get("row_cache")) != bool(budget):
+        raise RuntimeError("unexpected C4 row cache activation")
+    if not budget:
+        return
+    live, closed = result["row_cache"], result["row_cache_after_close"]
+    if (live["capacity_rows"] != budget // 584 or live["peak_rows"] > live["capacity_rows"]
+            or any(closed[k] for k in ("rows", "pages", "held_rows"))
+            or closed.get("inserted", 0) != closed.get("invalidated", 0) + closed.get("evicted", 0)):
+        raise RuntimeError("invalid C4 row cache capacity or retirement")
 
 
 def replay(cfg, config, a):
@@ -34,7 +62,7 @@ def replay(cfg, config, a):
         switches.update(HISPARSE_PACKED_INTERVALS="0",
                         HISPARSE_PRIVATE_TAIL_BYTES=str(37440 if a.tail == "private" else 0))
         with (patch("hisparse_onload.lab_direct.open_direct", session),
-              patch("hisparse_onload.lab_ranges.C4Consumer", _CPUConsumer),
+              patch("hisparse_onload.lab_ranges.C4Consumer", _HostReplay),
               settings(switches), torch.inference_mode(), lab.source_tree(a.lab_root, a.vllm_root) as source):
             seq, pairs, pins, layer, fixture, _, decode = source
             resolver = lab.Resolver(None, True)
@@ -56,19 +84,18 @@ def replay(cfg, config, a):
             lab._check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
         if result["reclaim"]["remaining"]:
             raise RuntimeError("unreclaimed private versions")
-        fields = ("direct_transfers", "direct_bytes", "direct_wr_count", "direct_sge_count", "direct_cqe_count",
-                  "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges")
-
-        def select(metrics):
-            return {k: metrics.get(k, 0) for k in fields}
-
+        _check_cache(result, a.row_cache_bytes)
         return dict(placement=a.placement, op=a.arm.removeprefix("urma-"), policy=a.direct_policy, source=cfg["source"],
                     worker=worker.evidence if worker else None,
                     pipeline=a.pipeline, tail=a.tail, tail_commits=result.get("tail_write", {}).get("commits"),
-                    digest=result["output_sha256"], metrics=select(result["totals"]), reclaim=result["reclaim"],
+                    digest=result["output_sha256"], metrics=_metrics(result["totals"]), reclaim=result["reclaim"],
                     sdk=result["sdk_reads"], copies=result["direct_after_close"]["direct_source_copy_bytes"],
                     source_accounting=_source_accounting(result),
-                    step2=select(rows[1]["metrics"]), transport="mock_urma", gpu="cpu", steps=a.steps)
+                    step1=_metrics(rows[0]["metrics"]), step2=_metrics(rows[1]["metrics"]),
+                    transport="mock_urma", gpu="cpu", steps=a.steps,
+                    row_cache=result.get("row_cache"), row_cache_after_close=result.get("row_cache_after_close"),
+                    row_cache_bytes=a.row_cache_bytes, slab_bytes=cfg["slab_bytes"], tile_pages=a.tile_pages,
+                    mapped_simulated=a.mapped, cuda_events=False, physical_urma_verified=False)
 
 
 def main(argv=None):
@@ -77,6 +104,13 @@ def main(argv=None):
         parser.add_argument("--" + field, required=True)
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--pipeline", choices=("sync", "event", "tiled"), default="sync")
+    parser.add_argument("--tile-pages", type=int, default=8)
+    parser.add_argument("--row-cache-bytes", type=int, default=0, help="enable row residency for exact reads only")
+    parser.add_argument("--row-cache-policy", choices=("segmented", "lru"), default="segmented")
+    parser.add_argument("--admission-hits", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--mapped", action="store_true", help="simulate registered host addressing using CPU scatter")
+    parser.add_argument("--row-cache-direct-fill", action="store_true")
+    parser.add_argument("--exact-only", action="store_true", help="run only exact for a no-cache control")
     parser.add_argument("--tail", choices=("commit", "private"), default="commit")
     parser.add_argument("--seal-every", type=int, default=0)
     parser.add_argument("--steps", type=int, default=128)
@@ -89,6 +123,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 2 <= args.steps <= 128 or not 0 <= args.seal_every <= 32 or args.seal_every and args.tail != "private":
         parser.error("expected 2..128 steps and 0..32 writes per private snapshot")
+    if not 1 <= args.tile_pages <= 65:
+        parser.error("expected 1..65 pages per tile")
+    if args.row_cache_bytes:
+        if not 584 <= args.row_cache_bytes < 1 << 20:
+            parser.error("--row-cache-bytes must fit in the 1 MiB mock slab and hold at least one row")
+        if args.row_cache_direct_fill and not args.mapped:
+            parser.error("--row-cache-direct-fill requires --mapped")
+    elif args.row_cache_direct_fill or args.admission_hits != 1 or args.row_cache_policy != "segmented":
+        parser.error("row cache options require --row-cache-bytes")
+    if os.environ.get("HISPARSE_LAB_HYBRID", "0") != "0":
+        parser.error("the CPU model does not simulate the hybrid CUDA path")
     if args.source == "pool":
         if not args.pool_bytes or args.pool_bytes < 0 or args.pool_bytes % mmap.PAGESIZE:
             parser.error("--source pool requires a positive, page-aligned --pool-bytes")
@@ -108,7 +153,13 @@ def main(argv=None):
     flags = ["--lab-root", args.lab_root, "--vllm-root", args.vllm_root, "--placement", placement,
              "--config", args.config, "--owner-id", args.owner_id, "--consumer-id", args.consumer_id,
              "--sequence", "decode", "--steps", str(args.steps), "--verify-reclaim", "--out", ".", "--diagnose",
-             "--pipeline", args.pipeline, "--tail", args.tail, "--seal-every", str(args.seal_every)]
+             "--pipeline", args.pipeline, "--tile-pages", str(args.tile_pages), "--tail", args.tail,
+             "--seal-every", str(args.seal_every), "--row-cache-bytes", str(args.row_cache_bytes),
+             "--row-cache-policy", args.row_cache_policy, "--admission-hits", str(args.admission_hits)]
+    if args.mapped:
+        flags.append("--mapped")
+    if args.row_cache_direct_fill:
+        flags.append("--row-cache-direct-fill")
     if args.worker:
         flags.append("--worker")
     reference = None
@@ -120,9 +171,12 @@ def main(argv=None):
         if args.source == "pool":
             cfg.update(pool_bytes=args.pool_bytes, pool_isolated=True, pool_chunk_bytes=chunk)
         sources = (args.source,) if args.source else (("arena",) if args.site_shape else ("borrow", "arena"))
+        policies = ("exact", "adaptive") if args.site_shape else ("exact", "adaptive", "scale-span")
+        if args.row_cache_bytes or args.exact_only:
+            policies = ("exact",)
         for source in sources:
             cfg.update(source=source)
-            for policy in (("exact", "adaptive") if args.site_shape else ("exact", "adaptive", "scale-span")):
+            for policy in policies:
                 for mode in (("read",) if source == "pool" else ("read", "write")):
                     case = lab.arguments([*flags, "--arm", "urma-" + mode, "--direct-policy", policy])
                     record = replay(cfg, config, case)

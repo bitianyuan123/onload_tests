@@ -134,7 +134,8 @@ class RowCacheTests(TestCase):
         self._read([(1, [(1, 1), (2, 7)])])
         self._read([(0, [(0, 0), (63, 63)])])
         self.assertEqual(self.session.stats()["direct_bytes"], 6 * 584)
-        self.assertFalse(self.cache.templates)
+        if isinstance(self.cache, C4RowCache):
+            self.assertFalse(self.cache.templates)
 
     def test_inflight_holds_prevent_eviction(self):
         self._new(1, mapped=True, direct=True, pipeline="tiled")
@@ -158,6 +159,7 @@ class RowCacheTests(TestCase):
         self._read([(1, [(1, 2)])])
         self.assertEqual(self.session.stats()["direct_transfers"], 3)
 
+    @patch.dict("os.environ", HISPARSE_LAB_ROW_ENGINE="python")
     def test_partial_publication_blocks_reuse_until_close(self):
         class FailSecondInsert(OrderedDict):
             def __setitem__(self, key, value):
