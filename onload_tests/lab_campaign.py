@@ -182,6 +182,8 @@ def child_env(env):
 
 
 _ABLATIONS = {
+    "fast-bindings": ("HISPARSE_LAB_FAST_BINDINGS", "0", "1"),
+    "worker-plan": ("HISPARSE_LAB_WORKER_SLOTS", "0", "1"),
     "shape": ("HISPARSE_LAB_HOIST_SHAPE", "0", "1"),
     "planner": ("HISPARSE_LAB_PLAN", "python", "native"),
     "tiles": ("HISPARSE_LAB_FUSED_TILES", "0", "1"),
@@ -207,13 +209,15 @@ def _variants(a):
         return {"control": (case, {}), "candidate": (case.replace("read", "pool-read", 1), {})}
     if arm not in ("local-direct", "urma-read", "urma-write"):
         raise ValueError("select a resident C4 case")
+    if a.ablate == "fast-bindings" and (arm != "urma-read" or a.fixture):
+        raise ValueError("fast bindings require a compact URMA READ")
     if a.ablate == "local-bindings" and arm != "local-direct":
         raise ValueError("local binding comparison requires local lease mode")
     if a.ablate == "h2d" and (a.fixture or "--mapped" in flags):
         raise ValueError("fused H2D requires a non-mapped CUDA case")
     if a.ablate == "tiles" and "tiled" not in flags:
         raise ValueError("select a tiled case to compare native splitting")
-    common = {"HISPARSE_LAB_PLAN": "native"} if a.ablate == "tiles" else {}
+    common = {"HISPARSE_LAB_PLAN": "native"} if a.ablate in ("tiles", "worker-plan") else {}
     if a.ablate == "planner":
         common["HISPARSE_LAB_FUSED_TILES"] = "0"
     key, off, on = _ABLATIONS[a.ablate]
@@ -257,6 +261,17 @@ def _confirm_variant(run, switches):
         return
     if any(run["runtime"]["flags"].get(key) != value for key, value in switches.items()):
         raise ValueError("ablation settings were not propagated")
+    if "HISPARSE_LAB_FAST_BINDINGS" in switches:
+        enabled = int(switches["HISPARSE_LAB_FAST_BINDINGS"])
+        final = run["direct_final"]
+        if (not run["direct_options"]["compact_io"] or final["direct_fast_bindings"] != enabled
+                or not final["direct_transfers"]
+                or final["direct_fast_read_calls"] != enabled * final["direct_transfers"]):
+            raise ValueError("fast READ bindings not exercised")
+    if "HISPARSE_LAB_WORKER_SLOTS" in switches:
+        used = run["active"]["totals"].get("read_worker_slot_batches", 0)
+        if bool(used) != (switches["HISPARSE_LAB_WORKER_SLOTS"] == "1"):
+            raise ValueError("Worker slot planner was not exercised")
     if "HISPARSE_LAB_FUSED_TILES" in switches:
         expected = switches["HISPARSE_LAB_FUSED_TILES"] == "1"
         if bool(run["active"]["totals"].get("read_direct_native_tiles")) != expected:

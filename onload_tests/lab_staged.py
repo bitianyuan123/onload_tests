@@ -30,7 +30,7 @@ _DS = _RESIDENT + ("lab-rows", "lab-pairs", "lab-pins", "lab-width", "page", "le
 _PITCH = 37440
 
 
-def _options(a):
+def _options(a, *, mock_direct=False):
     exact = a.arm in ("exact", "repeat", "overlap")
     direct = a.arm in _DIRECT
     lab = a.arm.startswith("lab-")
@@ -48,7 +48,10 @@ def _options(a):
             raise ProbeError("local-direct needs --window-bytes >= 2471040 for 64 history pages and write reserve")
     if not 0 <= a.overread_bps <= 10000 or (a.overread_bps != 500 and a.direct_policy != "adaptive"):
         raise ProbeError("use --overread-bps 0..10000 with the adaptive policy")
-    if direct:
+    if mock_direct:
+        if not direct or a.direct_config or a.device != "cpu" or a.resolver_lib or a.attention_lib:
+            raise ProbeError("loopback requires a CPU direct model without hardware endpoints")
+    elif direct:
         if not a.direct_config or a.placement not in ("local", "remote"):
             raise ProbeError("URMA replay requires --direct-config with local or remote placement")
         if a.device != "cuda":
@@ -64,7 +67,7 @@ def _options(a):
         raise ProbeError("invalid read, submit or cache limit")
     if lab and a.standard:
         raise ProbeError("Lab reference reads require strict integrity")
-    if a.device == "cpu" and (mapped or a.arm in ("native", "registered") or a.resolver_lib or a.attention_lib):
+    if not mock_direct and a.device == "cpu" and (mapped or a.arm in ("native", "registered") or a.resolver_lib or a.attention_lib):
         raise Unsupported("selected path requires CUDA")
     if a.arm == "native" and not a.resolver_lib:
         raise Unsupported("native Lab copy requires its CUDA resolver")
@@ -86,6 +89,9 @@ def _options(a):
             or a.row_auto or os.getenv("HISPARSE_LAB_ROW_ENGINE") == "python"
             or os.getenv("HISPARSE_LAB_ROW_FAST") == "0"):
         raise ProbeError("overlap requires fixed, mapped, native URMA row caching without hybrid")
+    if overlap:
+        from hisparse_onload.lab_row_cache import overlap_granule
+        overlap_granule()
     if hybrid not in ("0", "1") or (hybrid == "1" and
             (not a.row_cache_bytes or not a.mapped or a.row_cache_direct_fill or a.device != "cuda")):
         raise ProbeError("hybrid requires mapped CUDA row caching without direct fill")
@@ -137,7 +143,7 @@ def _options(a):
                 HISPARSE_MAP_HOST="0", HISPARSE_BATCH_ACQUIRE="1",
                 HISPARSE_STAGED_ACQUIRE_PAGES=str(0 if lab or resident or a.arm == "registered" else a.acquire),
                 HISPARSE_STAGED_SUBMIT_PAGES=str(0 if lab or resident or a.arm == "registered" else a.submit),
-                HISPARSE_LAB_MAPPED_GATHER=str(int(mapped)), HISPARSE_STAGED_CACHE_ADMISSION_HITS=str(1 if a.row_cache_bytes else a.admission_hits),
+                HISPARSE_LAB_MAPPED_GATHER=str(int(mapped and not mock_direct)), HISPARSE_STAGED_CACHE_ADMISSION_HITS=str(1 if a.row_cache_bytes else a.admission_hits),
                 HISPARSE_STAGED_CACHE_BYTES=str(a.cache_bytes if a.arm in ("repeat", "page-copy") else 0),
                 HISPARSE_LAB_LEASE_BYTES=str(a.cache_bytes if a.arm == "lease" else 0),
                 HISPARSE_LAB_LEASE_RESERVE_BYTES=str(a.lease_reserve_bytes),
@@ -311,6 +317,8 @@ class Reader:
             session.close()
             raise
         self.source.private_batch = self.direct.gather
+        if self.direct.worker_slots and self.a.worker:
+            self.source.worker_slots = self.direct
         prepared = perf_counter_ns()
         self.direct.prepare(self.source.pages.values())
         finished = perf_counter_ns()
@@ -893,6 +901,7 @@ def _runtime_profile(torch):
                 main_tid=get_native_id(), cpu_count=len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                 flags={name: os.getenv(name) for name in (
                     "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "HISPARSE_LAB_MULTI_OMP",
+                    "HISPARSE_LAB_GC_TRACE", "HISPARSE_LAB_WORKER_SLOTS", "HISPARSE_LAB_FAST_BINDINGS", "HISPARSE_LAB_ROW_GRANULE",
                     "HISPARSE_LAB_HOIST_SHAPE", "HISPARSE_LAB_PLAN", "HISPARSE_LAB_SLOW_SCATTER",
                     "HISPARSE_LAB_REUSE_ATTENTION", "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES",
                     "HISPARSE_LAB_LOCAL_BINDINGS", "HISPARSE_LAB_ROW_ENGINE", "HISPARSE_LAB_ROW_FILL",
@@ -904,10 +913,14 @@ def run(a):
     import torch
 
     if any(os.getenv(key, "0") not in {"0", "1"} for key in (
-            "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES", "HISPARSE_LAB_SLOW_SCATTER")):
+            "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES", "HISPARSE_LAB_SLOW_SCATTER",
+            "HISPARSE_LAB_WORKER_SLOTS", "HISPARSE_LAB_FAST_BINDINGS", "HISPARSE_LAB_GC_TRACE")):
         raise ProbeError("Lab C4 switches require 0 or 1")
     if a.device == "cuda" and not torch.cuda.is_available():
         raise Unsupported("CUDA unavailable")
+    trace_gc = os.getenv("HISPARSE_LAB_GC_TRACE") == "1"
+    if trace_gc and not a.diagnose:
+        raise ProbeError("GC tracing requires --diagnose")
     switches = _options(a)
     with source_tree(a.lab_root, a.vllm_root) as source, settings(switches), torch.inference_mode():
         seq, pairs, pins, layer, fixture, dsv4, decode = source
@@ -925,8 +938,12 @@ def run(a):
             context = bridge(a, work, layer, adapter)
         else:
             context = nullcontext(None)
+        from .lab_gc import CollectionTrace
         with context as worker:
-            result, rows, traces = _arm(a, seq, work, adapter, pairs, pins, worker=worker)
+            with CollectionTrace() if trace_gc else nullcontext() as collections:
+                result, rows, traces = _arm(a, seq, work, adapter, pairs, pins, worker=worker)
+        if collections:
+            result["gc_trace"] = collections.join(rows)
         result.update(worker=worker.evidence if worker else None, pipeline=a.pipeline, tile_pages=a.tile_pages,
                       tail_mode=a.tail, seal_every=a.seal_every)
         if a.arm in ("exact", "repeat", "overlap"):
@@ -1021,7 +1038,8 @@ def main(argv=None):
                     or reg["slab_registrations"] != 1):
                 result.update(status="PARTIAL", reason="missing clean registered fill evidence")
                 code = 77
-        if result.get("mapped_confirmed") is False or result.get("trace_dropped", 0):
+        if (result.get("mapped_confirmed") is False or result.get("trace_dropped", 0)
+                or result.get("gc_trace", {}).get("dropped")):
             result.update(status="PARTIAL", reason="mapped fallback or incomplete diagnostic trace")
             code = 77
     except Exception as exc:

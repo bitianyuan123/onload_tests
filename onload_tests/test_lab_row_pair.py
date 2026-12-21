@@ -27,9 +27,15 @@ class RowPairTest(unittest.TestCase):
         self.assertFalse(self.out.exists())
         return json.loads(out.getvalue())
 
+    def test_overlap_requires_verified_granule(self):
+        for val in ("0", "-1", "48", "2147483648"):
+            with patch.dict(os.environ, HISPARSE_LAB_ROW_GRANULE=val), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.schedule("d256", "--ablate", "overlap")
+
+    @patch.dict(os.environ, HISPARSE_LAB_ROW_GRANULE="128")
     def test_single_variable(self):
         for ablate, name in (("engine", "s256"), ("fill", "d256"), ("hybrid", "m256"),
-                             ("templates", "s256"), ("reuse", "l128"), ("fast", "s256"), ("overlap", "d256"), ("join", "s256")):
+                             ("templates", "s256"), ("reuse", "l128"), ("fast", "s256"), ("overlap", "d256"), ("join", "s256"), ("slots", "s256")):
             with self.subTest(ablate=ablate):
                 schedule = self.schedule(name, "--ablate", ablate)
                 self.assertEqual(schedule["orders"], [["control", "candidate"], ["candidate", "control"]])

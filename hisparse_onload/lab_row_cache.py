@@ -344,6 +344,13 @@ def row_cache(slab_bytes, budget, windows, *, mapped, admission_hits, direct_fil
     return NativeRowCache(native, layout, policy, fill)
 
 
+def overlap_granule():
+    granule = int(environ.get("HISPARSE_LAB_ROW_GRANULE", "0"))
+    if not 1 <= granule <= 1 << 30 or granule & (granule - 1):
+        raise ValueError("mapped overlap requires a verified power-of-two HISPARSE_LAB_ROW_GRANULE")
+    return granule
+
+
 class NativeRowCache:
     """The native transaction publishes immutable rows only after the transfer is visible."""
 
@@ -366,6 +373,9 @@ class NativeRowCache:
             raise RuntimeError("rebuild the native C4 row extension for direct descriptors")
         if not 0 <= self.overlap <= 512 or self.overlap and not (self.fast and self.mapped):
             raise ValueError("C4 overlap requires native mapped rows with direct descriptors")
+        self.granule = overlap_granule() if self.overlap else 0
+        if self.overlap and not hasattr(native, "separate"):
+            raise RuntimeError("rebuild the native C4 row extension for overlap checks")
         self.outputs = [np.empty((1026, 3), np.int64) for _ in layout.holds] if self.fast else []
 
     def configure(self, route):
@@ -469,8 +479,12 @@ class NativeRowCache:
                 if source is None or source.numel() != plan.payload:
                     source = self.views[offset] = self.slab[offset:offset+plan.payload]
             gpu = C4Plan(refs, ranges, scatter, source.numel(), plan.selected, cold * _ROW)
+            split = bool(into and desc)
+            if split:
+                split = self.native.separate(self.state, self.buffer, self.granule)
+                metrics.update(row_cache_overlap_candidates=1, row_cache_overlap_conflicts=int(not split))
             ready = perf_counter_ns()
-            if into and desc:
+            if split:
                 prior, transfer_ns, wait_ns, elapsed = self._mixed(
                     session, gpu, desc, consumer, dst, stream, offset, capacity)
                 active = True
@@ -535,7 +549,7 @@ class NativeRowCache:
     def snapshot(self):
         rows, held, peak, inserted, evicted, invalidated, size = self.native.stats(self.state)
         return dict(engine="native", fill=self.fill, templates_enabled=self.templates_enabled,
-                    fast_enabled=self.fast, overlap_min=self.overlap,
+                    fast_enabled=self.fast, overlap_min=self.overlap, overlap_granule=self.granule,
                     descriptor_scratch_bytes=sum(t.nbytes for t in self.outputs),
                     reuse_enabled=self.reuse, rows=rows, held_rows=held, pages=len(self.ids), peak_rows=peak,
                     capacity_rows=self.limit, capacity_bytes=self.limit * _ROW, window_bytes=self.window,

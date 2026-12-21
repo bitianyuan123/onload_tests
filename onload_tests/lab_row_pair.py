@@ -19,6 +19,7 @@ _SWITCHES = {
     "templates": ("HISPARSE_LAB_ROW_TEMPLATES", "0", "1"),
     "hybrid": ("HISPARSE_LAB_HYBRID", "0", "1"),
     "reuse": ("HISPARSE_LAB_ROW_REUSE", "0", "1"),
+    "slots": ("HISPARSE_LAB_WORKER_SLOTS", "0", "1"),
     "join": ("HISPARSE_LAB_JOIN_NEWEST", "0", "1"),
     "fast": ("HISPARSE_LAB_ROW_FAST", "0", "1"),
     "overlap": ("HISPARSE_LAB_ROW_OVERLAP_MIN", "0", "1"),
@@ -55,7 +56,7 @@ def _auto_options(a):
         raise ValueError("compare aK with fixed variants, not a switch ablation")
     if all(name.startswith("a") for name in a.variants):
         for key, (flag, _, _) in _SWITCHES.items():
-            if getattr(a, key) not in (None, _AUTO_FLAGS.get(flag), "auto"):
+            if key != "slots" and getattr(a, key) not in (None, _AUTO_FLAGS.get(flag), "auto"):
                 raise ValueError(f"--{key} conflicts with aK, use --row-routes to select candidates")
     if os.getenv("HISPARSE_LAB_PLAN") == "python":
         raise ValueError("automatic routing requires the native C4 planner")
@@ -225,6 +226,14 @@ def verify(a, name, path, switches):
             or s["reclaim"]["remaining"] or not s["worker"]["closed"]):
         raise ValueError("wrong source, placement, mode or incomplete cleanup")
     c, t = s.get("row_cache"), s["totals"]
+    if "HISPARSE_LAB_WORKER_SLOTS" in switches:
+        if bool(t.get("read_worker_slot_batches")) != (switches["HISPARSE_LAB_WORKER_SLOTS"] == "1"):
+            raise ValueError("Worker slot mode not exercised")
+    if c and c.get("overlap_min"):
+        if (c["overlap_granule"] != int(s["runtime"]["flags"]["HISPARSE_LAB_ROW_GRANULE"])
+                or t.get("row_cache_overlap_candidates", 0) !=
+                t.get("row_cache_overlap_tiles", 0) + t.get("row_cache_overlap_conflicts", 0)):
+            raise ValueError("unaccounted C4 overlap candidates")
     if name.startswith("a"):
         _verify_auto(a, s, budget)
         return s
@@ -259,7 +268,8 @@ _COUNTERS = ("read_selected_bytes", "direct_bytes", "direct_transfers", "direct_
              "row_cache_hits", "row_cache_misses", "row_cache_admissions", "row_cache_direct_rows",
              "row_cache_hit_copy_bytes", "row_cache_reused_bytes", "row_cache_fill_copy_bytes", "row_cache_plan_reuses",
              "row_cache_shape_reuses", "row_cache_plan_ns", "row_cache_assemble_ns",
-             "read_joined_calls", "row_cache_overlap_tiles", "row_cache_overlap_wait_ns", "row_cache_overlap_selected_bytes",
+             "read_worker_slot_batches", "read_joined_calls", "row_cache_overlap_candidates",
+             "row_cache_overlap_conflicts", "row_cache_overlap_tiles", "row_cache_overlap_wait_ns", "row_cache_overlap_selected_bytes",
              "direct_wr_count", "direct_sge_count",
              "direct_post_calls", "direct_cqe_count", "direct_poll_calls", "direct_empty_polls",
              "read_direct_h2d_bytes", "read_lab_hybrid_cold_bytes", *_AUTO_TILES.values(),
@@ -296,7 +306,7 @@ def _summarize_traffic(result, measurements, ablate):
                 deltas[phase][metric] = (mean(y - x for x, y in values)
                                          if all(x is not None and y is not None for x, y in values) else None)
         comparison["mean_paired_traffic_delta"] = deltas
-        counter = {"join": "read_joined_calls", "overlap": "row_cache_overlap_tiles",
+        counter = {"slots": "read_worker_slot_batches", "join": "read_joined_calls", "overlap": "row_cache_overlap_tiles",
                    "fill": "row_cache_direct_rows", "templates": "row_cache_template_reuses",
                    "hybrid": "read_lab_hybrid_cold_bytes", "reuse": "row_cache_reused_bytes"}.get(ablate)
         if counter:
@@ -322,6 +332,7 @@ def main(argv=None):
     p.add_argument("--fill", choices=("interleaved", "packed"))
     p.add_argument("--templates", choices=("0", "1"))
     p.add_argument("--reuse", choices=("0", "1"), help="reuse scratch contents with the native compact engine")
+    p.add_argument("--slots", choices=("0", "1"), help="plan Worker C4 slots natively")
     p.add_argument("--join", choices=("0", "1"), help="submit newest and historical C4 rows in one Worker call")
     p.add_argument("--fast", choices=("0", "1"), help="write native row descriptors directly to the consumer")
     p.add_argument("--overlap", help="mapped hot-row threshold for overlapping an URMA cold read (0..512)")
@@ -390,6 +401,7 @@ def main(argv=None):
                               routes=auto["routes"], requested_routes=a.row_routes.split(",") if a.row_routes else None)
             else:
                 actual = {key: cache.get(field, 0) for key, field in _EFFECTIVE.items()} if cache else {}
+            actual["slots"] = bool(summaries[label]["totals"].get("read_worker_slot_batches"))
             if effective.setdefault(label, actual) != actual:
                 raise ValueError("row cache path changed between rounds")
             slab.add(summaries[label]["direct_options"]["slab_bytes"])
@@ -397,7 +409,7 @@ def main(argv=None):
                 raise ValueError("unmatched host slab sizes")
         if a.ablate or a.compare_defaults:
             expected = {"engine", "reuse"} if a.compare_defaults else {a.ablate}
-            compared = set(_EFFECTIVE)
+            compared = set(_EFFECTIVE) | {"slots"}
             if a.compare_defaults:
                 compared.remove("fast")
             if {k for k in compared if effective["control"][k] != effective["candidate"][k]} != expected:

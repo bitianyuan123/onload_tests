@@ -30,7 +30,8 @@ class _HostReplay(HostConsumer):
 
 def _metrics(metrics):
     fields = ("direct_transfers", "direct_bytes", "direct_wr_count", "direct_sge_count", "direct_cqe_count",
-              "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges")
+              "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges",
+              "read_worker_slot_batches", "read_joined_calls")
     selected = {k: metrics.get(k, 0) for k in fields}
     selected.update((k, v) for k, v in metrics.items() if k.startswith(("direct_", "read_direct_", "row_cache_", "row_auto_")))
     return selected
@@ -56,11 +57,7 @@ def replay(cfg, config, a):
             sess.slab = torch.frombuffer(sess.slab, dtype=torch.uint8)
             return sess
 
-        template = lab.arguments(["--lab-root", str(a.lab_root), "--vllm-root", str(a.vllm_root),
-                                  "--arm", "exact", "--out", "."])
-        switches = lab._options(template)
-        switches.update(HISPARSE_PACKED_INTERVALS="0",
-                        HISPARSE_PRIVATE_TAIL_BYTES=str(37440 if a.tail == "private" else 0))
+        switches = lab._options(a, mock_direct=True)
         with (patch("hisparse_onload.lab_direct.open_direct", session),
               patch("hisparse_onload.lab_ranges.C4Consumer", _HostReplay),
               settings(switches), torch.inference_mode(), lab.source_tree(a.lab_root, a.vllm_root) as source):
@@ -76,7 +73,8 @@ def replay(cfg, config, a):
             with context as worker:
                 result, rows, _ = lab._arm(a, seq, work, resolver, pairs, pins, worker=worker)
             if worker:
-                check_worker(dict(result, worker=worker.evidence, device="cpu", arm=a.arm), rows)
+                check_worker(dict(result, worker=worker.evidence, device="cpu", arm=a.arm,
+                                  runtime=lab._runtime_profile(torch)), rows)
         result.update(arm=a.arm, placement=a.placement, sequence=a.sequence, tail_mode=a.tail)
         lab._check_direct_lifetime(result)
         _check_placement(result, a.steps // 4)
@@ -144,6 +142,8 @@ def main(argv=None):
         parser.error("row cache options require --row-cache-bytes")
     if os.environ.get("HISPARSE_LAB_HYBRID", "0") != "0":
         parser.error("the CPU model does not simulate the hybrid CUDA path")
+    if os.getenv("HISPARSE_LAB_JOIN_NEWEST") == "1" and not (args.exact_only or args.row_cache_bytes):
+        parser.error("joining the newest row requires --exact-only or a row cache")
     if args.source == "pool":
         if not args.pool_bytes or args.pool_bytes < 0 or args.pool_bytes % mmap.PAGESIZE:
             parser.error("--source pool requires a positive, page-aligned --pool-bytes")

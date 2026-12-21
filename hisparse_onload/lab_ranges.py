@@ -388,7 +388,8 @@ class DirectGather:
         if getattr(consumer, "hybrid", False) and (not self.row_cache or direct_fill):
             raise ValueError("hybrid consumption requires mapped row cache without direct fill")
         self.bindings, self.pending = {}, {}
-        self.fast_refs = {} if self.row_cache and self.row_cache.fast else None
+        self.worker_slots = environ.get("HISPARSE_LAB_WORKER_SLOTS", "0") == "1"
+        self.fast_refs = {} if self.worker_slots or (self.row_cache and self.row_cache.fast) else None
         self.consumers, self.next_slot = (consumer, second), 0
         self.trace = None
         self.native = self.fused_tiles = None
@@ -432,6 +433,8 @@ class DirectGather:
         self.drain()
         if self.native is None:
             self.native = planner_backend() == "native"
+            if self.worker_slots and (not self.native or not hasattr(_extension, "worker_plan")):
+                raise ValueError("rebuild the native C4 planner for Worker slots")
             self.fused_tiles = (self.pipeline == "tiled" and self.native and _native_tiles is not None
                                 and environ.get("HISPARSE_LAB_FUSED_TILES", "1") == "1")
         if self.fuse_h2d and self.consumer.window is None:
@@ -583,6 +586,45 @@ class DirectGather:
             counters.update(read_direct_visible_ns=visible - begin, read_submits=1, read_waits=1)
         return counters
 
+    def gather_slots(self, layer, destination, pairs, stream):
+        """Consume the Worker's physical slots before building Python per-page reads."""
+        from .private_tail import PrivateTail
+
+        started = perf_counter_ns()
+        if self.fast_refs is None or layer.layout != C4 or layer._tensor_layout(destination) != C4:
+            raise ValueError("unbound C4 Worker layout")
+        dst = layer._raw(destination)
+        tile = self.tile_pages if self.fused_tiles else 0
+        required, encoded = _extension.worker_plan(pairs, dst.numel(), _POLICIES.index(self.policy),
+                                                    self.overread_bps, tile)
+        refs, seen = [], set()
+        for block, mask in required:
+            layer._check_page(block)
+            page = layer.pages[block]
+            if page.users <= 0 or (mask & page.valid) != mask:
+                raise ValueError("unwritten or released Worker C4 rows")
+            ref, tx = page.ref, page.transfer
+            if isinstance(ref, PrivateTail):
+                return False
+            binding = self.fast_refs.get(id(ref)) or self.bindings.get(ref)
+            if binding is None or binding[0] is not tx.store:
+                raise ValueError("invalid or retired Lab C4 binding")
+            key = id(binding[2])
+            if key in seen:
+                return False  # The general path deduplicates shared CoW sources.
+            seen.add(key)
+            refs.append(binding[2])
+        if tile:
+            plan = [_unpack(refs[i:i + tile], part, self.slow)
+                    for i, part in zip(range(0, len(refs), tile), encoded, strict=True)]
+        else:
+            plan = _unpack(refs, encoded, self.slow)
+        planned = perf_counter_ns()
+        if self.trace is not None:
+            self.trace.append(("c4_plan", started, planned))
+        self._execute(tx, dst, plan, stream, started, planned, worker=True)
+        return True
+
     def gather(self, reads, *, stream):
         import torch
         from .private_tail import PrivateTail
@@ -638,7 +680,12 @@ class DirectGather:
                 self.trace.append(("private_tail", planned, perf_counter_ns()))
         if not groups:
             return
+        self._execute(tx, dst, plan, stream, started, planned)
+
+    def _execute(self, tx, dst, plan, stream, started, planned, *, worker=False):
         counters = Counter()
+        if worker:
+            counters["read_worker_slot_batches"] = 1
         split_tiles = self.pipeline == "tiled" and not self.fused_tiles
         if self.fused_tiles:
             parts = plan

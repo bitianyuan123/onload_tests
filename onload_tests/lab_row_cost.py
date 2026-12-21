@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from collections import defaultdict
 from math import isfinite
 from pathlib import Path
 from statistics import fmean
@@ -178,6 +179,32 @@ def report(root):
     return result
 
 
+def cold_profile(rows, cutoff):
+    """Exact C4 reads only. Count bytes that went through the session, including bypass."""
+    groups = defaultdict(list)
+    for row in rows:
+        m = row["metrics"]
+        n, remainder = divmod(m.get("direct_bytes", 0), 584)
+        transfers = m.get("direct_transfers", 0)
+        if remainder or bool(n) != bool(transfers) or not 0 <= transfers <= n:
+            raise ValueError("incomplete exact C4 traffic counters")
+        shape = "none" if n == 0 else "one" if n == 1 else "2-8" if n <= 8 else "9+"
+        groups[shape].append(row)
+    stats = {}
+    for shape, group in groups.items():
+        values = sorted(row["onload_ns"] for row in group)
+        n = len(values)
+        totals = {k: sum(r["metrics"].get(k, 0) for r in group)
+                  for k in ("direct_bytes", "direct_transfers", "direct_wr_count", "direct_sge_count",
+                            "direct_post_calls", "direct_cqe_count", "row_cache_hits", "row_auto_bypass_rows")}
+        stats[shape] = dict(steps=n, newest_steps=sum(bool(r["newest"]) for r in group),
+                            in_global_tail=sum(v >= cutoff for v in values),
+                            multi_transfer_steps=sum(r["metrics"].get("direct_transfers", 0) > 1 for r in group),
+                            p50_ns=values[(n - 1) // 2], p99_ns=values[(99 * n + 99) // 100 - 1],
+                            exploratory=n < 1000, totals=totals)
+    return stats
+
+
 def tail_slice(rows):
     if not rows:
         raise ValueError("empty tail population")
@@ -204,7 +231,7 @@ def tail_slice(rows):
                     multi_tile_steps=sum(r["metrics"].get("row_cache_tiles", 0) > 1 for r in group),
                     exclusive_means_ns={k: fmean(p[k] for p in parts) for k in _PARTS})
 
-    return dict(n=len(rows), p99_ns=cutoff, tail=summarize(tail),
+    return dict(n=len(rows), p99_ns=cutoff, tail=summarize(tail), cold_rows_per_step=cold_profile(rows, cutoff),
                 newest=summarize([r for r in rows if r["newest"]]),
                 history_only=summarize([r for r in rows if not r["newest"]]),
                 slowest=[dict(run=r["run"], step=r["step"], onload_ns=r["onload_ns"], newest=r["newest"],

@@ -599,6 +599,31 @@ PyObject *retire(PyObject *, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+PyObject *separate(PyObject *, PyObject *args) {
+    PyObject *handle, *slab;
+    int granule;
+    if (!PyArg_ParseTuple(args, "OOi", &handle, &slab, &granule)) return nullptr;
+    Cache *c = get(handle);
+    if (!c) return nullptr;
+    Buffer buffer;
+    if (!buffer.get(slab)) return nullptr;
+    if (c->pending < 0 || !c->mapped || !c->cold || granule <= 0 || (granule & (granule - 1)) ||
+        buffer.view.len < c->base + int64_t(c->slots.size()) * Width)
+        return invalid("invalid mapped C4 overlap");
+    const auto base = reinterpret_cast<uintptr_t>(buffer.view.buf);
+    const auto mask = ~uintptr_t(granule - 1);
+    const auto first = (base + c->offset) & mask;
+    const auto last = (base + c->offset + c->cold * Width - 1) & mask;
+    const auto touches = [&](int start, int size) {
+        return ((base + start) & mask) <= last && ((base + start + size - 1) & mask) >= first;
+    };
+    for (int i = 0; i < c->count; ++i) {
+        const auto &a = c->actions[i];
+        if (a.hit && (touches(a.value, Value) || touches(a.scale, Scale))) Py_RETURN_FALSE;
+    }
+    Py_RETURN_TRUE;
+}
+
 PyObject *configure(PyObject *, PyObject *args) {
     PyObject *handle;
     int mapped, direct, reuse;
@@ -635,6 +660,7 @@ PyMethodDef methods[] = {
     {"prepare_into", prepare<true>, METH_VARARGS, nullptr},
     {"commit", commit, METH_VARARGS, nullptr}, {"cancel", abortPlan, METH_O, nullptr},
     {"release", release, METH_VARARGS, nullptr}, {"retire", retire, METH_VARARGS, nullptr},
+    {"separate", separate, METH_VARARGS, nullptr},
     {"configure", configure, METH_VARARGS, nullptr},
     {"stats", stats, METH_O, nullptr}, {nullptr, nullptr, 0, nullptr}
 };

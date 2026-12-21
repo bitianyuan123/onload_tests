@@ -58,6 +58,25 @@ struct Planner {
         total += n;
     }
 
+    bool append(long page, long r, long slot, long capacity)
+    {
+        if ((slot / kRows) * kPitch + kValues + (slot % kRows + 1) * kScale > capacity) {
+            PyErr_SetString(PyExc_ValueError, "C4 destination exceeds buffer");
+            return false;
+        }
+        int key = int(page * kRows + r);
+        if (dest[slot] == key + 1) return true;
+        if (dest[slot]) {
+            PyErr_SetString(PyExc_ValueError, "conflicting C4 destination");
+            return false;
+        }
+        dest[slot] = key + 1;
+        if (count && items[count - 1].key > key) sorted = false;
+        items[count] = {key, count, int(slot)};
+        ++count;
+        return true;
+    }
+
     bool load(PyObject *groups, long capacity)
     {
         Object it(PyObject_GetIter(groups));
@@ -91,20 +110,7 @@ struct Planner {
                     PyErr_SetString(PyExc_ValueError, "C4 row or slot out of range");
                     return false;
                 }
-                if ((slot / kRows) * kPitch + kValues + (slot % kRows + 1) * kScale > capacity) {
-                    PyErr_SetString(PyExc_ValueError, "C4 destination exceeds buffer");
-                    return false;
-                }
-                int key = int(page * kRows + r);
-                if (dest[slot] == key + 1) continue;
-                if (dest[slot]) {
-                    PyErr_SetString(PyExc_ValueError, "conflicting C4 destination");
-                    return false;
-                }
-                dest[slot] = key + 1;
-                if (count && items[count - 1].key > key) sorted = false;
-                items[count] = {key, count, int(slot)};
-                ++count;
+                if (!append(page, r, slot, capacity)) return false;
             }
             if (PyErr_Occurred()) return false;
         }
@@ -193,6 +199,18 @@ struct Planner {
 
 thread_local std::unique_ptr<Planner> idle;
 
+std::unique_ptr<Planner> workspace()
+{
+    // PyIter_Next and __index__ can re-enter this module. Never lend an active workspace twice.
+    auto worker = std::move(idle);
+    if (worker)
+        new (worker.get()) Planner;
+    else
+        worker.reset(new (std::nothrow) Planner);
+    if (!worker) PyErr_NoMemory();
+    return worker;
+}
+
 template <bool Tiled>
 PyObject *plan(PyObject *, PyObject *args)
 {
@@ -204,20 +222,71 @@ PyObject *plan(PyObject *, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "invalid C4 range policy or tile size");
         return nullptr;
     }
-    // PyIter_Next and __index__ can re-enter this module. Never lend an active workspace twice.
-    auto worker = std::move(idle);
-    if (worker)
-        new (worker.get()) Planner;
-    else
-        worker.reset(new (std::nothrow) Planner);
-    if (!worker) return PyErr_NoMemory();
+    auto worker = workspace();
+    if (!worker) return nullptr;
     if (!worker->load(groups, capacity)) return nullptr;
     PyObject *result = worker->build(policy, bps, tile);
     idle = std::move(worker);
     return result;
 }
 
+// The Lab Worker reserves block zero on both sides. Return only logical
+// blocks and required row masks: authorization belongs to the live SourceLayer.
+PyObject *workerPlan(PyObject *, PyObject *args)
+{
+    PyObject *pairs;
+    long capacity;
+    int policy, bps, tile;
+    if (!PyArg_ParseTuple(args, "Oliii", &pairs, &capacity, &policy, &bps, &tile)) return nullptr;
+    constexpr int blocks = 65;
+    if (!PyList_CheckExact(pairs) || policy < Exact || policy > Adaptive || bps < 0 || bps > 10000 ||
+        tile < 0 || tile > blocks || PyList_GET_SIZE(pairs) == 0) {
+        PyErr_SetString(PyExc_ValueError, "invalid Worker C4 plan");
+        return nullptr;
+    }
+    auto worker = workspace();
+    if (!worker) return nullptr;
+    int order[blocks]{}, ids[blocks + 1]{};
+    uint64_t masks[blocks]{};
+    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(pairs); ++i) {
+        PyObject *pair = PyList_GET_ITEM(pairs, i);
+        if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2 ||
+            !PyLong_CheckExact(PyTuple_GET_ITEM(pair, 0)) || !PyLong_CheckExact(PyTuple_GET_ITEM(pair, 1))) {
+            PyErr_SetString(PyExc_TypeError, "expected two integer Worker slots");
+            return nullptr;
+        }
+        long src = PyLong_AsLong(PyTuple_GET_ITEM(pair, 0));
+        if (PyErr_Occurred()) return nullptr;
+        long target = PyLong_AsLong(PyTuple_GET_ITEM(pair, 1));
+        if (PyErr_Occurred()) return nullptr;
+        if (src < kRows || src >= (blocks + 1) * kRows || target < kRows || target >= kRows + kSlots) {
+            PyErr_SetString(PyExc_ValueError, "reserved or out-of-range Worker C4 slot");
+            return nullptr;
+        }
+        int block = int(src / kRows), row = int(src % kRows), slot = int(target) - kRows;
+        if (!ids[block]) {
+            order[worker->pages] = block;
+            ids[block] = ++worker->pages;
+        }
+        int page = ids[block] - 1;
+        masks[page] |= uint64_t(1) << row;
+        if (!worker->append(page, row, slot, capacity)) return nullptr;
+    }
+    Object required(PyTuple_New(worker->pages));
+    if (!required) return nullptr;
+    for (int i = 0; i < worker->pages; ++i) {
+        auto entry = Py_BuildValue("(iK)", order[i], static_cast<unsigned long long>(masks[i]));
+        if (!entry) return nullptr;
+        PyTuple_SET_ITEM(required.get(), i, entry);
+    }
+    Object result(worker->build(policy, bps, tile));
+    idle = std::move(worker);
+    if (!result) return nullptr;
+    return PyTuple_Pack(2, required.get(), result.get());
+}
+
 PyMethodDef methods[] = {
+    {"worker_plan", workerPlan, METH_VARARGS, "Plan physical Worker C4 slots with per-block valid masks."},
     {"plan", plan<false>, METH_VARARGS, "Build a checked C4 transfer and scatter plan."},
     {"plan_tiles", plan<true>, METH_VARARGS, "Build page tiles with one global overread budget."},
     {nullptr, nullptr, 0, nullptr}};

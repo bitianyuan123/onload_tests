@@ -1,0 +1,2444 @@
+{
+  "baseline": "66a6b874cbc89f159358dae812300a71f9958643",
+  "evidence": {
+    "source_sha256": {
+      "versions.txt": "b57dafd77da0cb5a448c462488d5eec062129c3fcc74bd72bd9e583453560b6e",
+      "README.md": "8ddaa5027cac2f245076c30d360b9e7b98ce987cc18ac8a5b0e5b4ad11642e1b",
+      "field-originals-hashes.txt": "19e5a5e4ba7ccace70e6f142b5fea29b59d82b7601e27fcf7b19798870249877",
+      "rounds-fixed.csv": "e369a1de8f88798bba67db0e2c3cf1d043d0c2ac98da76a20cf4d5425d329071",
+      "rounds-decode.csv": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rounds-final.csv": "c4094fe4a5f4f36a4a6927298b34a6e8ab9f3a87793fc40bdffa3f13640543b4",
+      "rounds-holdout.csv": "062e2a568acc89268f52277ccc9e8ae0f2b94b4e71e6541a52bceb819b5211ab",
+      "rounds-planner-cross.csv": "1485c06e7f892a73ae78e50c24efbc03d000ed7b746daf0a83e5c0f469049798",
+      "rounds-ext-gpu.csv": "bbaf7dc8c89033667e801aa693eeb6fca8cb1d9044d9a29d2d8153d6a85f5a00",
+      "rounds-ext-policies.csv": "131e4251c3ad80604338d5c555fc283ff2d6a6f9a423e21796424a9c6e7ef2dd",
+      "rounds-ext-pipe.csv": "d31b565802638c74b56ae6bc43f107a2c916e645d2c555edb17f33fa7822760a",
+      "rounds-ext-sdk.csv": "27967b13ac8c14f467ca2c9a74d6b1e2fe661c5c314c2e7bb5fa84b6403a02bf",
+      "rounds-ext-tails.csv": "bb454a2cadc36f14404fb4546821eda5064b46bd3a9d408dc5a10f8637a95500",
+      "profile-summary.md": "246f3d59be1c6ad150770eac15f7ca6568c7b60154db3b7d0f3a290312cf5314",
+      "profile-deep.md": "9c0f4713169fc3a1c724e641ecac88035b26272699637b7d2317731096cf8ec9",
+      "slow-normal-samples.csv": "2a355f456b1eda333a46565f5ede542fe518146bf60313a61401fea0cc5ec81c",
+      "report-sanitized.md": "2c03bb48399d2564a4af113edbf8bde33765889daf2160921704fc3b683a21cf",
+      "tiles-scan.csv": "81205403f40c1b97c561c56b2227f56972b7ae39755ad4b869736bbf05696db1",
+      "ablations.csv": "8490e4a553378a9cf6f0ebd071552c3bf8d084e9dd4432ee41b220f7edf70ce9"
+    },
+    "index_line_mismatches": {
+      "rounds-decode.csv": {
+        "indexed": 10,
+        "actual": 0
+      }
+    },
+    "field_hashes_listed_but_originals_not_supplied": 16,
+    "empty_campaigns": [
+      "decode"
+    ],
+    "physical_urma_verified": null
+  },
+  "method": {
+    "unit": "ns",
+    "difference": "candidate minus baseline within the same group and round",
+    "active": "decode steps 2..128 for per-run percentiles and CPU; fixed uses the repeated second step",
+    "with_write": "per-step wall plus incremental write; sequence_per_step includes final tail drain",
+    "ci": "95% percentile bootstrap of the mean paired run difference, at least 8 complete pairs",
+    "resampling_unit": "whole process pair",
+    "draws": 2000,
+    "seed": 4090,
+    "pooled_bounds": "127 active steps/round, nearest-rank p99. Bounds are not estimates."
+  },
+  "groups": {
+    "fixed": {
+      "rounds": 1,
+      "mean_of_run_metrics_ns": {
+        "hbm": {
+          "onload_p50_ns": 120,
+          "onload_p99_ns": 180,
+          "wall_p99_ns": 332290,
+          "cpu_mean_ns": 290706,
+          "with_write_p99_ns": 332290,
+          "sequence_per_step_ns": 289798
+        },
+        "local": {
+          "onload_p50_ns": 304350,
+          "onload_p99_ns": 354930,
+          "wall_p99_ns": 825600,
+          "cpu_mean_ns": 744514,
+          "with_write_p99_ns": 825600,
+          "sequence_per_step_ns": 761445
+        },
+        "mapped": {
+          "onload_p50_ns": 319930,
+          "onload_p99_ns": 369870,
+          "wall_p99_ns": 773090,
+          "cpu_mean_ns": 714087,
+          "with_write_p99_ns": 773090,
+          "sequence_per_step_ns": 713666
+        },
+        "native": {
+          "onload_p50_ns": 9720,
+          "onload_p99_ns": 10640,
+          "wall_p99_ns": 377120,
+          "cpu_mean_ns": 331810,
+          "with_write_p99_ns": 377120,
+          "sequence_per_step_ns": 330548
+        },
+        "pinned": {
+          "onload_p50_ns": 257630,
+          "onload_p99_ns": 300510,
+          "wall_p99_ns": 699749,
+          "cpu_mean_ns": 646303,
+          "with_write_p99_ns": 699749,
+          "sequence_per_step_ns": 645610
+        },
+        "read": {
+          "onload_p50_ns": 358799,
+          "onload_p99_ns": 421020,
+          "wall_p99_ns": 932219,
+          "cpu_mean_ns": 810064,
+          "with_write_p99_ns": 932219,
+          "sequence_per_step_ns": 827493
+        },
+        "write": {
+          "onload_p50_ns": 491730,
+          "onload_p99_ns": 570889,
+          "wall_p99_ns": 1110699,
+          "cpu_mean_ns": 892072,
+          "with_write_p99_ns": 1110699,
+          "sequence_per_step_ns": 1001007
+        }
+      }
+    },
+    "decode": {
+      "rounds": 0,
+      "mean_of_run_metrics_ns": {}
+    },
+    "final": {
+      "rounds": 8,
+      "mean_of_run_metrics_ns": {
+        "hbm": {
+          "onload_p50_ns": 127.5,
+          "onload_p99_ns": 280,
+          "wall_p99_ns": 373607,
+          "cpu_mean_ns": 303957,
+          "with_write_p99_ns": 373607,
+          "sequence_per_step_ns": 304234
+        },
+        "local": {
+          "onload_p50_ns": 317231.125,
+          "onload_p99_ns": 529812.25,
+          "wall_p99_ns": 1090273.625,
+          "cpu_mean_ns": 826896,
+          "with_write_p99_ns": 6386508,
+          "sequence_per_step_ns": 2047254
+        },
+        "local-combined": {
+          "onload_p50_ns": 271064.75,
+          "onload_p99_ns": 570809.625,
+          "wall_p99_ns": 1145970.875,
+          "cpu_mean_ns": 804844.75,
+          "with_write_p99_ns": 1681671.75,
+          "sequence_per_step_ns": 931900.25
+        },
+        "native": {
+          "onload_p50_ns": 10593.75,
+          "onload_p99_ns": 211542.375,
+          "wall_p99_ns": 615655.875,
+          "cpu_mean_ns": 403396.875,
+          "with_write_p99_ns": 879306.875,
+          "sequence_per_step_ns": 461039.75
+        },
+        "read": {
+          "onload_p50_ns": 371724.875,
+          "onload_p99_ns": 613019.625,
+          "wall_p99_ns": 1195105.625,
+          "cpu_mean_ns": 897321.25,
+          "with_write_p99_ns": 12106216.25,
+          "sequence_per_step_ns": 3372252.75
+        },
+        "read-combined": {
+          "onload_p50_ns": 321056.125,
+          "onload_p99_ns": 626894.75,
+          "wall_p99_ns": 1186123,
+          "cpu_mean_ns": 857328.75,
+          "with_write_p99_ns": 1727305.25,
+          "sequence_per_step_ns": 1006181
+        },
+        "write": {
+          "onload_p50_ns": 510551,
+          "onload_p99_ns": 935273.125,
+          "wall_p99_ns": 1531432.875,
+          "cpu_mean_ns": 948141.25,
+          "with_write_p99_ns": 12261808.625,
+          "sequence_per_step_ns": 3531082.625
+        },
+        "write-combined": {
+          "onload_p50_ns": 459764.375,
+          "onload_p99_ns": 776950.625,
+          "wall_p99_ns": 1356413,
+          "cpu_mean_ns": 904101.625,
+          "with_write_p99_ns": 1883474.125,
+          "sequence_per_step_ns": 1159859.75
+        }
+      },
+      "paired": {
+        "hbm_minus_native": {
+          "onload_p50_ns": {
+            "mean_delta_ns": -10466.25,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -10876.25,
+              -10097.5
+            ],
+            "paired_deltas_ns": [
+              -10450,
+              -9900,
+              -11000,
+              -11610,
+              -10630,
+              -10180,
+              -10250,
+              -9710
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": -211262.375,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -221091.25,
+              -202715.0
+            ],
+            "paired_deltas_ns": [
+              -207760,
+              -219720,
+              -240700,
+              -218170,
+              -208020,
+              -201980,
+              -200740,
+              -193009
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": -242048.875,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -280893.875,
+              -204891.375
+            ],
+            "paired_deltas_ns": [
+              -266411,
+              -232419,
+              -341841,
+              -272991,
+              -286539,
+              -166670,
+              -195341,
+              -174179
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": -99439.875,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -119327.625,
+              -79389.625
+            ],
+            "paired_deltas_ns": [
+              -111092,
+              -64510,
+              -136457,
+              -140126,
+              -113961,
+              -70923,
+              -98925,
+              -59525
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": -505699.875,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -551867.5,
+              -462455.375
+            ],
+            "paired_deltas_ns": [
+              -510671,
+              -442929,
+              -622591,
+              -573671,
+              -536879,
+              -487689,
+              -459120,
+              -412049
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": -156805.75,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -178566.0,
+              -135365.375
+            ],
+            "paired_deltas_ns": [
+              -167552,
+              -120027,
+              -196487,
+              -201807,
+              -172024,
+              -128303,
+              -154269,
+              -113977
+            ]
+          }
+        },
+        "local_minus_native": {
+          "onload_p50_ns": {
+            "mean_delta_ns": 306637.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              300663.75,
+              312148.5
+            ],
+            "paired_deltas_ns": [
+              296880,
+              318610,
+              306770,
+              300450,
+              294930,
+              315469,
+              312100,
+              307890
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 318269.875,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              307999.625,
+              329325.0
+            ],
+            "paired_deltas_ns": [
+              326460,
+              293679,
+              300240,
+              309500,
+              327220,
+              316080,
+              327340,
+              345640
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 474617.75,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              445146.25,
+              500553.375
+            ],
+            "paired_deltas_ns": [
+              477960,
+              471731,
+              381800,
+              472600,
+              466161,
+              475609,
+              517870,
+              533211
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": 423499.125,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              405980.625,
+              440550.375
+            ],
+            "paired_deltas_ns": [
+              419583,
+              463836,
+              393315,
+              383975,
+              407414,
+              430722,
+              449864,
+              439284
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": 5507201.125,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              5294320.0,
+              5749169.875
+            ],
+            "paired_deltas_ns": [
+              6123947,
+              5828858,
+              5225577,
+              5369597,
+              5119278,
+              5629937,
+              5580577,
+              5179838
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": 1586214.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              1536361.625,
+              1636851.25
+            ],
+            "paired_deltas_ns": [
+              1682950,
+              1667821,
+              1533094,
+              1510917,
+              1517239,
+              1657585,
+              1615575,
+              1504533
+            ]
+          }
+        },
+        "local-combined_minus_native": {
+          "onload_p50_ns": {
+            "mean_delta_ns": 260471,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              256664.875,
+              264909.875
+            ],
+            "paired_deltas_ns": [
+              262259,
+              273490,
+              266930,
+              254700,
+              255770,
+              255040,
+              259140,
+              256439
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 359267.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              345783.625,
+              374437.375
+            ],
+            "paired_deltas_ns": [
+              338660,
+              381710,
+              349559,
+              329970,
+              354020,
+              357560,
+              363149,
+              399510
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 530315,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              499606.0,
+              560260.5
+            ],
+            "paired_deltas_ns": [
+              529220,
+              593291,
+              452809,
+              482440,
+              519491,
+              540850,
+              538889,
+              585530
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": 401447.875,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              385480.75,
+              418657.0
+            ],
+            "paired_deltas_ns": [
+              408492,
+              450457,
+              372650,
+              368377,
+              388839,
+              397721,
+              406740,
+              418307
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": 802364.875,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              757768.125,
+              853763.625
+            ],
+            "paired_deltas_ns": [
+              783989,
+              943440,
+              725859,
+              774450,
+              759550,
+              727631,
+              863100,
+              840900
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": 470860.5,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              455118.0,
+              488176.5
+            ],
+            "paired_deltas_ns": [
+              476445,
+              521318,
+              447660,
+              435801,
+              455563,
+              467754,
+              478548,
+              483795
+            ]
+          }
+        },
+        "read_minus_native": {
+          "onload_p50_ns": {
+            "mean_delta_ns": 361131.125,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              356838.75,
+              366027.125
+            ],
+            "paired_deltas_ns": [
+              359200,
+              354120,
+              375100,
+              354700,
+              357870,
+              361960,
+              369450,
+              356649
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 401477.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              393861.0,
+              408911.125
+            ],
+            "paired_deltas_ns": [
+              395499,
+              394880,
+              406390,
+              380300,
+              415150,
+              415140,
+              399269,
+              405190
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 579449.75,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              560729.875,
+              597895.875
+            ],
+            "paired_deltas_ns": [
+              551140,
+              558861,
+              617649,
+              542670,
+              560480,
+              589609,
+              619499,
+              595690
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": 493924.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              481971.875,
+              505683.875
+            ],
+            "paired_deltas_ns": [
+              489864,
+              494159,
+              498130,
+              460446,
+              495426,
+              498604,
+              527915,
+              486851
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": 11226909.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              11014928.625,
+              11446982.375
+            ],
+            "paired_deltas_ns": [
+              10891224,
+              10860406,
+              11093255,
+              11281925,
+              10892775,
+              11589733,
+              11634173,
+              11571784
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": 2911213,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              2871108.125,
+              2959329.5
+            ],
+            "paired_deltas_ns": [
+              2832735,
+              2832919,
+              2894541,
+              2934289,
+              2893796,
+              2930877,
+              2924610,
+              3045937
+            ]
+          }
+        },
+        "read-combined_minus_native": {
+          "onload_p50_ns": {
+            "mean_delta_ns": 310462.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              307222.25,
+              314199.875
+            ],
+            "paired_deltas_ns": [
+              307100,
+              309000,
+              322360,
+              303220,
+              311620,
+              308939,
+              308780,
+              312680
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 415352.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              402909.0,
+              428585.75
+            ],
+            "paired_deltas_ns": [
+              387240,
+              403140,
+              428590,
+              413630,
+              407920,
+              426689,
+              451929,
+              403681
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 570467.125,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              542584.5,
+              600095.875
+            ],
+            "paired_deltas_ns": [
+              516719,
+              555131,
+              558319,
+              603719,
+              528300,
+              642859,
+              613160,
+              545530
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": 453931.875,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              444667.125,
+              461889.75
+            ],
+            "paired_deltas_ns": [
+              451578,
+              466248,
+              450322,
+              426260,
+              446655,
+              459285,
+              462777,
+              468330
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": 847998.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              811225.5,
+              882399.75
+            ],
+            "paired_deltas_ns": [
+              781529,
+              852640,
+              878979,
+              817619,
+              880840,
+              764140,
+              924540,
+              883700
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": 545141.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              533876.75,
+              554476.375
+            ],
+            "paired_deltas_ns": [
+              549231,
+              554872,
+              543432,
+              509713,
+              541012,
+              546348,
+              551787,
+              564735
+            ]
+          }
+        },
+        "write_minus_native": {
+          "onload_p50_ns": {
+            "mean_delta_ns": 499957.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              491966.25,
+              507053.5
+            ],
+            "paired_deltas_ns": [
+              477290,
+              499540,
+              505109,
+              486610,
+              509789,
+              506570,
+              511140,
+              503610
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 723730.75,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              700229.75,
+              746009.375
+            ],
+            "paired_deltas_ns": [
+              663400,
+              730659,
+              681599,
+              728139,
+              720260,
+              778539,
+              735660,
+              751590
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 915777,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              866123.0,
+              961293.625
+            ],
+            "paired_deltas_ns": [
+              855139,
+              953600,
+              777639,
+              888389,
+              941560,
+              980349,
+              918590,
+              1010950
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": 544744.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              521862.875,
+              567930.0
+            ],
+            "paired_deltas_ns": [
+              539121,
+              586092,
+              502285,
+              496343,
+              600116,
+              534816,
+              555533,
+              543649
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": 11382501.75,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              11068166.375,
+              11699394.625
+            ],
+            "paired_deltas_ns": [
+              11015144,
+              11879565,
+              11141555,
+              11472984,
+              12214265,
+              11089044,
+              10690414,
+              11557043
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": 3070042.875,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              3016692.5,
+              3123656.875
+            ],
+            "paired_deltas_ns": [
+              2952622,
+              3129004,
+              3009905,
+              3071281,
+              3188711,
+              3051959,
+              2995573,
+              3161288
+            ]
+          }
+        },
+        "write-combined_minus_native": {
+          "onload_p50_ns": {
+            "mean_delta_ns": 449170.625,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              442626.75,
+              455123.5
+            ],
+            "paired_deltas_ns": [
+              435979,
+              450479,
+              455140,
+              458959,
+              436299,
+              447650,
+              462350,
+              446509
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 565408.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              552159.625,
+              585811.0
+            ],
+            "paired_deltas_ns": [
+              561119,
+              545650,
+              541720,
+              563359,
+              566709,
+              553189,
+              627730,
+              563790
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 740757.125,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              708036.25,
+              783396.75
+            ],
+            "paired_deltas_ns": [
+              719049,
+              707600,
+              656080,
+              736979,
+              736170,
+              753460,
+              865959,
+              750760
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": 500704.75,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              490077.875,
+              514565.375
+            ],
+            "paired_deltas_ns": [
+              504491,
+              504222,
+              493825,
+              486704,
+              487988,
+              481131,
+              540563,
+              506714
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": 1004167.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              959181.0,
+              1048953.125
+            ],
+            "paired_deltas_ns": [
+              1003370,
+              1069771,
+              933109,
+              982879,
+              978570,
+              896790,
+              1094309,
+              1074540
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": 698820,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              685607.375,
+              714441.625
+            ],
+            "paired_deltas_ns": [
+              683946,
+              707666,
+              699077,
+              690401,
+              675172,
+              680191,
+              744376,
+              709731
+            ]
+          }
+        },
+        "local-combined_minus_local": {
+          "onload_p50_ns": {
+            "mean_delta_ns": -46166.375,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -51720.125,
+              -40829.0
+            ],
+            "paired_deltas_ns": [
+              -34621,
+              -45120,
+              -39840,
+              -45750,
+              -39160,
+              -60429,
+              -52960,
+              -51451
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 40997.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              27067.25,
+              56486.25
+            ],
+            "paired_deltas_ns": [
+              12200,
+              88031,
+              49319,
+              20470,
+              26800,
+              41480,
+              35809,
+              53870
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 55697.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              35139.25,
+              77267.5
+            ],
+            "paired_deltas_ns": [
+              51260,
+              121560,
+              71009,
+              9840,
+              53330,
+              65241,
+              21019,
+              52319
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": -22051.25,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -29496.125,
+              -15832.75
+            ],
+            "paired_deltas_ns": [
+              -11091,
+              -13379,
+              -20665,
+              -15598,
+              -18575,
+              -33001,
+              -43124,
+              -20977
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": -4704836.25,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -4934993.75,
+              -4502556.625
+            ],
+            "paired_deltas_ns": [
+              -5339958,
+              -4885418,
+              -4499718,
+              -4595147,
+              -4359728,
+              -4902306,
+              -4717477,
+              -4338938
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": -1115353.75,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -1158958.875,
+              -1072180.75
+            ],
+            "paired_deltas_ns": [
+              -1206505,
+              -1146503,
+              -1085434,
+              -1075116,
+              -1061676,
+              -1189831,
+              -1137027,
+              -1020738
+            ]
+          }
+        },
+        "read-combined_minus_read": {
+          "onload_p50_ns": {
+            "mean_delta_ns": -50668.75,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -54481.375,
+              -47343.5
+            ],
+            "paired_deltas_ns": [
+              -52100,
+              -45120,
+              -52740,
+              -51480,
+              -46250,
+              -53021,
+              -60670,
+              -43969
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 13875.125,
+            "improved_pairs": 3,
+            "paired_ci95_ns": [
+              1006.625,
+              28302.625
+            ],
+            "paired_deltas_ns": [
+              -8259,
+              8260,
+              22200,
+              33330,
+              -7230,
+              11549,
+              52660,
+              -1509
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": -8982.625,
+            "improved_pairs": 6,
+            "paired_ci95_ns": [
+              -35574.875,
+              20082.375
+            ],
+            "paired_deltas_ns": [
+              -34421,
+              -3730,
+              -59330,
+              61049,
+              -32180,
+              53250,
+              -6339,
+              -50160
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": -39992.5,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -49367.875,
+              -30896.625
+            ],
+            "paired_deltas_ns": [
+              -38286,
+              -27911,
+              -47808,
+              -34186,
+              -48771,
+              -39319,
+              -65138,
+              -18521
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": -10378911,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -10596323.875,
+              -10161480.0
+            ],
+            "paired_deltas_ns": [
+              -10109695,
+              -10007766,
+              -10214276,
+              -10464306,
+              -10011935,
+              -10825593,
+              -10709633,
+              -10688084
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": -2366071.75,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -2410995.875,
+              -2323725.5
+            ],
+            "paired_deltas_ns": [
+              -2283504,
+              -2278047,
+              -2351109,
+              -2424576,
+              -2352784,
+              -2384529,
+              -2372823,
+              -2481202
+            ]
+          }
+        },
+        "write-combined_minus_write": {
+          "onload_p50_ns": {
+            "mean_delta_ns": -50786.625,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -59575.25,
+              -41935.625
+            ],
+            "paired_deltas_ns": [
+              -41311,
+              -49061,
+              -49969,
+              -27651,
+              -73490,
+              -58920,
+              -48790,
+              -57101
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": -158322.5,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -184858.375,
+              -131194.25
+            ],
+            "paired_deltas_ns": [
+              -102281,
+              -185009,
+              -139879,
+              -164780,
+              -153551,
+              -225350,
+              -107930,
+              -187800
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": -175019.875,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -218489.625,
+              -127339.25
+            ],
+            "paired_deltas_ns": [
+              -136090,
+              -246000,
+              -121559,
+              -151410,
+              -205390,
+              -226889,
+              -52631,
+              -260190
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": -44039.625,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -68372.625,
+              -21764.125
+            ],
+            "paired_deltas_ns": [
+              -34630,
+              -81870,
+              -8460,
+              -9639,
+              -112128,
+              -53685,
+              -14970,
+              -36935
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": -10378334.5,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -10696962.125,
+              -10056882.0
+            ],
+            "paired_deltas_ns": [
+              -10011774,
+              -10809794,
+              -10208446,
+              -10490105,
+              -11235695,
+              -10192254,
+              -9596105,
+              -10482503
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": -2371222.875,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -2428077.5,
+              -2313009.75
+            ],
+            "paired_deltas_ns": [
+              -2268676,
+              -2421338,
+              -2310828,
+              -2380880,
+              -2513539,
+              -2371768,
+              -2251197,
+              -2451557
+            ]
+          }
+        },
+        "read_minus_local": {
+          "onload_p50_ns": {
+            "mean_delta_ns": 54493.75,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              47427.5,
+              61030.0
+            ],
+            "paired_deltas_ns": [
+              62320,
+              35510,
+              68330,
+              54250,
+              62940,
+              46491,
+              57350,
+              48759
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 83207.375,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              71738.25,
+              93862.5
+            ],
+            "paired_deltas_ns": [
+              69039,
+              101201,
+              106150,
+              70800,
+              87930,
+              99060,
+              71929,
+              59550
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 104832,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              77144.5,
+              144403.25
+            ],
+            "paired_deltas_ns": [
+              73180,
+              87130,
+              235849,
+              70070,
+              94319,
+              114000,
+              101629,
+              62479
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": 70425.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              55106.875,
+              85010.75
+            ],
+            "paired_deltas_ns": [
+              70281,
+              30323,
+              104815,
+              76471,
+              88012,
+              67882,
+              78051,
+              47567
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": 5719708.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              5332547.375,
+              6044662.0
+            ],
+            "paired_deltas_ns": [
+              4767277,
+              5031548,
+              5867678,
+              5912328,
+              5773497,
+              5959796,
+              6053596,
+              6391946
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": 1324998.75,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              1239789.75,
+              1411967.625
+            ],
+            "paired_deltas_ns": [
+              1149785,
+              1165098,
+              1361447,
+              1423372,
+              1376557,
+              1273292,
+              1309035,
+              1541404
+            ]
+          }
+        },
+        "write_minus_read": {
+          "onload_p50_ns": {
+            "mean_delta_ns": 138826.125,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              131546.25,
+              145583.875
+            ],
+            "paired_deltas_ns": [
+              118090,
+              145420,
+              130009,
+              131910,
+              151919,
+              144610,
+              141690,
+              146961
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 322253.5,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              299909.875,
+              343345.375
+            ],
+            "paired_deltas_ns": [
+              267901,
+              335779,
+              275209,
+              347839,
+              305110,
+              363399,
+              336391,
+              346400
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": 336327.25,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              278139.875,
+              382143.625
+            ],
+            "paired_deltas_ns": [
+              303999,
+              394739,
+              159990,
+              345719,
+              381080,
+              390740,
+              299091,
+              415260
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": 50820,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              30370.5,
+              72368.875
+            ],
+            "paired_deltas_ns": [
+              49257,
+              91933,
+              4155,
+              35897,
+              104690,
+              36212,
+              27618,
+              56798
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": 155592.375,
+            "improved_pairs": 3,
+            "paired_ci95_ns": [
+              -309664.625,
+              617843.75
+            ],
+            "paired_deltas_ns": [
+              123920,
+              1019159,
+              48300,
+              191059,
+              1321490,
+              -500689,
+              -943759,
+              -14741
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": 158829.875,
+            "improved_pairs": 0,
+            "paired_ci95_ns": [
+              108809.5,
+              211550.625
+            ],
+            "paired_deltas_ns": [
+              119887,
+              296085,
+              115364,
+              136992,
+              294915,
+              121082,
+              70963,
+              115351
+            ]
+          }
+        }
+      }
+    },
+    "holdout": {
+      "rounds": 2,
+      "mean_of_run_metrics_ns": {
+        "read": {
+          "onload_p50_ns": 373245,
+          "onload_p99_ns": 603429.5,
+          "wall_p99_ns": 1186264.5,
+          "cpu_mean_ns": 900573.5,
+          "with_write_p99_ns": 11638534.5,
+          "sequence_per_step_ns": 3230704.5
+        },
+        "read-combined": {
+          "onload_p50_ns": 318370,
+          "onload_p99_ns": 627210,
+          "wall_p99_ns": 1174310,
+          "cpu_mean_ns": 857072,
+          "with_write_p99_ns": 1670839,
+          "sequence_per_step_ns": 1007257
+        }
+      },
+      "paired": {
+        "read-combined_minus_read": {
+          "onload_p50_ns": {
+            "mean_delta_ns": -54875,
+            "improved_pairs": 2,
+            "paired_ci95_ns": null,
+            "paired_deltas_ns": [
+              -55460,
+              -54290
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": 23780.5,
+            "improved_pairs": 0,
+            "paired_ci95_ns": null,
+            "paired_deltas_ns": [
+              35920,
+              11641
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": -11954.5,
+            "improved_pairs": 2,
+            "paired_ci95_ns": null,
+            "paired_deltas_ns": [
+              -2210,
+              -21699
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": -43501.5,
+            "improved_pairs": 2,
+            "paired_ci95_ns": null,
+            "paired_deltas_ns": [
+              -45765,
+              -41238
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": -9967695.5,
+            "improved_pairs": 2,
+            "paired_ci95_ns": null,
+            "paired_deltas_ns": [
+              -10201445,
+              -9733946
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": -2223447.5,
+            "improved_pairs": 2,
+            "paired_ci95_ns": null,
+            "paired_deltas_ns": [
+              -2256277,
+              -2190618
+            ]
+          }
+        }
+      }
+    },
+    "planner-cross": {
+      "rounds": 8,
+      "mean_of_run_metrics_ns": {
+        "candidate": {
+          "onload_p50_ns": 374024.875,
+          "onload_p99_ns": 620287.375,
+          "wall_p99_ns": 1201309.625,
+          "cpu_mean_ns": 901438.125,
+          "with_write_p99_ns": 11368812.375,
+          "sequence_per_step_ns": 3240743.25
+        },
+        "control": {
+          "onload_p50_ns": 635269.75,
+          "onload_p99_ns": 902393.25,
+          "wall_p99_ns": 1501980.375,
+          "cpu_mean_ns": 1170857.625,
+          "with_write_p99_ns": 12108859.125,
+          "sequence_per_step_ns": 3597829.25
+        }
+      },
+      "paired": {
+        "candidate_minus_control": {
+          "onload_p50_ns": {
+            "mean_delta_ns": -261244.875,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -266482.625,
+              -256409.5
+            ],
+            "paired_deltas_ns": [
+              -259319,
+              -258379,
+              -275171,
+              -251000,
+              -256610,
+              -257440,
+              -272890,
+              -259150
+            ]
+          },
+          "onload_p99_ns": {
+            "mean_delta_ns": -282105.875,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -315294.875,
+              -252511.875
+            ],
+            "paired_deltas_ns": [
+              -304491,
+              -237900,
+              -266780,
+              -296099,
+              -225379,
+              -239759,
+              -367960,
+              -318479
+            ]
+          },
+          "wall_p99_ns": {
+            "mean_delta_ns": -300670.75,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -376729.75,
+              -237439.25
+            ],
+            "paired_deltas_ns": [
+              -262561,
+              -185179,
+              -251539,
+              -348669,
+              -219429,
+              -228320,
+              -495869,
+              -413800
+            ]
+          },
+          "cpu_mean_ns": {
+            "mean_delta_ns": -269419.5,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -283128.875,
+              -256377.5
+            ],
+            "paired_deltas_ns": [
+              -248445,
+              -259324,
+              -305541,
+              -270996,
+              -246558,
+              -279145,
+              -290498,
+              -254849
+            ]
+          },
+          "with_write_p99_ns": {
+            "mean_delta_ns": -740046.75,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -1087601.625,
+              -422798.0
+            ],
+            "paired_deltas_ns": [
+              -1576799,
+              -238890,
+              -76909,
+              -899759,
+              -1177929,
+              -1036760,
+              -545109,
+              -368219
+            ]
+          },
+          "sequence_per_step_ns": {
+            "mean_delta_ns": -357086,
+            "improved_pairs": 8,
+            "paired_ci95_ns": [
+              -442504.625,
+              -274494.375
+            ],
+            "paired_deltas_ns": [
+              -560342,
+              -232905,
+              -225163,
+              -345472,
+              -419457,
+              -449462,
+              -423629,
+              -200258
+            ]
+          }
+        }
+      }
+    },
+    "gpu": {
+      "rounds": 1,
+      "mean_of_run_metrics_ns": {
+        "local": {
+          "onload_p50_ns": 321670,
+          "onload_p99_ns": 537900,
+          "wall_p99_ns": 1104599,
+          "cpu_mean_ns": 847447,
+          "with_write_p99_ns": 6931247,
+          "sequence_per_step_ns": 2187567
+        },
+        "local-mapped": {
+          "onload_p50_ns": 300330,
+          "onload_p99_ns": 489100,
+          "wall_p99_ns": 1082340,
+          "cpu_mean_ns": 816783,
+          "with_write_p99_ns": 6762437,
+          "sequence_per_step_ns": 2093869
+        },
+        "mapped": {
+          "onload_p50_ns": 336070,
+          "onload_p99_ns": 547450,
+          "wall_p99_ns": 1024360,
+          "cpu_mean_ns": 778894,
+          "with_write_p99_ns": 1278760,
+          "sequence_per_step_ns": 865131
+        },
+        "native": {
+          "onload_p50_ns": 10390,
+          "onload_p99_ns": 195510,
+          "wall_p99_ns": 596650,
+          "cpu_mean_ns": 394727,
+          "with_write_p99_ns": 886270,
+          "sequence_per_step_ns": 451994
+        },
+        "pinned": {
+          "onload_p50_ns": 284470,
+          "onload_p99_ns": 480989,
+          "wall_p99_ns": 987750,
+          "cpu_mean_ns": 722140,
+          "with_write_p99_ns": 1129799,
+          "sequence_per_step_ns": 777123
+        },
+        "read": {
+          "onload_p50_ns": 374979,
+          "onload_p99_ns": 597000,
+          "wall_p99_ns": 1237359,
+          "cpu_mean_ns": 892288,
+          "with_write_p99_ns": 12972424,
+          "sequence_per_step_ns": 3538591
+        },
+        "read-mapped": {
+          "onload_p50_ns": 348710,
+          "onload_p99_ns": 556230,
+          "wall_p99_ns": 1111050,
+          "cpu_mean_ns": 872187,
+          "with_write_p99_ns": 11757485,
+          "sequence_per_step_ns": 3270051
+        },
+        "write": {
+          "onload_p50_ns": 525090,
+          "onload_p99_ns": 982879,
+          "wall_p99_ns": 1537139,
+          "cpu_mean_ns": 932803,
+          "with_write_p99_ns": 12889224,
+          "sequence_per_step_ns": 3560470
+        },
+        "write-mapped": {
+          "onload_p50_ns": 488120,
+          "onload_p99_ns": 922649,
+          "wall_p99_ns": 1543109,
+          "cpu_mean_ns": 916891,
+          "with_write_p99_ns": 13107284,
+          "sequence_per_step_ns": 3676840
+        }
+      }
+    },
+    "policies": {
+      "rounds": 1,
+      "mean_of_run_metrics_ns": {
+        "local": {
+          "onload_p50_ns": 314100,
+          "onload_p99_ns": 522159,
+          "wall_p99_ns": 1089329,
+          "cpu_mean_ns": 828787,
+          "with_write_p99_ns": 6356207,
+          "sequence_per_step_ns": 2007679
+        },
+        "local-adaptive": {
+          "onload_p50_ns": 320420,
+          "onload_p99_ns": 527440,
+          "wall_p99_ns": 1080240,
+          "cpu_mean_ns": 836589,
+          "with_write_p99_ns": 6636967,
+          "sequence_per_step_ns": 2044566
+        },
+        "local-scale-span": {
+          "onload_p50_ns": 314800,
+          "onload_p99_ns": 529240,
+          "wall_p99_ns": 1090129,
+          "cpu_mean_ns": 836973,
+          "with_write_p99_ns": 6452577,
+          "sequence_per_step_ns": 2020328
+        },
+        "read": {
+          "onload_p50_ns": 374890,
+          "onload_p99_ns": 607369,
+          "wall_p99_ns": 1200199,
+          "cpu_mean_ns": 899435,
+          "with_write_p99_ns": 13086573,
+          "sequence_per_step_ns": 3516421
+        },
+        "read-adaptive": {
+          "onload_p50_ns": 376830,
+          "onload_p99_ns": 638090,
+          "wall_p99_ns": 1227030,
+          "cpu_mean_ns": 908532,
+          "with_write_p99_ns": 12659354,
+          "sequence_per_step_ns": 3481182
+        },
+        "read-scale-span": {
+          "onload_p50_ns": 368200,
+          "onload_p99_ns": 586540,
+          "wall_p99_ns": 1208189,
+          "cpu_mean_ns": 918056,
+          "with_write_p99_ns": 12013574,
+          "sequence_per_step_ns": 3405978
+        },
+        "write": {
+          "onload_p50_ns": 516310,
+          "onload_p99_ns": 980830,
+          "wall_p99_ns": 1516550,
+          "cpu_mean_ns": 936020,
+          "with_write_p99_ns": 13261564,
+          "sequence_per_step_ns": 3737272
+        },
+        "write-adaptive": {
+          "onload_p50_ns": 504670,
+          "onload_p99_ns": 1046270,
+          "wall_p99_ns": 1666519,
+          "cpu_mean_ns": 972685,
+          "with_write_p99_ns": 12295455,
+          "sequence_per_step_ns": 3611349
+        },
+        "write-scale-span": {
+          "onload_p50_ns": 511490,
+          "onload_p99_ns": 1108780,
+          "wall_p99_ns": 1665569,
+          "cpu_mean_ns": 946728,
+          "with_write_p99_ns": 12641184,
+          "sequence_per_step_ns": 3560998
+        }
+      }
+    },
+    "pipe": {
+      "rounds": 1,
+      "mean_of_run_metrics_ns": {
+        "local": {
+          "onload_p50_ns": 302989,
+          "onload_p99_ns": 490130,
+          "wall_p99_ns": 1003040,
+          "cpu_mean_ns": 780441,
+          "with_write_p99_ns": 6412797,
+          "sequence_per_step_ns": 1999148
+        },
+        "local-event": {
+          "onload_p50_ns": 277800,
+          "onload_p99_ns": 445140,
+          "wall_p99_ns": 946280,
+          "cpu_mean_ns": 767995,
+          "with_write_p99_ns": 6175157,
+          "sequence_per_step_ns": 1944420
+        },
+        "local-tiles": {
+          "onload_p50_ns": 487270,
+          "onload_p99_ns": 684410,
+          "wall_p99_ns": 1224650,
+          "cpu_mean_ns": 997684,
+          "with_write_p99_ns": 6735387,
+          "sequence_per_step_ns": 2251174
+        },
+        "read": {
+          "onload_p50_ns": 374019,
+          "onload_p99_ns": 641220,
+          "wall_p99_ns": 1271580,
+          "cpu_mean_ns": 906262,
+          "with_write_p99_ns": 12311004,
+          "sequence_per_step_ns": 3448126
+        },
+        "read-event": {
+          "onload_p50_ns": 323780,
+          "onload_p99_ns": 534889,
+          "wall_p99_ns": 1044219,
+          "cpu_mean_ns": 842354,
+          "with_write_p99_ns": 12038395,
+          "sequence_per_step_ns": 3284657
+        },
+        "read-tiles": {
+          "onload_p50_ns": 674099,
+          "onload_p99_ns": 1049949,
+          "wall_p99_ns": 1725169,
+          "cpu_mean_ns": 1230626,
+          "with_write_p99_ns": 14246175,
+          "sequence_per_step_ns": 3950763
+        },
+        "write": {
+          "onload_p50_ns": 527830,
+          "onload_p99_ns": 960580,
+          "wall_p99_ns": 1595299,
+          "cpu_mean_ns": 959495,
+          "with_write_p99_ns": 12790815,
+          "sequence_per_step_ns": 3669796
+        },
+        "write-event": {
+          "onload_p50_ns": 485470,
+          "onload_p99_ns": 903559,
+          "wall_p99_ns": 1439559,
+          "cpu_mean_ns": 890250,
+          "with_write_p99_ns": 13027954,
+          "sequence_per_step_ns": 3703140
+        },
+        "write-tiles": {
+          "onload_p50_ns": 1130840,
+          "onload_p99_ns": 1635119,
+          "wall_p99_ns": 2396179,
+          "cpu_mean_ns": 1338924,
+          "with_write_p99_ns": 14072603,
+          "sequence_per_step_ns": 4388321
+        }
+      }
+    },
+    "sdk": {
+      "rounds": 1,
+      "mean_of_run_metrics_ns": {
+        "local": {
+          "onload_p50_ns": 326640,
+          "onload_p99_ns": 539350,
+          "wall_p99_ns": 1084629,
+          "cpu_mean_ns": 831794,
+          "with_write_p99_ns": 6651627,
+          "sequence_per_step_ns": 2072340
+        },
+        "local-exact-2": {
+          "onload_p50_ns": 10809615,
+          "onload_p99_ns": 12321975,
+          "wall_p99_ns": 12932444,
+          "cpu_mean_ns": 8925554,
+          "with_write_p99_ns": 17555722,
+          "sequence_per_step_ns": 12707148
+        },
+        "local-exact-28": {
+          "onload_p50_ns": 3603988,
+          "onload_p99_ns": 4423108,
+          "wall_p99_ns": 5021397,
+          "cpu_mean_ns": 3893328,
+          "with_write_p99_ns": 10211385,
+          "sequence_per_step_ns": 5564415
+        },
+        "local-page-2": {
+          "onload_p50_ns": 7947907,
+          "onload_p99_ns": 8584256,
+          "wall_p99_ns": 9182816,
+          "cpu_mean_ns": 6446264,
+          "with_write_p99_ns": 13911114,
+          "sequence_per_step_ns": 9718167
+        },
+        "local-page-28": {
+          "onload_p50_ns": 2558729,
+          "onload_p99_ns": 3256538,
+          "wall_p99_ns": 3830028,
+          "cpu_mean_ns": 2797652,
+          "with_write_p99_ns": 8881056,
+          "sequence_per_step_ns": 4425692
+        },
+        "read": {
+          "onload_p50_ns": 368210,
+          "onload_p99_ns": 629940,
+          "wall_p99_ns": 1228889,
+          "cpu_mean_ns": 893683,
+          "with_write_p99_ns": 12806254,
+          "sequence_per_step_ns": 3532034
+        },
+        "remote-exact-2": {
+          "onload_p50_ns": 17795182,
+          "onload_p99_ns": 19485231,
+          "wall_p99_ns": 20101531,
+          "cpu_mean_ns": 8631869,
+          "with_write_p99_ns": 29387747,
+          "sequence_per_step_ns": 20803831
+        },
+        "remote-exact-28": {
+          "onload_p50_ns": 4631028,
+          "onload_p99_ns": 6082767,
+          "wall_p99_ns": 6674617,
+          "cpu_mean_ns": 3867403,
+          "with_write_p99_ns": 15472683,
+          "sequence_per_step_ns": 7538745
+        },
+        "remote-page-2": {
+          "onload_p50_ns": 7934607,
+          "onload_p99_ns": 9257185,
+          "wall_p99_ns": 9821675,
+          "cpu_mean_ns": 6350386,
+          "with_write_p99_ns": 18621502,
+          "sequence_per_step_ns": 10817311
+        },
+        "remote-page-28": {
+          "onload_p50_ns": 2505289,
+          "onload_p99_ns": 3797508,
+          "wall_p99_ns": 4345128,
+          "cpu_mean_ns": 2758411,
+          "with_write_p99_ns": 13125914,
+          "sequence_per_step_ns": 5348345
+        },
+        "write": {
+          "onload_p50_ns": 511050,
+          "onload_p99_ns": 951320,
+          "wall_p99_ns": 1478349,
+          "cpu_mean_ns": 913390,
+          "with_write_p99_ns": 11939045,
+          "sequence_per_step_ns": 3460954
+        }
+      }
+    },
+    "tails": {
+      "rounds": 1,
+      "mean_of_run_metrics_ns": {
+        "local": {
+          "onload_p50_ns": 323180,
+          "onload_p99_ns": 527180,
+          "wall_p99_ns": 1125209,
+          "cpu_mean_ns": 855521,
+          "with_write_p99_ns": 6820357,
+          "sequence_per_step_ns": 2115568
+        },
+        "local-async": {
+          "onload_p50_ns": 331780,
+          "onload_p99_ns": 643570,
+          "wall_p99_ns": 1304519,
+          "cpu_mean_ns": 847749,
+          "with_write_p99_ns": 1762919,
+          "sequence_per_step_ns": 1026612
+        },
+        "local-checkpoints": {
+          "onload_p50_ns": 310910,
+          "onload_p99_ns": 641790,
+          "wall_p99_ns": 1203399,
+          "cpu_mean_ns": 822709,
+          "with_write_p99_ns": 1757660,
+          "sequence_per_step_ns": 960511
+        },
+        "local-private": {
+          "onload_p50_ns": 310290,
+          "onload_p99_ns": 571690,
+          "wall_p99_ns": 1091440,
+          "cpu_mean_ns": 817993,
+          "with_write_p99_ns": 1430110,
+          "sequence_per_step_ns": 949124
+        },
+        "read": {
+          "onload_p50_ns": 370390,
+          "onload_p99_ns": 635390,
+          "wall_p99_ns": 1328469,
+          "cpu_mean_ns": 902549,
+          "with_write_p99_ns": 12030844,
+          "sequence_per_step_ns": 3392639
+        },
+        "read-async": {
+          "onload_p50_ns": 411540,
+          "onload_p99_ns": 713349,
+          "wall_p99_ns": 1277469,
+          "cpu_mean_ns": 923149,
+          "with_write_p99_ns": 3303768,
+          "sequence_per_step_ns": 1355358
+        },
+        "read-checkpoints": {
+          "onload_p50_ns": 364959,
+          "onload_p99_ns": 658700,
+          "wall_p99_ns": 1233489,
+          "cpu_mean_ns": 878880,
+          "with_write_p99_ns": 1723200,
+          "sequence_per_step_ns": 1034282
+        },
+        "read-private": {
+          "onload_p50_ns": 368129,
+          "onload_p99_ns": 631730,
+          "wall_p99_ns": 1143749,
+          "cpu_mean_ns": 881809,
+          "with_write_p99_ns": 1494769,
+          "sequence_per_step_ns": 1042861
+        },
+        "write": {
+          "onload_p50_ns": 515970,
+          "onload_p99_ns": 1002469,
+          "wall_p99_ns": 1599579,
+          "cpu_mean_ns": 928809,
+          "with_write_p99_ns": 13647723,
+          "sequence_per_step_ns": 3818479
+        },
+        "write-async": {
+          "onload_p50_ns": 511850,
+          "onload_p99_ns": 837860,
+          "wall_p99_ns": 1367280,
+          "cpu_mean_ns": 935756,
+          "with_write_p99_ns": 2962788,
+          "sequence_per_step_ns": 1369552
+        },
+        "write-checkpoints": {
+          "onload_p50_ns": 493900,
+          "onload_p99_ns": 809890,
+          "wall_p99_ns": 1360729,
+          "cpu_mean_ns": 956759,
+          "with_write_p99_ns": 1850579,
+          "sequence_per_step_ns": 1221652
+        },
+        "write-private": {
+          "onload_p50_ns": 505820,
+          "onload_p99_ns": 818169,
+          "wall_p99_ns": 1355499,
+          "cpu_mean_ns": 983483,
+          "with_write_p99_ns": 1731669,
+          "sequence_per_step_ns": 1236835
+        }
+      }
+    }
+  },
+  "claimed_with_write_pooled_p99": {
+    "holdout": {
+      "read": {
+        "reported_ns": 11827000,
+        "feasible_range_ns": [
+          11450055,
+          11827014
+        ],
+        "compatible_after_rounding": true
+      },
+      "read-combined": {
+        "reported_ns": 1716000,
+        "feasible_range_ns": [
+          1625569,
+          1716109
+        ],
+        "compatible_after_rounding": true
+      }
+    },
+    "final": {
+      "read": {
+        "reported_ns": 11830000,
+        "feasible_range_ns": [
+          11769254,
+          12491822
+        ],
+        "compatible_after_rounding": true
+      },
+      "read-combined": {
+        "reported_ns": 848000,
+        "feasible_range_ns": [
+          1684529,
+          1857119
+        ],
+        "compatible_after_rounding": false
+      }
+    }
+  },
+  "ablations": {
+    "planner-cross": {
+      "reported_onload_p50_delta_ns": -261245,
+      "improved_pairs": 8,
+      "pairs": 8,
+      "raw_pairs": true,
+      "matches_rounded_summary": true
+    },
+    "bindings": {
+      "reported_onload_p50_delta_ns": -3236,
+      "improved_pairs": 7,
+      "pairs": 8,
+      "raw_pairs": false
+    },
+    "shape": {
+      "reported_onload_p50_delta_ns": -27414,
+      "improved_pairs": 8,
+      "pairs": 8,
+      "raw_pairs": false
+    },
+    "tile": {
+      "reported_onload_p50_delta_ns": -106945,
+      "improved_pairs": 8,
+      "pairs": 8,
+      "raw_pairs": false
+    },
+    "submit": {
+      "reported_onload_p50_delta_ns": -6261,
+      "improved_pairs": 5,
+      "pairs": 8,
+      "raw_pairs": false
+    }
+  },
+  "tile_scan": {
+    "read_tiles_ns": {
+      "2": {
+        "onload_p50_ns": 1370939,
+        "onload_p99_ns": 1882689,
+        "with_write_p99_ns": 13107004
+      },
+      "4": {
+        "onload_p50_ns": 840090,
+        "onload_p99_ns": 1077879,
+        "with_write_p99_ns": 13200044
+      },
+      "8": {
+        "onload_p50_ns": 674099,
+        "onload_p99_ns": 1049949,
+        "with_write_p99_ns": 14246175
+      },
+      "16": {
+        "onload_p50_ns": 431420,
+        "onload_p99_ns": 652299,
+        "with_write_p99_ns": 11656435
+      },
+      "28": {
+        "onload_p50_ns": 334250,
+        "onload_p99_ns": 558199,
+        "with_write_p99_ns": 11631304
+      }
+    },
+    "tile8_rows_identical_to_pipe": 9
+  },
+  "profile": {
+    "reported_fixed_second": {
+      "active_steps": 50000,
+      "onload_p50_ns": 349990,
+      "onload_p99_ns": 420310,
+      "onload_max_ns": 42493101,
+      "wall_p50_ns": 812680,
+      "quarter_p50": [
+        352059,
+        350030,
+        348640,
+        349230
+      ]
+    },
+    "reported_mean_ns": {
+      "attention_and_drain": 410644,
+      "resolve_submit": 20136,
+      "plan_export": 26862,
+      "incremental_write": 0,
+      "onload": 354627,
+      "wall": 812269,
+      "thread_cpu": 805266
+    },
+    "foreground_sample_counts": {
+      "attention_and_drain": 158,
+      "onload_other": 193,
+      "plan_export": 17,
+      "resolve_submit": 9,
+      "unlisted": 267
+    },
+    "perf_stat_ipc": 2.647326094502809,
+    "reported_bpf_20k": {
+      "syscalls_ge_3ms": 2836,
+      "off_cpu_ge_3ms": 2936
+    }
+  },
+  "stratified_samples": {
+    "threshold_exclusive_ns": 420310,
+    "fixed_shape": {
+      "misses": 108,
+      "pages": 28,
+      "newest": 0
+    },
+    "strata": {
+      "slow": {
+        "population": 500,
+        "kept": 500,
+        "fraction": 1.0,
+        "onload": {
+          "mean_ns": 551080.142,
+          "min_ns": 420480,
+          "max_ns": 42493101,
+          "p50_ns": 438339,
+          "p90_ns": 479300,
+          "p99_ns": 1340029
+        },
+        "wall": {
+          "mean_ns": 1041265.194,
+          "min_ns": 850220,
+          "max_ns": 43295631,
+          "p50_ns": 926410,
+          "p90_ns": 1013579,
+          "p99_ns": 1808890
+        },
+        "wall_outside_onload": {
+          "mean_ns": 490185.052,
+          "min_ns": 426830,
+          "max_ns": 802530,
+          "p50_ns": 479220,
+          "p90_ns": 541679,
+          "p99_ns": 598020
+        }
+      },
+      "normal": {
+        "population": 49500,
+        "kept": 514,
+        "fraction": 0.010383838383838384,
+        "onload": {
+          "mean_ns": 352976.6926070039,
+          "min_ns": 317050,
+          "max_ns": 420310,
+          "p50_ns": 349740,
+          "p90_ns": 373060,
+          "p99_ns": 402720
+        },
+        "wall": {
+          "mean_ns": 811980.53307393,
+          "min_ns": 731030,
+          "max_ns": 1103300,
+          "p50_ns": 814210,
+          "p90_ns": 854700,
+          "p99_ns": 919159
+        },
+        "wall_outside_onload": {
+          "mean_ns": 459003.84046692605,
+          "min_ns": 413980,
+          "max_ns": 765960,
+          "p50_ns": 464399,
+          "p90_ns": 485979,
+          "p99_ns": 544980
+        }
+      }
+    },
+    "slow_minus_sampled_normal_mean_ns": {
+      "onload": 198103.4493929961,
+      "wall": 229284.66092607006,
+      "wall_outside_onload": 31181.211533073976
+    },
+    "population_weighted_mean_estimate_ns": {
+      "onload": 354957.72710093384,
+      "wall": 814273.3796831906,
+      "wall_outside_onload": 459315.65258225676
+    },
+    "above_1ms": [
+      {
+        "ordinal": 1558,
+        "onload_ns": 1238000,
+        "wall_ns": 1743859
+      },
+      {
+        "ordinal": 5398,
+        "onload_ns": 1340029,
+        "wall_ns": 1797799
+      },
+      {
+        "ordinal": 9238,
+        "onload_ns": 1360360,
+        "wall_ns": 1861640
+      },
+      {
+        "ordinal": 13078,
+        "onload_ns": 1381019,
+        "wall_ns": 1835909
+      },
+      {
+        "ordinal": 16918,
+        "onload_ns": 1320770,
+        "wall_ns": 1775259
+      },
+      {
+        "ordinal": 20758,
+        "onload_ns": 1239279,
+        "wall_ns": 1692949
+      },
+      {
+        "ordinal": 24598,
+        "onload_ns": 1354089,
+        "wall_ns": 1850839
+      },
+      {
+        "ordinal": 24918,
+        "onload_ns": 42493101,
+        "wall_ns": 43295631
+      },
+      {
+        "ordinal": 28692,
+        "onload_ns": 1285389,
+        "wall_ns": 1752049
+      },
+      {
+        "ordinal": 32532,
+        "onload_ns": 1334890,
+        "wall_ns": 1808890
+      },
+      {
+        "ordinal": 36372,
+        "onload_ns": 1288710,
+        "wall_ns": 1808360
+      },
+      {
+        "ordinal": 40212,
+        "onload_ns": 1319210,
+        "wall_ns": 1808470
+      },
+      {
+        "ordinal": 44052,
+        "onload_ns": 1515219,
+        "wall_ns": 1982169
+      },
+      {
+        "ordinal": 47892,
+        "onload_ns": 1278269,
+        "wall_ns": 1773239
+      }
+    ],
+    "above_1ms_gap_counts_steps": {
+      "320": 1,
+      "3774": 1,
+      "3840": 11
+    }
+  },
+  "limitations": [
+    "No step-level paired data, workload digests or process schedules. Pooled p99 and its CI cannot be reconstructed.",
+    "Combined changes event pipeline, mapped access and private tail checkpoints every four rows.",
+    "Only planner-cross includes per-round ablation evidence. An aggregate win count does not determine a CI.",
+    "The fixed 50k run has no incremental writes. Samples above p99 are oversampled, so use stratified estimates.",
+    "Top functions and partial phase counts cannot establish an upper bound on URMA CPU share.",
+    "The BPF summary lacks event-to-step joins. Probe WRITE 48 denotes control calls, not bytes.",
+    "V3 used arena. No pool-read, dynamic row cache or matched V7 performance evidence is present."
+  ]
+}

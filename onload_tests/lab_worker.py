@@ -32,6 +32,14 @@ def _worker_source(layer):
     class WorkerSource(layer):
         def gather(self, destination, pairs, stream=None, *, require_valid=True):
             # Worker page zero is reserved. Direct/SDK consumers share a 513-slot view.
+            direct = getattr(self, "worker_slots", None)
+            if direct and require_valid and type(pairs) is list and pairs:
+                sys.modules[layer.__module__].check_host_io(destination)
+                self.guard.check()
+                self.guard.poll_seals()
+                with self.guard:
+                    if direct.gather_slots(self, destination[1:], pairs, stream):
+                        return
             slots = []
             for src, dst in pairs:
                 if not _ROWS <= dst < _ROWS + 513:

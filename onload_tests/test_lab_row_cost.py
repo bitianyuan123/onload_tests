@@ -55,6 +55,20 @@ class RowCostTest(unittest.TestCase):
         (self.root / "schedule.json").write_text(json.dumps(dict(orders=orders)))
         (self.root / "paired.json").write_text(json.dumps(data))
 
+    def test_cold_distribution_distinguishes_equal_bytes(self):
+        def shape(batches):
+            return cost.cold_profile([dict(metrics=dict(direct_bytes=n * 584, direct_transfers=int(n > 0)),
+                                           newest=0, onload_ns=70 + n) for n in batches], 72)
+
+        burst, spread = shape([4, 0, 0, 0]), shape([1, 1, 1, 1])
+        self.assertEqual(burst["2-8"]["totals"]["direct_bytes"], spread["one"]["totals"]["direct_bytes"])
+        self.assertEqual(burst["none"]["steps"], 3)
+        self.assertEqual(burst["2-8"]["in_global_tail"], 1)
+        self.assertEqual(spread["one"]["totals"]["direct_transfers"], 4)
+        self.assertEqual(spread["one"]["in_global_tail"], 0)
+        with self.assertRaises(ValueError):
+            cost.cold_profile([dict(metrics=dict(direct_bytes=577, direct_transfers=1))], 72)
+
     def test_reversed_order_and_non_additive_counters(self):
         out = StringIO()
         with redirect_stdout(out):

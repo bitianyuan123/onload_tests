@@ -50,7 +50,7 @@ class MappedEvent(HostConsumer):
 @unittest.skipUnless(find_spec("_hisparse_c4_rows") and find_spec("_hisparse_c4_plan"),
                      "build the C4 extensions")
 @patch.dict("os.environ", HISPARSE_LAB_ROW_ENGINE="native", HISPARSE_LAB_PLAN="native",
-            HISPARSE_LAB_ROW_FAST="1", HISPARSE_LAB_ROW_OVERLAP_MIN="2")
+            HISPARSE_LAB_ROW_FAST="1", HISPARSE_LAB_ROW_OVERLAP_MIN="2", HISPARSE_LAB_ROW_GRANULE="1")
 class MappedOverlapTests(unittest.TestCase):
     _read = harness.RowCacheTests._read
 
@@ -88,6 +88,25 @@ class MappedOverlapTests(unittest.TestCase):
             self.assertEqual(self.gpu.order[-2:], ["copy", "copy"])
             self._read([(0, [(2, 0), (4, 3), (4, 4)])])
             self.assertEqual(self.tx.stats()["row_cache_overlap_tiles"], 1)
+
+    def test_shared_granule_keeps_one_consumer(self):
+        with patch.dict("os.environ", HISPARSE_LAB_ROW_GRANULE=str(1 << 20)):
+            self._new()
+            # Fix the address for the conflict check regardless of allocator alignment.
+            storage = np.empty(2 << 20, np.uint8)
+            offset = -storage.ctypes.data % (1 << 20)
+            view = storage[offset:offset + (1 << 20)]
+            separate = self.cache.native.separate
+
+            def same_region(handle, slab, granule):
+                self.assertEqual(slab.nbytes, view.nbytes)
+                return separate(handle, view, granule)
+
+            with patch.object(self.cache.native, "separate", side_effect=same_region):
+                self._read(self.work)
+            self.assertEqual(self.gpu.order, ["copy"])
+            self.assertEqual(self.tx.stats()["row_cache_overlap_conflicts"], 1)
+            self.assertEqual(self.cache.snapshot()["held_rows"], 0)
 
     def test_transfer_rejected_drains_hot_before_cancel(self):
         self._new()

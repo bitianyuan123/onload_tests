@@ -4,6 +4,7 @@ import ctypes as C
 from dataclasses import dataclass, field
 from errno import EIO
 from mmap import PAGESIZE
+from os import environ
 import secrets
 from time import perf_counter_ns
 
@@ -33,6 +34,24 @@ def options(config):
 
 class _Slice(C.Structure):
     _fields_ = [("segment", C.c_void_p), ("offset", C.c_uint64), ("size", C.c_uint64)]
+
+
+def _source_vector(sources):
+    vector = _Slice * len(sources)
+    entries = [b.native for b in sources]
+    if entries and type(entries[0]) is bytes:
+        return vector.from_buffer_copy(b"".join(entries))
+    return vector(*entries)
+
+
+def _immutable_rows(rows):
+    if (type(rows) is not np.ndarray or rows.flags.writeable or rows.ndim != 2 or rows.shape[1] != 4
+            or rows.dtype != np.uint32 or not rows.flags.c_contiguous or not rows.flags.aligned):
+        return None
+    base = rows.base
+    if type(base) is np.ndarray:
+        base = base.base
+    return base if type(base) is bytes and len(base) == rows.nbytes else None
 
 
 class _Range(C.Structure):
@@ -114,6 +133,11 @@ class Endpoint:
         self.compact = config.get("compact_io", True)
         if self.tp_type not in ("rtp", "ctp") or type(self.compact) is not bool:
             raise ValueError("invalid endpoint transport or compact_io")
+        fast = environ.get("HISPARSE_LAB_FAST_BINDINGS", "0")
+        if fast not in ("0", "1"):
+            raise ValueError("HISPARSE_LAB_FAST_BINDINGS requires 0 or 1")
+        self.fast_bindings = self.compact and fast == "1"
+        self.fast_reads = self.borrowed_plans = 0
         self._stats = (C.c_uint64 * len(NATIVE_COUNTERS))()
         self._args = (*self.options.values(), self._stats)
         self._submit = self.lib.hso_lab_transfer
@@ -218,15 +242,20 @@ class Endpoint:
         if offset < 0 or capacity <= 0 or offset + capacity > destination.size:
             raise ValueError("invalid destination slice")
         dst = _Slice(destination.handle, offset, capacity)
+        fast = self.fast_bindings and read
         if self.compact:
             src = getattr(sources, "native", None)
             if src is None:
-                src = (_Slice * len(sources))(*[b.native for b in sources])
-            # Keep a private snapshot across ctypes' GIL release and the validation/post boundary.
-            rows = np.array(ranges, dtype=np.uint32, order="C", copy=True)
-            if rows.ndim != 2 or rows.shape[1] != 4:
-                raise ValueError("expected four columns per range")
-            pieces, count = rows.ctypes.data, len(rows)
+                src = _source_vector(sources)
+            # ctypes drops the GIL. Only borrow a complete immutable bytes allocation.
+            pieces = _immutable_rows(ranges) if fast else None
+            if pieces is not None:
+                count = len(pieces) // 16
+            else:
+                rows = np.array(ranges, dtype=np.uint32, order="C", copy=True)
+                if rows.ndim != 2 or rows.shape[1] != 4:
+                    raise ValueError("expected four columns per range")
+                pieces, count = rows.ctypes.data, len(rows)
         else:
             src = (_Slice * len(sources))(*((b.region.handle, b.offset, b.size) for b in sources))
             pieces = (_Range * len(ranges))(*((off, out, n, i, 0) for i, off, out, n in ranges))
@@ -238,6 +267,9 @@ class Endpoint:
             raise DrainError(f"URMA completion or acceptance unknown ({rc})")
         if rc < 0:
             raise OSError(f"URMA request failed ({rc})")
+        if fast:
+            self.fast_reads += 1
+            self.borrowed_plans += type(pieces) is bytes
         return dict(zip(NATIVE_COUNTERS, self._stats), marshal_ns=native - start, native_ns=finished - native,
                     write_unpack_ns=0)
 

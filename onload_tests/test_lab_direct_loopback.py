@@ -46,6 +46,18 @@ class LoopbackTest(TestCase):
                          ("urma-read", "exact", "tiled", 4))
         self.assertEqual((case.row_cache_bytes, case.row_cache_policy, case.admission_hits), (262144, "lru", 2))
 
+    def test_joined_worker_simulation_uses_real_case_options(self):
+        with patch.dict(os.environ, HISPARSE_LAB_JOIN_NEWEST="1"), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.cases()
+            case = self.cases("--exact-only", "--tail", "private")[0]
+            opts = loopback.lab._options(case, mock_direct=True)
+            self.assertEqual(opts["HISPARSE_PRIVATE_TAIL_BYTES"], "37440")
+            self.assertEqual(opts["HISPARSE_PACKED_INTERVALS"], "0")
+            self.assertEqual(opts["HISPARSE_STAGED_ACQUIRE_PAGES"], "0")
+            with self.assertRaises(loopback.lab.ProbeError):
+                loopback.lab._options(case)
+
     def test_guardrails_before_provider_creation(self):
         with redirect_stderr(io.StringIO()), patch.object(loopback, "setup_mock") as setup:
             for flags in (("--row-cache-bytes", "32"), ("--row-cache-bytes", "1048576"),

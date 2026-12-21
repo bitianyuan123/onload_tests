@@ -16,11 +16,12 @@ from time import perf_counter_ns
 import numpy as np
 
 from . import lab_control as control
-from .lab_fabric import COUNTERS, Endpoint, LOCAL, READ, WRITE, _Slice, options, pinned_slab
+from .lab_fabric import COUNTERS, Endpoint, LOCAL, READ, WRITE, _Slice, _source_vector, options, pinned_slab
 from .lab_pool import PoolExports, PoolImports, pool_settings
 from .ops import DrainError, _quarantined
 
 PITCH = 37440
+_COUNTER_KEYS = frozenset(COUNTERS)
 _ZERO_PAGE = bytes(PITCH)
 _WRITE_WINDOW = struct.Struct("!cIIII")
 _OWNER_PROFILE = frozenset(("binding_cache_limit", "binding_cache_hits", "binding_cache_misses",
@@ -115,7 +116,7 @@ def _unpack_write(payload, total):
 
 
 def _confirmed(stats, size):
-    if (stats.keys() != set(COUNTERS) or any(type(n) is not int or n < 0 for n in stats.values())
+    if (stats.keys() != _COUNTER_KEYS or any(type(n) is not int or n < 0 for n in stats.values())
             or stats["bytes"] != size or not stats["wr_count"] or stats["cqe_count"] != stats["wr_count"]):
         raise DrainError("partial or inconsistent URMA completion")
 
@@ -131,12 +132,15 @@ class Binding:
     def __post_init__(self):
         handle = getattr(self.region, "handle", None)
         self.native = _Slice(handle, self.offset, self.size) if handle else None
+        if (handle and getattr(self.region, "imported", False)
+                and getattr(getattr(self.region, "endpoint", None), "fast_bindings", False)):
+            self.native = bytes(self.native)
 
 
 class _BoundSources(tuple):
     @cached_property
     def native(self):
-        return (_Slice * len(self))(*(b.native for b in self))
+        return _source_vector(self)
 
     @cached_property
     def ticket_bytes(self):
@@ -146,7 +150,9 @@ class _BoundSources(tuple):
 class _BindingCache:
     """Per-issuer MRU of complete ordered version sets. Ranges are always validated anew."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, fast=False):
+        self.by_identity = {} if fast else None
+        self.identity_batches = 0
         self.limit = cfg.get("binding_cache_entries", 0) if cfg.get("compact_io", True) else 0
         self.entries = []
         self.hits = self.misses = self.evictions = self.invalidations = 0
@@ -166,7 +172,17 @@ class _BindingCache:
             key_list = np.frombuffer(key, ">u8").tolist()
         else:
             key_list = key
-        values = [table[k][0] for k in key_list] if owner else [table[k] for k in key_list]
+        if self.by_identity is not None:
+            # table owns these immutable ObjectRefs through retire, including equal but distinct lookup keys.
+            index = self.by_identity
+            try:
+                values = [index[id(k)] for k in key_list]
+            except KeyError:
+                values = [table[k] for k in key_list]
+            else:
+                self.identity_batches += 1
+        else:
+            values = [table[k][0] for k in key_list] if owner else [table[k] for k in key_list]
         self.misses += 1
         if not self.limit:
             return values
@@ -178,6 +194,8 @@ class _BindingCache:
         return batch
 
     def retire(self, binding):
+        if self.by_identity is not None:
+            self.by_identity.pop(getattr(binding, "identity", None), None)
         for i in range(len(self.entries) - 1, -1, -1):
             if any(b is binding for b in self.entries[i][1]):
                 del self.entries[i]
@@ -418,7 +436,7 @@ class DirectSession:
         self.config, self.endpoint, self.channel = settings(cfg), endpoint, channel
         self.thread = get_ident()
         self.table, self.slab, self.arena = {}, slab, None
-        self.batches = _BindingCache(cfg)
+        self.batches = _BindingCache(cfg, fast=mode == "read" and getattr(endpoint, "fast_bindings", False))
         self.counts = Counter(transfers=0, bytes=0, wr_count=0, cqe_count=0, control_calls=0,
                               write_requests=0, prepare_calls=0, metadata_hits=0, transfer_ns=0,
                               registrations=0, retire_calls=0, source_copy_bytes=0)
@@ -512,6 +530,11 @@ class DirectSession:
             self.table.update(bound)
         else:
             self._install_sources(response, additions)
+        if self.batches.by_identity is not None:
+            for ref in additions:
+                binding = self.table[ref]
+                binding.identity = id(ref)
+                self.batches.by_identity[binding.identity] = binding
         self.counts.update(prepare_calls=1, prepared_pages=len(additions), prepare_rpc_ns=received-begin,
                            install_ns=perf_counter_ns()-received)
         for name in ("owner_acquire_ns", "owner_install_ns", "source_copy_bytes"):
@@ -622,6 +645,8 @@ class DirectSession:
         self._idle()
         try:
             self.batches.entries.clear()
+            if self.batches.by_identity is not None:
+                self.batches.by_identity.clear()
             for binding in self.table.values():
                 self._drop(binding)
             if self.arena:
@@ -652,6 +677,10 @@ class DirectSession:
         arena = self.config["source"] == "arena"
         return dict(direct_entries=len(self.table), direct_closed=int(self.closed),
                     direct_pool_live_bytes=self.pool.size if self.pool else 0,
+                    direct_fast_bindings=int(self.batches.by_identity is not None),
+                    direct_fast_read_calls=getattr(self.endpoint, "fast_reads", 0),
+                    direct_borrowed_plan_calls=getattr(self.endpoint, "borrowed_plans", 0),
+                    direct_identity_batches=self.batches.identity_batches,
                     direct_binding_cache_limit=self.batches.limit,
                     direct_binding_cache_entries=len(self.batches.entries),
                     direct_binding_cache_hits=self.batches.hits, direct_binding_cache_misses=self.batches.misses,
