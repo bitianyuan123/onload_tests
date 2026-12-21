@@ -561,6 +561,12 @@ class DirectSession:
         if self.closed or self.fault or (self.active and not allow_active):
             raise DrainError("Lab session closed, quarantined or awaiting GPU completion")
 
+    def detach_read_issuer(self):
+        self._idle()
+        if not self.read:
+            raise ValueError("miss queue requires a READ session")
+        self.thread = None
+
     def prepare(self, pages):
         self._idle()
         additions = {ref: scope for scope, ref in pages if ref not in self.table}
@@ -748,6 +754,7 @@ class DirectSession:
             self.channel.close()
 
     def stats(self):
+        counts = self.counts if self.thread == get_ident() else self.counts.copy()
         arena = self.config["source"] == "arena"
         return dict(direct_entries=len(self.table), direct_closed=int(self.closed),
                     direct_pool_live_bytes=self.pool.size if self.pool else 0,
@@ -763,7 +770,7 @@ class DirectSession:
                     direct_owner_lease_used_bytes=0 if arena else len(self.table) * PITCH,
                     direct_arena_capacity_bytes=_aligned(self.config["max_pages"] * PITCH) if arena else 0,
                     direct_slab_capacity_bytes=self.config["slab_bytes"],
-                    **{"direct_" + name: value for name, value in self.counts.items()})
+                    **{"direct_" + name: value for name, value in counts.items()})
 
 
 def open_direct(path, store, mode):

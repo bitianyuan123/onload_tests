@@ -220,7 +220,7 @@ def inspect(path, bpf=None):
     data.update(first=rows[0]["onload_ns"], active=_summarize(main),
                 p99_exploratory=len(main) < 1000, physical_urma_verified=None)
     data.update({k: s[k] for k in ("worker", "runtime", "pipeline", "tile_pages", "tail_mode", "seal_every",
-                                   "row_cache", "row_cache_after_close", "gpu_directory",
+                                   "row_cache", "row_cache_after_close", "gpu_directory", "cuda_graph", "miss_queue", "graph_burst",
                                    "tail_write", "critical_path_ns", "sequence_wall_ns",
                                    "write_profile", "direct_setup_profile") if k in s})
     critical = sum(r["incremental_write_ns"] + r["wall_ns"] for r in measured) + tail.get("drain_ns", 0)

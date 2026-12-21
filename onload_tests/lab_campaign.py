@@ -20,6 +20,7 @@ from .owner_hint_bench import _latency
 def cases():
     result = {"hbm": ("hbm", "memory"), "native": ("native", "memory"),
               "pinned": ("pinned", "memory"), "mapped": ("mapped", "memory")}
+    result["native-graph"] = result["native"]
     for place in ("local", "remote"):
         for method in ("page", "exact"):
             for width in (2, 28):
@@ -33,6 +34,8 @@ def cases():
         if arm != "urma-write":
             result[name + "-gpu"] = base
             result[name + "-gpu-keep"] = base
+            result[name + "-gpu-graph"] = base
+            result[name + "-queue"] = base
             result[name + "-s256"] = (*base, "--row-cache-bytes", "262144")
             if arm == "urma-read":
                 result[name + "-d256"] = (*base, "--row-cache-bytes", "262144", "--mapped", "--row-cache-direct-fill")
@@ -86,7 +89,7 @@ def args_for(a, name, out, env, *, direct_key=None):
     if a.fence:
         args.append("--fence")
     if arm in ("local-direct", "urma-read", "urma-write") and "--direct-policy" not in flags:
-        exact = name.endswith(("-gpu", "-gpu-keep", "-d256", "-s256"))
+        exact = name.endswith(("-gpu", "-gpu-keep", "-gpu-graph", "-queue", "-d256", "-s256"))
         args.extend(["--direct-policy", "exact" if exact else a.policy])
     return args + flags
 
@@ -180,7 +183,8 @@ def report(root, orders):
 
 def child_env(env):
     settings = dict(env)
-    for switch in ("HISPARSE_LAB_GPU_HITS", "HISPARSE_LAB_KEEP_NEWEST"):
+    for switch in ("HISPARSE_LAB_GPU_HITS", "HISPARSE_LAB_KEEP_NEWEST",
+                   "HISPARSE_LAB_MISS_QUEUE", "HISPARSE_LAB_GRAPH"):
         settings.pop(switch, None)
     inherit = settings.get("HISPARSE_LAB_MULTI_OMP", "0")
     if inherit not in ("0", "1"):
@@ -206,8 +210,17 @@ _ABLATIONS = {
 def _variants(a):
     if not a.ablate:
         def switches(name):
-            if name.endswith(("-gpu", "-gpu-keep", "-s256", "-d256")) and a.policy != "exact":
+            if name == "native-graph":
+                return {"HISPARSE_LAB_GRAPH": "1"}
+            if name.endswith(("-gpu", "-gpu-keep", "-gpu-graph", "-queue", "-s256", "-d256")) and a.policy != "exact":
                 raise ValueError("the fixed C4 cache cases require exact reads")
+            if name.endswith(("-queue", "-gpu-graph")):
+                queue = name.endswith("-queue")
+                if a.fixture and not queue:
+                    raise ValueError("graph control requires CUDA")
+                return {"HISPARSE_LAB_GPU_HITS": "1", "HISPARSE_LAB_KEEP_NEWEST": str(int(a.sequence == "decode")),
+                        "HISPARSE_LAB_MISS_QUEUE": str(int(queue)), "HISPARSE_LAB_GRAPH": str(int(not a.fixture)),
+                        "HISPARSE_LAB_JOIN_NEWEST": "0"}
             if name.endswith(("-s256", "-d256")):
                 return {"HISPARSE_LAB_ROW_ENGINE": "native", "HISPARSE_LAB_HYBRID": "0"}
             if name.endswith("-gpu-keep"):
@@ -220,7 +233,7 @@ def _variants(a):
         raise ValueError("a paired ablation requires a single case")
     case = a.cases[0]
     arm, _, *flags = cases()[case]
-    if case.endswith(("-gpu", "-gpu-keep", "-s256", "-d256")):
+    if case.endswith(("-gpu", "-gpu-keep", "-graph", "-queue", "-s256", "-d256")):
         raise ValueError("use a base case and --ablate gpu-hits")
     if a.ablate == "keep-newest" and a.sequence != "decode":
         raise ValueError("keeping newest requires decode")
@@ -298,6 +311,9 @@ def _confirm_variant(run, switches):
         return
     if any(run["runtime"]["flags"].get(key) != value for key, value in switches.items()):
         raise ValueError("ablation settings were not propagated")
+    for key, field in (("HISPARSE_LAB_GRAPH", "cuda_graph"), ("HISPARSE_LAB_MISS_QUEUE", "miss_queue")):
+        if key in switches and bool(run.get(field)) != (switches[key] == "1"):
+            raise ValueError("missing active graph or queue evidence")
     if "HISPARSE_LAB_ROW_ENGINE" in switches:
         cache = run.get("row_cache", {})
         if (cache.get("capacity_rows") != 262144 // 584 or cache.get("engine") != "native"

@@ -50,6 +50,10 @@ class LocalSession:
         if self.thread != get_ident() or self.closed or (idle and self.active):
             raise RuntimeError("local session is busy, closed or owned by another issuer")
 
+    def detach_read_issuer(self):
+        self._check()
+        self.thread = None
+
     def prepare_scoped(self, items):
         self._check()
         if len(items) + len(self.table) > self.config["max_pages"]:
@@ -155,7 +159,8 @@ class LocalSession:
             self.closed = True
 
     def stats(self):
+        counts = self.counts if self.thread == get_ident() else self.counts.copy()
         return dict(direct_entries=len(self.table), direct_closed=int(self.closed),
                     direct_local_lease_bytes=len(self.table) * C4.page_bytes,
                     direct_slab_capacity_bytes=self.config["slab_bytes"],
-                    **{"direct_" + k: v for k, v in self.counts.items()})
+                    **{"direct_" + k: v for k, v in counts.items()})

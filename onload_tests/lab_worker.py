@@ -124,6 +124,7 @@ class _Replay:
             raise Unsupported("HISPARSE_LAB_REUSE_ATTENTION=1 requires a CUDA Worker run")
         self.attention = _Attention(work) if reuse == "1" else None
         self.measuring = False
+        self.graph_inputs = None
         self.evidence = dict(reuse_attention=self.attention is not None, worker_revision=_WORKER,
                              worker_manifest_sha256=report["worker_manifest_sha256"],
                              decode_sha256=report["vllm"]["patched_sha256"], registered=False,
@@ -216,7 +217,16 @@ class _Replay:
             self.evidence["mirror_calls"] += 1
             start, count = start + n, count - n
         if first:
+            retain = self.reader.keep_newest and os.getenv("HISPARSE_LAB_MISS_QUEUE") == "1"
+            if retain:
+                _check(start == 4096 and pages == 1, "unexpected last prefill tile")
+                saved = [self.device_cache[first, base + 63*size:base + 64*size].clone()
+                         for base, size in ((0, 576), (36864, 8))]
             self.work.hot.zero_()
+            if retain:
+                for base, data in zip((0, 36864), saved):
+                    self.device_cache[9, base:base + len(data)].copy_(data)
+                self.reader.kept_row = 4095
         else:
             if self.reader.keep_newest:
                 _check(self.reader.kept_row is None, "unconsumed latest C4 row")
@@ -242,6 +252,9 @@ class _Replay:
         _check(values["compressed_kv_cache"].data_ptr() == expected.data_ptr()
                and values["compressed_kv_cache"].stride() == expected.stride(),
                "decode did not use the selected C4 cache")
+        if self.graph_inputs is not None:
+            self.graph_inputs.update(values)
+            return
         if self.attention and self.measuring:
             self.attention_times = self.attention(**values)
         else:
@@ -261,7 +274,7 @@ class _Replay:
             row = _step(*args)
         finally:
             self.measuring = False
-        if self.attention:
+        if self.attention and not row["metrics"].get("graph_replays"):
             row["metrics"].update(self.attention_times)
         return row
 
@@ -304,16 +317,34 @@ def check_worker(summary, rows):
     cuda = summary["device"] == "cuda"
     full = len(set(r["step"] for r in rows)) + (len(rows) if arm == "hbm" else 0)
     hot = len(rows) if arm != "hbm" else 0
+    graph = summary.get("cuda_graph")
+    queue = summary.get("miss_queue")
+    flags = summary.get("runtime", {}).get("flags", {})
+    burst = int(flags.get("HISPARSE_LAB_GRAPH_BURST") or 0)
+    evidence = summary.get("graph_burst", {})
+    if (bool(graph) != (flags.get("HISPARSE_LAB_GRAPH") == "1") or burst != evidence.get("replays", 0)
+            or burst and (not graph or not graph.get("fused") or summary["sequence"] != "second"
+                          or not evidence.get("output_verified") or evidence.get("sequence") != (queue or {}).get("notifications", 0)
+                          or not 0 < evidence.get("submit_ns", 0) <= evidence.get("wall_ns", 0))):
+        raise ValueError("graph mode or warm replay count mismatch")
+    if graph and (not cuda or not hot or graph.get("replays") != hot or not graph.get("conditional")
+                  or graph.get("index_base") != (64 if ds else 0)
+                  or graph.get("audit_rows") != hot + burst or graph.get("audit_bytes") != 32*(hot+burst+1)
+                  or graph.get("fused") != (summary["timing"] == "end_sync" and bool(queue or arm == "native"))
+                  or any(r["metrics"].get("graph_replays") != 1 for r in rows)):
+        raise ValueError("unconfirmed conditional graph replay")
+    if ev.get("graph_hot_calls", 0) != (hot if graph else 0):
+        raise ValueError("wrong graph attention count")
     if (not rows or ev.get("worker_revision") != _WORKER or ev.get("registered") is not ds
             or ev.get("model_loaded") is not False or ev.get("active_layers") != 1
-            or ev.get("full_calls") != full or ev.get("hot_calls") != hot
+            or ev.get("full_calls") != full or ev.get("hot_calls") != (0 if graph else hot)
             or ev.get("attention") != ("flashinfer_sm89_cuda" if cuda else "torch_reference")
             or ev.get("resolver") != ("lab_dsv4" if cuda else "reference_plan")
             or ev.get("decode_sha256") != "29134bb907d90c94473f1c5ab0ffa1477b70169a993c99787256b83abc67ca01"
             or ev.get("worker_manifest_sha256") != "995c1eacf78d13e38483b88f70153710f7046f3abc1969984842f1dd9f086f0f"
             or (cuda and set(summary["native_libraries"]) != {"resolve", "attention"})):
         raise ValueError("missing Worker or V4 decode evidence")
-    if ev.get("reuse_attention") and (not cuda or any(
+    if ev.get("reuse_attention") and not graph and (not cuda or any(
             r["metrics"].get("attention_validate_ns", 0) <= 0 or r["metrics"].get("attention_submit_ns", 0) <= 0
             for r in rows)):
         raise ValueError("missing SM89 workspace and timing evidence")
@@ -332,7 +363,7 @@ def check_worker(summary, rows):
     if ds and (ev.get("worker_class") != "HiSparseConnectorWorker" or ev.get("hot_pages") != 9
                or not all(ev.get(k) is True for k in ("closed", "host_meta", "shared_store"))
                or ev.get("mirror_calls") != 8 + sum(r["step"] % 4 == 0 for r in rows)
-               or ev.get("swap_calls") != sum(bool(latest(r)) + bool(cold(r)) for r in rows) - joined):
+               or ev.get("swap_calls") != (0 if queue else sum(bool(latest(r)) + bool(cold(r)) for r in rows) - joined)):
         raise ValueError("Worker binding, calls or cleanup incomplete")
     if not ds and (ev.get("mirror_calls") or ev.get("swap_calls")):
         raise ValueError("unexpected DS access on a memory control")

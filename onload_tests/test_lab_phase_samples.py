@@ -23,6 +23,18 @@ def _line(offset=0, tid=_TID, event="cycles:HG", symbol="printf+0x18"):
 
 
 class PhaseSamplesTest(unittest.TestCase):
+    def test_concurrent_issuer(self):
+        step = _step(metrics=dict(gpu_miss_rows=1, gpu_service_ns=38),
+                     issuer_interval=[_BASE+60, _BASE+98])
+        report = summarize([step], [_line(), _line(60, 80), _line(96, 80), _line(98, 80)],
+                           _TID, issuer_tid=80)
+        issuer = next(g for g in report["groups"] if g["thread"] == "issuer")
+        self.assertEqual(issuer["phases"]["cold_read"]["samples"], 2)
+        self.assertEqual(issuer["phases"]["outside_read"]["samples"], 1)
+        del step["issuer_interval"]
+        with self.assertRaises(ValueError):
+            summarize([step], [], _TID, issuer_tid=80)
+
     def test_half_open_and_warmup(self):
         steps = [_step(_BASE-200, warmup=True), _step()]
         rows = [_line(n) for n in (-201, -200, -1, 0, 10, 15, 89, 90, 100)]

@@ -103,9 +103,36 @@ def _hotspots(functions, offsets, top):
                               for (k, offset), n in offsets.most_common(top)])
 
 
-def summarize(steps, samples, tid, *, top=6, stats=None):
+def _issuer_intervals(steps):
+    starts, entries = [], []
+    for i, row in enumerate(steps, 1):
+        start, end = row["start_ns"], row["end_ns"]
+        if row.get("warmup"):
+            starts.append(start)
+            entries.append((end, "warmup", i))
+            continue
+        interval = row.get("issuer_interval")
+        if bool(interval) != bool(row["metrics"].get("gpu_miss_rows")):
+            raise ValueError("issuer analysis requires queue diagnostics")
+        left, right = interval or (start, start)
+        if not start <= left <= right <= end or right-left != row["metrics"].get("gpu_service_ns", 0):
+            raise ValueError("invalid cold service interval")
+        for begin, stop, label in ((start, left, "outside_read"), (left, right, "cold_read"),
+                                   (right, end, "outside_read")):
+            if begin < stop:
+                starts.append(begin)
+                entries.append((stop, label, i))
+    return starts, entries
+
+
+def summarize(steps, samples, tid, *, top=6, stats=None, issuer_tid=None):
     if not 1 <= top <= 32 or tid <= 0:
         raise ValueError("expected a positive foreground TID and top 1..32")
+    if issuer_tid is not None:
+        if issuer_tid <= 0 or issuer_tid == tid:
+            raise ValueError("expected a separate issuer thread")
+        steps = list(steps)
+        issuer = _issuer_intervals(steps)
     starts, entries, active, detailed = _intervals(steps)
     capture = _stats(stats) if stats is not None else None
     totals = Counter()
@@ -128,16 +155,17 @@ def summarize(steps, samples, tid, *, top=6, stats=None):
         if not _EVENT.fullmatch(event):
             totals["unsupported"] += 1
             continue
-        role = "foreground" if int(thread) == tid else "other"
+        role = "foreground" if int(thread) == tid else "issuer" if int(thread) == issuer_tid else "other"
         bucket = bins[event, role]
         bucket["samples"] += 1
         totals["samples"] += 1
         now = int(seconds) * 10**9 + int(fraction)
-        i = bisect_right(starts, now) - 1
-        if i < 0 or entries[i][0] <= now:
+        times, phases = issuer if role == "issuer" else (starts, entries)
+        i = bisect_right(times, now) - 1
+        if i < 0 or phases[i][0] <= now:
             phase = "outside"
         else:
-            _, phase, ordinal = entries[i]
+            _, phase, ordinal = phases[i]
         bucket[phase] += 1
         if phase in ("outside", "warmup"):
             totals[phase] += 1
@@ -174,7 +202,7 @@ def summarize(steps, samples, tid, *, top=6, stats=None):
     return dict(status="INCOMPLETE" if issues else "MATCHED", issues=issues,
                 measured_steps=active, steps_with_foreground_samples=len(matched_steps), direct_intervals=detailed,
                 samples=totals["samples"], outside=totals["outside"], warmup=totals["warmup"],
-                foreground=totals["foreground"], other=totals["other"], unparsed=totals["unparsed"],
+                foreground=totals["foreground"], issuer=totals["issuer"], other=totals["other"], unparsed=totals["unparsed"],
                 unsupported=totals["unsupported"], loss_warnings=totals["loss_warnings"],
                 script_reported_lost_samples=totals.get("reported_lost"), capture_event_counts=capture,
                 groups=groups)
@@ -186,6 +214,7 @@ def main(argv=None):
     p.add_argument("--samples", type=Path, required=True, help="perf script text, or - for stdin")
     p.add_argument("--stats", type=Path, help="optional perf report --stdio --stats text")
     p.add_argument("--tid", type=int, required=True, help="foreground TID in perf's PID namespace")
+    p.add_argument("--issuer-tid", type=int, help="miss_queue.tid from the same --diagnose replay")
     p.add_argument("--top", type=int, default=6)
     p.add_argument("--out", type=Path, required=True, help="new sanitized JSON file")
     a = p.parse_args(argv)
@@ -195,7 +224,7 @@ def main(argv=None):
                 return stack.enter_context(path.open(encoding="utf-8", errors="replace"))
 
             result = summarize(map(json.loads, lines(a.steps)), sys.stdin if str(a.samples) == "-" else lines(a.samples),
-                               a.tid, top=a.top, stats=lines(a.stats) if a.stats else None)
+                               a.tid, top=a.top, issuer_tid=a.issuer_tid, stats=lines(a.stats) if a.stats else None)
         with a.out.open("x", encoding="utf-8") as out:
             print(json.dumps(result, allow_nan=False).replace("}, {", "},\n{"), file=out)
     except (OSError, ValueError, TypeError, KeyError) as exc:

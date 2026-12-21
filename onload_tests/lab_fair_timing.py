@@ -15,8 +15,9 @@ _PHASES = ("resolve_submit_ns", "plan_export_ns", "onload_ns", "attention_and_dr
 _DURATION = (*_PHASES, "wall_ns", "thread_cpu_ns", "incremental_write_ns")
 _EXTRA = ("native_copy_submit_ns", "stream_resolve_ns", "stream_onload_ns", "stream_attention_ns",
           "gpu_refill_ns", "gpu_native_submit_ns", "gpu_wait_notice_ns", "gpu_lookup_submit_ns",
-          "gpu_miss_export_ns")
-_COUNTERS = ("gpu_hit_rows", "gpu_miss_rows", "gpu_notice_calls", "gpu_plan_bytes", "direct_bytes",
+          "gpu_miss_export_ns", "gpu_queue_wait_ns", "gpu_service_ns", "gpu_service_cpu_ns",
+          "graph_query_submit_ns", "graph_submit_ns")
+_COUNTERS = ("graph_replays", "gpu_scatter_bytes", "gpu_hit_rows", "gpu_miss_rows", "gpu_notice_calls", "gpu_plan_bytes", "direct_bytes",
              "gpu_status_calls", "gpu_kept_newest", "gpu_refill_rows", "direct_transfers", "direct_control_calls", "read_native_calls",
              "read_worker_slot_batches", "direct_wr_count", "direct_cqe_count", "row_cache_hits",
              "row_cache_misses", "read_selected_bytes")
@@ -138,7 +139,7 @@ def _read(path, schedule, workload, series, timing, seen):
             continue
         values = [r["metrics"].get(key, 0) for r in rows]
         _check(all(type(v) is int and 0 <= v < 1 << 60 for v in values), "invalid metric")
-        if key in _EXTRA and key != "gpu_refill_ns" and any(key not in r["metrics"] for r in rows):
+        if key in _EXTRA and key not in ("gpu_refill_ns", "gpu_service_ns", "gpu_service_cpu_ns") and any(key not in r["metrics"] for r in rows):
             continue
         columns[key] = np.asarray(values, dtype=np.int64)
     if "gpu_cache_bytes" in active["totals"]:
@@ -148,13 +149,15 @@ def _read(path, schedule, workload, series, timing, seen):
     if "gpu_hit_rows" in columns:
         for name in ("direct_transfers", "direct_bytes", "gpu_refill_rows"):
             columns.setdefault(name, np.zeros_like(columns["wall_ns"]))
-    if s["arm"] == "native":
+    if s["arm"] == "native" and not s.get("cuda_graph", {}).get("fused"):
         _check("native_copy_submit_ns" in columns and (columns["native_copy_submit_ns"] <= columns["onload_ns"]).all(),
                "missing native submit evidence")
     flags = s.get("runtime", {}).get("flags", {})
     metadata = dict(arm=s["arm"], placement=s["placement"], source=s.get("direct_options", {}).get("source"),
                     pipeline=s["pipeline"], tail_mode=s["tail_mode"], seal_every=s["seal_every"],
                     device=s["device"], timing=s["timing"], diagnostic=s["diagnostic"], sequence=s["sequence"],
+                    queue=bool(s.get("miss_queue")), graph=bool(s.get("cuda_graph")),
+                    fused=bool(s.get("cuda_graph", {}).get("fused")),
                     keep_newest=flags.get("HISPARSE_LAB_KEEP_NEWEST"),
                     gpu_cache_peak_bytes=s.get("gpu_directory", {}).get("cache_bytes"),
                     gpu_hits=flags.get("HISPARSE_LAB_GPU_HITS"), actual_worker=s["worker"]["worker_revision"],
@@ -165,6 +168,12 @@ def _read(path, schedule, workload, series, timing, seen):
     lifecycle = dict(critical_per_measured_step_ns=info["critical_path_ns"] / s["samples"],
                      history_ns=s["history_ns"], release_ns=s["release_ns"],
                      tail_drain_ns=s.get("tail_write", {}).get("drain_ns", 0))
+    if s.get("miss_queue"):
+        q = s["miss_queue"]
+        metadata.update(issuer_cpu=q["cpu"], parks_ns=q["park_ns"], spins=q["spins"], timeout_ns=q["timeout_ns"])
+        lifecycle["issuer_thread_ns"] = q["thread_ns"]
+    if s.get("cuda_graph"):
+        lifecycle["graph_setup_ns"] = s["cuda_graph"]["setup_ns"]
     if s.get("gpu_directory"):
         lifecycle["gpu_directory_ns"] = s["gpu_directory"]["setup_ns"]
     for key in ("direct_open_ns", "direct_prepare_ns", "sequence_wall_ns"):
@@ -202,7 +211,14 @@ def _case(root, name, schedule, paired, timing, seen):
     totals = {k: int(arrays[k].sum()) for k in _COUNTERS if k in arrays}
     if "gpu_cache_capacity" in arrays:
         settings[0]["gpu_cache_peak_bytes"] = int(arrays["gpu_cache_capacity"].max())
-    return arrays, dict(**settings[0], active_steps=n, active_ns=timing_ns, active_counts=totals,
+    cold = {}
+    if settings[0]["queue"]:
+        mask = arrays["gpu_miss_rows"] > 0
+        cold["count"] = int(mask.sum())
+        for k in ("gpu_queue_wait_ns", "gpu_service_ns", "gpu_service_cpu_ns"):
+            if k in arrays and mask.any() and (k != "gpu_queue_wait_ns" or settings[0]["device"] == "cuda"):
+                cold[k] = _stats(arrays[k][mask])
+    return arrays, dict(**settings[0], active_steps=n, active_ns=timing_ns, active_counts=totals, cold_steps=cold,
                         lifecycle_mean_ns={k: sum(x[k] for x in setup) / len(setup) for k in setup[0]})
 
 
@@ -220,6 +236,8 @@ def _compare(base, other, a, b, weights):
     _check(base["wall_ns"].shape == other["wall_ns"].shape and np.array_equal(base["newest"], other["newest"]),
            "selected cohorts differ")
     keys = ("wall_ns", "with_write_ns", "pre_attention_ns", "onload_ns", "thread_cpu_ns")
+    if a.get("fused") or b.get("fused"):
+        keys = ("wall_ns", "with_write_ns", "thread_cpu_ns")
     effects = {k: _paired(base[k], other[k], weights) for k in keys}
     masks = dict(history=~other["newest"], newest=other["newest"])
     if "gpu_hit_rows" in other or "gpu_miss_rows" in other:
@@ -301,6 +319,8 @@ def report(root, baseline=None, cases=None):
                            active="decode excludes first step; second excludes warmup; means of run quantiles are separate",
                            native="copy submit is a subset of onload; verification export is outside the wall",
                            cpu="thread_cpu_ns excludes service threads and incremental write",
+                           graph="fused onload and pre_attention are submission only, including attention launch",
+                           issuer="issuer_thread_ns covers the whole thread including polling, checks and warmup",
                            onload_ns="host interval after export; native copy submission can be asynchronous",
                            pre_attention_ns="resolve + export + onload; completion only with explicit fence",
                            stream="CUDA event intervals can include host submission stalls",

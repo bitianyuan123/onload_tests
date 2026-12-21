@@ -87,7 +87,7 @@ def replay(cfg, config, a):
                                         worker=worker.evidence if worker else None, runtime=lab._runtime_profile(torch)), rows)
         _check_cache(result, 0 if a.row_auto and len(result["row_auto"]["routes"]) == 1 else a.row_cache_bytes)
         return dict(placement=a.placement, op=a.arm.removeprefix("urma-"), policy=a.direct_policy, source=cfg["source"],
-                    worker=worker.evidence if worker else None,
+                    worker=worker.evidence if worker else None, miss_queue=result.get("miss_queue"),
                     pipeline=a.pipeline, tail=a.tail, tail_commits=result.get("tail_write", {}).get("commits"),
                     digest=result["output_sha256"], metrics=_metrics(result["totals"]), reclaim=result["reclaim"],
                     sdk=result["sdk_reads"], copies=result["direct_after_close"]["direct_source_copy_bytes"],

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <tuple>
@@ -232,22 +233,52 @@ PyObject *plan(PyObject *, PyObject *args)
 
 // The Lab Worker reserves block zero on both sides. Return only logical
 // blocks and required row masks: authorization belongs to the live SourceLayer.
+struct WorkerPages {
+    static constexpr int blocks = 65;
+    int order[blocks]{}, ids[blocks + 1]{};
+    uint64_t masks[blocks]{};
+
+    bool append(Planner &worker, int block, int row, int slot, long capacity)
+    {
+        if (!ids[block]) {
+            order[worker.pages] = block;
+            ids[block] = ++worker.pages;
+        }
+        int page = ids[block] - 1;
+        masks[page] |= uint64_t(1) << row;
+        return worker.append(page, row, slot, capacity);
+    }
+
+    PyObject *finish(std::unique_ptr<Planner> worker, int policy, int bps, int tile)
+    {
+        Object required(PyTuple_New(worker->pages));
+        if (!required) return nullptr;
+        for (int i = 0; i < worker->pages; ++i) {
+            auto entry = Py_BuildValue("(iK)", order[i], static_cast<unsigned long long>(masks[i]));
+            if (!entry) return nullptr;
+            PyTuple_SET_ITEM(required.get(), i, entry);
+        }
+        Object result(worker->build(policy, bps, tile));
+        idle = std::move(worker);
+        if (!result) return nullptr;
+        return PyTuple_Pack(2, required.get(), result.get());
+    }
+};
+
 PyObject *workerPlan(PyObject *, PyObject *args)
 {
     PyObject *pairs;
     long capacity;
     int policy, bps, tile;
     if (!PyArg_ParseTuple(args, "Oliii", &pairs, &capacity, &policy, &bps, &tile)) return nullptr;
-    constexpr int blocks = 65;
     if (!PyList_CheckExact(pairs) || policy < Exact || policy > Adaptive || bps < 0 || bps > 10000 ||
-        tile < 0 || tile > blocks || PyList_GET_SIZE(pairs) == 0) {
+        tile < 0 || tile > WorkerPages::blocks || PyList_GET_SIZE(pairs) == 0) {
         PyErr_SetString(PyExc_ValueError, "invalid Worker C4 plan");
         return nullptr;
     }
     auto worker = workspace();
     if (!worker) return nullptr;
-    int order[blocks]{}, ids[blocks + 1]{};
-    uint64_t masks[blocks]{};
+    WorkerPages pages;
     for (Py_ssize_t i = 0; i < PyList_GET_SIZE(pairs); ++i) {
         PyObject *pair = PyList_GET_ITEM(pairs, i);
         if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2 ||
@@ -259,33 +290,65 @@ PyObject *workerPlan(PyObject *, PyObject *args)
         if (PyErr_Occurred()) return nullptr;
         long target = PyLong_AsLong(PyTuple_GET_ITEM(pair, 1));
         if (PyErr_Occurred()) return nullptr;
-        if (src < kRows || src >= (blocks + 1) * kRows || target < kRows || target >= kRows + kSlots) {
+        if (src < kRows || src >= (WorkerPages::blocks + 1) * kRows || target < kRows || target >= kRows + kSlots) {
             PyErr_SetString(PyExc_ValueError, "reserved or out-of-range Worker C4 slot");
             return nullptr;
         }
         int block = int(src / kRows), row = int(src % kRows), slot = int(target) - kRows;
-        if (!ids[block]) {
-            order[worker->pages] = block;
-            ids[block] = ++worker->pages;
+        if (!pages.append(*worker, block, row, slot, capacity)) return nullptr;
+    }
+    return pages.finish(std::move(worker), policy, bps, tile);
+}
+
+PyObject *missPlan(PyObject *, PyObject *args)
+{
+    PyObject *tickets;
+    int capacity;
+    if (!PyArg_ParseTuple(args, "Oi", &tickets, &capacity)) return nullptr;
+    Py_buffer view{};
+    if (PyObject_GetBuffer(tickets, &view, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) < 0) return nullptr;
+    std::unique_ptr<Py_buffer, decltype(&PyBuffer_Release)> guard(&view, PyBuffer_Release);
+    if (capacity < kRows || capacity >= 4096 || capacity % kRows || view.ndim != 2 ||
+        !view.format || std::strcmp(view.format, "i") || view.itemsize != 4 ||
+        view.shape[0] <= 0 || view.shape[0] >= kSlots || view.shape[1] != 2 ||
+        view.len != view.shape[0] * 8 || reinterpret_cast<uintptr_t>(view.buf) % alignof(int32_t)) {
+        PyErr_SetString(PyExc_ValueError, "invalid C4 ticket buffer or cache capacity");
+        return nullptr;
+    }
+    auto worker = workspace();
+    if (!worker) return nullptr;
+    WorkerPages pages;
+    auto data = static_cast<const int32_t *>(view.buf);
+    bool occupied[4096]{};
+    int admitted = 0;
+    for (int i = 0; i < view.shape[0]; ++i) {
+        uint32_t packed = data[2*i];
+        int src = int(packed >> 16), target = int(packed & 65535), slot = data[2*i+1];
+        if (src >= 4096 || target >= kSlots - 1 || worker->dest[target] ||
+            slot < -1 || slot >= capacity || (slot >= 0 && occupied[slot])) {
+            PyErr_SetString(PyExc_ValueError, "invalid or conflicting C4 ticket");
+            return nullptr;
         }
-        int page = ids[block] - 1;
-        masks[page] |= uint64_t(1) << row;
-        if (!worker->append(page, row, slot, capacity)) return nullptr;
+        if (slot >= 0) {
+            occupied[slot] = true;
+            ++admitted;
+        }
+        int block = 1 + src / kRows, row = src % kRows;
+        if (pages.ids[block] && (pages.masks[pages.ids[block]-1] & (uint64_t(1) << row))) {
+            PyErr_SetString(PyExc_ValueError, "duplicate cold C4 source");
+            return nullptr;
+        }
+        if (!pages.append(*worker, block, row, target, 9*kPitch)) return nullptr;
     }
-    Object required(PyTuple_New(worker->pages));
-    if (!required) return nullptr;
-    for (int i = 0; i < worker->pages; ++i) {
-        auto entry = Py_BuildValue("(iK)", order[i], static_cast<unsigned long long>(masks[i]));
-        if (!entry) return nullptr;
-        PyTuple_SET_ITEM(required.get(), i, entry);
+    if (admitted != std::min(int(view.shape[0]), capacity)) {
+        PyErr_SetString(PyExc_ValueError, "incomplete C4 admission");
+        return nullptr;
     }
-    Object result(worker->build(policy, bps, tile));
-    idle = std::move(worker);
-    if (!result) return nullptr;
-    return PyTuple_Pack(2, required.get(), result.get());
+    return pages.finish(std::move(worker), Exact, 0, 0);
 }
 
 PyMethodDef methods[] = {
+    {"miss_plan", missPlan, METH_VARARGS, "Plan an exact READ directly from packed C4 miss tickets."},
     {"worker_plan", workerPlan, METH_VARARGS, "Plan physical Worker C4 slots with per-block valid masks."},
     {"plan", plan<false>, METH_VARARGS, "Build a checked C4 transfer and scatter plan."},
     {"plan_tiles", plan<true>, METH_VARARGS, "Build page tiles with one global overread budget."},

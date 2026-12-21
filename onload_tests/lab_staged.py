@@ -91,6 +91,19 @@ def _options(a, *, mock_direct=False):
     if join not in ("0", "1") or join == "1" and (
             not resident or a.sequence != "decode" or a.direct_policy != "exact"):
         raise ProbeError("joining the newest row requires resident exact decode")
+    queue = os.getenv("HISPARSE_LAB_MISS_QUEUE", "0")
+    graph = os.getenv("HISPARSE_LAB_GRAPH", "0")
+    if queue not in ("0", "1") or queue == "1" and (
+            gpu_hits != "1" or join == "1" or (a.sequence == "decode" and keep != "1")
+            or (a.device == "cuda" and graph != "1")):
+        raise ProbeError("queue requires the GPU directory, graph on CUDA, retained decode tail and no join")
+    if graph not in ("0", "1") or graph == "1" and (
+            not a.worker or a.device != "cuda" or a.arm != "native" and gpu_hits != "1"):
+        raise ProbeError("graph requires a CUDA Worker and native or GPU directory")
+    burst = int(os.getenv("HISPARSE_LAB_GRAPH_BURST", "0"))
+    if burst and (a.sequence != "second" or a.fence or graph != "1" or not 1 <= burst <= 256
+                  or queue != "1" and a.arm != "native"):
+        raise ProbeError("burst requires unfenced second native-graph or queue and 1..256 launches")
     hybrid = os.getenv("HISPARSE_LAB_HYBRID", "0")
     overlap = int(os.getenv("HISPARSE_LAB_ROW_OVERLAP_MIN", "0"))
     if not 0 <= overlap <= 512 or overlap and (
@@ -491,7 +504,11 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     extra = Counter()
     rows, latest = ref["pairs"], ref["latest"]
     newest = len(latest)
-    if reader and reader.keep_newest and step % 4 == 0:
+    path = getattr(work, "replay_path", None)
+    queue = path.queue if path else None
+    graph = bool(path and path.cuda)
+    fused = bool(graph and path.fused)
+    if reader and reader.keep_newest and (step % 4 == 0 or queue and step == 1):
         if latest != [(reader.kept_row, 512)]:
             raise ProbeError("missing latest C4 device row")
         extra["gpu_kept_newest"] = 1
@@ -508,7 +525,8 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if a.arm != "hbm" and work.bound:
         if latest:
             work.tags[0, 512] = latest[0][0]
-        work.bound.resolve()
+        if not fused:
+            work.bound.resolve()
     if events:
         events[1].record()
     resolved = perf_counter_ns()
@@ -518,7 +536,14 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if a.arm != "hbm":
         if extra.get("gpu_kept_newest"):
             latest = []
-        if gpu:
+        if queue:
+            if latest:
+                raise ProbeError("unexpected uncached latest row")
+            if not graph:
+                queue.reference(rows)
+            elif not fused:
+                queue.capture(path.stream.cuda_stream)
+        elif gpu:
             if latest and not reader.join_newest:
                 _copy(work, reader, a.arm, latest, blocks, extra)
             rows = gpu.split(None if gpu.cuda else rows, extra, trace)
@@ -527,22 +552,27 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
             extra["read_joined_calls"] = 1
         elif not gpu or reader.join_newest:
             _copy(work, reader, a.arm, latest, blocks, extra)
-        if native:
+        if fused:
+            path.launch(query, extra)
+        elif native:
             before_copy = perf_counter_ns()
             work.bound.copy()
             extra["native_copy_submit_ns"] = perf_counter_ns() - before_copy
-        else:
+        elif not queue:
             _copy(work, reader, a.arm, [*latest, *rows] if joined else rows, blocks, extra)
     if events:
         events[2].record()
     if a.fence:
         work.sync()
     gathered = perf_counter_ns()
-    _decode(work, query, a.arm == "hbm")
+    if not graph:
+        _decode(work, query, a.arm == "hbm")
+    elif not fused:
+        path.launch(query, extra)
     if events:
         events[3].record()
     work.sync()
-    if reader and reader.direct:
+    if reader and reader.direct and not queue:
         reader.direct.drain()
         auto = reader.direct.auto
         if auto and len(auto.routes) > 1:
@@ -552,6 +582,8 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
             extra["row_auto_drain_ns"] = decide-gathered
     end = perf_counter_ns()
     cpu = thread_time_ns() - cpu
+    if path:
+        path.observe(extra, len(ref["pairs"]))
     totals = _delta(before, reader.snapshot()) if reader else {}
     if "framework_gather_ns" in extra and reader.direct:
         extra["framework_outside_direct_ns"] = extra["framework_gather_ns"] - totals.get("read_ns", 0)
@@ -559,6 +591,8 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if trace is not None:
         reader.direct.trace = None
     if not torch.equal(out, baseline[step]) or not torch.isfinite(out).all():
+        if graph:
+            raise ProbeError(f"attention mismatch or failed graph (device error {path.audit[2].item()})")
         raise ProbeError("attention output differs from full history")
     if a.arm != "hbm":
         if native or gpu and work.bound:
@@ -577,7 +611,13 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     if events:
         for key, left, right in zip(("resolve", "onload", "attention"), events, events[1:]):
             totals["stream_" + key + "_ns"] = round(left.elapsed_time(right) * 1e6)
-    return dict(step=step, start_ns=start, end_ns=end, wall_ns=end - start, thread_cpu_ns=cpu,
+    service = {}
+    if queue and a.diagnose and extra["gpu_miss_rows"]:
+        left, right = queue.issuer.last[2:4]
+        if not start <= left <= right <= end:
+            raise ProbeError("service interval outside replay")
+        service["issuer_interval"] = [left, right]
+    return dict(step=step, start_ns=start, end_ns=end, wall_ns=end - start, thread_cpu_ns=cpu, **service,
                 **({"subphases": trace} if trace is not None else {}),
                 resolve_submit_ns=resolved-start, plan_export_ns=exported-resolved, onload_ns=gathered-exported,
                 attention_and_drain_ns=end-gathered, misses=len(rows), newest=newest, pages=len(ref["pages"]),
@@ -641,6 +681,7 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
         for event in events:
             event.record()
     summary = {}
+    work.replay_path = None
     with ExitStack() as cleanup:
         if work.bound:
             cleanup.callback(lambda: work.bound.binding.close())
@@ -689,6 +730,10 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                 _decode(work, work.queries[step-1:step], True)
                 baseline[step] = work.args["out"].clone()
             work.sync()
+            if os.getenv("HISPARSE_LAB_MISS_QUEUE") == "1" or os.getenv("HISPARSE_LAB_GRAPH") == "1":
+                from .lab_queue_graph import ReplayPath
+
+                work.replay_path = ReplayPath(a, work, worker, reader)
             start_snapshot = reader.snapshot() if reader else {}
             sequence_begin = perf_counter_ns()
             with trace if trace else nullcontext():
@@ -727,6 +772,12 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
             if reader and reader.tail:
                 summary["tail_write"] = reader.tail.finish(reader.track_ref)
             summary["sequence_wall_ns"] = perf_counter_ns() - sequence_begin
+            if work.replay_path:
+                burst = int(os.getenv("HISPARSE_LAB_GRAPH_BURST", "0"))
+                if burst:
+                    summary["graph_burst"] = work.replay_path.burst(burst, baseline[2])
+                work.replay_path.close(summary)
+                work.replay_path.verify(rows)
             if reader:
                 summary["write_profile"] = {k: v for k, v in _delta(start_snapshot, reader.snapshot()).items()
                                             if k.startswith(("write_", "commit"))}
@@ -754,8 +805,15 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                 if reader.tx.staged_cache is not None:
                     summary["before_close_window_bytes"] = reader.store.window_used
                     summary["cache"] = reader.tx.staged_cache.stats()
-        except ops.DrainError:
-            _quarantined.append((cleanup.pop_all(), reader, work, resolver, events))
+        except BaseException as error:
+            try:
+                if work.replay_path:
+                    work.replay_path.close(summary)
+                if isinstance(error, ops.DrainError):
+                    raise error
+            except ops.DrainError:
+                _quarantined.append((cleanup.pop_all(), reader, work, resolver, events))
+                raise
             raise
         release = perf_counter_ns()
     summary.update(release_ns=perf_counter_ns() - release, window_used=reader.store.window_used if reader else None)
@@ -852,6 +910,12 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
 def _check_gpu_submits(summary, rows=None):
     directory = summary.get("gpu_directory")
     flag = summary.get("runtime", {}).get("flags", {}).get("HISPARSE_LAB_GPU_HITS")
+    flags = summary.get("runtime", {}).get("flags", {})
+    queue = summary.get("miss_queue")
+    if ((flags.get("HISPARSE_LAB_MISS_QUEUE") == "1") != bool(queue)
+            or (flags.get("HISPARSE_LAB_GRAPH") == "1") != bool(summary.get("cuda_graph"))
+            or queue and (not directory or summary["device"] == "cuda" and not summary.get("cuda_graph"))):
+        raise ProbeError("missing queue or graph evidence")
     if bool(directory) != (flag == "1"):
         raise ProbeError("missing GPU directory activation evidence")
     if directory:
@@ -865,19 +929,33 @@ def _check_gpu_submits(summary, rows=None):
         keep = summary["runtime"]["flags"].get("HISPARSE_LAB_KEEP_NEWEST") == "1"
         if keep != directory.get("keep_newest", False):
             raise ProbeError("latest-slot configuration mismatch")
+        seq = 0
         for row in rows:
             m = row["metrics"]
-            kept = int(keep and row["step"] % 4 == 0)
+            kept = int(keep and (row["step"] % 4 == 0 or bool(queue) and row["step"] == 1))
             if m.get("gpu_kept_newest", 0) != kept or kept > row["newest"]:
                 raise ProbeError("wrong device-local newest count")
             hit, miss = m["gpu_hit_rows"], m["gpu_miss_rows"]
             cold = (miss + row["newest"] - kept) * 584
-            if (min(hit, miss) < 0 or hit + miss != row["misses"] or m["gpu_status_calls"] != 1
-                    or m["gpu_plan_bytes"] != 4 + 8 * miss or m["gpu_notice_calls"] != int(miss > 0)
+            seq += int(miss > 0)
+            if queue and (m.get("gpu_queue_seq") != seq or m.get("gpu_scatter_bytes") != cold
+                          or bool(m.get("gpu_service_ns")) != bool(miss)
+                          or bool(m.get("gpu_queue_wait_ns")) != bool(miss and summary["device"] == "cuda")
+                          or m.get("read_direct_h2d_calls") or m.get("read_direct_h2d_bytes")):
+                raise ProbeError("unexpected notification, wait or duplicate H2D")
+            expected = (8 + 8*miss if miss else 0) if queue else 4 + 8*miss
+            if (min(hit, miss) < 0 or hit + miss != row["misses"] or m["gpu_status_calls"] != int(not queue)
+                    or m["gpu_plan_bytes"] != expected or m["gpu_notice_calls"] != int(miss > 0)
                     or m.get("gpu_refill_rows", 0) != min(miss, directory["rows"])
                     or m.get("read_selected_bytes", 0) != cold or m.get("direct_bytes", 0) != cold
                     or m.get("direct_transfers", 0) != bool(miss) + row["newest"] - kept - m.get("read_joined_calls", 0)):
                 raise ProbeError("mismatched GPU hits, CPU notifications or physical reads")
+        if queue:
+            if (queue["planner"] not in ("miss_plan", "worker_plan") or queue["notifications"] != seq or queue["replays"] != len(rows) or queue["mailbox_bytes"] != 16640
+                    or queue["backend"] != directory["backend"] or queue["thread_ns"] <= 0
+                    or queue["polls"] < seq or queue["parks"] > queue["polls"]):
+                raise ProbeError("cold service accounting mismatch")
+            return
     if "row_auto" in summary:
         from hisparse_onload.lab_row_auto import audit_steps
         if rows is None:
@@ -1005,6 +1083,7 @@ def _runtime_profile(torch):
                     "HISPARSE_LAB_HOIST_SHAPE", "HISPARSE_LAB_PLAN", "HISPARSE_LAB_SLOW_SCATTER",
                     "HISPARSE_LAB_REUSE_ATTENTION", "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES",
                     "HISPARSE_LAB_LOCAL_BINDINGS", "HISPARSE_LAB_ROW_ENGINE", "HISPARSE_LAB_ROW_FILL",
+                    "HISPARSE_LAB_MISS_QUEUE", "HISPARSE_LAB_GRAPH", "HISPARSE_LAB_GRAPH_BURST",
                     "HISPARSE_LAB_GPU_HITS", "HISPARSE_LAB_GPU_BYTES", "HISPARSE_LAB_KEEP_NEWEST",
                     "HISPARSE_LAB_JOIN_NEWEST", "HISPARSE_LAB_ROW_FAST", "HISPARSE_LAB_ROW_OVERLAP_MIN",
                     "HISPARSE_LAB_ROW_TEMPLATES", "HISPARSE_LAB_ROW_REUSE", "HISPARSE_LAB_HYBRID")})
@@ -1061,7 +1140,7 @@ def run(a):
                       client=("bundled" if a.lab_client else "installed") if a.config else None,
                       timing="fenced" if a.fence else "end_sync", diagnostic=a.diagnose,
                       resolver="lab_cuda" if a.resolver_lib else "reference_plan",
-                      export=("gpu-misses" if "gpu_directory" in result and a.resolver_lib else
+                      export=("queue" if result.get("miss_queue") else "gpu-misses" if "gpu_directory" in result and a.resolver_lib else
                               a.export if a.resolver_lib and a.arm not in ("native", "hbm") else None),
                       attention="lab_sm89" if a.attention_lib else "torch_reference",
                       route="staged" if a.arm in _DS else "memory", env=switches,

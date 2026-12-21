@@ -33,6 +33,8 @@ def table(data):
         cells = [f"{active[key + '_ns'][q]/1000:.2f}" for key, q in (
             ("onload", "p50"), ("pre_attention", "p50"), ("wall", "p50"),
             ("wall", "p99"), ("with_write", "p99"))]
+        if case.get("fused"):
+            cells[:2] = ["—", "—"]
         lines.append("|" + "|".join([name, str(case["active_steps"]), *cells, effect("wall_ns"),
                                       effect("with_write_ns")]) + "|")
     lines += ["", "历史发布、目录初始化、读租约准备、释放及异步写排空见 JSON。首步见原始轨迹。"
@@ -44,6 +46,19 @@ def table(data):
         fields = ("gpu_hit_rows", "gpu_miss_rows", "gpu_status_calls", "gpu_notice_calls",
                   "gpu_kept_newest", "direct_transfers", "direct_bytes", "direct_wr_count", "direct_cqe_count")
         lines.append("|" + "|".join([name, *(str(counts.get(k, "")) for k in fields)]) + "|")
+    if any(case.get("queue") for case in data["cases"].values()):
+        lines += ["", "融合图的提交包含 attention，表中省略无法拆分的 onload 和 attention 前时间。"
+                  "后台线程 CPU 包含预热、轮询、审计期间等待与退出。冷读等待仅对有缺行的步取样。", "",
+                  "|路径|活跃步图回放|冷读步数|冷读 GPU 等待 p50 µs|服务 CPU p50 µs|每轮后台 CPU ms|",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for name, case in data["cases"].items():
+            if not case.get("queue"):
+                continue
+            cold = case["cold_steps"]
+            waits = [f"{cold[k]['p50']/1000:.2f}" if k in cold else "—"
+                     for k in ("gpu_queue_wait_ns", "gpu_service_cpu_ns")]
+            lines.append("|" + "|".join([name, str(case["active_counts"].get("graph_replays", 0)),
+                         str(cold["count"]), *waits, f"{case['lifecycle_mean_ns']['issuer_thread_ns']/1e6:.2f}"]) + "|")
     if data["native_gap"]:
         lines += ["", "## 相对原生路径的差距", "",
                   "分别对各轮分位数取均值。分母不稳定或轮数不足时不估算比例。", "",
