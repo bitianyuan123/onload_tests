@@ -15,6 +15,22 @@ ptr = ct.c_void_p
 
 @unittest.skipUnless(hasattr(lib, "hisparse_lab_queue"), "requires CUDA queue library")
 class QueueAbiTest(unittest.TestCase):
+    def test_invalid_early_addresses_rejected_before_launch(self):
+        for name, types, good, bad in (
+            ("queue_post", [ptr, ptr, ct.c_size_t, ptr, ptr],
+             [128, 256, 584, 2048, None], ((1, 257), (3, None), (2, 0))),
+            ("partition_post", [ptr]*7 + [ct.c_int, ptr, ptr, ptr, ct.c_size_t, ptr],
+             [128]*7 + [512, 256, 512, 768, 584, None], ((7, 0), (7, 4097), (9, None), (10, 129), (11, 0))),
+            ("queue_finish", [ptr, ptr, ptr, ct.c_size_t, ptr, ptr, ct.c_uint64, ptr],
+             [128, 256, 512, 584, 1024, 2048, 100, None], ((1, 129), (2, 1), (4, 2), (6, 0), (0, None))),
+        ):
+            fn = getattr(lib, "hisparse_lab_" + name)
+            fn.argtypes = types
+            for index, value in bad:
+                args = good.copy()
+                args[index] = value
+                self.assertEqual(fn(*args), -1)
+
     def test_invalid_addresses_rejected_before_launch(self):
         queue = lib.hisparse_lab_queue
         queue.argtypes = [ptr, ptr, ptr, ct.c_size_t, ptr, ptr, ct.c_uint64, ptr]
@@ -36,6 +52,9 @@ class CudaQueueTest(unittest.TestCase):
         lib.hisparse_lab_mailbox.argtypes = [ptr, ct.POINTER(ptr)]
         lib.hisparse_lab_partition_queued.argtypes = [ptr]*7 + [ct.c_int, ptr, ptr, ptr]
         lib.hisparse_lab_queue.argtypes = [ptr, ptr, ptr, ct.c_size_t, ptr, ptr, ct.c_uint64, ptr]
+        lib.hisparse_lab_queue_post.argtypes = [ptr, ptr, ct.c_size_t, ptr, ptr]
+        lib.hisparse_lab_partition_post.argtypes = [ptr]*7 + [ct.c_int, ptr, ptr, ptr, ct.c_size_t, ptr]
+        lib.hisparse_lab_queue_finish.argtypes = lib.hisparse_lab_queue.argtypes
         lib.hisparse_lab_load.argtypes, lib.hisparse_lab_load.restype = [ptr], ct.c_uint32
         lib.hisparse_lab_ack.argtypes, lib.hisparse_lab_ack.restype = [ptr, ct.c_uint32, ct.c_uint32], None
 
@@ -75,12 +94,30 @@ class CudaQueueTest(unittest.TestCase):
         self.assertEqual(lib.hisparse_lab_partition_queued(*self.partition, stream), 0)
         self.assertEqual(lib.hisparse_lab_queue(*self.queue, timeout, stream), 0)
 
-    def serve(self, seq, n, *, error=0, corrupt=False):
-        addr = self.mail.data_ptr()
+    def post(self, fused=True):
+        stream = self.stream.cuda_stream
+        plan, mail, _, size, _, audit = self.queue
+        if fused:
+            self.assertEqual(lib.hisparse_lab_partition_post(*self.partition, mail, size, stream), 0)
+        else:
+            self.assertEqual(lib.hisparse_lab_partition_queued(*self.partition, stream), 0)
+            self.assertEqual(lib.hisparse_lab_queue_post(plan, mail, size, audit, stream), 0)
+
+    def finish(self, timeout=2_000_000_000):
+        self.assertEqual(lib.hisparse_lab_queue_finish(*self.queue, timeout, self.stream.cuda_stream), 0)
+
+    def wait_word(self, index, seq):
+        addr = self.mail.data_ptr() + 4*index
         deadline = time.monotonic() + 4
         while lib.hisparse_lab_load(addr) != seq:
             if time.monotonic() > deadline:
-                self.fail("no GPU request")
+                self.fail(f"no GPU sequence {seq} at {index}")
+
+    def serve(self, seq, n, *, error=0, corrupt=False, early=False):
+        addr = self.mail.data_ptr()
+        self.wait_word(0, seq)
+        if early:
+            self.wait_word(2, seq)
         try:
             self.assertEqual(self.words[1], n)
             dst = self.words[64:64+2*n:2] & 65535
@@ -96,15 +133,26 @@ class CudaQueueTest(unittest.TestCase):
             self.stream.synchronize()
 
     def test_graph_cold_hot_mixed(self):
+        self.graph_cold_hot_mixed(False)
+
+    def test_early_graph_cold_hot_mixed(self):
+        self.graph_cold_hot_mixed(True)
+
+    def graph_cold_hot_mixed(self, early):
         torch = self.torch
         self.count.fill_(512)
         graph = torch.cuda.CUDAGraph()
         self.stream = torch.cuda.Stream()
         with torch.cuda.graph(graph, stream=self.stream):
-            self.enqueue()
+            if early:
+                self.post()
+                self.finish()
+            else:
+                self.enqueue()
         with torch.cuda.stream(self.stream):
             graph.replay()
-            self.serve(1, 512)
+            self.serve(1, 512, early=early)
+            self.assertEqual(self.audit[7].item(), 0)
             self.assertEqual(self.audit[:5].tolist(), [1, 1, 0, 0, 512])
             np.testing.assert_equal(self.words[64:1088:2], np.arange(512)*65536 + np.arange(511, -1, -1))
             np.testing.assert_equal(self.words[65:1088:2], np.arange(512))
@@ -123,10 +171,102 @@ class CudaQueueTest(unittest.TestCase):
 
             self.src[0] = 4095
             graph.replay()
-            self.serve(2, 1)
+            self.serve(2, 1, early=early)
+            if early:
+                self.assertGreater(self.audit[7].item(), 0)
+                self.assertLessEqual(self.audit[7].item(), self.audit[5].item())
             self.assertEqual(self.audit[:5].tolist(), [1, 2, 0, 511, 1])
             self.assertEqual(self.words[64:66].tolist(), [(4095 << 16) | 511, 0])
             self.assertEqual(self.hot[7*37440 + 63*576].item(), 2)
+
+    def mixed_plan(self):
+        self.count.fill_(2)
+        self.state[0] = self.state[4096] = 0
+
+    def test_credit_after_same_slot_copy(self):
+        torch = self.torch
+        old = torch.full((584,), 37, dtype=torch.uint8, pin_memory=True)
+        taken = torch.empty_like(old, device="cuda")
+        self.mixed_plan()
+        self.post(fused=False)
+        self.stream.synchronize()
+        self.assertEqual(self.words[:3].tolist(), [1, 1, 0])
+        self.assertEqual(self.words[64:66].tolist(), [(1 << 16) | 510, 0])
+        self.assertEqual(self.slots[0].item(), 0)
+        taken.copy_(old, non_blocking=True)
+        self.finish()
+        self.wait_word(2, 1)
+        old.numpy().fill(74)
+        self.serve(1, 1)
+        self.assertTrue((taken == 37).all().item())
+        self.assertEqual(self.audit[:5].tolist(), [1, 1, 0, 1, 1])
+        self.assertGreater(self.audit[7].item(), 0)
+
+    def test_cold_only_credit_precedes_copy(self):
+        self.post()
+        self.stream.synchronize()
+        self.assertEqual(self.words[:3].tolist(), [1, 1, 1])
+        self.serve(1, 1, early=True)
+        self.finish()
+        self.stream.synchronize()
+        self.assertEqual(self.audit[:5].tolist(), [1, 1, 0, 0, 1])
+        self.assertEqual(self.audit[7].item(), 0)
+
+    def test_hot_ignores_stale_mailbox(self):
+        self.state[0] = self.state[4096] = 0
+        self.words[:3] = [29, 72, 3]
+        self.words[32] = 17
+        before = self.words.copy()
+        self.post()
+        self.finish()
+        self.stream.synchronize()
+        self.assertEqual(self.audit.tolist(), [1, 0, 0, 1, 0, 0, 0, 0])
+        np.testing.assert_equal(self.words, before)
+
+    def test_mixed_premature_ack_or_read_failure(self):
+        for error, code in ((0, 6), (1, 3)):
+            with self.subTest(error=error):
+                self.state.fill_(-1)
+                self.state[-1].zero_()
+                self.audit.zero_()
+                self.words.fill(0)
+                self.mixed_plan()
+                self.post()
+                self.stream.synchronize()
+                self.assertEqual(self.words[2], 0)
+                lib.hisparse_lab_ack(self.mail.data_ptr(), 1, error)
+                self.finish()
+                self.stream.synchronize()
+                self.assertEqual(self.audit[:3].tolist(), [0, 1, code])
+                self.assertTrue((self.hot == 221).all().item())
+
+    def test_early_timeout_stale_credit_or_double_post(self):
+        self.words[2] = 1
+        self.post()
+        self.finish()
+        self.stream.synchronize()
+        self.assertEqual(self.audit[:3].tolist(), [0, 0, 6])
+        self.assertEqual(self.words[0], 0)
+        for duplicate in (True, False):
+            with self.subTest(duplicate=duplicate):
+                self.state.fill_(-1)
+                self.state[-1].zero_()
+                self.audit.zero_()
+                self.words.fill(0)
+                self.mixed_plan()
+                self.post()
+                self.stream.synchronize()
+                if duplicate:
+                    self.post()
+                self.finish(timeout=1)
+                self.stream.synchronize()
+                self.assertEqual(self.audit[:3].tolist(), [0, 1, 6 if duplicate else 2])
+                lib.hisparse_lab_ack(self.mail.data_ptr(), 1, 0)
+                self.post()
+                self.finish()
+                self.stream.synchronize()
+                self.assertEqual(self.audit[:3].tolist(), [0, 1, 6 if duplicate else 2])
+                self.assertTrue((self.hot == 221).all().item())
 
     def test_timeout_poison_prevents_stale_hit(self):
         self.enqueue(timeout=50_000)

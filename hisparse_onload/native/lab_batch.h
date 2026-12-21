@@ -57,6 +57,19 @@ int hso_lab_transfer_compact_split_timed(const hso_urma_lane *lane, uint32_t rea
                                          uint32_t max_sge, uint32_t timeout_ms, uint64_t *stats,
                                          uint64_t *validate_ns, hso_lab_split *split);
 
+/* Frozen 64-page history, backing objects retained by the Python session. */
+typedef struct {
+    const hso_urma_lane *lane;
+    const hso_urma_slice *sources, *destination;
+    hso_lab_split *split;
+    uint64_t split_pages;
+    uint32_t source_count, depth, chain, cq_batch, max_sge, timeout_ms;
+    void (*acquire)(void);
+} hso_lab_read_table;
+
+int hso_lab_issuer_read(const void *table, const uint32_t *ranges, uint32_t count,
+                        uint64_t selected, uint64_t *stats);
+
 #ifdef __cplusplus
 }
 #endif

@@ -3,9 +3,55 @@ import argparse
 from collections import Counter
 import gc
 import json
+import os
+import resource
 from pathlib import Path
 from threading import get_native_id
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns
+
+
+class SequenceCollections:
+    '''Account for an optional collection boundary in an isolated replay process.'''
+
+    def __init__(self, summary):
+        policy = os.getenv("HISPARSE_LAB_GC_POLICY", "normal")
+        if policy not in ("normal", "collect", "freeze"):
+            raise ValueError("invalid HISPARSE_LAB_GC_POLICY")
+        if policy == "freeze" and (not hasattr(gc, "freeze") or gc.get_freeze_count()):
+            raise ValueError("freeze requires an empty permanent generation")
+        self.policy, self.summary = policy, summary
+        self.frozen = self.started = False
+        summary.update(gc_policy=policy, gc_start_ns=0, gc_end_ns=0, gc_frozen=0)
+        self.begin = process_time_ns()
+
+    def start(self):
+        if self.started:
+            raise RuntimeError("duplicate GC boundary")
+        self.started = True
+        if self.policy != "normal":
+            before = perf_counter_ns()
+            gc.collect(2)
+            if self.policy == "freeze":
+                if gc.get_freeze_count():
+                    raise RuntimeError("permanent generation in use")
+                gc.freeze()
+                self.frozen = True
+                self.summary["gc_frozen"] = gc.get_freeze_count()
+            self.summary["gc_start_ns"] = perf_counter_ns() - before
+
+    def close(self):
+        if not self.started:
+            return
+        self.started = False
+        if self.policy != "normal":
+            before = perf_counter_ns()
+            if self.frozen:
+                gc.unfreeze()
+                self.frozen = False
+            gc.collect(2)
+            self.summary["gc_end_ns"] = perf_counter_ns() - before
+        self.summary.update(process_cpu_ns=process_time_ns()-self.begin,
+                            peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
 class CollectionTrace:

@@ -23,6 +23,7 @@ import sys
 
 _LEAVES = {"c4_plan", "direct_visible", "scatter_host", "private_tail", "gpu_lookup_submit",
            "gpu_native_submit", "gpu_wait_notice", "gpu_miss_export", "gpu_refill"}
+_ISSUER_PHASES = ("issuer_plan", "issuer_read", "issuer_credit", "issuer_refill")
 _SAMPLE = re.compile(r"^\s*(-?\d+)\s+(\d+)\.(\d{9}):\s+(\S+):\s+(?:0x)?[\da-fA-F]+\s+(.+)\s+\(.*\)\s*$")
 _EVENT = re.compile(r"(?:(?:cpu|cpu_core|cpu_atom|armv8_pmuv3_\d+)/)?"
                     r"(?:cycles|cpu-cycles|instructions|cache-misses|cache-references|branch-misses|"
@@ -105,23 +106,42 @@ def _hotspots(functions, offsets, top):
 
 def _issuer_intervals(steps):
     starts, entries = [], []
+
+    def add(begin, stop, label, ordinal):
+        if begin < stop:
+            starts.append(begin)
+            entries.append((stop, label, ordinal))
+
     for i, row in enumerate(steps, 1):
         start, end = row["start_ns"], row["end_ns"]
-        if row.get("warmup"):
-            starts.append(start)
-            entries.append((end, "warmup", i))
+        if row.get("warmup") and "issuer_stages" not in row:
+            add(start, end, "warmup", i)
             continue
         interval = row.get("issuer_interval")
         if bool(interval) != bool(row["metrics"].get("gpu_miss_rows")):
             raise ValueError("issuer analysis requires queue diagnostics")
+        if interval is not None and (not isinstance(interval, (list, tuple)) or len(interval) != 2
+                                     or any(type(t) is not int for t in interval)):
+            raise ValueError("invalid cold service interval")
         left, right = interval or (start, start)
         if not start <= left <= right <= end or right-left != row["metrics"].get("gpu_service_ns", 0):
             raise ValueError("invalid cold service interval")
-        for begin, stop, label in ((start, left, "outside_read"), (left, right, "cold_read"),
-                                   (right, end, "outside_read")):
-            if begin < stop:
-                starts.append(begin)
-                entries.append((stop, label, i))
+        stages = row.get("issuer_stages")
+        if "issuer_stages" in row and (not interval or not isinstance(stages, list) or len(stages) != 5
+                or any(type(t) is not int or not left <= t <= right for t in stages)
+                or any(a > b for a, b in zip(stages, stages[1:]))):
+            raise ValueError("invalid cold service stages")
+        if row.get("warmup"):
+            add(start, end, "warmup", i)
+            continue
+        add(start, left, "outside_read", i)
+        if stages:
+            add(left, stages[0], "cold_read", i)
+            for k, phase in enumerate(_ISSUER_PHASES):
+                add(stages[k], stages[k+1], phase, i)
+            left = stages[-1]
+        add(left, right, "cold_read", i)
+        add(right, end, "outside_read", i)
     return starts, entries
 
 
@@ -173,6 +193,8 @@ def summarize(steps, samples, tid, *, top=6, stats=None, issuer_tid=None):
         totals[role] += 1
         if role == "foreground":
             matched_steps.add(ordinal)
+        elif role == "issuer" and phase != "outside_read":
+            totals["issuer_cold_samples"] += 1
         name, offset = _symbol(raw)
         if name is not None:
             key = (event, role, phase)
@@ -202,6 +224,7 @@ def summarize(steps, samples, tid, *, top=6, stats=None, issuer_tid=None):
     return dict(status="INCOMPLETE" if issues else "MATCHED", issues=issues,
                 measured_steps=active, steps_with_foreground_samples=len(matched_steps), direct_intervals=detailed,
                 samples=totals["samples"], outside=totals["outside"], warmup=totals["warmup"],
+                issuer_cold_samples=totals["issuer_cold_samples"],
                 foreground=totals["foreground"], issuer=totals["issuer"], other=totals["other"], unparsed=totals["unparsed"],
                 unsupported=totals["unsupported"], loss_warnings=totals["loss_warnings"],
                 script_reported_lost_samples=totals.get("reported_lost"), capture_event_counts=capture,

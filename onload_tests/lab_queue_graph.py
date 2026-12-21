@@ -137,7 +137,7 @@ class ReplayPath:
             return
         records = self.log.tolist()
         _check(records[0][0] == self.capacity, "incomplete device audit")
-        for i, (ok, seq, err, hit, miss, lo, hi, _) in enumerate(records[1:]):
+        for i, (ok, seq, err, hit, miss, lo, hi, window) in enumerate(records[1:]):
             _check(ok == 1 and not err, f"graph replay {i} failed ({err})")
             if self.queue:
                 if i >= len(rows):
@@ -146,7 +146,11 @@ class ReplayPath:
                 m = rows[i]["metrics"]
                 _check((seq, hit, miss) == (m["gpu_queue_seq"], m["gpu_hit_rows"], m["gpu_miss_rows"]),
                        "inconsistent device and issuer records")
-                m["gpu_queue_wait_ns"] = (hi << 32) | (lo & 0xffffffff)
+                wait = (hi << 32) | (lo & 0xffffffff)
+                window &= 0xffffffff
+                _check(window <= wait and (not window or self.queue.early and hit and miss),
+                       "invalid overlapped COPY interval")
+                m.update(gpu_queue_wait_ns=wait, gpu_copy_window_ns=window, gpu_exposed_wait_ns=wait-window)
 
     def burst(self, n, expected):
         """Second-step stress only. No host visibility or stream fence inside the submit loop."""

@@ -27,6 +27,8 @@ class ColdService:
         self.lock = Lock()
         self.started = self.stopped = self.pending = False
         self.owner = get_ident()
+        self.before_fill = None
+        self.stages = None
         self.session.detach_read_issuer()
 
     def start_issuer(self):
@@ -93,7 +95,7 @@ class ColdService:
         return self.history[required[0][0]-1][0].transfer, plan
 
     def read(self, tickets, scatter):
-        """After the native hit copy finishes, pack, refill and prepare the GPU scatter."""
+        """Read into scratch immediately, delaying cache replacement until hit COPY retires."""
         self._check()
         if self.pending or self.session.active or self.gpu.failed:
             raise RuntimeError("undrained or failed C4 batch")
@@ -107,6 +109,9 @@ class ColdService:
             if source.numel() != plan.payload or source.data_ptr() != self.session.slab.data_ptr():
                 raise ValueError("invalid C4 transfer buffer")
             spans = plan.scatter
+            if self.before_fill:
+                self.before_fill()
+            allowed = perf_counter_ns() if self.before_fill else visible
             copied = gpu.refill(source.data_ptr(), plan.payload, gpu.ptr, gpu.capacity,
                                 spans.ctypes.data, len(spans), tickets.ctypes.data, len(tickets))
             if copied != min(gpu.capacity, len(tickets)):
@@ -118,7 +123,8 @@ class ColdService:
                             read_direct_descriptors_ns=perf_counter_ns()-filled,
                             read_direct_descriptor_bytes=len(spans)*12, read_direct_ranges=len(plan.ranges),
                             read_direct_planned_bytes=plan.payload, read_direct_useful_bytes=plan.useful,
-                            read_direct_extra_bytes=0, gpu_refill_rows=copied, gpu_refill_ns=filled-visible)
+                            read_direct_extra_bytes=0, gpu_refill_rows=copied, gpu_refill_ns=filled-allowed,
+                            gpu_credit_wait_ns=allowed-visible if self.before_fill else 0)
             tx._record("read", started, len(plan.refs)*C4.page_bytes, plan.selected,
                        "direct", counters, pages=len(plan.refs))
         except BaseException:
@@ -127,4 +133,5 @@ class ColdService:
                 self.session.release_buffer(0)  # No success ACK has been published.
             raise
         self.pending = True
+        self.stages = (started, planned, visible, allowed, filled)
         return counters

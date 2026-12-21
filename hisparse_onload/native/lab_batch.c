@@ -383,3 +383,33 @@ int hso_lab_transfer_compact_split_timed(const hso_urma_lane *lane, uint32_t rea
                                           split->workspace, used, depth, chain, cq_batch, max_sge,
                                           timeout_ms, stats, validate_ns);
 }
+
+int hso_lab_issuer_read(const void *table, const uint32_t *ranges, uint32_t count,
+                        uint64_t selected, uint64_t *stats)
+{
+    const hso_lab_read_table *t = table;
+    if (!t || !stats || !selected || !t->acquire || t->source_count < 64 || t->source_count > 128)
+        return -EINVAL;
+    _Static_assert(HSO_LAB_COUNTERS == 12 && HSO_LAB_BYTES == 7, "issuer counter ABI");
+    uint64_t *extra = stats + HSO_LAB_COUNTERS;
+    memset(extra, 0, 4 * sizeof(*extra));
+    int rc;
+    if (selected & t->split_pages) {
+        rc = hso_lab_transfer_compact_split_timed(t->lane, 1, t->sources, t->source_count, t->destination,
+                                                  ranges, count, t->depth, t->chain, t->cq_batch, t->max_sge,
+                                                  t->timeout_ms, stats, extra, t->split);
+        if (!rc) {
+            extra[1] = 1;
+            extra[2] = t->split->extra_rows;
+            extra[3] = t->split->plan_ns;
+        }
+    } else {
+        rc = hso_lab_transfer_compact_timed(t->lane, 1, t->sources, 64, t->destination, ranges, count,
+                                            t->depth, t->chain, t->cq_batch, t->max_sge, t->timeout_ms,
+                                            stats, extra);
+    }
+    if (rc) return rc;
+    if (!stats[HSO_LAB_WRS] || stats[HSO_LAB_WRS] != stats[HSO_LAB_CQES]) return EPROTO;
+    t->acquire();
+    return 0;
+}

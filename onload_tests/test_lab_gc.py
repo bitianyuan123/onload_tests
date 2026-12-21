@@ -55,3 +55,36 @@ class BindingCampaignTests(unittest.TestCase):
             args.cases = [name]
             with self.assertRaises(ValueError):
                 campaign._variants(args)
+
+class PolicyTest(unittest.TestCase):
+    def test_isolated_boundary(self):
+        import subprocess
+        import sys
+
+        subprocess.run([sys.executable, "-B", "-c", """
+import gc, os
+from onload_tests.lab_gc import SequenceCollections
+for policy in ('normal', 'collect', 'freeze'):
+    os.environ['HISPARSE_LAB_GC_POLICY'] = policy
+    report = {}
+    scope = SequenceCollections(report)
+    try:
+        scope.start()
+        assert gc.isenabled()
+        assert bool(gc.get_freeze_count()) == (policy == 'freeze')
+    finally:
+        scope.close()
+        scope.close()
+    assert not gc.get_freeze_count()
+    assert report['gc_policy'] == policy and report['peak_rss_kib'] > 0
+    assert bool(report['gc_end_ns']) == (policy != 'normal')
+gc.freeze()
+try:
+    SequenceCollections({})
+except ValueError:
+    pass
+else:
+    raise AssertionError('pre-frozen runtime accepted')
+assert gc.get_freeze_count()
+gc.unfreeze()
+"""], check=True, timeout=15)

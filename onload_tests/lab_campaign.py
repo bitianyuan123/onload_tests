@@ -17,6 +17,15 @@ from . import lab_review
 from .owner_hint_bench import _latency
 
 
+_ISSUERS = {"queue": (0, 0), "early": (1, 0), "issuer": (0, 1), "overlap": (1, 1)}
+_SEALS = {"async": "1", "checkpoints": "4", "private": "0"}
+
+
+def _issuer(name):
+    parts = name.removesuffix("-receipt").removesuffix("-base").split("-")
+    return _ISSUERS.get(parts[-2] if len(parts) > 2 and parts[-1] in _SEALS else parts[-1])
+
+
 def cases():
     result = {"hbm": ("hbm", "memory"), "native": ("native", "memory"),
               "pinned": ("pinned", "memory"), "mapped": ("mapped", "memory")}
@@ -35,7 +44,13 @@ def cases():
             result[name + "-gpu"] = base
             result[name + "-gpu-keep"] = base
             result[name + "-gpu-graph"] = base
-            result[name + "-queue"] = base
+            result[name + "-v8"] = base
+            result[name + "-v8-base"] = base
+            for suffix in _ISSUERS:
+                result[f"{name}-{suffix}"] = base
+                result[f"{name}-{suffix}-base"] = base
+                for policy, every in _SEALS.items():
+                    result[f"{name}-{suffix}-{policy}"] = (*base, "--tail", "private", "--seal-every", every)
             result[name + "-s256"] = (*base, "--row-cache-bytes", "262144")
             if arm == "urma-read":
                 result[name + "-d256"] = (*base, "--row-cache-bytes", "262144", "--mapped", "--row-cache-direct-fill")
@@ -46,6 +61,8 @@ def cases():
                                ("private", ("--tail", "private")), ("checkpoints", ("--tail", "private", "--seal-every", "4")),
                                ("combined", ("--tail", "private", "--seal-every", "4", "--pipeline", "event", "--mapped"))):
             result[name + "-" + variant] = (*base, *extra)
+    result.update({name + "-receipt": spec for name, spec in result.items()
+                   if name.endswith(("-v8", "-v8-base", "-overlap", "-overlap-base", "-overlap-async"))})
     return result
 
 
@@ -89,7 +106,7 @@ def args_for(a, name, out, env, *, direct_key=None):
     if a.fence:
         args.append("--fence")
     if arm in ("local-direct", "urma-read", "urma-write") and "--direct-policy" not in flags:
-        exact = name.endswith(("-gpu", "-gpu-keep", "-gpu-graph", "-queue", "-d256", "-s256"))
+        exact = _issuer(name) is not None or name.endswith(("-gpu", "-gpu-keep", "-gpu-graph", "-queue", "-d256", "-s256"))
         args.extend(["--direct-policy", "exact" if exact else a.policy])
     return args + flags
 
@@ -184,7 +201,9 @@ def report(root, orders):
 def child_env(env):
     settings = dict(env)
     for switch in ("HISPARSE_LAB_GPU_HITS", "HISPARSE_LAB_KEEP_NEWEST",
-                   "HISPARSE_LAB_MISS_QUEUE", "HISPARSE_LAB_GRAPH"):
+                   "HISPARSE_LAB_MISS_QUEUE", "HISPARSE_LAB_GRAPH",
+                   "HISPARSE_LAB_QUEUE_EARLY", "HISPARSE_LAB_QUEUE_NATIVE", "HISPARSE_LAB_WRITE_BASE_BYTES",
+                   "HISPARSE_PRIVATE_DATA_RECEIPT"):
         settings.pop(switch, None)
     inherit = settings.get("HISPARSE_LAB_MULTI_OMP", "0")
     if inherit not in ("0", "1"):
@@ -210,16 +229,28 @@ _ABLATIONS = {
 def _variants(a):
     if not a.ablate:
         def switches(name):
+            if name.endswith("-receipt"):
+                return dict(switches(name.removesuffix("-receipt")), HISPARSE_PRIVATE_DATA_RECEIPT="1")
+            if name.endswith("-base"):
+                if a.sequence != "decode":
+                    raise ValueError("write base requires incremental decode")
+                return dict(switches(name.removesuffix("-base")), HISPARSE_LAB_WRITE_BASE_BYTES="37440")
             if name == "native-graph":
                 return {"HISPARSE_LAB_GRAPH": "1"}
-            if name.endswith(("-gpu", "-gpu-keep", "-gpu-graph", "-queue", "-s256", "-d256")) and a.policy != "exact":
+            mode = _issuer(name)
+            if (mode or name.endswith(("-gpu", "-gpu-keep", "-gpu-graph", "-s256", "-d256", "-v8"))) and a.policy != "exact":
                 raise ValueError("the fixed C4 cache cases require exact reads")
-            if name.endswith(("-queue", "-gpu-graph")):
-                queue = name.endswith("-queue")
+            if name.endswith("-v8"):
+                return {"HISPARSE_LAB_WORKER_SLOTS": "1", "HISPARSE_LAB_JOIN_NEWEST": str(int(a.sequence=="decode")),
+                        "HISPARSE_LAB_ROW_FILL": "packed"}
+            if mode or name.endswith("-gpu-graph"):
+                queue = mode is not None
                 if a.fixture and not queue:
                     raise ValueError("graph control requires CUDA")
                 return {"HISPARSE_LAB_GPU_HITS": "1", "HISPARSE_LAB_KEEP_NEWEST": str(int(a.sequence == "decode")),
                         "HISPARSE_LAB_MISS_QUEUE": str(int(queue)), "HISPARSE_LAB_GRAPH": str(int(not a.fixture)),
+                        "HISPARSE_LAB_QUEUE_EARLY": str(mode[0] if mode else 0),
+                        "HISPARSE_LAB_QUEUE_NATIVE": str(mode[1] if mode else 0),
                         "HISPARSE_LAB_JOIN_NEWEST": "0"}
             if name.endswith(("-s256", "-d256")):
                 return {"HISPARSE_LAB_ROW_ENGINE": "native", "HISPARSE_LAB_HYBRID": "0"}
@@ -233,7 +264,7 @@ def _variants(a):
         raise ValueError("a paired ablation requires a single case")
     case = a.cases[0]
     arm, _, *flags = cases()[case]
-    if case.endswith(("-gpu", "-gpu-keep", "-graph", "-queue", "-s256", "-d256")):
+    if _issuer(case) or case.endswith(("-receipt", "-base", "-gpu", "-gpu-keep", "-graph", "-v8", "-s256", "-d256")):
         raise ValueError("use a base case and --ablate gpu-hits")
     if a.ablate == "keep-newest" and a.sequence != "decode":
         raise ValueError("keeping newest requires decode")
@@ -314,6 +345,19 @@ def _confirm_variant(run, switches):
     for key, field in (("HISPARSE_LAB_GRAPH", "cuda_graph"), ("HISPARSE_LAB_MISS_QUEUE", "miss_queue")):
         if key in switches and bool(run.get(field)) != (switches[key] == "1"):
             raise ValueError("missing active graph or queue evidence")
+    if switches.get("HISPARSE_LAB_MISS_QUEUE") == "1":
+        q = run["miss_queue"]
+        for field in ("native", "early"):
+            if q.get(field, False) != (switches.get("HISPARSE_LAB_QUEUE_" + field.upper()) == "1"):
+                raise ValueError("issuer dispatch mode was not exercised")
+    if "HISPARSE_PRIVATE_DATA_RECEIPT" in switches and not run["reclaim"].get("data_receipt"):
+        raise ValueError("private data receipt not exercised")
+    if "HISPARSE_LAB_WRITE_BASE_BYTES" in switches:
+        writes = run["write_profile"]
+        count = writes.get("commits", 0)
+        if (count < 2 or writes.get("write_base_cache_hits") != count-1
+                or writes.get("write_base_read_bytes", 0) or writes.get("write_base_cache_hit_bytes") != (count-1)*37440):
+            raise ValueError("write-base control did not avoid all private prefix re-reads")
     if "HISPARSE_LAB_ROW_ENGINE" in switches:
         cache = run.get("row_cache", {})
         if (cache.get("capacity_rows") != 262144 // 584 or cache.get("engine") != "native"

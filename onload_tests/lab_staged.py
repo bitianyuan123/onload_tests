@@ -81,9 +81,9 @@ def _options(a, *, mock_direct=False):
     gpu_hits = os.getenv("HISPARSE_LAB_GPU_HITS", "0")
     if gpu_hits not in ("0", "1") or gpu_hits == "1" and (
             not a.worker or a.arm not in ("local-direct", "urma-read") or a.mapped or a.pipeline != "sync"
-            or a.tail != "commit" or a.direct_policy != "exact" or a.row_cache_bytes
+            or a.direct_policy != "exact" or a.row_cache_bytes
             or a.device == "cuda" and not a.resolver_lib):
-        raise ProbeError("GPU hits require synchronous Worker, exact local/READ, commit and no CPU row cache")
+        raise ProbeError("GPU hits require synchronous Worker, exact local/READ and no CPU row cache")
     keep = os.getenv("HISPARSE_LAB_KEEP_NEWEST", "0")
     if keep not in ("0", "1") or keep == "1" and (gpu_hits != "1" or a.sequence != "decode"):
         raise ProbeError("keeping the latest slot requires immutable GPU history and decode")
@@ -93,6 +93,12 @@ def _options(a, *, mock_direct=False):
         raise ProbeError("joining the newest row requires resident exact decode")
     queue = os.getenv("HISPARSE_LAB_MISS_QUEUE", "0")
     graph = os.getenv("HISPARSE_LAB_GRAPH", "0")
+    for key in ("EARLY", "NATIVE"):
+        option = os.getenv("HISPARSE_LAB_QUEUE_" + key, "0")
+        if option not in ("0", "1") or option == "1" and queue != "1":
+            raise ProbeError("issuer options require the miss queue")
+    if a.tail != "commit" and gpu_hits == "1" and queue != "1":
+        raise ProbeError("private GPU tail requires an immutable queue directory")
     if queue not in ("0", "1") or queue == "1" and (
             gpu_hits != "1" or join == "1" or (a.sequence == "decode" and keep != "1")
             or (a.device == "cuda" and graph != "1")):
@@ -270,6 +276,7 @@ class Reader:
     def __init__(self, a, work, pairs, pins):
         self.a, self.work, self.handles = a, work, None
         self.reclaim_keys = []
+        self.data_receipt = os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1"
         self.join_newest = os.getenv("HISPARSE_LAB_JOIN_NEWEST") == "1"
         self.tail = None
         if a.tail == "private":
@@ -361,10 +368,14 @@ class Reader:
             self.handles.invalidate(self.source.pages[65].ref)
         if self.direct and not self.tail and not self.keep_newest and 65 in self.source.pages:
             self.direct.retire(self.source.pages[65])
-        if hasattr(self, "worker_mirror"):
-            self.worker_mirror(start, count)
-        else:
-            self.source.mirror(self.work.full.squeeze(2), [(start, 64 + start, count)])
+        base = getattr(self.tx, "write_base", None)
+        scope = base.exclusive(self.source.pages.get(65)) if (
+            base is not None and start >= 4096 and count == 1 and self.tail is None) else nullcontext()
+        with scope:
+            if hasattr(self, "worker_mirror"):
+                self.worker_mirror(start, count)
+            else:
+                self.source.mirror(self.work.full.squeeze(2), [(start, 64 + start, count)])
         if self.direct:
             if self.tail:
                 self.tail.append(self.source.pages[65], start - 4095)
@@ -391,6 +402,8 @@ class Reader:
 
     def track_ref(self, scope, ref):
         if self.a.verify_reclaim:
+            if getattr(scope, "_data_receipt", False) != self.data_receipt:
+                raise ProbeError("unexpected private commit format")
             self.reclaim_keys.extend((ref.key, scope._key("intent", ref.op_id), scope._key("receipt", ref.op_id)))
 
     def check_live_keys(self):
@@ -402,8 +415,9 @@ class Reader:
             if not callable(query):
                 raise Unsupported("reclaim audit requires the size query")
             sizes = query(sample)
-            if (len(sizes) != len(sample) or min(sizes) <= 0
-                    or any(size != _PITCH for size in sizes[::3])):
+            if (len(sizes) != len(sample) or any(size != _PITCH for size in sizes[::3])
+                    or min(sizes[1::3]) <= 0 or any((size != 0 if self.data_receipt else size <= 0)
+                                                 for size in sizes[2::3])):
                 raise ProbeError("live private data or commit metadata is missing")
 
     def verify_reclaimed(self):
@@ -418,7 +432,10 @@ class Reader:
                 sizes = client.query_object_sizes(group)
                 if len(sizes) != len(group) or any(sizes):
                     raise ProbeError("private data or commit metadata still visible")
-        return dict(versions=len(keys) // 3, keys=len(keys), clients=2, live_sample=6, remaining=0)
+        width = 2 if self.data_receipt else 3
+        versions = len(keys) // 3
+        return dict(versions=versions, keys=versions*width, probed_keys=len(keys), clients=2,
+                    live_sample=2*width, data_receipt=self.data_receipt, remaining=0)
 
     def reset_handles(self):
         if self.handles:
@@ -617,6 +634,8 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
         if not start <= left <= right <= end:
             raise ProbeError("service interval outside replay")
         service["issuer_interval"] = [left, right]
+        if getattr(queue.issuer, "stages", None) is not None:
+            service["issuer_stages"] = list(queue.issuer.stages)
     return dict(step=step, start_ns=start, end_ns=end, wall_ns=end - start, thread_cpu_ns=cpu, **service,
                 **({"subphases": trace} if trace is not None else {}),
                 resolve_submit_ns=resolved-start, plan_export_ns=exported-resolved, onload_ns=gathered-exported,
@@ -648,7 +667,7 @@ def _summarize(rows):
                 output_sha256=sha256("".join(r["output_sha256"] for r in rows).encode()).hexdigest())
 
 
-def _classify(rows, samples):
+def _classify(rows, samples, writer_tid=None):
     from bisect import bisect_right
 
     starts = [r["write_begin_ns"] for r in rows]
@@ -659,7 +678,8 @@ def _classify(rows, samples):
         row = rows[i]
         begin = row["start_ns"] + row["resolve_submit_ns"] + row["plan_export_ns"]
         end = begin + row["onload_ns"]
-        stage = ("write" if call["start_ns"] < row["start_ns"] else
+        stage = ("async_write" if writer_tid and call.get("tid") == writer_tid else
+                 "write" if call["start_ns"] < row["start_ns"] else
                  "read" if begin <= call["start_ns"] < end else "other")
         call.update(ordinal=i, step=row["step"], stage=stage, warmup=row["warmup"])
     walls = [c["wall_ns"] for c in samples if not c["warmup"] and c["stage"] == "read"]
@@ -735,9 +755,16 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
 
                 work.replay_path = ReplayPath(a, work, worker, reader)
             start_snapshot = reader.snapshot() if reader else {}
+            from .lab_gc import SequenceCollections
+
             sequence_begin = perf_counter_ns()
+            collections = SequenceCollections(summary)
+            cleanup.callback(collections.close)
+            measured_start = a.warmup if a.sequence == "second" else 0
             with trace if trace else nullcontext():
                 for iteration, step in enumerate(indices):
+                    if iteration == measured_start:
+                        collections.start()
                     if a.sequence == "second":
                         _restore(work, work.refs[0])
                     if a.arm == "lab-width":
@@ -771,6 +798,7 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                     rows.append(row)
             if reader and reader.tail:
                 summary["tail_write"] = reader.tail.finish(reader.track_ref)
+            collections.close()
             summary["sequence_wall_ns"] = perf_counter_ns() - sequence_begin
             if work.replay_path:
                 burst = int(os.getenv("HISPARSE_LAB_GRAPH_BURST", "0"))
@@ -832,7 +860,8 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
         summary["cache_after_close"] = reader.tx.staged_cache.stats()
     if trace:
         samples = trace.snapshot()
-        summary.update(_classify(rows, samples), trace_dropped=trace.dropped)
+        writer_tid = summary.get("tail_write", {}).get("writer_tid")
+        summary.update(_classify(rows, samples, writer_tid), trace_dropped=trace.dropped)
     else:
         samples = []
     if a.row_auto and summary["row_auto"]["routes"] == ["off"]:
@@ -929,6 +958,10 @@ def _check_gpu_submits(summary, rows=None):
         keep = summary["runtime"]["flags"].get("HISPARSE_LAB_KEEP_NEWEST") == "1"
         if keep != directory.get("keep_newest", False):
             raise ProbeError("latest-slot configuration mismatch")
+        native = flags.get("HISPARSE_LAB_QUEUE_NATIVE") == "1"
+        early = flags.get("HISPARSE_LAB_QUEUE_EARLY") == "1"
+        if queue and (queue.get("native", False) != native or queue.get("early", False) != early):
+            raise ProbeError("issuer dispatch flags mismatch")
         seq = 0
         for row in rows:
             m = row["metrics"]
@@ -938,7 +971,11 @@ def _check_gpu_submits(summary, rows=None):
             hit, miss = m["gpu_hit_rows"], m["gpu_miss_rows"]
             cold = (miss + row["newest"] - kept) * 584
             seq += int(miss > 0)
-            if queue and (m.get("gpu_queue_seq") != seq or m.get("gpu_scatter_bytes") != cold
+            if queue and (m.get("direct_issuer_batches", 0) != int(native and miss > 0)
+                          or m.get("gpu_credit_bytes", 0) != (4 if early and miss else 0)
+                          or m.get("gpu_copy_window_ns", 0) + m.get("gpu_exposed_wait_ns", m.get("gpu_queue_wait_ns")) != m.get("gpu_queue_wait_ns")
+                          or bool(m.get("gpu_copy_window_ns")) != bool(early and hit and miss and summary["device"] == "cuda")
+                          or m.get("gpu_queue_seq") != seq or m.get("gpu_scatter_bytes") != cold
                           or bool(m.get("gpu_service_ns")) != bool(miss)
                           or bool(m.get("gpu_queue_wait_ns")) != bool(miss and summary["device"] == "cuda")
                           or m.get("read_direct_h2d_calls") or m.get("read_direct_h2d_bytes")):
@@ -951,7 +988,8 @@ def _check_gpu_submits(summary, rows=None):
                     or m.get("direct_transfers", 0) != bool(miss) + row["newest"] - kept - m.get("read_joined_calls", 0)):
                 raise ProbeError("mismatched GPU hits, CPU notifications or physical reads")
         if queue:
-            if (queue["planner"] not in ("miss_plan", "worker_plan") or queue["notifications"] != seq or queue["replays"] != len(rows) or queue["mailbox_bytes"] != 16640
+            if (queue["planner"] not in (("native_bitmap",) if native else ("miss_plan", "worker_plan"))
+                    or queue["notifications"] != seq or queue["replays"] != len(rows) or queue["mailbox_bytes"] != 16640
                     or queue["backend"] != directory["backend"] or queue["thread_ns"] <= 0
                     or queue["polls"] < seq or queue["parks"] > queue["polls"]):
                 raise ProbeError("cold service accounting mismatch")
@@ -1084,6 +1122,9 @@ def _runtime_profile(torch):
                     "HISPARSE_LAB_REUSE_ATTENTION", "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES",
                     "HISPARSE_LAB_LOCAL_BINDINGS", "HISPARSE_LAB_ROW_ENGINE", "HISPARSE_LAB_ROW_FILL",
                     "HISPARSE_LAB_MISS_QUEUE", "HISPARSE_LAB_GRAPH", "HISPARSE_LAB_GRAPH_BURST",
+                    "HISPARSE_LAB_QUEUE_NATIVE", "HISPARSE_LAB_QUEUE_EARLY", "HISPARSE_LAB_GC_POLICY",
+                    "HISPARSE_LAB_WRITE_BASE_BYTES", "HISPARSE_PRIVATE_DATA_RECEIPT", "HISPARSE_NATIVE_NX_BATCH",
+                    "HISPARSE_LAB_QUEUE_MAX_PARK_NS",
                     "HISPARSE_LAB_GPU_HITS", "HISPARSE_LAB_GPU_BYTES", "HISPARSE_LAB_KEEP_NEWEST",
                     "HISPARSE_LAB_JOIN_NEWEST", "HISPARSE_LAB_ROW_FAST", "HISPARSE_LAB_ROW_OVERLAP_MIN",
                     "HISPARSE_LAB_ROW_TEMPLATES", "HISPARSE_LAB_ROW_REUSE", "HISPARSE_LAB_HYBRID")})
@@ -1094,7 +1135,8 @@ def run(a):
 
     if any(os.getenv(key, "0") not in {"0", "1"} for key in (
             "HISPARSE_LAB_FUSE_H2D", "HISPARSE_LAB_FUSED_TILES", "HISPARSE_LAB_SLOW_SCATTER",
-            "HISPARSE_LAB_WORKER_SLOTS", "HISPARSE_LAB_FAST_BINDINGS", "HISPARSE_LAB_GC_TRACE")):
+            "HISPARSE_LAB_WORKER_SLOTS", "HISPARSE_LAB_FAST_BINDINGS", "HISPARSE_LAB_GC_TRACE",
+            "HISPARSE_PRIVATE_DATA_RECEIPT")):
         raise ProbeError("Lab C4 switches require 0 or 1")
     if a.device == "cuda" and not torch.cuda.is_available():
         raise Unsupported("CUDA unavailable")

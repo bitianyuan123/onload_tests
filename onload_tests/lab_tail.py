@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from threading import get_native_id
 from time import perf_counter_ns
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ class SnapshotWriter:
         self.count = self.submitted = self.wait_ns = self.acked = self.ready = 0
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="c4-snapshot")
         self.results = []
+        self.writer_tid = None
 
     def _ack(self):
         if self.pending is None:
@@ -34,6 +36,7 @@ class SnapshotWriter:
         self.versions.append(version)
 
     def _write(self, version, data, previous):
+        self.writer_tid = get_native_id()
         start = perf_counter_ns()
         ref = self.owner.put("lab-tail-" + uuid4().hex, data)
         committed = perf_counter_ns()
@@ -79,7 +82,7 @@ class SnapshotWriter:
             if ref.digest != sha256(image).hexdigest():
                 raise RuntimeError("snapshot differs from the valid C4 prefix")
             track(self.owner.store, ref)
-        return dict(rows=self.count, commits=len(self.results), ready_at_reap=self.ready, drain_ns=duration,
+        return dict(rows=self.count, writer_tid=self.writer_tid, commits=len(self.results), ready_at_reap=self.ready, drain_ns=duration,
                     retired=max(0, len(self.results)-1), retire_ns=self.retire_ns,
                     unhidden_wait_ns=self.wait_ns, service_ns=sum(t for _, t in self.results),
                     frozen_bytes=sum(ref.size for ref, _ in self.results), acknowledged=self.acked)

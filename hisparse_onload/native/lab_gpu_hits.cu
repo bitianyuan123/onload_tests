@@ -7,7 +7,7 @@ constexpr int history = 4096;
 constexpr int width = 512;
 
 // Only the compact miss list crosses PCIe. The resolver and native copy keep their GPU plans.
-__global__ void partition(const std::int64_t *src, const int *dst, const int *count,
+__device__ __forceinline__ void split(const std::int64_t *src, const int *dst, const int *count,
                           std::int64_t *hot, int *targets, int *hits, int *state,
                           int capacity, unsigned *mail, const unsigned *audit)
 {
@@ -91,6 +91,13 @@ __global__ void partition(const std::int64_t *src, const int *dst, const int *co
         mail[0] = (unsigned(h) << 16) | unsigned(m);
     }
 }
+
+__global__ void partition(const std::int64_t *src, const int *dst, const int *count,
+                          std::int64_t *hot, int *targets, int *hits, int *state,
+                          int capacity, unsigned *mail, const unsigned *audit)
+{
+    split(src, dst, count, hot, targets, hits, state, capacity, mail, audit);
+}
 }
 
 extern "C" int hisparse_lab_partition(const std::int64_t *src, const int *dst, const int *count,
@@ -120,8 +127,8 @@ extern "C" int hisparse_lab_partition_queued(const std::int64_t *src, const int 
 }
 
 namespace {
-constexpr unsigned request = 0, count = 1, ack = 32, failed = 33, tickets = 64, scatter = 1088;
-constexpr unsigned pitch = 37440, scales = 36864;
+constexpr unsigned request = 0, count = 1, credit = 2, ack = 32, failed = 33, tickets = 64, scatter = 1088;
+constexpr unsigned pitch = 37440, scales = 36864, posted = 0xffffffff;
 enum Error : unsigned { invalid = 1, timeout, readFailure, malformed, exhausted, stale, unsupported };
 
 #if __CUDA_ARCH__ >= 700
@@ -144,14 +151,9 @@ __device__ __forceinline__ void release(unsigned *p, unsigned value)
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(value) : "memory");
 }
 
-__device__ unsigned submit(unsigned *mail, unsigned n, unsigned *audit, std::uint64_t limit)
+__device__ unsigned awaitAck(unsigned *mail, unsigned *audit, std::uint64_t begin, std::uint64_t limit)
 {
-    const unsigned prev = audit[1];
-    const unsigned seq = prev + 1;
-    audit[1] = seq;
-    mail[count] = n;
-    const auto begin = now();
-    release(mail + request, seq);
+    const unsigned seq = audit[1], prev = seq - 1;
     for (;;) {
         const unsigned done = acquire(mail + ack);
         const auto elapsed = now() - begin;
@@ -165,9 +167,111 @@ __device__ unsigned submit(unsigned *mail, unsigned n, unsigned *audit, std::uin
         __nanosleep(256);
     }
 }
+
+__device__ unsigned submit(unsigned *mail, unsigned n, unsigned *audit, std::uint64_t limit)
+{
+    const unsigned seq = ++audit[1];
+    mail[count] = n;
+    const auto begin = now();
+    release(mail + request, seq);
+    return awaitAck(mail, audit, begin, limit);
+}
+
+__device__ unsigned finish(unsigned *mail, unsigned *audit, std::uint64_t limit)
+{
+    const unsigned seq = audit[1];
+    const auto begin = std::uint64_t(audit[5]) | (std::uint64_t(audit[6]) << 32);
+    audit[7] = 0;
+    if (audit[3]) {
+        const unsigned done = acquire(mail + ack);
+        if (done != seq - 1) {
+            audit[5] = audit[6] = 0;
+            return done == seq && mail[failed] ? readFailure : stale;
+        }
+        // The previous native COPY in this stream no longer depends on old cache slots.
+        release(mail + credit, seq);
+        const auto elapsed = now() - begin;
+        audit[7] = elapsed >= posted ? posted - 1 : unsigned(elapsed);
+    }
+    return awaitAck(mail, audit, begin, limit);
+}
 #endif
 
-// A single block orders the mailbox, checks every descriptor and only then touches HBM.
+template<bool validate>
+__device__ __forceinline__ void publish(const unsigned *plan, unsigned *mail, std::size_t bytes, unsigned *audit)
+{
+#if __CUDA_ARCH__ >= 700
+    const unsigned lane = threadIdx.x;
+    const unsigned packed = plan[0], n = packed & 0xffff, hits = packed >> 16;
+    unsigned error = 0;
+    if (!lane) {
+        error = audit[2];
+        if (!error && audit[7] == posted) error = stale;
+        if (!error && (hits + n > width || n * 584 > bytes)) error = invalid;
+        if (!error && n && audit[1] >= 0x7fffffff) error = exhausted;
+        audit[0] = !n && !error;
+        audit[2] = error;
+        audit[3] = hits;
+        audit[4] = n;
+        audit[5] = audit[6] = audit[7] = 0;
+    }
+    if (!n || __shfl_sync(all, error, 0)) return;
+    const unsigned prev = audit[1];
+    unsigned last = prev;
+    if (lane < 3) last = acquire(mail + (lane == 0 ? request : lane == 1 ? credit : ack));
+    if (__any_sync(all, last != prev)) {
+        if (!lane) audit[2] = stale;
+        return;
+    }
+    if constexpr (validate) {
+        __shared__ unsigned targets[width/32];
+        if (lane < width/32) targets[lane] = 0;
+        __syncwarp();
+        bool bad = false;
+        for (unsigned i = lane; i < n; i += 32) {
+            const unsigned pair = plan[1+2*i], dst = pair & 0xffff;
+            const unsigned bit = 1u << (dst % 32);
+            if (dst >= width || pair >> 16 >= history || (atomicOr(targets + dst/32, bit) & bit)) bad = true;
+        }
+        if (__any_sync(all, bad)) {
+            if (!lane) audit[2] = invalid;
+            return;
+        }
+    }
+    for (unsigned i = lane; i < 2*n; i += 32) mail[tickets+i] = plan[1+i];
+    __syncwarp();
+    if (!lane) {
+        const unsigned seq = prev + 1;
+        audit[1] = seq;
+        mail[count] = n;
+        if (!hits) release(mail + credit, seq);
+        const auto begin = now();
+        audit[5] = unsigned(begin);
+        audit[6] = unsigned(begin >> 32);
+        audit[7] = posted;
+        release(mail + request, seq);
+    }
+#else
+    if (!threadIdx.x) { audit[0] = 0; audit[2] = unsupported; }
+#endif
+}
+
+__global__ void post(const unsigned *plan, unsigned *mail, std::size_t bytes, unsigned *audit)
+{
+    publish<true>(plan, mail, bytes, audit);
+}
+
+__global__ void splitPost(const std::int64_t *src, const int *dst, const int *count,
+                          std::int64_t *hot, int *targets, int *hits, int *state, int capacity,
+                          unsigned *plan, unsigned *audit, unsigned *mail, std::size_t bytes)
+{
+    split(src, dst, count, hot, targets, hits, state, capacity, plan, audit);
+    __syncwarp();
+    publish<false>(plan, mail, bytes, audit);
+}
+
+// The consuming block validates the entire scatter before writing a single HBM row.
+template<bool early>
 __global__ void consume(const unsigned *plan, unsigned *mail, const unsigned char *scratch,
                         std::size_t bytes, unsigned char *hot, unsigned *audit, std::uint64_t limit)
 {
@@ -178,16 +282,21 @@ __global__ void consume(const unsigned *plan, unsigned *mail, const unsigned cha
     if (!lane) {
         error = audit[2];
         if (!error && (hits + n > width || n * 584 > bytes)) error = invalid;
-        if (n && !error) {
-            const unsigned prev = audit[1];
-            if (prev >= 0x7fffffff) error = exhausted;
-            else if (acquire(mail + request) != prev || acquire(mail + ack) != prev) error = stale;
+        if constexpr (early) {
+            if (!error && (audit[3] != hits || audit[4] != n ||
+                    (n ? audit[7] != posted || !audit[1] : !audit[0]))) error = stale;
+        } else {
+            if (n && !error) {
+                const unsigned prev = audit[1];
+                if (prev >= 0x7fffffff) error = exhausted;
+                else if (acquire(mail + request) != prev || acquire(mail + ack) != prev) error = stale;
+            }
+            audit[3] = hits;
+            audit[4] = n;
+            audit[5] = audit[6] = audit[7] = 0;
         }
         audit[0] = !n && !error;
         audit[2] = error;
-        audit[3] = hits;
-        audit[4] = n;
-        audit[5] = audit[6] = audit[7] = 0;
     }
     if (!n) return;
     for (unsigned i = lane; i < width; i += blockDim.x) mask[i] = 0;
@@ -202,10 +311,12 @@ __global__ void consume(const unsigned *plan, unsigned *mail, const unsigned cha
         if (!lane) audit[2] = invalid;
         return;
     }
-    for (unsigned i = lane; i < 2*n; i += blockDim.x) mail[tickets+i] = plan[1+i];
-    __syncthreads();
+    if constexpr (!early) {
+        for (unsigned i = lane; i < 2*n; i += blockDim.x) mail[tickets+i] = plan[1+i];
+        __syncthreads();
+    }
     if (!lane) {
-        error = submit(mail, n, audit, limit);
+        error = early ? finish(mail, audit, limit) : submit(mail, n, audit, limit);
         audit[2] = error;
     }
     __syncthreads();
@@ -253,7 +364,7 @@ extern "C" int hisparse_lab_queue_supported(int device)
     if (cudaGetDevice(&current) != cudaSuccess || current != device ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
         cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, device) != cudaSuccess ||
-        cudaFuncGetAttributes(&compiled, consume) != cudaSuccess) return 0;
+        cudaFuncGetAttributes(&compiled, consume<false>) != cudaSuccess) return 0;
     return major >= 7 && mapped && compiled.ptxVersion >= 70;
 }
 
@@ -264,6 +375,38 @@ extern "C" int hisparse_lab_queue(const unsigned *plan, unsigned *mail, const un
     if (!plan || !mail || !scratch || !hot || !audit || !timeout_ns || !bytes ||
         reinterpret_cast<std::uintptr_t>(mail) % 128 ||
         (reinterpret_cast<std::uintptr_t>(scratch) | reinterpret_cast<std::uintptr_t>(hot)) % 8) return -1;
-    consume<<<1, 256, 0, stream>>>(plan, mail, scratch, bytes, hot, audit, timeout_ns);
+    consume<false><<<1, 256, 0, stream>>>(plan, mail, scratch, bytes, hot, audit, timeout_ns);
+    return int(cudaGetLastError());
+}
+
+extern "C" int hisparse_lab_queue_post(const unsigned *plan, unsigned *mail, std::size_t bytes,
+                                       unsigned *audit, cudaStream_t stream)
+{
+    if (!plan || !mail || !bytes || !audit || reinterpret_cast<std::uintptr_t>(mail) % 128) return -1;
+    post<<<1, 32, 0, stream>>>(plan, mail, bytes, audit);
+    return int(cudaGetLastError());
+}
+
+extern "C" int hisparse_lab_partition_post(const std::int64_t *src, const int *dst, const int *count,
+                                           std::int64_t *hot, int *targets, int *hits, int *state,
+                                           int capacity, unsigned *plan, unsigned *audit, unsigned *mail,
+                                           std::size_t bytes, cudaStream_t stream)
+{
+    if (!src || !dst || !count || !hot || !targets || !hits || !state || !plan || !audit ||
+        capacity <= 0 || capacity > history || !mail || !bytes ||
+        reinterpret_cast<std::uintptr_t>(mail) % 128) return -1;
+    splitPost<<<1, 32, 0, stream>>>(src, dst, count, hot, targets, hits, state, capacity,
+                                    plan, audit, mail, bytes);
+    return int(cudaGetLastError());
+}
+
+extern "C" int hisparse_lab_queue_finish(const unsigned *plan, unsigned *mail, const unsigned char *scratch,
+                                         std::size_t bytes, unsigned char *hot, unsigned *audit,
+                                         std::uint64_t timeout_ns, cudaStream_t stream)
+{
+    if (!plan || !mail || !scratch || !hot || !audit || !timeout_ns || !bytes ||
+        reinterpret_cast<std::uintptr_t>(mail) % 128 ||
+        (reinterpret_cast<std::uintptr_t>(scratch) | reinterpret_cast<std::uintptr_t>(hot)) % 8) return -1;
+    consume<true><<<1, 256, 0, stream>>>(plan, mail, scratch, bytes, hot, audit, timeout_ns);
     return int(cudaGetLastError());
 }

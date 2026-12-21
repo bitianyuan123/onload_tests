@@ -309,6 +309,12 @@ class PageTransfer:
                              and store.shares_read_session(store) is True)
         tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))
         self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
+        self.write_base = None
+        base_bytes = int(os.getenv("HISPARSE_LAB_WRITE_BASE_BYTES", "0"))
+        if base_bytes and self.tail_pool is None and self.rh2d_mode == "staged":
+            from .lab_write_base import WriteBase
+
+            self.write_base = WriteBase(base_bytes)
         self.direct_pipeline = None
         self.device_gather_limit = self._device_limit(store)
         if self.read_policy.mode == "exact":
@@ -345,6 +351,8 @@ class PageTransfer:
             self.staged_cache.check(store)
         transfer = copy(self)
         transfer.store = store
+        if self.write_base is not None and getattr(store, "_parent", None) is not self.store:
+            transfer.write_base = None
         transfer.rh2d_mode = mode
         transfer.sparse_staged = mode == "staged" and transfer.read_policy.mode != "page"
         if self.device_gather_limit and self._device_limit(store) != self.device_gather_limit:
@@ -491,6 +499,8 @@ class PageTransfer:
             self.staged_cache.clear()
 
     def discard_host_cache(self):
+        if self.write_base is not None:
+            self.write_base.discard(self.store)
         if self.staged_cache is not None:
             self.staged_cache.clear(self.store)
         if self.host_cache is not None:
@@ -1068,6 +1078,11 @@ class PageTransfer:
                                base_ref, reader, stream, executor, started, defer_seal)
             if tail is not None:
                 return tail
+        mask, lookup_ns = None, 0
+        if self.write_base is not None and executor is None and tail_valid is None and not defer_seal:
+            mask, original = self.write_base.take(self.store, reader, base_ref, dst_layout, pairs, size)
+            if mask is not None and self.profile:
+                lookup_ns = perf_counter_ns() - started
         if base_ref is not None:
             if base_ref.size != size:
                 raise ValueError("copy-on-write page size changed")
@@ -1080,13 +1095,15 @@ class PageTransfer:
                 if self.profile:
                     with self._lock:
                         self._counts["write_tail_flush_bytes"] += size
+            elif original is not None:
+                base_ref = None
             else:
                 if self.lease_cache is not None:
                     self.lease_cache.make_space(size)
                 with reader.acquire_read(base_ref) as base:
                     original = bytes(base.view)
                 if self.profile:
-                    base_read_ns = perf_counter_ns() - started
+                    base_read_ns = perf_counter_ns() - started - lookup_ns
         if self.lease_cache is not None:
             self.lease_cache.make_space(size)
         write = self.store.begin_write(op_id, size)
@@ -1111,7 +1128,7 @@ class PageTransfer:
         except BaseException:
             self.store.abort(write)
             raise
-        args = (op_id, write, done, size, base_ref, started, base_read_ns, bound, submitted)
+        args = (op_id, write, done, size, base_ref, started, base_read_ns, bound, submitted, mask, lookup_ns)
         if executor is None:
             return self._finish_write(*args)
         try:
@@ -1120,10 +1137,15 @@ class PageTransfer:
             _quarantined.append((write, done))
             raise DrainError("write worker did not confirm ownership") from exc
 
-    def _finish_write(self, op_id, write, done, size, base_ref, started, base_read_ns, bound, submitted):
+    def _finish_write(self, op_id, write, done, size, base_ref, started, base_read_ns, bound, submitted,
+                      mask=None, lookup_ns=0):
         try:
             done.wait()
             drained = perf_counter_ns() if self.profile else 0
+            committing = drained
+            if mask is not None:
+                snapshot = self.write_base.freeze(write, mask)
+                committing = perf_counter_ns() if self.profile else 0
             ref = commit_confirmed(self.store, write, op_id, size)
         except DrainError:
             _quarantined.append(write)
@@ -1131,15 +1153,28 @@ class PageTransfer:
         except BaseException:
             self.store.abort(write)
             raise
+        committed = perf_counter_ns() if self.profile else 0
+        if mask is not None:
+            stored = self.write_base.remember(self.store, op_id, ref, snapshot, mask)
         if self.profile:
             times = {
                 "write_base_read_bytes": base_ref.size if base_ref is not None else 0,
                 "write_base_read_ns": base_read_ns,
-                "write_bind_ns": bound - started - base_read_ns,
+                "write_bind_ns": bound - started - base_read_ns - lookup_ns,
                 "write_submit_ns": submitted - bound,
                 "write_drain_ns": drained - submitted,
-                "commit_ns": perf_counter_ns() - drained,
+                "commit_ns": committed - committing,
             }
+            if mask is not None:
+                hit = mask > 1 and base_ref is None
+                times.update(
+                    write_base_cache_hits=int(hit),
+                    write_base_cache_hit_bytes=size if hit else 0,
+                    write_base_cache_misses=int(mask > 1 and not hit),
+                    write_base_cache_store_bytes=size if stored else 0,
+                    write_base_cache_bypasses=int(not mask),
+                    write_base_cache_ns=lookup_ns + committing - drained + perf_counter_ns() - committed,
+                )
             self._record(
                 "write",
                 started,

@@ -30,10 +30,46 @@ class PhaseSamplesTest(unittest.TestCase):
                            _TID, issuer_tid=80)
         issuer = next(g for g in report["groups"] if g["thread"] == "issuer")
         self.assertEqual(issuer["phases"]["cold_read"]["samples"], 2)
+        self.assertEqual(report["issuer_cold_samples"], 2)
         self.assertEqual(issuer["phases"]["outside_read"]["samples"], 1)
         del step["issuer_interval"]
         with self.assertRaises(ValueError):
             summarize([step], [], _TID, issuer_tid=80)
+
+    def test_issuer_stage_boundaries_and_overhead(self):
+        step = _step(metrics=dict(gpu_miss_rows=3, gpu_service_ns=70),
+                     issuer_interval=[_BASE+15, _BASE+85],
+                     issuer_stages=[_BASE+t for t in (20, 30, 50, 70, 80)])
+        warm = _step(_BASE-100, warmup=True, metrics=step["metrics"],
+                     issuer_interval=[t-100 for t in step["issuer_interval"]],
+                     issuer_stages=[t-100 for t in step["issuer_stages"]])
+        samples = [_line(t, 80) for t in (-51, 0, 15, 20, 30, 49, 50, 70, 80, 85, 100)]
+        report = summarize([warm, step], [_line(), *samples], _TID, issuer_tid=80)
+        issuer = next(g for g in report["groups"] if g["thread"] == "issuer")
+        self.assertEqual({k: v["samples"] for k, v in issuer["phases"].items()},
+                         dict(cold_read=2, outside_read=2, issuer_plan=1, issuer_read=2,
+                              issuer_credit=1, issuer_refill=1))
+        self.assertEqual((report["issuer_cold_samples"], issuer["outside"], issuer["warmup"]), (7, 1, 1))
+
+    def test_native_issuer_without_credit_wait(self):
+        step = _step(metrics=dict(gpu_miss_rows=1, gpu_service_ns=60),
+                     issuer_interval=[_BASE+20, _BASE+80],
+                     issuer_stages=[_BASE+t for t in (20, 30, 60, 60, 80)])
+        report = summarize([step], [_line(), _line(60, 80)], _TID, issuer_tid=80)
+        phases = next(g["phases"] for g in report["groups"] if g["thread"] == "issuer")
+        self.assertEqual(list(phases), ["issuer_refill"])
+        self.assertEqual(report["issuer_cold_samples"], 1)
+
+    def test_invalid_issuer_stages(self):
+        step = _step(metrics=dict(gpu_miss_rows=1, gpu_service_ns=60),
+                     issuer_interval=[_BASE+20, _BASE+80])
+        stages = [_BASE+t for t in (20, 30, 60, 70, 80)]
+        for value in (None, [], stages[:-1], [_BASE+19, *stages[1:]], [*stages[:-1], _BASE+81],
+                      [*stages[:2], _BASE+29, *stages[3:]], [float(stages[0]), *stages[1:]]):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                summarize([dict(step, issuer_stages=value)], [], _TID, issuer_tid=80)
+        with self.assertRaises(ValueError):
+            summarize([_step(metrics={}, issuer_stages=[_BASE]*5)], [], _TID, issuer_tid=80)
 
     def test_half_open_and_warmup(self):
         steps = [_step(_BASE-200, warmup=True), _step()]

@@ -161,9 +161,13 @@ def inspect(path, bpf=None):
     if "reclaim" in s:
         versions = 64 + tail.get("commits", writes)
         audit = s["reclaim"]
-        if (audit["remaining"] or audit["versions"] != versions or audit["keys"] != versions * 3
+        receipt = s.get("runtime", {}).get("flags", {}).get("HISPARSE_PRIVATE_DATA_RECEIPT") == "1"
+        width = 2 if receipt else 3
+        if (audit["remaining"] or audit["versions"] != versions or audit["keys"] != versions * width
+                or audit.get("data_receipt", False) != receipt
+                or audit.get("probed_keys", audit["keys"]) != versions * 3
                 or audit.get("clients", audit.get("endpoints")) != 2
-                or ("clients" in audit and audit.get("live_sample") != 6)):
+                or ("clients" in audit and audit.get("live_sample") != 2*width)):
             raise ValueError("failed private version audit")
     measured = []
     for i, row in enumerate(rows):
@@ -221,7 +225,8 @@ def inspect(path, bpf=None):
                 p99_exploratory=len(main) < 1000, physical_urma_verified=None)
     data.update({k: s[k] for k in ("worker", "runtime", "pipeline", "tile_pages", "tail_mode", "seal_every",
                                    "row_cache", "row_cache_after_close", "gpu_directory", "cuda_graph", "miss_queue", "graph_burst",
-                                   "tail_write", "critical_path_ns", "sequence_wall_ns",
+                                   "tail_write", "critical_path_ns", "sequence_wall_ns", "process_cpu_ns",
+                                   "gc_policy", "gc_start_ns", "gc_end_ns", "gc_frozen", "peak_rss_kib",
                                    "write_profile", "direct_setup_profile") if k in s})
     critical = sum(r["incremental_write_ns"] + r["wall_ns"] for r in measured) + tail.get("drain_ns", 0)
     if s.get("critical_path_ns", critical) != critical:
@@ -245,7 +250,7 @@ def inspect(path, bpf=None):
     if s["diagnostic"] and s["route"] == "staged":
         trace = path / "client.jsonl"
         all_calls = _load(trace) if trace.exists() else []
-        if any(s[k] != v for k, v in _classify(rows, all_calls).items()):
+        if any(s[k] != v for k, v in _classify(rows, all_calls, tail.get("writer_tid")).items()):
             raise ValueError("missing or mismatched SDK call trace")
         calls = [c for c in all_calls if not c["warmup"] and c["stage"] == "read"]
         if any(not c["ok"] for c in calls):
@@ -254,7 +259,9 @@ def inspect(path, bpf=None):
         for c in calls:
             sums[c["ordinal"]] += c["wall_ns"]
         write_reads = [c for c in all_calls if not c["warmup"] and c["stage"] == "write"]
+        background = [c for c in all_calls if not c["warmup"] and c["stage"] == "async_write"]
         sdk = dict(calls=len(calls), write_phase_reads=len(write_reads),
+                   async_write_reads=len(background), async_write_read_ns=sum(c["wall_ns"] for c in background),
                    write_phase_read_ns=sum(c["wall_ns"] for c in write_reads),
                    bindings=Counter(c["binding"] or "unobserved" for c in calls),
                    above_3ms=sum(c["wall_ns"] > 3000000 for c in calls),
