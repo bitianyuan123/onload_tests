@@ -1,5 +1,9 @@
 # HiSparse on DataSystem
 
+**hisparse-lab · V7.1 后续任务**　[现场 Agent 提示与 HTTPS 固定版本](docs/compat/lab-v3-next-field.md) · [V3 瓶颈与优化设计](docs/compat/lab-v3-next.md) · [Lab 与 R9 源码对照](docs/compat/lab-r9-read-parity.md) · [双 Worker 与 CPU 验证](docs/compat/lab-after-v3-validation.json)
+
+V7.1 正在执行时继续使用该轮的固定提交和独立目录。后续任务先复核原始 p99，再验证原池 READ 和行缓存。
+
 **hisparse-lab 行缓存 v8**　[慢步归因、合并换入与冷热重叠](docs/compat/lab-row-tail-v8.md) · [配对回放与慢步证据](docs/compat/lab-row-v8-validation.json)
 
 **hisparse-lab 动态行缓存 v7**　[本机成本与动态选择](docs/compat/lab-row-auto-v7.md) · [配对与双 Worker 验证](docs/compat/lab-row-v7-validation.json) · [现场任务与多轮优化，HTTPS](docs/compat/lab-row-cache-field-v7.md)

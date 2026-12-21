@@ -73,6 +73,8 @@ trial separate-cache --case local --fixture --variants off s256 --engine native
 trial tail --case local --fixture --variants off s256 --engine native --tail private --seal-every 0
 ```
 
+在 V3 复核后的版本，先看[最新现场任务](lab-v3-next-field.md)。以下 overlap 实验还必须显式设置经平台验证的 `HISPARSE_LAB_ROW_GRANULE`。没有依据时保留关闭，只测常规消费。记录候选、冲突串行和并行三项计数。
+
 现场先证实实际 B 端 SHM、A 端注册、mapped 消费和单口正确性，按 [v7 配对手册](lab-row-cache-field-v7.md) 先去掉 `--run` 打印 B 端所需会话数，准备好服务后分组执行。至少覆盖以下三组。
 
 ```bash

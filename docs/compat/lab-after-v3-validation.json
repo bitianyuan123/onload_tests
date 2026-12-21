@@ -1,0 +1,596 @@
+{
+  "code": "d39c99e26f628cec944d4c50f77d669213047a71",
+  "limitations": [
+    "CPU reference resolver, scatter and attention only",
+    "No CUDA, physical URMA, remote network or GPU target evidence",
+    "Timings from isolated CPU fixture campaigns, not from DS loopback",
+    "SDK suite LD paths differ by test; full native workers exercised only on B089"
+  ],
+  "paired": {
+    "no_cache": {
+      "workload": "a7062c4ecbeba0c9b09013f4bba950b49e8f40d43fabd7b7eee43bc380d60450",
+      "paired_sha256": "67dd6f0cb4d5bff049c5b045db3eeadc7665c4fff6cd61d09160837ff91f3787",
+      "steps": 128,
+      "pairs": 8,
+      "active_per_variant": 1016,
+      "pairs_onload_p50_ns": {
+        "control": [
+          260214,
+          277714,
+          255705,
+          269755,
+          261145,
+          265565,
+          267123,
+          257025
+        ],
+        "candidate": [
+          199695,
+          185486,
+          175836,
+          177725,
+          215665,
+          190765,
+          196846,
+          178197
+        ]
+      },
+      "mean_paired_p50": {
+        "mean_delta_ns": -74253.875,
+        "improved_pairs": 8,
+        "paired_ci95_ns": [
+          -84193.875,
+          -63116.875
+        ]
+      },
+      "pooled": {
+        "onload": {
+          "baseline_ns": 526458,
+          "candidate_ns": 344123,
+          "delta_ns": -182335,
+          "paired_ci95_ns": [
+            -229314,
+            -142976
+          ]
+        },
+        "wall": {
+          "baseline_ns": 4290928,
+          "candidate_ns": 3945124,
+          "delta_ns": -345804,
+          "paired_ci95_ns": [
+            -707074,
+            -59949
+          ]
+        },
+        "with_write": {
+          "baseline_ns": 4964873,
+          "candidate_ns": 4440394,
+          "delta_ns": -524479,
+          "paired_ci95_ns": [
+            -793082,
+            91659
+          ]
+        }
+      },
+      "worker_slot_batches_by_run": {
+        "control": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "candidate": [
+          161,
+          161,
+          161,
+          161,
+          161,
+          161,
+          161,
+          161
+        ]
+      }
+    },
+    "s256_join": {
+      "workload": "a7062c4ecbeba0c9b09013f4bba950b49e8f40d43fabd7b7eee43bc380d60450",
+      "paired_sha256": "8736e1a3f23de31d1d182bce87c8355078a3d9c58e32c74f1b38d49928b215df",
+      "steps": 128,
+      "pairs": 8,
+      "active_per_variant": 1016,
+      "pairs_onload_p50_ns": {
+        "control": [
+          270022,
+          258255,
+          256974,
+          281063,
+          362612,
+          268553,
+          261114,
+          257394
+        ],
+        "candidate": [
+          185795,
+          189266,
+          233964,
+          196826,
+          205956,
+          240864,
+          185066,
+          188386
+        ]
+      },
+      "mean_paired_p50": {
+        "mean_delta_ns": -73733,
+        "improved_pairs": 8,
+        "paired_ci95_ns": [
+          -101915,
+          -49521.25
+        ]
+      },
+      "pooled": {
+        "onload": {
+          "baseline_ns": 527309,
+          "candidate_ns": 392262,
+          "delta_ns": -135047,
+          "paired_ci95_ns": [
+            -391303,
+            -19889
+          ]
+        },
+        "wall": {
+          "baseline_ns": 5270056,
+          "candidate_ns": 4197109,
+          "delta_ns": -1072947,
+          "paired_ci95_ns": [
+            -1759421,
+            474821
+          ]
+        },
+        "with_write": {
+          "baseline_ns": 5829493,
+          "candidate_ns": 5002321,
+          "delta_ns": -827172,
+          "paired_ci95_ns": [
+            -1835772,
+            749404
+          ]
+        }
+      },
+      "worker_slot_batches_by_run": {
+        "control": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "candidate": [
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128
+        ]
+      },
+      "candidate_cold_rows_per_step": {
+        "9+": {
+          "steps": 16,
+          "newest_steps": 0,
+          "in_global_tail": 2,
+          "multi_transfer_steps": 0,
+          "p50_ns": 303794,
+          "p99_ns": 501088,
+          "exploratory": true,
+          "totals": {
+            "direct_bytes": 677440,
+            "direct_transfers": 16,
+            "direct_wr_count": 0,
+            "direct_sge_count": 0,
+            "direct_post_calls": 0,
+            "direct_cqe_count": 0,
+            "row_cache_hits": 560,
+            "row_auto_bypass_rows": 0
+          }
+        },
+        "one": {
+          "steps": 256,
+          "newest_steps": 256,
+          "in_global_tail": 3,
+          "multi_transfer_steps": 0,
+          "p50_ns": 228795,
+          "p99_ns": 392262,
+          "exploratory": true,
+          "totals": {
+            "direct_bytes": 149504,
+            "direct_transfers": 256,
+            "direct_wr_count": 0,
+            "direct_sge_count": 0,
+            "direct_post_calls": 0,
+            "direct_cqe_count": 0,
+            "row_cache_hits": 27392,
+            "row_auto_bypass_rows": 0
+          }
+        },
+        "none": {
+          "steps": 744,
+          "newest_steps": 0,
+          "in_global_tail": 6,
+          "multi_transfer_steps": 0,
+          "p50_ns": 191786,
+          "p99_ns": 384362,
+          "exploratory": true,
+          "totals": {
+            "direct_bytes": 0,
+            "direct_transfers": 0,
+            "direct_wr_count": 0,
+            "direct_sge_count": 0,
+            "direct_post_calls": 0,
+            "direct_cqe_count": 0,
+            "row_cache_hits": 79608,
+            "row_auto_bypass_rows": 0
+          }
+        }
+      }
+    }
+  },
+  "loopback": {
+    "driver": "onload_tests.lab_direct_loopback --worker --site-shape --steps 128",
+    "env": {
+      "HISPARSE_LAB_WORKER_SLOTS": 1,
+      "HISPARSE_LAB_FAST_BINDINGS": 1
+    },
+    "path": "two real B089 worker processes on loopback, mock native transport, 1 MiB slab, 256 MiB segment budget, CPU mapped simulation",
+    "lab_b089": {
+      "result_sha256": "cba7cd8285d115daecc2a339fafdfd10b48e188c230c313ed00da720a3a8bb7e",
+      "replays": [
+        {
+          "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+          "op": "read",
+          "source": "pool",
+          "steps": 128,
+          "policy": "exact",
+          "pipeline": "tiled",
+          "tail": "commit",
+          "tail_commits": null,
+          "row_cache_bytes": 0,
+          "copies": 0,
+          "mapped_simulated": false,
+          "swap_calls": 161,
+          "chunk_bytes": 1048576,
+          "source_counters": {
+            "prepared_pages": 96,
+            "source_registrations": 16,
+            "pool_budget_bytes": 268435456,
+            "pool_accounted_bytes": 16777216,
+            "final_live_bytes": 0
+          },
+          "counters": {
+            "read_worker_slot_batches": 161,
+            "read_joined_calls": 0,
+            "read_selected_bytes": 8254256,
+            "direct_transfers": 545,
+            "direct_fast_read_calls": 545,
+            "direct_borrowed_plan_calls": 545,
+            "direct_identity_batches": 545,
+            "direct_bytes": 8254256,
+            "direct_wr_count": 23975,
+            "direct_sge_count": 23975,
+            "direct_post_calls": 1774,
+            "direct_cqe_count": 23975,
+            "direct_control_calls": 0,
+            "row_cache_hits": 0,
+            "row_cache_misses": 0,
+            "row_cache_direct_rows": 0,
+            "row_cache_fill_copy_bytes": 0
+          }
+        },
+        {
+          "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+          "op": "read",
+          "source": "pool",
+          "steps": 128,
+          "policy": "adaptive",
+          "pipeline": "tiled",
+          "tail": "commit",
+          "tail_commits": null,
+          "row_cache_bytes": 0,
+          "copies": 0,
+          "mapped_simulated": false,
+          "swap_calls": 161,
+          "chunk_bytes": 1048576,
+          "source_counters": {
+            "prepared_pages": 96,
+            "source_registrations": 16,
+            "pool_budget_bytes": 268435456,
+            "pool_accounted_bytes": 16777216,
+            "final_live_bytes": 0
+          },
+          "counters": {
+            "read_worker_slot_batches": 161,
+            "read_joined_calls": 0,
+            "read_selected_bytes": 8254256,
+            "direct_transfers": 545,
+            "direct_fast_read_calls": 545,
+            "direct_borrowed_plan_calls": 545,
+            "direct_identity_batches": 545,
+            "direct_bytes": 8645928,
+            "direct_wr_count": 16810,
+            "direct_sge_count": 16810,
+            "direct_post_calls": 1256,
+            "direct_cqe_count": 16810,
+            "direct_control_calls": 0,
+            "row_cache_hits": 0,
+            "row_cache_misses": 0,
+            "row_cache_direct_rows": 0,
+            "row_cache_fill_copy_bytes": 0
+          }
+        },
+        {
+          "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+          "op": "read",
+          "source": "pool",
+          "steps": 128,
+          "policy": "exact",
+          "pipeline": "sync",
+          "tail": "private",
+          "tail_commits": 8,
+          "row_cache_bytes": 262144,
+          "copies": 0,
+          "mapped_simulated": true,
+          "swap_calls": 161,
+          "chunk_bytes": 2097152,
+          "source_counters": {
+            "prepared_pages": 64,
+            "source_registrations": 16,
+            "pool_budget_bytes": 268435456,
+            "pool_accounted_bytes": 33554432,
+            "final_live_bytes": 0
+          },
+          "counters": {
+            "read_worker_slot_batches": 129,
+            "read_joined_calls": 0,
+            "read_selected_bytes": 8254256,
+            "direct_transfers": 4,
+            "direct_fast_read_calls": 4,
+            "direct_borrowed_plan_calls": 4,
+            "direct_identity_batches": 4,
+            "direct_bytes": 382520,
+            "direct_wr_count": 659,
+            "direct_sge_count": 659,
+            "direct_post_calls": 43,
+            "direct_cqe_count": 659,
+            "direct_control_calls": 0,
+            "row_cache_hits": 13447,
+            "row_cache_misses": 655,
+            "row_cache_direct_rows": 0,
+            "row_cache_fill_copy_bytes": 345728
+          }
+        },
+        {
+          "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+          "op": "read",
+          "source": "arena",
+          "steps": 128,
+          "policy": "exact",
+          "pipeline": "sync",
+          "tail": "commit",
+          "tail_commits": null,
+          "row_cache_bytes": 0,
+          "copies": 3594240,
+          "mapped_simulated": false,
+          "swap_calls": 161,
+          "chunk_bytes": 0,
+          "source_counters": {
+            "prepared_pages": 96,
+            "source_registrations": 1,
+            "pool_budget_bytes": null,
+            "pool_accounted_bytes": null,
+            "final_live_bytes": 0
+          },
+          "counters": {
+            "read_worker_slot_batches": 161,
+            "read_joined_calls": 0,
+            "read_selected_bytes": 8254256,
+            "direct_transfers": 161,
+            "direct_fast_read_calls": 161,
+            "direct_borrowed_plan_calls": 161,
+            "direct_identity_batches": 161,
+            "direct_bytes": 8254256,
+            "direct_wr_count": 23975,
+            "direct_sge_count": 23975,
+            "direct_post_calls": 1583,
+            "direct_cqe_count": 23975,
+            "direct_control_calls": 0,
+            "row_cache_hits": 0,
+            "row_cache_misses": 0,
+            "row_cache_direct_rows": 0,
+            "row_cache_fill_copy_bytes": 0
+          }
+        },
+        {
+          "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+          "op": "write",
+          "source": "arena",
+          "steps": 128,
+          "policy": "exact",
+          "pipeline": "sync",
+          "tail": "commit",
+          "tail_commits": null,
+          "row_cache_bytes": 0,
+          "copies": 3594240,
+          "mapped_simulated": false,
+          "swap_calls": 161,
+          "chunk_bytes": 0,
+          "source_counters": {
+            "prepared_pages": 96,
+            "source_registrations": 1,
+            "pool_budget_bytes": null,
+            "pool_accounted_bytes": null,
+            "final_live_bytes": 0
+          },
+          "counters": {
+            "read_worker_slot_batches": 161,
+            "read_joined_calls": 0,
+            "read_selected_bytes": 8254256,
+            "direct_transfers": 161,
+            "direct_fast_read_calls": 0,
+            "direct_borrowed_plan_calls": 0,
+            "direct_identity_batches": 0,
+            "direct_bytes": 8254256,
+            "direct_wr_count": 4103,
+            "direct_sge_count": 23975,
+            "direct_post_calls": 292,
+            "direct_cqe_count": 4103,
+            "direct_control_calls": 161,
+            "row_cache_hits": 0,
+            "row_cache_misses": 0,
+            "row_cache_direct_rows": 0,
+            "row_cache_fill_copy_bytes": 0
+          }
+        }
+      ]
+    },
+    "r9_b089_join_newest": {
+      "result_sha256": "0734c582c2fb1addf30882011da97fd2433068f983304dbe3d9ccfa03c4ded98",
+      "replays": [
+        {
+          "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+          "op": "read",
+          "source": "pool",
+          "steps": 128,
+          "policy": "exact",
+          "pipeline": "sync",
+          "tail": "commit",
+          "tail_commits": null,
+          "row_cache_bytes": 0,
+          "copies": 0,
+          "mapped_simulated": false,
+          "swap_calls": 128,
+          "chunk_bytes": 1048576,
+          "source_counters": {
+            "prepared_pages": 96,
+            "source_registrations": 16,
+            "pool_budget_bytes": 268435456,
+            "pool_accounted_bytes": 16777216,
+            "final_live_bytes": 0
+          },
+          "counters": {
+            "read_worker_slot_batches": 128,
+            "read_joined_calls": 33,
+            "read_selected_bytes": 8254256,
+            "direct_transfers": 128,
+            "direct_fast_read_calls": 128,
+            "direct_borrowed_plan_calls": 128,
+            "direct_identity_batches": 128,
+            "direct_bytes": 8254256,
+            "direct_wr_count": 23972,
+            "direct_sge_count": 23972,
+            "direct_post_calls": 1550,
+            "direct_cqe_count": 23972,
+            "direct_control_calls": 0,
+            "row_cache_hits": 0,
+            "row_cache_misses": 0,
+            "row_cache_direct_rows": 0,
+            "row_cache_fill_copy_bytes": 0
+          }
+        },
+        {
+          "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+          "op": "read",
+          "source": "pool",
+          "steps": 128,
+          "policy": "exact",
+          "pipeline": "sync",
+          "tail": "commit",
+          "tail_commits": null,
+          "row_cache_bytes": 262144,
+          "copies": 0,
+          "mapped_simulated": true,
+          "swap_calls": 128,
+          "chunk_bytes": 1048576,
+          "source_counters": {
+            "prepared_pages": 96,
+            "source_registrations": 16,
+            "pool_budget_bytes": 268435456,
+            "pool_accounted_bytes": 16777216,
+            "final_live_bytes": 0
+          },
+          "counters": {
+            "read_worker_slot_batches": 128,
+            "read_joined_calls": 33,
+            "read_selected_bytes": 8254256,
+            "direct_transfers": 35,
+            "direct_fast_read_calls": 35,
+            "direct_borrowed_plan_calls": 35,
+            "direct_identity_batches": 35,
+            "direct_bytes": 402376,
+            "direct_wr_count": 724,
+            "direct_sge_count": 724,
+            "direct_post_calls": 74,
+            "direct_cqe_count": 724,
+            "direct_control_calls": 0,
+            "row_cache_hits": 13445,
+            "row_cache_misses": 689,
+            "row_cache_direct_rows": 140,
+            "row_cache_fill_copy_bytes": 283240
+          }
+        }
+      ]
+    },
+    "whole_mapping_negative": {
+      "limit_bytes": 2147483648,
+      "required_bytes": 2753232896,
+      "segments": 16,
+      "status": "BufferError before transfers"
+    }
+  },
+  "scope": {
+    "armv9_a": [
+      "lab_c4_plan.cpp",
+      "lab_c4_rows.cpp"
+    ],
+    "host_ctest": 1,
+    "paired_read_write_plans": 300
+  },
+  "tests": {
+    "b089": "285 passed, 8 skipped, 201 subtests passed",
+    "mainline": "285 passed, 8 skipped, 201 subtests passed",
+    "r9-b089": "286 passed, 7 skipped, 201 subtests passed",
+    "r9-mainline": "286 passed, 7 skipped, 201 subtests passed"
+  },
+  "r9_sdk": {
+    "b089_sha256": {
+      "libdatasystem.so": "81bccd3ed296fa581b65cf011b9f1df06c6f54956c451b537fc4bc59e5c1b519",
+      "datasystem_worker": "c050cacb84445cb174cbe17ebaa2edf678c54c5af4fbbc2e73944c033fc0abad",
+      "libds_client_py.so": "a12eb61f959ab90c007f5ba132351885eb63a4add3c172f8d97968126673916a",
+      "libdatasystem_worker.so": "4e73619d49e4003d2f5a164ab181b5eb522db952f319c784a9153f4e8d5ad2ec"
+    },
+    "unit_tests": 139,
+    "placements": [
+      "local",
+      "remote loopback"
+    ],
+    "controlled_cases": 18,
+    "worker_steps": 8,
+    "worker_arms": 8,
+    "packed_singleton_calls_in_worker": 0,
+    "worker_singleton_status": "UNEXERCISED",
+    "width_to_native_calls": {
+      "2": 116,
+      "28": 12
+    },
+    "keys_per_arm": 226,
+    "ranges_per_arm": 1715,
+    "read_bytes_per_arm": 738176
+  }
+}
