@@ -46,6 +46,17 @@ class RowPairTest(unittest.TestCase):
                 if ablate in ("fill", "reuse"):
                     self.assertEqual(base[1]["HISPARSE_LAB_ROW_ENGINE"], "native")
 
+    def test_compare_compact_defaults(self):
+        arms = self.schedule("s256", "--compare-defaults")["variants"]
+        for arm, engine, reuse in (("control", "python", "0"), ("candidate", "native", "1")):
+            flags = arms[arm][1]
+            self.assertEqual(flags["HISPARSE_LAB_ROW_ENGINE"], engine)
+            self.assertEqual(flags["HISPARSE_LAB_ROW_REUSE"], reuse)
+            self.assertEqual(flags["HISPARSE_LAB_ROW_TEMPLATES"], "1")
+        for args in (("m256",), ("s256", "--engine", "auto"), ("s256", "--ablate", "fill")):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.schedule(*args, "--compare-defaults")
+
     def test_ordinary_modes(self):
         local = self.schedule("off", "s128", "l256", "b256", "--fixture", "--engine", "python", case="local")
         self.assertEqual(local["owner_sessions_by_config"], {})

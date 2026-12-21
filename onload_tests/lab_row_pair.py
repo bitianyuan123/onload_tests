@@ -35,6 +35,17 @@ def variant(name):
 
 def _cases(a):
     common = {}
+    if a.compare_defaults:
+        if (a.ablate or len(a.variants) != 1 or not a.variants[0].startswith("s")
+                or any(getattr(a, key) is not None for key in _SWITCHES)):
+            raise ValueError("--compare-defaults requires a single sK and no switch overrides")
+        if os.getenv("HISPARSE_LAB_PLAN") == "python":
+            raise ValueError("comparing cache defaults requires the native C4 planner")
+        variant(a.variants[0])
+        return {label: (a.variants[0], {spec[0]: flags[key] for key, spec in _SWITCHES.items()})
+                for label, flags in (
+                    ("control", dict(engine="python", templates="1", reuse="0", hybrid="0", fill="interleaved")),
+                    ("candidate", dict(engine="native", templates="1", reuse="1", hybrid="0", fill="interleaved")))}
     fixed = {"engine": {"fill": "interleaved", "templates": "0", "reuse": "0"},
              "fill": {"engine": "native"}, "reuse": {"engine": "native"},
              "templates": {"engine": a.engine or "python", "reuse": "0"}}.get(a.ablate, {})
@@ -223,6 +234,8 @@ def main(argv=None):
     p.add_argument("--case", choices=("local", "read", "write", "pool-read"), required=True)
     p.add_argument("--variants", nargs="+", required=True,
                    help="off, m0 or KiB prefixed by s (segmented), l (LRU), b (second hit), m (mapped), d (direct)")
+    p.add_argument("--compare-defaults", action="store_true",
+                   help="pair the original Python and native compact defaults on the same sK trajectory")
     p.add_argument("--ablate", action="append", choices=tuple(_SWITCHES),
                    help="compare one switch on exactly one cached variant, e.g. --variants d256 --ablate fill")
     p.add_argument("--engine", choices=("auto", "python", "native"))
@@ -293,8 +306,10 @@ def main(argv=None):
             slab.add(summaries[label]["direct_options"]["slab_bytes"])
             if len(slab) != 1:
                 raise ValueError("unmatched host slab sizes")
-        if a.ablate and {k for k in _EFFECTIVE if effective["control"][k] != effective["candidate"][k]} != {a.ablate}:
-            raise ValueError("the two cache paths must differ only by the requested switch")
+        if a.ablate or a.compare_defaults:
+            expected = {"engine", "reuse"} if a.compare_defaults else {a.ablate}
+            if {k for k in _EFFECTIVE if effective["control"][k] != effective["candidate"][k]} != expected:
+                raise ValueError("the two cache paths must differ only by the requested switches")
         checked = lab_review.compare([root / n for n in order])
         for label, run in zip(order, checked["runs"], strict=True):
             measurements[label].append(dict(measured=_traffic(summaries[label]["totals"]),
