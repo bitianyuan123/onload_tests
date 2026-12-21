@@ -2,6 +2,8 @@
 
 [原池 READ](lab-pool-read.md) · [历史性能证据](lab-archive02.md) · [实现](../../hisparse_onload/lab_row_cache.py) · [接入位置](../../hisparse_onload/lab_ranges.py) · [测试](../../onload_tests/test_lab_row_cache.py) · [回放记录](lab-row-cache-cpu.jsonl)
 
+> 本文记录原始 Python 实现。当前分支的原生管理、按页合并直填、窗口复用及故障处理见[新版设计](lab-row-cache-v6.md)。现场请使用[任务 v6](lab-row-cache-field-v6.md)。
+
 ## 需求与现状
 
 A 负责推理和 GPU 消费，B 持有不可变 KV。HBM 已经命中的行不会进入本层。希望在 HBM 再次逐出某行后，从 A 的有限 DRAM 复用，不重复读取 B，且不增加注册内存总量。Lab 只研究主存中转。R9 的 RH2D 与异步回填独立维护。
