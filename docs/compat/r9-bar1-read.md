@@ -1,6 +1,6 @@
 # R9 在 GPU 节点主动发起 RH2D READ
 
-[封页验收后的现场任务](r9-bar1-field.md) · [原生注册和队列](r9-pull-native.md) · [授权与退役](r9-pull-control.md) · [CPU 对照记录](r9-bar1-cpu.jsonl)
+[封页现场复核](r9-postseal.md) · [接续任务](r9-bar1-field.md) · [原生注册和队列](r9-pull-native.md) · [授权与退役](r9-pull-control.md) · [CPU 对照记录](r9-bar1-cpu.jsonl)
 
 ## 现场证明了什么
 
@@ -22,6 +22,7 @@ A 是推理节点，B 持有历史 KV。交付 v2 的 `10_urma/07_a_side_initiat
 
 | 路径 | 请求控制 | 数据面 | 同一源行有多个消费者时 |
 |---|---|---|---|
+| rounds | 旧 staged 控制组，同键分段 Get 可能需要多轮调用 | B → A DRAM → SDK 压紧 → HBM | 精准策略在同批内合并同源区间 |
 | packed | 区间 Get，可能访问 Worker | B → A DRAM → HBM | 按区间并集取数，本地分发 |
 | pull-host | A 准入后主动 READ | B → A 双注册 DRAM → HBM | 同一批只读唯一源 |
 | write | A 批量请求，B 组装并投递 WRITE | B → A BAR1 → HBM | 按实际目的收据核账 |
