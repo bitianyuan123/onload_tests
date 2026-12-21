@@ -164,7 +164,7 @@ def inspect(path, bpf=None):
         raise ValueError("stale or corrupt summary")
     if s["arm"] in _RESIDENT:
         _check_direct_lifetime(s)
-        _check_gpu_submits(s)
+        _check_gpu_submits(s, rows)
         if s.get("row_cache") or s["totals"].get("row_cache_tiles"):
             c, final = s["row_cache"], s["row_cache_after_close"]
             if (any(final[k] for k in ("rows", "pages", "held_rows"))
@@ -172,7 +172,7 @@ def inspect(path, bpf=None):
                     or c["peak_rows"] > c["capacity_rows"] or c["rows"] > c["peak_rows"]
                     or final["inserted"] != final.get("evicted", 0) + final.get("invalidated", 0)):
                 raise ValueError("invalid row cache capacity or retirement")
-        if s.get("pipeline", "sync") != "sync" and s["device"] == "cuda" and any(
+        if not s.get("row_auto") and s.get("pipeline", "sync") != "sync" and s["device"] == "cuda" and any(
                 row["metrics"].get("direct_slot_completions", 0) != row["metrics"].get(
                     "row_cache_tiles", row["metrics"].get("direct_transfers"))
                 for row in rows):

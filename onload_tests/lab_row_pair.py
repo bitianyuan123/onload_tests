@@ -9,6 +9,7 @@ from statistics import mean
 import subprocess
 import sys
 
+from hisparse_onload.lab_row_auto import CACHED, routes as auto_routes
 from onload_tests import lab_campaign as suite, lab_review, lab_staged
 
 
@@ -21,19 +22,48 @@ _SWITCHES = {
 }
 _EFFECTIVE = {"engine": "engine", "fill": "fill", "templates": "templates_enabled",
               "hybrid": "hybrid", "reuse": "reuse_enabled"}
+_AUTO_FLAGS = dict(HISPARSE_LAB_ROW_ENGINE="native", HISPARSE_LAB_ROW_FILL="interleaved",
+                   HISPARSE_LAB_HYBRID="0", HISPARSE_LAB_ROW_REUSE="1", HISPARSE_LAB_ROW_TEMPLATES="1")
+_AUTO_TILES = {r: f"row_auto_{r}_tiles" for r in ("off", *CACHED)}
 
 
 def variant(name):
     if name in ("off", "m0"):
         return 0, name == "m0", False, 1, "segmented"
-    match = re.fullmatch(r"([smlbd])([1-9][0-9]{0,4})", name)
+    match = re.fullmatch(r"([smlbda])([1-9][0-9]{0,4})", name)
     if not match:
-        raise ValueError("use off, m0, s128, l256, b256, m256, d256 etc.")
+        raise ValueError("use off, m0, s128, l256, b256, m256, d256, a256 etc.")
     tag, kib = match.groups()
     return int(kib) * 1024, tag in "md", tag == "d", 2 if tag == "b" else 1, "lru" if tag == "l" else "segmented"
 
 
+def _expected_routes(a):
+    placement = "fixture" if a.fixture else suite.cases()[a.case][1]
+    return list(auto_routes(placement, a.row_routes, not a.fixture))
+
+
+def _auto_options(a):
+    if not any(name.startswith("a") for name in a.variants):
+        if a.row_epoch is not None or a.row_routes is not None:
+            raise ValueError("--row-epoch and --row-routes require an aK variant")
+        return
+    if a.ablate or a.compare_defaults:
+        raise ValueError("compare aK with fixed variants, not a switch ablation")
+    if all(name.startswith("a") for name in a.variants):
+        for key, (flag, _, _) in _SWITCHES.items():
+            if getattr(a, key) not in (None, _AUTO_FLAGS[flag], "auto"):
+                raise ValueError(f"--{key} conflicts with aK, use --row-routes to select candidates")
+    if os.getenv("HISPARSE_LAB_PLAN") == "python":
+        raise ValueError("automatic routing requires the native C4 planner")
+    if a.row_epoch is None:
+        a.row_epoch = 16
+    if not 4 <= a.row_epoch <= 256:
+        raise ValueError("--row-epoch must be in 4..256")
+    _expected_routes(a)
+
+
 def _cases(a):
+    _auto_options(a)
     common = {}
     if a.compare_defaults:
         if (a.ablate or len(a.variants) != 1 or not a.variants[0].startswith("s")
@@ -76,6 +106,9 @@ def _cases(a):
         raise ValueError("packed fill requires a dK variant")
     for name, switches in cases.values():
         budget, mapped, direct, _, _ = variant(name)
+        if name.startswith("a"):
+            switches.update(_AUTO_FLAGS)
+            continue
         if not budget and a.hybrid is None:
             switches["HISPARSE_LAB_HYBRID"] = "0"
         if switches.get("HISPARSE_LAB_HYBRID") == "1" and (not budget or not mapped or direct):
@@ -102,6 +135,10 @@ def command(a, name, out, env):
     args = suite.args_for(a, a.case, out, env)
     args += ["--row-cache-bytes", str(budget), "--row-cache-policy", policy,
              "--admission-hits", str(hits), "--pipeline", a.pipeline]
+    if name.startswith("a"):
+        args += ["--row-auto", "--row-epoch", str(a.row_epoch)]
+        if a.row_routes is not None:
+            args += ["--row-routes", a.row_routes]
     if mapped:
         args.append("--mapped")
     if direct:
@@ -140,6 +177,23 @@ def _verify_switches(cache, totals, switches):
         raise ValueError("hybrid H2D did not match cold rows")
 
 
+def _verify_auto(a, s, budget):
+    auto = s.get("row_auto")
+    if (not isinstance(auto, dict) or auto.get("budget_bytes") != budget or auto.get("epoch") != a.row_epoch
+            or not isinstance(auto.get("decisions"), list)):
+        raise ValueError("missing or mismatched automatic row policy")
+    routes = auto.get("routes")
+    if routes != _expected_routes(a) or auto.get("current") not in routes:
+        raise ValueError("unapproved or invalid automatic row routes")
+    counts = {r: s["totals"].get(k, 0) for r, k in _AUTO_TILES.items()}
+    if not sum(counts.values()) or any(v < 0 or (v and r not in routes) for r, v in counts.items()):
+        raise ValueError("missing or unapproved automatic row traffic")
+    cache = s.get("row_cache")
+    if cache is not None and (cache.get("capacity_rows") != budget // 584
+                              or cache.get("engine") != "native" or cache.get("held_rows") != 0):
+        raise ValueError("automatic cache capacity, engine or outstanding rows mismatch")
+
+
 def verify(a, name, path, switches):
     s = json.loads((path / "summary.json").read_text())
     budget, mapped, direct, hits, policy = variant(name)
@@ -152,11 +206,17 @@ def verify(a, name, path, switches):
             or s["placement"] != ("fixture" if a.fixture else placement)
             or s["sequence"] != a.sequence or s["tile_pages"] != a.tile_pages
             or s["samples"] != (a.steps if a.sequence == "decode" else a.iterations)
-            or bool(s.get("mapped_confirmed")) != mapped or s["pipeline"] != a.pipeline
+            or (not name.startswith("a") and bool(s.get("mapped_confirmed")) != mapped)
+            or s["pipeline"] != a.pipeline
             or s["tail_mode"] != a.tail or s["seal_every"] != a.seal_every
             or s["reclaim"]["remaining"] or not s["worker"]["closed"]):
         raise ValueError("wrong source, placement, mode or incomplete cleanup")
     c, t = s.get("row_cache"), s["totals"]
+    if name.startswith("a"):
+        _verify_auto(a, s, budget)
+        return s
+    if s.get("row_auto") is not None:
+        raise ValueError("a fixed route unexpectedly used the automatic row policy")
     if bool(c) != bool(budget):
         raise ValueError("requested row cache state did not take effect")
     if c:
@@ -188,7 +248,8 @@ _COUNTERS = ("read_selected_bytes", "direct_bytes", "direct_transfers", "direct_
              "row_cache_shape_reuses", "row_cache_plan_ns", "row_cache_assemble_ns",
              "direct_wr_count", "direct_sge_count",
              "direct_post_calls", "direct_cqe_count", "direct_poll_calls", "direct_empty_polls",
-             "read_direct_h2d_bytes", "read_lab_hybrid_cold_bytes")
+             "read_direct_h2d_bytes", "read_lab_hybrid_cold_bytes", *_AUTO_TILES.values(),
+             "row_auto_bypass_rows", "row_auto_decision_ns")
 
 
 def _traffic(totals):
@@ -196,6 +257,8 @@ def _traffic(totals):
     hits, cold = result["row_cache_hits"], result["row_cache_misses"]
     result["row_cache_template_reuses"] = result["row_cache_plan_reuses"] + result["row_cache_shape_reuses"]
     result["row_hit_fraction"] = hits / (hits + cold) if hits + cold else None
+    total = hits + cold + result["row_auto_bypass_rows"]
+    result["served_by_cache_fraction"] = hits / total if total else None
     result["direct_fill_fraction"] = result["row_cache_direct_rows"] / cold if cold else None
     return result
 
@@ -233,7 +296,9 @@ def main(argv=None):
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--case", choices=("local", "read", "write", "pool-read"), required=True)
     p.add_argument("--variants", nargs="+", required=True,
-                   help="off, m0 or KiB prefixed by s (segmented), l (LRU), b (second hit), m (mapped), d (direct)")
+                   help="off, m0 or KiB prefixed by s (segmented), l (LRU), b (second hit), m (mapped), d (direct), a (auto)")
+    p.add_argument("--row-routes", help="aK only: candidates from compact,mapped,direct,hybrid. Off remains available")
+    p.add_argument("--row-epoch", type=int, help="aK only: routing epoch length, 4..256 (default 16)")
     p.add_argument("--compare-defaults", action="store_true",
                    help="pair the original Python and native compact defaults on the same sK trajectory")
     p.add_argument("--ablate", action="append", choices=tuple(_SWITCHES),
@@ -300,7 +365,13 @@ def main(argv=None):
             subprocess.run(command(a, name, root / label, child), env=child, check=True)
             summaries[label] = verify(a, name, root / label, switches)
             cache = summaries[label].get("row_cache")
-            actual = {key: cache[field] for key, field in _EFFECTIVE.items()} if cache else {}
+            auto = summaries[label].get("row_auto")
+            if auto:
+                actual = dict(auto=True, engine="disabled" if auto["routes"] == ["off"] else "native",
+                              budget_bytes=auto["budget_bytes"], epoch=auto["epoch"],
+                              routes=auto["routes"], requested_routes=a.row_routes.split(",") if a.row_routes else None)
+            else:
+                actual = {key: cache[field] for key, field in _EFFECTIVE.items()} if cache else {}
             if effective.setdefault(label, actual) != actual:
                 raise ValueError("row cache path changed between rounds")
             slab.add(summaries[label]["direct_options"]["slab_bytes"])
@@ -312,8 +383,11 @@ def main(argv=None):
                 raise ValueError("the two cache paths must differ only by the requested switches")
         checked = lab_review.compare([root / n for n in order])
         for label, run in zip(order, checked["runs"], strict=True):
-            measurements[label].append(dict(measured=_traffic(summaries[label]["totals"]),
-                                            active=_traffic(run["active"]["totals"])))
+            sample = dict(measured=_traffic(summaries[label]["totals"]), active=_traffic(run["active"]["totals"]))
+            auto = summaries[label].get("row_auto")
+            if auto:
+                sample["row_auto"] = auto
+            measurements[label].append(sample)
         (root / "comparison.json").write_text(json.dumps(checked, allow_nan=False))
     result = suite.report(a.out, orders)
     for label, actual in effective.items():

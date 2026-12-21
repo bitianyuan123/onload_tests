@@ -169,7 +169,7 @@ def plan_c4(groups, destination_bytes, policy, *, overread_bps=500):
 class C4Consumer:
     hybrid = False
 
-    def __init__(self, device, mapped):
+    def __init__(self, device, mapped, *, hybrid=False):
         import torch
 
         name = "hisparse_copy_pinned" if mapped else "hisparse_copy_device"
@@ -177,7 +177,7 @@ class C4Consumer:
         if self.kernel is None:
             raise NotImplementedError(f"missing {name} in HISPARSE_OPS_LIBRARY")
         self.mapped = mapped
-        self.hybrid = mapped and environ.get("HISPARSE_LAB_HYBRID") == "1"
+        self.hybrid = mapped and (hybrid or environ.get("HISPARSE_LAB_HYBRID") == "1")
         if self.hybrid:
             import ctypes as C
 
@@ -370,6 +370,7 @@ class DirectGather:
         self.store, self.session, self.consumer = store, session, consumer
         self.policy, self.overread_bps = policy, overread_bps
         self.pipeline, self.tile_pages = pipeline, tile_pages
+        self.auto = None
         self.row_cache = None
         if row_cache_bytes:
             from .lab_row_cache import row_cache
@@ -388,6 +389,38 @@ class DirectGather:
         self.slow = environ.get("HISPARSE_LAB_SLOW_SCATTER") == "1"
         self.fuse_h2d = (environ.get("HISPARSE_LAB_FUSE_H2D") == "1"
                          and hasattr(consumer, "bind_slot") and not consumer.mapped)
+
+    def enable_auto(self, policy, mapped=None, hybrid=None):
+        from .lab_row_cache import NativeRowCache
+
+        if (self.bindings or self.pending or self.auto or self.consumer is None
+                or getattr(self.consumer, "mapped", False) or self.policy != "exact"):
+            raise ValueError("configure automatic routes before binding exact C4 pages")
+        if len(policy.routes) > 1 and (not isinstance(self.row_cache, NativeRowCache)
+                                       or not hasattr(self.row_cache.native, "configure")):
+            raise ValueError("automatic routing requires the current native row cache")
+        self._routes = {"off": self.consumers, "compact": self.consumers, "mapped": mapped,
+                        "direct": mapped, "hybrid": hybrid}
+        for name in policy.routes:
+            pair = self._routes[name]
+            if not pair or pair[0] is None or self.pipeline != "sync" and (pair[1] is None or pair[0] is pair[1]):
+                raise ValueError("missing consumer for the requested C4 route")
+            for consumer in pair:
+                if consumer is None:
+                    continue
+                if (bool(getattr(consumer, "mapped", False)) != (name not in ("off", "compact"))
+                        or bool(getattr(consumer, "hybrid", False)) != (name == "hybrid")):
+                    raise ValueError("incorrect GPU consumer for automatic route")
+        self.auto = policy
+
+    def complete_step(self, onload_ns, through_ns):
+        if self.pending:
+            raise ops.DrainError("drain both C4 consumers before changing routes")
+        old = self.auto.current
+        route = self.auto.complete(onload_ns, through_ns)
+        if route != old:
+            self.row_cache.configure(route)
+            self.consumers = self._routes[route]
 
     def prepare(self, pages):
         self.drain()
@@ -462,7 +495,7 @@ class DirectGather:
         try:
             self.drain()
             if self.fuse_h2d:
-                for consumer in self.consumers:
+                for consumer in (self._routes["off"] if self.auto else self.consumers):
                     if consumer is not None:
                         consumer.bind_slot(None)
             if self.row_cache:
@@ -481,11 +514,14 @@ class DirectGather:
         consumer = self.consumers[slot]
         self._finish(slot)
         begin = perf_counter_ns()
-        if self.row_cache:
+        caching = self.row_cache and (not self.auto or self.auto.current != "off")
+        if caching:
             metrics = Counter()
             source, plan, offset = self.row_cache.stage(self.session, plan, slot, self.fuse_h2d, metrics)
-        elif async_copy:
-            capacity = self.session.config["slab_bytes"] // 2
+        elif async_copy or self.row_cache:
+            capacity = self.row_cache.window if self.row_cache else self.session.config["slab_bytes"] // 2
+            if self.fuse_h2d and plan.payload + 24 * len(plan.scatter) > capacity:
+                raise BufferError("fused C4 plan exceeds bypass capacity")
             offset = slot * capacity
             source = self.session.transfer(plan.refs, plan.ranges, offset=offset, capacity=capacity)
         else:
@@ -517,7 +553,7 @@ class DirectGather:
         if self.trace is not None:
             self.trace.append(("direct_visible", begin, visible))
             self.trace.append(("scatter_host", visible, perf_counter_ns()))
-        if self.row_cache:
+        if caching:
             counters.update(metrics)
             counters.update(read_direct_ranges=len(plan.ranges), read_direct_planned_bytes=plan.useful,
                             read_direct_useful_bytes=plan.useful)
@@ -585,7 +621,13 @@ class DirectGather:
             if split_tiles:
                 split = perf_counter_ns()
         counters.update(read_direct_plan_ns=planned - started, read_direct_extra_bytes=payload - useful)
-        if self.row_cache:
+        if self.auto and len(self.auto.routes) > 1:
+            mode = self.auto.current
+            counters["row_auto_" + mode + "_tiles"] = counters["row_cache_tiles"] or counters["read_submits"]
+            if mode == "off":
+                counters["row_auto_bypass_rows"] = useful // 584
+            self.auto.note(counters, useful // 584)
+        if self.row_cache and (not self.auto or self.auto.current != "off"):
             counters.update(row_cache_batches=1, row_cache_full_batches=int(not counters["row_cache_misses"]))
         else:
             counters.update(read_direct_ranges=ranges, read_direct_planned_bytes=payload, read_direct_useful_bytes=useful)

@@ -356,6 +356,16 @@ class NativeRowCache:
         self.buffer = self.slab = None
         self.failed = False
 
+    def configure(self, route):
+        if route not in ("off", "compact", "mapped", "direct", "hybrid"):
+            raise ValueError("unknown C4 cache route")
+        if self.failed:
+            raise RuntimeError("unconfirmed C4 cache state, close the session")
+        mapped, direct, reuse = route in ("mapped", "direct", "hybrid"), route == "direct", route == "compact"
+        self.native.configure(self.state, mapped, direct, reuse)
+        self.mapped, self.reuse = mapped, reuse
+        self.fill = "packed" if direct else "interleaved"
+
     def _page(self, ref):
         uid = self.ids.get(ref)
         if uid is None:

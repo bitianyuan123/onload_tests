@@ -32,7 +32,7 @@ def _metrics(metrics):
     fields = ("direct_transfers", "direct_bytes", "direct_wr_count", "direct_sge_count", "direct_cqe_count",
               "direct_post_calls", "direct_control_calls", "read_selected_bytes", "read_direct_ranges")
     selected = {k: metrics.get(k, 0) for k in fields}
-    selected.update((k, v) for k, v in metrics.items() if k.startswith(("direct_", "read_direct_", "row_cache_")))
+    selected.update((k, v) for k, v in metrics.items() if k.startswith(("direct_", "read_direct_", "row_cache_", "row_auto_")))
     return selected
 
 
@@ -84,7 +84,9 @@ def replay(cfg, config, a):
             lab._check_direct(a.arm, row["metrics"], a.direct_policy, a.overread_bps)
         if result["reclaim"]["remaining"]:
             raise RuntimeError("unreclaimed private versions")
-        _check_cache(result, a.row_cache_bytes)
+        if a.row_auto:
+            lab._check_gpu_submits(dict(result, device="cpu", pipeline=a.pipeline), rows)
+        _check_cache(result, 0 if a.row_auto and len(result["row_auto"]["routes"]) == 1 else a.row_cache_bytes)
         return dict(placement=a.placement, op=a.arm.removeprefix("urma-"), policy=a.direct_policy, source=cfg["source"],
                     worker=worker.evidence if worker else None,
                     pipeline=a.pipeline, tail=a.tail, tail_commits=result.get("tail_write", {}).get("commits"),
@@ -93,7 +95,7 @@ def replay(cfg, config, a):
                     source_accounting=_source_accounting(result),
                     step1=_metrics(rows[0]["metrics"]), step2=_metrics(rows[1]["metrics"]),
                     transport="mock_urma", gpu="cpu", steps=a.steps,
-                    row_cache=result.get("row_cache"), row_cache_after_close=result.get("row_cache_after_close"),
+                    row_auto=result.get("row_auto"), row_cache=result.get("row_cache"), row_cache_after_close=result.get("row_cache_after_close"),
                     row_cache_bytes=a.row_cache_bytes, slab_bytes=cfg["slab_bytes"], tile_pages=a.tile_pages,
                     mapped_simulated=a.mapped, cuda_events=False, physical_urma_verified=False)
 
@@ -105,6 +107,9 @@ def main(argv=None):
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--pipeline", choices=("sync", "event", "tiled"), default="sync")
     parser.add_argument("--tile-pages", type=int, default=8)
+    parser.add_argument("--row-auto", action="store_true")
+    parser.add_argument("--row-epoch", type=int, default=16)
+    parser.add_argument("--row-routes", choices=("compact",))
     parser.add_argument("--row-cache-bytes", type=int, default=0, help="enable row residency for exact reads only")
     parser.add_argument("--row-cache-policy", choices=("segmented", "lru"), default="segmented")
     parser.add_argument("--admission-hits", type=int, choices=(1, 2), default=1)
@@ -125,6 +130,11 @@ def main(argv=None):
         parser.error("expected 2..128 steps and 0..32 writes per private snapshot")
     if not 1 <= args.tile_pages <= 65:
         parser.error("expected 1..65 pages per tile")
+    if args.row_auto and (args.mapped or not args.row_cache_bytes or args.admission_hits != 1
+                          or args.row_cache_policy != "segmented" or not 4 <= args.row_epoch <= 256):
+        parser.error("automatic replay requires a segmented compact budget and a valid epoch")
+    if not args.row_auto and (args.row_routes is not None or args.row_epoch != 16):
+        parser.error("route selection requires --row-auto")
     if args.row_cache_bytes:
         if not 584 <= args.row_cache_bytes < 1 << 20:
             parser.error("--row-cache-bytes must fit in the 1 MiB mock slab and hold at least one row")
@@ -156,6 +166,10 @@ def main(argv=None):
              "--pipeline", args.pipeline, "--tile-pages", str(args.tile_pages), "--tail", args.tail,
              "--seal-every", str(args.seal_every), "--row-cache-bytes", str(args.row_cache_bytes),
              "--row-cache-policy", args.row_cache_policy, "--admission-hits", str(args.admission_hits)]
+    if args.row_auto:
+        flags.extend(["--row-auto", "--row-epoch", str(args.row_epoch)])
+        if args.row_routes:
+            flags.extend(["--row-routes", args.row_routes])
     if args.mapped:
         flags.append("--mapped")
     if args.row_cache_direct_fill:

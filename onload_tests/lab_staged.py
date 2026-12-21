@@ -79,6 +79,19 @@ def _options(a):
     if hybrid not in ("0", "1") or (hybrid == "1" and
             (not a.row_cache_bytes or not a.mapped or a.row_cache_direct_fill or a.device != "cuda")):
         raise ProbeError("hybrid requires mapped CUDA row caching without direct fill")
+    if a.row_auto:
+        from hisparse_onload.lab_row_auto import routes
+        if (not a.row_cache_bytes or a.mapped or a.row_cache_direct_fill or a.row_cache_policy != "segmented"
+                or a.admission_hits != 1 or not 4 <= a.row_epoch <= 256
+                or os.getenv("HISPARSE_LAB_PLAN") == "python"
+                or os.getenv("HISPARSE_LAB_ROW_ENGINE") == "python"):
+            raise ProbeError("automatic rows need a native segmented compact baseline, budget and epoch 4..256")
+        try:
+            routes(a.placement, a.row_routes, a.device == "cuda")
+        except ValueError as exc:
+            raise ProbeError(str(exc)) from exc
+    elif a.row_routes is not None or a.row_epoch != 16:
+        raise ProbeError("route and epoch selection require --row-auto")
     if a.row_cache_bytes:
         if not resident or a.direct_policy != "exact" or a.row_cache_bytes < 584:
             raise ProbeError("row cache needs a resident exact arm and at least 584 bytes")
@@ -248,26 +261,41 @@ class Reader:
         opened = perf_counter_ns()
         local = self.a.arm == "local-direct"
 
-        def consumer():
+        auto = None
+        if self.a.row_auto:
+            from hisparse_onload.lab_row_auto import AutoRows
+            auto = AutoRows(self.a.placement, self.a.row_routes, self.a.device == "cuda",
+                            self.a.row_cache_bytes, self.a.row_epoch)
+
+        def consumer(mapped=False, hybrid=False):
             if local and self.work.hot.device.type == "cpu":
                 return HostConsumer()
-            instance = C4Consumer(self.work.hot.device, self.a.mapped)
+            instance = (C4Consumer(self.work.hot.device, True, hybrid=True) if hybrid
+                        else C4Consumer(self.work.hot.device, mapped or self.a.mapped))
             if self.a.diagnose and hasattr(instance, "measure"):
                 instance.measure()
             return instance
 
+        def consumers(hybrid):
+            return (consumer(True, hybrid), consumer(True, hybrid) if self.a.pipeline != "sync" else None)
+
         try:
             first = consumer()
             second = consumer() if self.a.pipeline != "sync" else None
+            mapped = consumers(False) if auto and set(auto.routes).intersection(("mapped", "direct")) else None
+            hybrid = consumers(True) if auto and "hybrid" in auto.routes else None
             session = (LocalSession(self.store, self.work.hot.device) if local else
                        open_direct(self.a.direct_config, self.store, self.a.arm.removeprefix("urma-")))
         except NotImplementedError as exc:
             raise Unsupported(str(exc)) from exc
         try:
+            budget = 0 if auto and len(auto.routes) == 1 else self.a.row_cache_bytes
             self.direct = DirectGather(self.store, session, first, self.a.direct_policy, self.a.overread_bps,
                                        pipeline=self.a.pipeline, tile_pages=self.a.tile_pages, second=second,
-                                       row_cache_bytes=self.a.row_cache_bytes, admission_hits=self.a.admission_hits,
+                                       row_cache_bytes=budget, admission_hits=self.a.admission_hits,
                                        row_cache_policy=self.a.row_cache_policy, direct_fill=self.a.row_cache_direct_fill)
+            if auto and budget:
+                self.direct.enable_auto(auto, mapped, hybrid)
         except BaseException:
             session.close()
             raise
@@ -278,6 +306,7 @@ class Reader:
         fields = ("source", "max_pages", "slab_bytes", "chain", "depth", "cq_batch", "max_sge", "timeout_ms",
                   "tp_type", "compact_io", "version", "binding_cache_entries", "pool_bytes", "pool_isolated", "pool_chunk_bytes")
         return dict(direct_open_ns=prepared - opened, direct_prepare_ns=finished - prepared,
+                    **({"row_auto": auto.snapshot()} if auto and not budget else {}),
                     direct_options=dict(overread_bps=self.a.overread_bps, planner=planner_backend(),
                                         slow_scatter=os.getenv("HISPARSE_LAB_SLOW_SCATTER") == "1",
                                         **{k: session.config[k] for k in fields if k in session.config}),
@@ -467,6 +496,12 @@ def _step(work, resolver, reader, a, step, blocks, events, baseline):
     work.sync()
     if reader and reader.direct:
         reader.direct.drain()
+        auto = reader.direct.auto
+        if auto and len(auto.routes) > 1:
+            decide = perf_counter_ns()
+            reader.direct.complete_step(gathered-exported, decide-exported)
+            extra["row_auto_decision_ns"] = perf_counter_ns()-decide
+            extra["row_auto_drain_ns"] = decide-gathered
     end = perf_counter_ns()
     cpu = thread_time_ns() - cpu
     totals = _delta(before, reader.snapshot()) if reader else {}
@@ -634,6 +669,8 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
                 if reader.direct:
                     refs = [p for k, p in reader.source.pages.items() if k != 65 or not reader.tail]
                     summary["direct_final"] = reader.direct.session.stats()
+                    if reader.direct.auto:
+                        summary["row_auto"] = reader.direct.auto.snapshot()
                     if reader.direct.row_cache:
                         summary["row_cache"] = dict(reader.direct.row_cache.snapshot(), policy=a.row_cache_policy,
                                                     hybrid=bool(getattr(reader.direct.consumer, "hybrid", False)),
@@ -672,6 +709,11 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
         summary.update(_classify(rows, samples), trace_dropped=trace.dropped)
     else:
         samples = []
+    if a.row_auto and summary["row_auto"]["routes"] == ["off"]:
+        for row in rows:
+            totals = row["metrics"]
+            totals.update(row_auto_off_tiles=totals.get("direct_transfers", 0),
+                          row_auto_bypass_rows=totals.get("direct_bytes", 0) // 584)
     measured = [row for row in rows if not row["warmup"]]
     summary.update(_summarize(measured))
     summary["critical_path_ns"] = sum(r["wall_ns"] + r["incremental_write_ns"] for r in measured) + (
@@ -682,14 +724,19 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
     if reader and reader.direct and reader.direct.row_cache:
         hits, misses = totals.get("row_cache_hits", 0), totals.get("row_cache_misses", 0)
         batches = totals.get("row_cache_batches", 0)
-        if not hits + misses or not batches:
+        if not reader.direct.auto and (not hits + misses or not batches):
             raise ProbeError("no row cache lookups")
-        summary["row_cache"].update(hit_fraction=hits / (hits + misses),
-                                    full_batch_fraction=totals.get("row_cache_full_batches", 0) / batches,
+        summary["row_cache"].update(hit_fraction=hits / (hits + misses) if hits + misses else None,
+                                    full_batch_fraction=totals.get("row_cache_full_batches", 0) / batches if batches else None,
                                     skipped_source_bytes=hits * 584)
     if reader and reader.direct and a.pipeline != "sync" and a.device == "cuda":
-        if totals.get("direct_slot_completions", 0) != totals.get("row_cache_tiles", totals.get("direct_transfers")):
+        expected = (totals.get("row_cache_tiles", 0) + totals.get("row_auto_off_tiles", 0) if reader.direct.auto
+                    else totals.get("row_cache_tiles", totals.get("direct_transfers")))
+        if totals.get("direct_slot_completions", 0) != expected:
             raise ProbeError("unconfirmed GPU slot recycling")
+    if a.row_auto and reader.direct.row_cache:
+        summary["row_cache"].update(hybrid=reader.direct.auto.current == "hybrid",
+                                    direct_fill=reader.direct.auto.current == "direct")
     if a.mapped or a.arm == "mapped":
         summary["mapped_confirmed"] = (totals.get("read_lab_mapped_payload_bytes", 0) == summary["selected_bytes"] - totals.get("read_tail_pages", 0) * 584
                                        and not totals.get("read_lab_mapped_fallback_batches"))
@@ -731,7 +778,13 @@ def _check_direct(arm, totals, policy=None, overread_bps=0):
         raise ProbeError("missing owner WRITE requests")
 
 
-def _check_gpu_submits(summary):
+def _check_gpu_submits(summary, rows=None):
+    if "row_auto" in summary:
+        from hisparse_onload.lab_row_auto import audit_steps
+        if rows is None:
+            raise ProbeError("automatic routing needs per-step evidence")
+        audit_steps(summary, rows)
+        return
     if summary["device"] != "cuda" or summary["arm"] not in _RESIDENT:
         return
     counts = summary["totals"]
@@ -875,7 +928,7 @@ def run(a):
                           ("resolve", a.resolver_lib), ("attention", a.attention_lib)) if lib})
         if a.arm in _RESIDENT:
             _check_direct_lifetime(result)
-        _check_gpu_submits(result)
+        _check_gpu_submits(result, rows)
         if worker:
             from .lab_worker import check_worker
             check_worker(result, rows)
@@ -904,6 +957,9 @@ def arguments(argv=None):
     p.add_argument("--lease-reserve-bytes", type=int, default=0)
     p.add_argument("--admission-hits", type=int, choices=(1, 2), default=1)
     p.add_argument("--cache-entries", type=int, default=512)
+    p.add_argument("--row-auto", action="store_true", help="adapt only at completed decode boundaries")
+    p.add_argument("--row-epoch", type=int, default=16)
+    p.add_argument("--row-routes", help="comma-separated approved candidates besides off")
     p.add_argument("--row-cache-bytes", type=int, default=0, help="reserve C4 rows within the registered staging slab")
     p.add_argument("--row-cache-policy", choices=("segmented", "lru"), default="segmented")
     p.add_argument("--row-cache-direct-fill", action="store_true", help="mapped consumer reads directly placed rows")

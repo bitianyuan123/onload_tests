@@ -570,6 +570,23 @@ PyObject *retire(PyObject *, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+PyObject *configure(PyObject *, PyObject *args) {
+    PyObject *handle;
+    int mapped, direct, reuse;
+    if (!PyArg_ParseTuple(args, "Oppp", &handle, &mapped, &direct, &reuse)) return nullptr;
+    Cache *c = get(handle);
+    if (!c) return nullptr;
+    if (c->pending >= 0 || c->held[0] || c->held[1] || (direct && !mapped) || (mapped && reuse))
+        return invalid("invalid route or active C4 consumer");
+    c->mapped = mapped;
+    c->direct = c->packed = direct;
+    c->reuse = reuse;
+    // Bypass, mapped traffic and descriptors can overwrite prior compact payloads.
+    for (auto &window : c->scratch)
+        for (auto &region : window) region = {};
+    Py_RETURN_NONE;
+}
+
 PyObject *stats(PyObject *, PyObject *handle) {
     Cache *c = get(handle);
     if (!c) return nullptr;
@@ -588,6 +605,7 @@ PyMethodDef methods[] = {
     {"create", create, METH_VARARGS, nullptr}, {"prepare", prepare, METH_VARARGS, nullptr},
     {"commit", commit, METH_VARARGS, nullptr}, {"cancel", abortPlan, METH_O, nullptr},
     {"release", release, METH_VARARGS, nullptr}, {"retire", retire, METH_VARARGS, nullptr},
+    {"configure", configure, METH_VARARGS, nullptr},
     {"stats", stats, METH_O, nullptr}, {nullptr, nullptr, 0, nullptr}
 };
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_hisparse_c4_rows", nullptr, -1, methods, nullptr, nullptr, nullptr, nullptr};

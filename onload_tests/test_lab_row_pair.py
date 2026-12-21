@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -71,13 +72,99 @@ class RowPairTest(unittest.TestCase):
             for variant in self.schedule("off", "m0")["variants"].values():
                 self.assertEqual(variant[1]["HISPARSE_LAB_HYBRID"], "0")
 
+    def test_auto_routes_are_opt_in_and_isolated(self):
+        with patch.object(pair.lab_staged, "arguments", wraps=pair.lab_staged.arguments) as parser:
+            local = self.schedule("off", "s256", "a256", "--fixture", case="local")
+        self.assertEqual(local["worker_processes"], 6)
+        fixed, compact, auto = [call.args[0] for call in parser.call_args_list]
+        for args in (fixed, compact):
+            for flag in ("--row-auto", "--row-epoch", "--row-routes"):
+                self.assertNotIn(flag, args)
+        self.assertIn("--row-auto", auto)
+        for flag in ("--mapped", "--row-cache-direct-fill", "--row-routes"):
+            self.assertNotIn(flag, auto)
+        for flag, value in (("--row-epoch", "16"), ("--row-cache-bytes", "262144"),
+                            ("--admission-hits", "1"), ("--row-cache-policy", "segmented")):
+            self.assertEqual(auto[auto.index(flag)+1], value)
+        with patch.dict(os.environ, dict(HISPARSE_LAB_ROW_ENGINE="python", HISPARSE_LAB_ROW_TEMPLATES="0",
+                                         HISPARSE_LAB_ROW_REUSE="0", HISPARSE_LAB_HYBRID="1",
+                                         HISPARSE_LAB_ROW_FILL="packed")):
+            flags = self.schedule("a256")["variants"]["a256"][1]
+            self.assertEqual(flags, pair._AUTO_FLAGS)
+            self.assertEqual(os.environ["HISPARSE_LAB_HYBRID"], "1")
+        remote = self.schedule("off", "m256", "d256", "a256", "--row-epoch", "32", "--row-routes",
+                               "compact,mapped,direct,hybrid")
+        self.assertEqual(remote["owner_sessions_by_config"], {"DIRECT_POOL_A": 8})
+        self.assertEqual(remote["args"]["row_epoch"], 32)
+        self.assertEqual(remote["variants"]["a256"][1], pair._AUTO_FLAGS)
+
+    def test_auto_rejects_missing_or_unapproved_policy(self):
+        args = SimpleNamespace(case="local", fixture=True, row_epoch=16, row_routes=None)
+        policy = dict(routes=["off"], budget_bytes=4096, epoch=16, decisions=[], current="off")
+        summary = dict(row_auto=policy, totals=dict(row_auto_off_tiles=1))
+        pair._verify_auto(args, summary, 4096)
+        traffic = pair._traffic(dict(row_cache_hits=2, row_cache_misses=2, row_auto_bypass_rows=4))
+        self.assertEqual(traffic["row_hit_fraction"], .5)
+        self.assertEqual(traffic["served_by_cache_fraction"], .25)
+        for change in (dict(row_auto=None), dict(row_auto=dict(policy, epoch=8)),
+                       dict(row_auto=dict(policy, budget_bytes=4088)), dict(row_auto=dict(policy, current="mapped")),
+                       dict(row_auto=dict(policy, routes=["off", "hybrid"])), dict(totals={}),
+                       dict(totals={"row_auto_mapped_tiles": 1}),
+                       dict(row_cache=dict(engine="python", capacity_rows=7, held_rows=0)),
+                       dict(row_cache=dict(engine="native", capacity_rows=7, held_rows=1))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                pair._verify_auto(args, {**summary, **change}, 4096)
+
+    def test_auto_keeps_policy_across_rounds_and_allows_route_changes(self):
+        def worker(args, *, env, check):
+            path = Path(args[args.index("--out") + 1])
+            path.mkdir(parents=True)
+            auto = "--row-auto" in args
+            self.assertEqual(auto, path.name == "a256")
+            data = dict(arm="local-direct", placement="fixture", direct_options=dict(source="local-lease", slab_bytes=2**20),
+                        runtime=dict(flags=env), direct_policy="exact", sequence="decode", samples=128,
+                        pipeline="sync", tile_pages=8, tail_mode="commit", seal_every=0, worker=dict(closed=True),
+                        reclaim=dict(remaining=0), totals={})
+            if auto:
+                self.assertEqual(args[args.index("--row-routes")+1], "compact")
+                current = "compact" if path.parent.name == "r001" else "off"
+                data["row_auto"] = dict(epoch=8, budget_bytes=256 << 10, routes=["off", "compact"],
+                                        decisions=[dict(route=current)], current=current)
+                data["totals"] = {f"row_auto_{current}_tiles": 2, "row_auto_decision_ns": 30}
+                if current == "compact":
+                    data["row_cache"] = dict(capacity_rows=(256 << 10)//584, engine="native", held_rows=0)
+            (path / "summary.json").write_text(json.dumps(data))
+
+        def compare(paths):
+            return dict(runs=[dict(active=dict(totals=json.loads((p / "summary.json").read_text())["totals"]))
+                              for p in paths])
+
+        report = dict(baseline="off", cases=dict(off={}, a256={}), candidate_minus_baseline=dict(a256={}))
+        with patch.object(pair.subprocess, "run", side_effect=worker), redirect_stdout(StringIO()), \
+                patch.object(pair.lab_review, "compare", side_effect=compare), patch.object(pair.suite, "report", return_value=report):
+            pair.main(["--case", "local", "--fixture", "--out", str(self.out), "--run", "--rounds", "2",
+                       "--variants", "off", "a256", "--row-routes", "compact", "--row-epoch", "8"])
+        result = json.loads((self.out / "paired.json").read_text())
+        candidate = result["cases"]["a256"]
+        self.assertEqual(candidate["effective"]["requested_routes"], ["compact"])
+        self.assertEqual([r["row_auto"]["current"] for r in candidate["traffic"]], ["off", "compact"])
+        self.assertEqual(candidate["traffic"][1]["row_auto"]["decisions"], [{"route": "compact"}])
+        self.assertEqual(candidate["traffic"][0]["active"]["row_auto_off_tiles"], 2)
+        delta = result["candidate_minus_baseline"]["a256"]["mean_paired_traffic_delta"]
+        self.assertEqual(delta["measured"]["row_auto_compact_tiles"], 1)
+        self.assertEqual(delta["active"]["row_auto_decision_ns"], 30)
+
     def test_reject_incompatible_arms_before_launch(self):
         for args in ("m0 --ablate hybrid", "s256 --hybrid", "d256 --ablate hybrid",
                      "d256 --ablate reuse", "s256 --ablate fill", "d256 --fill packed --engine python",
                      "s256 --ablate engine --templates 1", "s256 --ablate engine --engine python",
                      "s256 --ablate engine --ablate templates", "s256 l256 --ablate templates",
                      "s256 --ablate reuse --engine python", "off --ablate templates",
-                     "m256 --ablate hybrid --fixture", "off off", "bad"):
+                     "m256 --ablate hybrid --fixture", "off off", "bad",
+                     "a256 --ablate engine", "a256 --compare-defaults", "a256 --row-routes off",
+                     "a256 --row-routes compact,compact", "a256 --row-routes junk",
+                     "a256 --row-epoch 3", "a256 --row-epoch 257", "s256 --row-routes compact",
+                     "s256 --row-epoch 16", "a256 --hybrid", "a256 --row-routes mapped --fixture"):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.schedule(*args.split())
 
