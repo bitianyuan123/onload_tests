@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest import skipUnless
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 from hisparse_onload import PageTransfer
@@ -173,3 +173,32 @@ class TestPortableProbe(MooncakeFixture):
         self.assertEqual(sdk["mooncake_range_bytes"], result["selected_bytes"])
         self.assertEqual(sdk["read_native_keys"], sdk["mooncake_range_keys"])
         self.assertEqual(sdk["mooncake_range_fragments"], 2 * sdk["read_native_keys"])
+
+
+class TestHolderTarget(TestCase):
+    def test_holder_view_requires_exact_size_and_current_gpu(self):
+        from contextlib import ExitStack, nullcontext
+
+        class Tensor:
+            is_cuda = True
+            device = SimpleNamespace(index=1)
+            shape = (100,)
+            dtype = layout = 0
+            is_contiguous = lambda self: True
+            is_neg = lambda self: False
+
+        dst = Tensor()
+        cuda = SimpleNamespace(current_device=lambda: 1, current_stream=Mock(), is_available=lambda: True)
+        torch = SimpleNamespace(Tensor=Tensor, cuda=cuda, strided=0, uint8=0)
+        site = SimpleNamespace(target=Mock(return_value=nullcontext(dst)))
+        with patch.dict(sys.modules, torch=torch, site_holder=site), ExitStack() as lease:
+            args = dict(factory="site_holder:target", lease=lease)
+            self.assertIs(probe._destination("cuda", 100, **args)[0], dst)
+            site.target.assert_called_once_with(nbytes=100)
+            with self.assertRaises(ValueError):
+                probe._destination("cuda", 99, **args)
+            dst.device = SimpleNamespace(index=0)
+            with self.assertRaises(ValueError):
+                probe._destination("cuda", 100, **args)
+            with self.assertRaises(ValueError):
+                probe._destination("cpu", 100, **args)

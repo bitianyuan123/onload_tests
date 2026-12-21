@@ -124,6 +124,10 @@ static int prepare_rw(const hso_urma_lane *lane, const hso_urma_slice *local_sli
         remote->uasid != lane->peer->id.uasid ||
         memcmp(remote->eid.raw, lane->peer->id.eid.raw, URMA_EID_SIZE))
         return -EXDEV;
+    /* A self-imported BAR1 tseg may match the local EID but lacks a local token_id. */
+    if (read && local_slice->segment->seg.attr.bs.access != URMA_ACCESS_LOCAL_ONLY &&
+        !local_slice->segment->token_id)
+        return -EACCES;
     uint32_t access = remote_slice->segment->seg.attr.bs.access;
     if (!(access & (read ? URMA_ACCESS_READ : URMA_ACCESS_WRITE)) || (access & URMA_ACCESS_LOCAL_ONLY))
         return -EACCES;

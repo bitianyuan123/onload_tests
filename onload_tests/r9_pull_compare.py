@@ -23,7 +23,84 @@ ROUTES = {
 }
 
 
-def review(rows):
+def _check_arms(names):
+    if not ({"write", "pull-gpu"} < set(names) <= {"write", "pull-gpu", "packed", "pull-host"}):
+        raise ValueError("require pure write, pull-gpu and at least one of packed or pull-host")
+
+
+def _check_route(name, row):
+    trace = row["trace"]
+    steps = trace["steps"]
+    pages = steps * trace["objects"] * trace["fanout"]
+    selected, unique = row["selected_bytes"], row["unique_source_bytes"]
+    tx, sdk, rails = (row["evidence"][k] for k in ("transfer", "sdk", "rails"))
+    direct = name in ("write", "pull-gpu")
+    if (selected != pages * trace["ranges"] * trace["row_bytes"] or not 0 < unique <= selected
+            or tx.get("read_pages") != pages or tx.get("read_selected_bytes") != selected
+            or tx.get("read_rh2d_pages", 0) != (pages if direct else 0)
+            or tx.get("read_host_cache_selected_bytes") or tx.get("read_sparse_fallback_pages")):
+        raise ValueError(f"{name} incomplete delivery, fallback or host hit")
+    lane = {"pull-gpu": "pull_gpu", "pull-host": "pull_staged"}.get(name)
+    gauges = ("pull_bar1_windows", "pull_bar1_registered_bytes")
+    if name == "pull-gpu":
+        closed = row["evidence"].get("bar1_after_close", {})
+        if any(type(tx.get(k)) is not int or tx[k] <= 0 or type(closed.get(k)) is not int or closed[k] != 0
+               for k in gauges):
+            raise ValueError("missing active BAR1 registration or incomplete release")
+    elif any(tx.get(k) for k in gauges):
+        raise ValueError(f"{name} unexpectedly used local BAR1 READ registration")
+    for other in ("pull_gpu", "pull_staged", "pull_fill"):
+        if other != lane and any(v for k, v in tx.items() if k.startswith(other + "_")):
+            raise ValueError(f"{name} unexpected {other} activity")
+    if name == "write":
+        batches = tx.get("read_owner_batches", 0)
+        if (not steps <= batches <= pages or tx.get("read_owner_batch_pages") != pages
+                or tx.get("read_rh2d_selected_bytes") != selected
+                or sum(r.get("device_gather_calls", 0) for r in rails.values()) != batches
+                or sum(r.get("completed_bytes", 0) for r in rails.values()) != selected):
+            raise ValueError("incomplete owner WRITE receipts")
+        for rail in rails.values():
+            if not rail:
+                continue
+            if (rail.get("posted_wrs", 0) != rail.get("completed_wrs", 0)
+                    or rail.get("posted_bytes", 0) != rail.get("completed_bytes", 0) or rail.get("cq_errors")
+                    or (rail.get("posted_bytes") and not 0 < rail.get("cq_batches", 0) <= rail.get("posted_wrs", 0))):
+                raise ValueError("incomplete owner WRITE completions")
+    elif (tx.get("read_owner_batches") or tx.get("read_owner_batch_pages")
+          or any(r.get("device_gather_calls") or r.get("posted_bytes") for r in rails.values())):
+        raise ValueError(f"{name} unexpectedly used owner WRITE")
+    if lane:
+        wr, posts, sges = (tx.get(lane + "_" + k, 0) for k in ("wrs", "posts", "sges"))
+        if (not steps <= tx.get(lane + "_batches", 0) <= posts <= wr <= sges <= tx[lane + "_bytes"]
+                or tx.get("pull_selected_bytes") != selected or tx.get("pull_unique_bytes") != unique
+                or tx.get("read_pull_staged_pages", 0) != (0 if direct else pages)
+                or row["measured_source_bytes"] is not None):
+            raise ValueError(f"{name} incomplete READ accounting")
+    elif name == "packed" and (sdk.get("read_native_calls", 0) <= 0 or row["measured_source_bytes"] != unique):
+        raise ValueError("packed baseline requires exact uncached materialization")
+
+
+def _rh2d_comparison(rows, diagnostic):
+    _check_arms(rows)
+    for name, row in rows.items():
+        _check_route(name, row)
+    read = rows["pull-gpu"]["steps"]["all"]
+    ratios = {}
+    for name, row in rows.items():
+        if name == "pull-gpu":
+            continue
+        stats = row["steps"]["all"]
+        ratios[name] = {}
+        for metric in ("wall", "thread_cpu"):
+            a, b = stats[metric + "_ns"]["p99"], read[metric + "_ns"]["p99"]
+            if min(a, b) <= 0:
+                raise ValueError("missing positive p99")
+            ratios[name][metric + "_p99"] = a / b
+    return dict(baseline_over_gpu_read=ratios, diagnostic=diagnostic,
+                p99_exploratory=diagnostic or read["wall_ns"]["n"] < 1000)
+
+
+def review(rows, *, require_rh2d=False, diagnostic=False):
     if not rows:
         raise ValueError("no arms")
     first = next(iter(rows.values()))
@@ -97,15 +174,17 @@ def review(rows):
         arms[name] = dict(wall_ns=stats["wall_ns"], thread_cpu_ns=stats["thread_cpu_ns"],
                           first_ns=row["steps"]["first"]["wall_ns"], admission_ns=row["admission_ns"],
                           release_ns=row["release_ns"], teardown_ns=row["teardown_ns"],
-                          cache_drain_ns=row.get("cache_drain_ns"),
+                          cache_drain_ns=row.get("cache_drain_ns"), target_ns=row.get("target_ns"),
+                          bar1_prepare_ns=row.get("bar1_prepare_ns"), target_release_ns=row.get("target_release_ns"),
                           sdk_materialized=row["measured_source_bytes"], foreground_read_bytes=fg,
                           background_read_bytes=bg, combined_read_bytes=None if fg is None else fg + bg,
                           local_hits=tx.get("read_host_cache_pages", 0), owner_batches=tx.get("read_owner_batches", 0),
                           counters={k: v for k, v in tx.items() if k.startswith(("pull_", "row_"))},
                           **({"row_cache": metrics} if cached_rows else {}))
+    comparison = {"rh2d_comparison": _rh2d_comparison(rows, diagnostic)} if require_rh2d else {}
     return dict(status="SOFTWARE_CHECK_ONLY", trace=first["trace"], output_sha256=first["output_sha256"],
                 selected=first["selected_bytes"], unique=first["unique_source_bytes"], order=list(rows),
-                arms=arms, physical_transport_verified=False)
+                arms=arms, physical_transport_verified=False, **comparison)
 
 
 def main(argv=None):
@@ -114,6 +193,10 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--gpu-target-factory", metavar="module:factory", help="same CUDA holder factory for every arm")
+    parser.add_argument("--prepare-bar1", action="store_true", help="pre-register only on active GPU READ arms")
+    parser.add_argument("--require-rh2d", action="store_true",
+                        help="require and compare uncached staged, B WRITE and A GPU READ with per-route accounting")
     parser.add_argument("--layout", choices=("linear", "c4"), default="linear")
     parser.add_argument("--pattern", choices=("mixed", "hot", "cold", "sticky", "burst", "spread", "phase", "onehot"), default="mixed")
     for key, default in (("warmup", 0), ("steps", 16), ("seed", 917), ("objects", 4), ("ranges", 3),
@@ -123,6 +206,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if len(dict(args.arm)) != len(args.arm) or any(name not in ROUTES for name, _ in args.arm):
         parser.error("each arm once from " + ", ".join(ROUTES))
+    if args.prepare_bar1 and not any(name in ("pull-gpu", "pull-gpu-rows", "pull-cache") for name, _ in args.arm):
+        parser.error("--prepare-bar1 requires a GPU READ arm")
+    if args.require_rh2d:
+        try:
+            _check_arms(dict(args.arm))
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.layout == "c4" and (args.page_rows, args.row_bytes) != (64, 584):
         parser.error("use --page-rows 64 --row-bytes 584 for c4")
     if args.pattern in ("burst", "spread", "phase", "onehot") and (args.objects, args.ranges, args.fanout, args.page_rows) != (8, 4, 1, 64):
@@ -131,15 +221,21 @@ def main(argv=None):
         parser.error("sticky requires at least two selected rows")
     gate = Budget(args.budget_seconds, args.deadline_unix)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    trace = {k: getattr(args, k) for k in ("pattern", "layout", "warmup", "steps", "seed", "objects", "ranges",
+                                         "fanout", "row_bytes", "page_rows", "cold_groups")}
     rows = {}
     try:
         for name, path in args.arm[::-1] if args.reverse else args.arm:
             mode, _, hybrid = ROUTES[name]
             command = [sys.executable, "-B", "-m", "onload_tests.portable_onload_probe", "--config", path,
                        "--device", "cuda", "--mode", mode]
-            for k in ("pattern", "layout", "warmup", "steps", "seed", "objects", "ranges", "fanout", "row_bytes",
-                      "page_rows", "cold_groups"):
-                command += ["--" + k.replace("_", "-"), str(getattr(args, k))]
+            for key, value in trace.items():
+                command += ["--" + key.replace("_", "-"), str(value)]
+            if args.gpu_target_factory:
+                command += ["--gpu-target-factory", args.gpu_target_factory]
+            prewarm = args.prepare_bar1 and name in ("pull-gpu", "pull-gpu-rows", "pull-cache")
+            if prewarm:
+                command.append("--prepare-bar1")
             if hybrid:
                 command.append("--hybrid")
             if args.diagnostic:
@@ -150,10 +246,15 @@ def main(argv=None):
                 if rc:
                     return 77 if rc == 77 else 1
             rows[name] = json.loads(report.read_bytes())
+            if (bool(rows[name].get("holder_target")) != bool(args.gpu_target_factory)
+                    or bool(rows[name].get("bar1_prepare_ns")) != prewarm):
+                raise ValueError(f"{name} target allocation or BAR1 admission does not match the command")
+            if args.require_rh2d and any(rows[name]["trace"].get(k) != v for k, v in trace.items()):
+                raise ValueError(f"{name} does not match the requested trace")
             review(rows)
     except Deferred as exc:
         return exc.report()
-    summary = json.dumps(review(rows), sort_keys=True)
+    summary = json.dumps(review(rows, require_rh2d=args.require_rh2d, diagnostic=args.diagnostic), sort_keys=True)
     (args.out / "summary.json").write_text(summary + "\n")
     print(summary)
     return 0

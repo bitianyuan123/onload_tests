@@ -8,7 +8,7 @@ from threading import Lock
 
 from .host_cache_transport import pinned_bytes
 from .ops import DrainError, _quarantined
-from .registered_transport import BindRejected, _confirm_release
+from .registered_transport import BindRejected, BindUnsupported, _confirm_release
 from .urma_host_cache import CONTEXT, LANE, SOURCE_SLICE, _Segment, _WIRE, _binding_capsule, _pointer
 from .urma_owner import OwnerRegistration, _Binding
 
@@ -24,6 +24,10 @@ def _configure(lib):
     lib.hso_urma_import_read_pool.argtypes = [ptr, seg, C.POINTER(ptr)]
     lib.hso_urma_bind_read_pool.argtypes = [ptr, C.POINTER(_Slice), ptr, C.POINTER(_Binding)]
     lib.hso_urma_register_read_local.argtypes = [ptr, C.c_uint64, C.c_uint64, C.POINTER(ptr)]
+    bar1 = getattr(lib, "hso_urma_register_read_bar1", None)
+    if bar1 is not None:
+        bar1.argtypes = lib.hso_urma_register_read_local.argtypes
+        bar1.restype = C.c_int
     lib.hso_urma_unregister_host_cache.argtypes = [ptr]
     lib.hso_urma_unimport_read_pool.argtypes = [ptr]
     return lib
@@ -94,7 +98,28 @@ class NativeReadPoolExporter:
             raise
 
 
-class _PinnedSlab(Mapping):
+class _DestinationSlices(Mapping):
+    def __len__(self):
+        return len(self._slices)
+
+    def __iter__(self):
+        return iter(self._slices)
+
+    def __getitem__(self, rail):
+        create = C.pythonapi.PyCapsule_New
+        create.argtypes, create.restype = [C.c_void_p, C.c_char_p, C.c_void_p], C.py_object
+        return create(C.addressof(self._slices[rail]), SOURCE_SLICE, None)
+
+
+class _Bar1Slices(_DestinationSlices):
+    def __init__(self, region, offset, nbytes):
+        if not region.handles or offset < 0 or not 0 < nbytes <= region.size - offset:
+            raise ValueError("invalid local BAR1 slice")
+        self._region = region
+        self._slices = {rail: _Slice(handle, offset, nbytes) for rail, handle in region.handles.items()}
+
+
+class _PinnedSlab(_DestinationSlices):
     def __init__(self, owner, slab):
         size, address = pinned_bytes(slab), slab.data_ptr()
         if address % PAGESIZE or size % PAGESIZE:
@@ -116,17 +141,6 @@ class _PinnedSlab(Mapping):
         except BaseException:
             self._region.revoke_and_drain()
             raise
-
-    def __len__(self):
-        return len(self._slices)
-
-    def __iter__(self):
-        return iter(self._slices)
-
-    def __getitem__(self, rail):
-        create = C.pythonapi.PyCapsule_New
-        create.argtypes, create.restype = [C.c_void_p, C.c_char_p, C.c_void_p], C.py_object
-        return create(C.addressof(self._slices[rail]), SOURCE_SLICE, None)
 
     @property
     def destinations(self):
@@ -191,6 +205,26 @@ class NativeReadPoolImporter:
 
     def register_host(self, slab):
         return _PinnedSlab(self, slab)
+
+    def _register_bar1(self, window):
+        register = getattr(self.library, "hso_urma_register_read_bar1", None)
+        if register is None:
+            raise BindUnsupported("rebuild the URMA library with local non_pin BAR1 support")
+        region = _Region(self, self.library.hso_urma_unregister_host_cache, window.nbytes)
+        region.guard = window
+        try:
+            for rail, lane in self._lanes.items():
+                rc = register(lane, window.mapped_va, window.nbytes, region.allocate(rail))
+                if rc:
+                    raise BindRejected(f"local BAR1 READ registration rejected ({rc})")
+            return region
+        except BaseException:
+            try:
+                region.revoke_and_drain()
+            except BaseException as exc:
+                _quarantined.append(region)
+                raise DrainError("local BAR1 registration rollback unconfirmed") from exc
+            raise
 
     def bind(self, window, *, destinations, destination_bytes, wait_activity, confirm_drained, release, lanes=None):
         """Borrow an imported window and take ownership of the local slices until READ drain."""

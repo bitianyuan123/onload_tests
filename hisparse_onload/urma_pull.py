@@ -1,7 +1,7 @@
 """Experimental A-initiated reads from already leased immutable B extents."""
 
 from bisect import bisect_right
-from collections import Counter, deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from heapq import heapreplace
 from math import isfinite
@@ -15,6 +15,12 @@ from .rail_plan import (
     WriteRequest, _bounded_integer, _contiguous_groups, _destination_order, _stripes, _work_requests,
 )
 from .routing import affinity_rail, current_request
+
+
+class ReadCompletionError(DrainError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"URMA READ completion failed (status={status})")
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,10 +229,15 @@ class RegisteredReadSession:
             return result
 
     def _transfer(self, requests, deadline, plan_ns):
-        waiting = {}
-        for wr in requests:
-            waiting.setdefault(self._rails[wr.rail], deque()).append(wr)
-        pending, credits, moved = {}, Counter(), Counter()
+        if len(self._rails) == 1:
+            waiting = {self._rails[0]: deque(requests)}
+        else:
+            waiting = defaultdict(deque)
+            for wr in requests:
+                waiting[self._rails[wr.rail]].append(wr)
+        pending, credits, moved = {}, dict.fromkeys(waiting, 0), {}
+        starts = self._starts
+        single_source = starts is not None and len(starts) == 1
         posts = completed = sges = 0
         failure = None
         while pending or (waiting and failure is None):
@@ -242,9 +253,12 @@ class RegisteredReadSession:
                     for _ in range(n):
                         wr = queue.popleft()
                         remote = wr.dst_offset
-                        if self._starts is not None:
-                            index = bisect_right(self._starts, remote) - 1
-                            remote = index, remote - self._starts[index]
+                        if single_source:
+                            remote = 0, remote
+                        elif starts is not None:
+                            index = bisect_right(starts, remote) - 1
+                            remote = index, remote - starts[index]
+                        pending[self._next] = wr
                         batch.append((rail, self._next, wr.src_sges, remote))
                         self._next += 1
                     try:
@@ -257,10 +271,9 @@ class RegisteredReadSession:
                         raise DrainError("unknown READ prefix")
                     posts += 1
                     credits[rail] += accepted
-                    for _, number, local, _ in batch[:accepted]:
-                        sges += len(local)
-                        pending[number] = rail, sum(length for _, length in local)
                     if accepted < n:
+                        for number in range(self._next - n + accepted, self._next):
+                            del pending[number]
                         failure = PostRejected(reason)
                 if not queue:
                     del waiting[rail]
@@ -270,17 +283,21 @@ class RegisteredReadSession:
                     raise DrainError("empty READ completion batch")
                 for event in events:
                     if (not isinstance(event, Completion) or type(event.wr_id) is not int
-                            or type(event.status) is not int or event.status != 0
-                            or type(event.completed_bytes) is not int
-                            or pending.pop(event.wr_id, None) != (event.rail, event.completed_bytes)):
+                            or type(event.status) is not int or type(event.completed_bytes) is not int):
+                        raise DrainError("invalid READ completion")
+                    if event.status != 0:
+                        raise ReadCompletionError(event.status)
+                    wr = pending.pop(event.wr_id, None)
+                    if wr is None or self._rails[wr.rail] != event.rail or wr.nbytes != event.completed_bytes:
                         raise DrainError("unexpected READ completion")
                     completed += 1
-                    moved[event.rail] += event.completed_bytes
+                    sges += len(wr.src_sges)
+                    moved[event.rail] = moved.get(event.rail, 0) + event.completed_bytes
                     credits[event.rail] -= 1
         if completed and self._group.wait_visible(timeout_s=self._remaining(deadline)) is not None:
             raise DrainError("READ data visibility unknown")
         self._remaining(deadline)
-        return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, dict(moved),
+        return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, moved,
                                      self._planned_natively, plan_ns)
 
     @property

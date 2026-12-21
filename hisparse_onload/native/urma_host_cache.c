@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
     hso_urma_binding binding;
@@ -237,6 +238,39 @@ int hso_urma_register_read_local(const hso_urma_lane *lane, uint64_t va, uint64_
     if ((*result)->urma_ctx != ctx || s->ubva.va != va || s->len != size ||
         s->attr.bs.access != URMA_ACCESS_LOCAL_ONLY || s->ubva.uasid != ctx->uasid ||
         memcmp(s->ubva.eid.raw, ctx->eid.raw, URMA_EID_SIZE))
+        return -EPROTO;
+    return 0;
+}
+
+int hso_urma_register_read_bar1(const hso_urma_lane *lane, uint64_t va, uint64_t size,
+                                urma_target_seg_t **result)
+{
+    if (!result)
+        return -EINVAL;
+    *result = NULL;
+    if (!lane || !lane->send || !lane->send->urma_ctx || !lane->peer || !lane->cq ||
+        !va || !size || size > UINT64_MAX - va)
+        return -EINVAL;
+    urma_context_t *ctx = lane->send->urma_ctx;
+    if (lane->peer->urma_ctx != ctx || lane->cq->urma_ctx != ctx || lane->send->jetty_cfg.jfs_cfg.jfc != lane->cq)
+        return -EXDEV;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || va % page || size % page)
+        return -EINVAL;
+
+    const uint32_t access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
+    urma_seg_cfg_t cfg = {.va = va, .len = size, .flag.bs = {
+        .token_policy = URMA_TOKEN_NONE, .cacheable = URMA_NON_CACHEABLE,
+        .access = access, .non_pin = 1, .token_id_valid = 0}};
+    *result = urma_register_seg(ctx, &cfg);
+    if (!*result)
+        return -ENODEV;
+    const urma_seg_t *s = &(*result)->seg;
+    if ((*result)->urma_ctx != ctx || !(*result)->token_id || s->ubva.va != va || s->len != size ||
+        s->ubva.uasid != ctx->uasid || memcmp(s->ubva.eid.raw, ctx->eid.raw, URMA_EID_SIZE) ||
+        s->attr.bs.access != access || s->attr.bs.token_policy != URMA_TOKEN_NONE ||
+        s->attr.bs.cacheable != URMA_NON_CACHEABLE || s->attr.bs.dsva ||
+        !s->attr.bs.non_pin || s->attr.bs.user_iova || s->attr.bs.user_token_id)
         return -EPROTO;
     return 0;
 }

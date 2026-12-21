@@ -8,6 +8,8 @@ static int active_local;
 static int register_attempts;
 static int reject_attempt;
 static int corrupt_import;
+static int corrupt_registration;
+static urma_token_id_t local_token;
 
 void *fixture_host_context(int index) { return &consumer[index]; }
 void fixture_corrupt_import(int flag) { corrupt_import = flag; }
@@ -21,18 +23,28 @@ urma_target_seg_t *urma_register_seg(urma_context_t *ctx, urma_seg_cfg_t *cfg)
         ((access & URMA_ACCESS_LOCAL_ONLY) && access != URMA_ACCESS_LOCAL_ONLY) ||
         (cfg->flag.bs.token_id_valid != (cfg->token_id != NULL)))
         return NULL;
+    if (cfg->flag.bs.non_pin || (access & URMA_ACCESS_ATOMIC)) {
+        const urma_reg_seg_flag_t expected = {.bs = {
+            .non_pin = 1, .access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC}};
+        if (cfg->flag.value != expected.value || cfg->token_id || cfg->token_value.token || cfg->iova)
+            return NULL;
+    }
     if (++register_attempts == reject_attempt)
         return NULL;
     urma_target_seg_t *segment = calloc(1, sizeof(*segment));
     if (!segment)
         return NULL;
     segment->urma_ctx = ctx;
-    segment->seg.ubva.va = cfg->va;
+    segment->token_id = &local_token;
+    segment->seg.ubva.va = cfg->va + (corrupt_registration == 1);
     segment->seg.ubva.eid = ctx->eid;
     segment->seg.ubva.uasid = ctx->uasid;
     segment->seg.len = cfg->len;
-    segment->seg.attr.bs.access = cfg->flag.bs.access;
-    segment->seg.attr.bs.token_policy = cfg->flag.bs.token_policy;
+    segment->seg.attr.value = cfg->flag.value;
+    if (corrupt_registration == 2)
+        segment->seg.attr.bs.non_pin = 0;
+    if (corrupt_registration == 3)
+        segment->token_id = NULL;
     segment->seg.token_id = register_attempts;
     ++active_local;
     return segment;
@@ -75,10 +87,43 @@ urma_status_t urma_unimport_seg(urma_target_seg_t *segment)
 
 #ifdef HISPARSE_URMA_HOST_CACHE_SELFTEST
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
+#include <unistd.h>
 
 extern hso_urma_binding *test_queue_new(uint32_t id, uint8_t *src, uint8_t *dst, uint32_t size);
 extern void test_queue_free(hso_urma_binding *binding);
+
+static void test_bar1(const hso_urma_lane *lane)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    assert(page > 0);
+    void *window = aligned_alloc(page, page);
+    assert(window);
+    uint64_t va = (uintptr_t)window;
+    urma_target_seg_t *seg = NULL;
+    fixture_fail_register(1);
+    assert(hso_urma_register_read_bar1(lane, 0, page, &seg) == -EINVAL);
+    assert(hso_urma_register_read_bar1(lane, va + 1, page, &seg) == -EINVAL);
+    assert(hso_urma_register_read_bar1(lane, va, page - 1, &seg) == -EINVAL);
+    assert(hso_urma_register_read_bar1(lane, va, UINT64_MAX, &seg) == -EINVAL);
+    lane->cq->urma_ctx = fixture_host_context(0);
+    assert(hso_urma_register_read_bar1(lane, va, page, &seg) == -EXDEV);
+    lane->cq->urma_ctx = lane->send->urma_ctx;
+    assert(!register_attempts && !seg);
+    assert(hso_urma_register_read_bar1(lane, va, page, &seg) == -ENODEV);
+    assert(register_attempts == 1 && !seg);
+    for (corrupt_registration = 1; corrupt_registration <= 3; ++corrupt_registration) {
+        assert(hso_urma_register_read_bar1(lane, va, page, &seg) == -EPROTO);
+        assert(seg && !hso_urma_unregister_host_cache(seg));
+    }
+    corrupt_registration = 0;
+    assert(!hso_urma_register_read_bar1(lane, va, page, &seg));
+    assert(seg->urma_ctx == lane->send->urma_ctx && seg->seg.ubva.va == va);
+    assert(seg->seg.attr.bs.access == (URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC));
+    assert(!hso_urma_unregister_host_cache(seg));
+    free(window);
+}
 
 int main(void)
 {
@@ -103,6 +148,7 @@ int main(void)
     hso_urma_coherent_cpu_acquire();
     assert(slab[12] == 0xee && !memcmp(slab + 13, data + 1, 4) && slab[17] == 0xee);
     assert(!hso_urma_release_host_slot(binding));
+    test_bar1(queue->lane);
     test_queue_free(queue);
     assert(!hso_urma_unregister_host_cache(registration));
     assert(!fixture_active_segments());

@@ -22,23 +22,30 @@ def _target_key(target, stream):
     return "host", flat.ctypes.data, len(flat), None
 
 
-def _compile(items):
-    segments, regions, sources = [], [], {}
+def _compile(items, *, direct):
+    segments, regions, sources, targets = [], [], {}, {}
+    selected = 0
     for ref, dst, source, target, pairs in items:
-        buf = ops._bytes(dst, True)
-        spans = compile_spans(source, target, pairs, ref.size, len(buf))
+        info = targets.get(id(dst))
+        if info is None:
+            buf = ops._bytes(dst, True)
+            device, origin = ((str(buf.device), buf.data_ptr()) if ops._tensor(buf) else ("cpu", buf.ctypes.data))
+            info = targets[id(dst)] = dst, device, origin, len(buf)
+        _, device, origin, limit = info
+        spans = compile_spans(source, target, pairs, ref.size, limit)
         if not len(spans):
             continue
-        origin = buf.data_ptr() if ops._tensor(buf) else buf.ctypes.data
-        device = str(buf.device) if ops._tensor(buf) else "cpu"
         runs = spans.tolist()
-        regions.extend((device, origin + to, origin + to + n) for _, to, n in runs)
-        sources.setdefault(ref, []).extend((start, n) for start, _, n in runs)
-        segments.append((ref, dst, source, target, pairs, spans))
+        parts = sources.setdefault(ref, [])
+        for start, to, n in runs:
+            regions.append((device, origin + to, origin + to + n))
+            parts.append((start, n))
+            selected += n
+        segments.append((ref, dst, source, target, pairs, runs if direct else spans))
     regions.sort()
     if any(a == b and end > start for (a, _, end), (b, start, _) in zip(regions, regions[1:])):
         raise ValueError("overlapping pull targets")
-    return segments, {ref: cold_union(parts) for ref, parts in sources.items()}
+    return segments, {ref: cold_union(parts) for ref, parts in sources.items()}, selected
 
 
 class _Lane:
@@ -52,10 +59,20 @@ class _Lane:
         while self.sessions:
             self._drop(next(iter(self.sessions)))
 
-    def retire(self, refs):
+    def retire(self, refs, region_ids):
         for key, (_, _, _, _, bound) in tuple(self.sessions.items()):
-            if not refs.isdisjoint(bound):
+            if region_ids is None or not refs.isdisjoint(bound) or not region_ids.isdisjoint(key[1]):
                 self._drop(key)
+
+    def _covering(self, target_key, regions):
+        for key in reversed(self.sessions):
+            target, bound = key
+            if target != target_key or len(bound) < len(regions):
+                continue
+            slots = {r: i for i, r in enumerate(bound)}
+            if all(r in slots for r in regions):
+                return key, tuple(slots[r] for r in regions)
+        return (target_key, regions), None
 
     def _drop(self, key):
         session = self.sessions[key][0]
@@ -77,6 +94,9 @@ class _Lane:
             with context as view:
                 regions = tuple(view.regions)
                 key = target_key, tuple(map(id, regions))
+                remap = None
+                if self.sessions and key not in self.sessions:
+                    key, remap = self._covering(*key)
                 pair = self.sessions.get(key)
                 if pair is None:
                     if len(self.sessions) >= tx.capacity:
@@ -87,7 +107,7 @@ class _Lane:
                     tx._add(binds=1, bind_ns=perf_counter_ns() - start)
                 else:
                     self.sessions.move_to_end(key)
-                    tx._add(bind_hits=1)
+                    tx._add(bind_hits=1, bind_remaps=int(remap is not None))
                 session, generation = pair[:2]
                 selected = [row for ref in view.refs for row in indexed[ref]]
                 if not selected:
@@ -95,6 +115,9 @@ class _Lane:
                 for i in range(0, len(selected), 4096):
                     block = selected[i:i + 4096]
                     plan = view.spans(block)
+                    if remap is not None:
+                        # The live window authorizes offsets. Only translate to the bound vector's region order.
+                        plan = [(remap[index], src, dst, n) for index, src, dst, n in plan]
                     start = perf_counter_ns()
                     result = session.read(plan, generation=generation, fanout=self.name == "gpu")
                     if (result.nbytes != sum(row[3] for row in block) or not result.wrs
@@ -176,7 +199,11 @@ class PullTransport:
 
     def stats(self):
         with self._lock:
-            return {"pull_" + k: v for k, v in self._counts.items()}
+            snapshot = {"pull_" + k: v for k, v in self._counts.items()}
+        bar1_stats = getattr(self.bind, "bar1_stats", None)
+        if callable(bar1_stats):
+            snapshot.update(bar1_stats())
+        return snapshot
 
     def _poison(self):
         if not self.poisoned:
@@ -329,8 +356,11 @@ class PullTransport:
         try:
             with self.foreground.lock, self.background.lock:
                 retiring = set(refs)
-                self.background.retire(retiring)
-                self.foreground.retire(retiring)
+                if self.background.sessions or self.foreground.sessions:
+                    bindings = getattr(self.imports, "bindings", None)
+                    region_ids = {id(b.region) for b in bindings(refs)} if callable(bindings) else None
+                    self.background.retire(retiring, region_ids)
+                    self.foreground.retire(retiring, region_ids)
                 tickets = self.imports.retire(refs)
                 for ref in refs:
                     self._auto.discard(ref)
@@ -371,10 +401,9 @@ class PullTransport:
 
     def gather(self, transfer, items, stream, request_id):
         started = perf_counter_ns()
-        segments, union = _compile(items)
+        segments, union, selected = _compile(items, direct=self.staging is None)
         if not segments:
             return
-        selected = sum(int(spans[:, 2].sum()) for *_, spans in segments)
         unique = sum(n for ranges in union.values() for _, n in ranges)
         prepared = perf_counter_ns()
         control = self._control if self.demand_prepare else nullcontext()
@@ -412,7 +441,7 @@ class PullTransport:
             if id(dst) not in groups:
                 target, device_stream = _rh2d_destination(dst, stream)
                 groups[id(dst)] = target, device_stream, []
-            groups[id(dst)][2].extend((ref, *span) for span in spans.tolist())
+            groups[id(dst)][2].extend((ref, src, to, n) for src, to, n in spans)
         return sum(n for target, cuda, rows in groups.values()
                    for n in self.foreground.read(rows, target, cuda)), {}
 

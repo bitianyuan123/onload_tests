@@ -61,6 +61,61 @@ class TestPullTransport(TestCase):
                     tx.gather_batch([a])
                 tx.close_reads()
 
+    def test_region_permutation_subset_and_retirement(self):
+        for mode in ("required", "staged"):
+            link, tx, refs = setup(mode, objects=4)
+            original = link.kv.map_page
+
+            def separate(ref, offset, size):
+                original(ref, name=refs.index(ref) % 3, offset=offset, size=1 << 18)
+
+            with patch.object(link.kv, "map_page", side_effect=separate):
+                release = tx.retain_read_cache(refs[:3])
+                alias = tx.retain_read_cache(refs[3:])
+            self.assertEqual(link.counters["imports"], 3)
+            target = bytearray(_C4.page_bytes)
+
+            def gather(order):
+                target[:] = b"\xff" * len(target)
+                expected = target.copy()
+                rows = []
+                for i in order:
+                    ref = refs[i]
+                    rows.append((ref, target, _C4, _C4, [(7, i)]))
+                    for base, n in ((0, 576), (36864, 8)):
+                        j, k = base + i * n, base + 7 * n
+                        expected[j:j+n] = link.kv.objects[ref.key][k:k+n].tobytes()
+                tx.gather_batch(rows)
+                self.assertEqual(target, expected)
+
+            with direct_mock():
+                gather((0, 1, 2))
+                gather((2, 0, 1))
+                gather((1, 2))
+                gather((3,))
+                self.assertEqual(tx.stats()["pull_binds"], 1)
+                self.assertEqual(tx.stats()["pull_bind_remaps"], 3)
+                alias()
+                self.assertFalse(link.tx.foreground.sessions)
+                with self.assertRaises(PermissionError):
+                    gather((3,))
+                gather((2, 1))
+                self.assertEqual(tx.stats()["pull_binds"], 2)
+                release()
+                self.assertFalse(link.tx.foreground.sessions)
+                tx.close_reads()
+
+    def test_bar1_snapshot_does_not_hold_counter_lock(self):
+        link, tx, _ = setup("required", objects=1)
+
+        def snapshot():
+            self.assertFalse(link.tx._lock.locked())
+            return {"pull_bar1_registrations": 2}
+
+        link.tx.bind = SimpleNamespace(bar1_stats=snapshot)
+        self.assertEqual(tx.stats()["pull_bar1_registrations"], 2)
+        tx.close_reads()
+
     def test_control_wait_does_not_block_an_existing_source(self):
         link, tx, refs = setup(objects=2)
         tx.prepare_reads(refs[:1])

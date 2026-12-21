@@ -365,6 +365,9 @@ int main(void)
     source.seg.attr.bs.access = URMA_ACCESS_READ | URMA_ACCESS_LOCAL_ONLY;
     assert(READ_CHAIN(2, 7) == -EACCES);
     source.seg.attr.bs.access = URMA_ACCESS_READ;
+    dest.seg.attr.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
+    assert(READ_CHAIN(2, 7) == -EACCES);
+    dest.seg.attr.bs.access = URMA_ACCESS_LOCAL_ONLY;
     assert(!accepted && !raw_status && !n_posts && !post_calls);
 
     assert(READ_CHAIN(2, 7) == 0 && accepted == 2 && !raw_status && post_calls == 1);

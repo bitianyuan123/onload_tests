@@ -75,6 +75,49 @@ class SessionTests(unittest.TestCase):
         self.group.wait_completions.side_effect = lambda **kw: [replace(self.cq.pop(), status=7)]
         self.uncertain()
 
+    def test_single_rail_deep_queue_uses_one_source_and_drains_reverse_cqes(self):
+        group = Mock(read_rails=("a",))
+        group.wait_visible.return_value = group.release.return_value = None
+        pending = []
+        peak = 0
+
+        def post(batch):
+            nonlocal peak
+            for rail, number, local, (index, remote) in batch:
+                self.assertEqual((index, remote), (0, (number - 1) * 8192))
+                self.assertEqual(len(local), 2)
+                pending.append(Completion(number, rail, 4096))
+            peak = max(peak, len(pending))
+            return len(batch), None
+
+        group.post_chain.side_effect = post
+        group.wait_completions.side_effect = lambda **kw: [pending.pop() for _ in range(min(16, len(pending)))]
+        s = RegisteredReadSession(group, rails=("a",), source_bytes=(1 << 20,), destination_bytes=1 << 20,
+                                  generation=1, is_live=lambda g: True, wait_reusable=self.fence,
+                                  max_wr_bytes=4096, queue_depth=64, post_chain=16, max_dst_sge=2)
+        spans = [(0, i * 8192 + j * 2048, i * 8192 + j * 4096, 2048)
+                 for i in range(128) for j in (0, 1)]
+        result = s.read(spans, generation=1, fanout=True)
+        self.assertEqual((peak, result.posts, result.wrs, result.completions, result.sges), (64, 8, 128, 128, 256))
+        self.assertEqual(result.by_rail, {"a": 128 * 4096})
+        self.assertFalse(pending)
+        group.wait_visible.assert_called_once()
+        s.close()
+
+    def test_rejected_second_rail_drains_only_accepted_first_rail(self):
+        def reject_second(batch):
+            if batch[0][0] == "b":
+                raise PostRejected("second rail unavailable")
+            return self.post(batch)
+
+        self.group.post_chain.side_effect = reject_second
+        with self.assertRaises(PostRejected):
+            self.read()
+        self.assertFalse(self.cq)
+        self.assertEqual(len(self.posted), 2)
+        self.group.wait_visible.assert_called_once()
+        self.session.close()
+
     def test_bad_plan_or_generation_never_posts(self):
         for spans in ([], [(0, 0, 0)], [(1, 0, 2), (2, 8, 2)], [(1, 0, 2), (4, 1, 2)],
                       [(120, 0, 9)], [(0, 95, 2)], [(-1, 0, 1)]):

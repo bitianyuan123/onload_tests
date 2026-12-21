@@ -83,6 +83,51 @@ class ReadProbeTests(unittest.TestCase):
             digests.append(row["output_sha256"])
         self.assertEqual(*digests)
 
+    def bar1_factory(self, **kwargs):
+        p = self.factory(**kwargs)
+        def verify():
+            self.assertFalse(p.closed)
+            self.assertEqual(p.rounds, 5)
+            return dict(destination="local_non_pin", same_context=True, read_cqe_errors=0,
+                        bar1_snapshot=p.snapshot(), source_snapshot=p.source, private="ignored")
+        p.verify_bar1 = verify
+        return p
+
+    def test_bar1_read_verifies_both_ends_before_release(self):
+        result = run(self.bar1_factory, target="gpu", iterations=3, warmup=2, verify_bar1=True)
+        self.assertEqual(self.probe.closed, 1)
+        self.assertEqual(result["bar1"]["final_window_checked_bytes"], 5696)
+        self.assertEqual(result["bar1"]["owner_source_checked_bytes"], 37440)
+        self.assertFalse(result["physical_path_verified"])
+        self.assertNotIn("private", json.dumps(result))
+        for target, route in (("host", "read"), ("gpu", "write")):
+            factory = Mock()
+            with self.assertRaisesRegex(ProbeError, "requires_gpu_read"):
+                run(factory, target=target, route=route, iterations=1, verify_bar1=True)
+            factory.assert_not_called()
+
+    def test_bar1_read_rejects_wrong_registration_corruption_and_unknown_controls(self):
+        for change in (dict(destination="self_import"), dict(same_context=1), dict(read_cqe_errors=4),
+                       dict(read_cqe_errors=False), dict(bar1_snapshot=b""), dict(source_snapshot=b"")):
+            def factory(**kwargs):
+                p = self.bar1_factory(**kwargs)
+                verify = p.verify_bar1
+                p.verify_bar1 = lambda: dict(verify(), **change)
+                return p
+            with self.subTest(change=change), self.assertRaises(ProbeError):
+                run(factory, target="gpu", iterations=5, verify_bar1=True)
+            self.assertEqual(self.probe.closed, 1)
+        for counters in (lambda p: dict(worker_get=1),
+                         lambda p: dict(worker_get=1, owner_rpc=p.rounds, query_meta=1)):
+            with patch.object(_Fake, "control_counts", counters), self.assertRaisesRegex(ProbeError, "controls"):
+                run(self.bar1_factory, target="gpu", iterations=5, verify_bar1=True)
+            self.assertEqual(self.probe.closed, 1)
+
+    def test_bar1_cli_blocks_if_provider_cannot_check(self):
+        with redirect_stdout(StringIO()) as out:
+            rc = main(["--factory", __name__ + ":_Fake", "--target", "gpu", "--verify-bar1"])
+        self.assertEqual((rc, json.loads(out.getvalue())["status"]), (77, "BLOCKED"))
+
     def test_source_fragmentation_fixed_payload(self):
         for pattern, wrs in (("linear", 4), ("clustered", 4), ("isolated", 16)):
             with self.subTest(pattern=pattern):
@@ -194,3 +239,13 @@ class ReadProbeTests(unittest.TestCase):
             rc, row = self.cli()
             self.assertEqual((rc, row["status"]), (1, "FAILED"))
             snap.assert_called_once()
+
+    def test_cqe_status_survives_quarantined_close_without_exposing_provider_details(self):
+        def failed(probe, **kwargs):
+            return [replace(probe.events.pop(), status=4)]
+
+        with patch.object(_Fake, "wait_completions", failed), patch("hisparse_onload.urma_pull._quarantined", []) as held:
+            rc, row = self.cli()
+            self.assertTrue(held)
+        self.assertEqual((rc, row["status"], row["read_cqe_status"]), (1, "FAILED", 4))
+        self.assertTrue(row["drain_unconfirmed"])

@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import asdict
 from hashlib import sha256
+from importlib import import_module
 import json
 from pathlib import Path
 import sys
@@ -17,9 +18,11 @@ from .residency_counters import STAGED_GAUGES, owner_all_hot, staged_all_hot
 
 
 _quarantine = []
+_BAR1_GAUGES = {"pull_bar1_windows", "pull_bar1_registered_bytes"}
 _ROW_GAUGES = {"row_capacity_bytes", "row_used_bytes", "row_peak_bytes", "row_entries", "row_pending_bytes",
                "row_slots", "row_live_slots", "row_history_entries", "row_resident_pages", "row_resident",
                "row_protected", "row_slot_bytes", "row_slab_bytes", "row_scratch_slots", "row_inflight", "row_resident_slot_bytes"}
+_GAUGES = _BAR1_GAUGES | _ROW_GAUGES | set(STAGED_GAUGES)
 
 
 def _stats(values):
@@ -40,7 +43,7 @@ def _delta(after, before):
         if isinstance(value, dict):
             changes[key] = _delta(value, before.get(key, {}))
         elif type(value) is int:
-            changes[key] = value if key in STAGED_GAUGES or key in _ROW_GAUGES else value - before.get(key, 0)
+            changes[key] = value if key in _GAUGES else value - before.get(key, 0)
     return changes
 
 
@@ -67,14 +70,27 @@ def _settings(config, other, mode, device, hybrid=False):
                     raise ValueError("writer and reader must share Mooncake master and tenant")
 
 
-def _destination(device, size):
+def _destination(device, size, *, factory=None, lease=None):
+    if factory is not None and device != "cuda":
+        raise ValueError("holder targets require CUDA")
     if device == "cpu":
         dst = np.empty(size, np.uint8)
         return dst, lambda: dst.fill(255), lambda: None, lambda: dst
     import torch
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable")
-    dst = torch.empty(size, device="cuda", dtype=torch.uint8)
+    if factory is None:
+        dst = torch.empty(size, device="cuda", dtype=torch.uint8)
+    else:
+        module, _, name = factory.partition(":")
+        if not name.isidentifier() or not all(x.isidentifier() for x in module.split(".")):
+            raise ValueError("expected module:callable for the GPU target")
+        loan = getattr(import_module(module), name)(nbytes=size)
+        dst = lease.enter_context(loan)
+        if (not isinstance(dst, torch.Tensor) or not dst.is_cuda or dst.device.index != torch.cuda.current_device()
+                or dst.dtype != torch.uint8 or tuple(dst.shape) != (size,) or not dst.is_contiguous()
+                or dst.layout != torch.strided or dst.is_neg()):
+            raise ValueError("expected a contiguous uint8 view on the current GPU")
     return dst, lambda: dst.fill_(255), torch.cuda.current_stream().synchronize, lambda: dst.cpu().numpy()
 
 
@@ -182,7 +198,8 @@ def row_accounting(route, selected, unique, width, pages, steps):
 
 def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10, seed=1, objects=4,
         ranges=2, row_bytes=576, page_rows=64, pattern="mixed", cold_groups=4, announce=None,
-        group_refs=True, warm_ranges=False, fanout=1, step_records=None, hybrid=False, layout="linear"):
+        group_refs=True, warm_ranges=False, fanout=1, step_records=None, hybrid=False, layout="linear",
+        gpu_target_factory=None, prepare_bar1=False):
     _settings(config, writer_config, mode, device, hybrid)
     if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups, fanout))
             or type(seed) is not int or seed < 0 or type(warmup) is not int or warmup < 0
@@ -208,13 +225,20 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
     reader_config = dict(config, namespace=namespace, profile=True, rh2d_mode=mode)
     slots = 2 * ranges * objects * fanout + 1
     destination_bytes = ((slots + 63) // 64) * page if layout == "c4" else slots * row_bytes
-    dst, reset, fence, visible = _destination(device, destination_bytes)
+    if prepare_bar1 and (mode != "required" or device != "cuda"):
+        raise ValueError("BAR1 pre-registration requires GPU READ")
     schema = PageSchema(sha256(b"portable-onload-v1").hexdigest(), 0, 1, 0, 1,
                         (ShardLayout("kv", "u8", (row_bytes,), physical),))
     context = ExitStack()
     inventory, refs = [], []
-    retained = [context, dst]
+    target_lease = ExitStack()
+    retained = [context, target_lease]
     try:
+        start = perf_counter_ns()
+        options = dict(factory=gpu_target_factory, lease=target_lease) if gpu_target_factory is not None else {}
+        dst, reset, fence, visible = _destination(device, destination_bytes, **options)
+        retained.append(dst)
+        target_ns = perf_counter_ns() - start
         if writer_config is not None:
             writer = open_store(dict(writer_config, namespace=namespace, profile=True), host_only=True)
             retained.append(writer)
@@ -245,6 +269,14 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         admission = context.enter_context(admit_prefix(tx, schema, schema, handles, device=device,
                                                       group_refs=group_refs, warm_ranges=warm_ranges,
                                                       require_direct=mode == "required" and not hybrid))
+        prepare_ns = 0
+        if prepare_bar1:
+            if not tx.pull_foreground:
+                raise ValueError("pre-registration requires the A-initiated GPU READ route")
+            import torch
+            begin = perf_counter_ns()
+            tx.pull.bind.prepare_gpu(dst, stream=torch.cuda.current_stream(dst.device))
+            prepare_ns = perf_counter_ns() - begin
         admit_ns = perf_counter_ns() - start
         admission_delta = _delta(_counters(tx), before)
         if len(admission) != len(handles) or any(admission.reference(i, "kv") != refs[i // fanout]
@@ -297,6 +329,9 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         end = _counters(tx)
         evidence = _delta(end, before)
         route = evidence["transfer"]
+        if prepare_bar1 and (not admission_delta["transfer"].get("pull_bar1_registrations")
+                             or route.get("pull_bar1_registrations")):
+            raise RuntimeError("BAR1 registration outside admission")
         read_pages = steps * objects * fanout
         selected = read_pages * ranges * row_bytes
         caching = hybrid or row_cache is not None
@@ -372,6 +407,11 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         start = perf_counter_ns()
         tx.close_reads()
         teardown_ns = perf_counter_ns() - start
+        if _BAR1_GAUGES.intersection(route):
+            closed = tx.stats()
+            evidence["bar1_after_close"] = {k: closed.get(k) for k in _BAR1_GAUGES}
+            if any(value != 0 for value in evidence["bar1_after_close"].values()):
+                raise BufferError("outstanding or unaccounted BAR1 registrations")
         if reader.window_used or writer.window_used:
             raise BufferError("outstanding windows after drain")
         if reader is not writer and callable(getattr(reader, "close", None)):
@@ -381,13 +421,17 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         purge_ns = perf_counter_ns() - start
         if callable(getattr(writer, "close", None)):
             writer.close()
+        start = perf_counter_ns()
+        target_lease.close()
+        target_release_ns = perf_counter_ns() - start
     except BaseException:
         _quarantine.append(retained)
         raise
     return dict(status="verified", namespace=namespace, cleanup="purged", capabilities=asdict(caps),
                 trace=dict(steps=steps, warmup=warmup, seed=seed, objects=objects, published=count, ranges=ranges, fanout=fanout,
                            row_bytes=row_bytes, page_rows=page_rows, pattern=pattern, cold_groups=cold_groups, layout=layout),
-                publication_ns=publication, publication=writes, admission_ns=admit_ns, admission=admission_delta,
+                holder_target=gpu_target_factory is not None, target_ns=target_ns, target_release_ns=target_release_ns,
+                bar1_prepare_ns=prepare_ns, publication_ns=publication, publication=writes, admission_ns=admit_ns, admission=admission_delta,
                 unique_source_bytes=unique, cold_group_bytes=raw, planned_source_bytes=planned,
                 measured_source_bytes=materialized, all_hot_no_steady_cold_evidence=all_hot,
                 source_amplification=None if materialized is None else materialized / unique,
@@ -403,6 +447,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--writer-config", type=Path)
+    parser.add_argument("--gpu-target-factory", metavar="module:factory", help="context manager for a CUDA byte view")
+    parser.add_argument("--prepare-bar1", action="store_true", help="register the GPU holder mapping during admission")
     parser.add_argument("--step-output", type=Path, help="diagnostic JSONL, sampled outside the gather timer")
     parser.add_argument("--group-refs", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--warm-ranges", action="store_true")
@@ -433,7 +479,9 @@ def main():
                     print(json.dumps(record, sort_keys=True), file=stream)
         print(json.dumps(result, sort_keys=True))
     except Exception as exc:
-        print(json.dumps(dict(status="failed", error=type(exc).__name__, cleanup="inspect-before-recovery")),
+        from .r9_read_probe import cqe_diagnostics
+        print(json.dumps(dict(status="failed", error=type(exc).__name__, cleanup="inspect-before-recovery",
+                              **cqe_diagnostics(exc))),
               file=sys.stderr)
         raise SystemExit(1) from None
 

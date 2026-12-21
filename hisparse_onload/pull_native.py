@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import partial
 from threading import RLock
 
+from .bar1_read import Bar1ReadPool
 from .ops import DrainError, _quarantined
 from .registered_transport import BindRejected, BindUnsupported, _confirm_release
 from .urma_host_cache import LANE, _pointer
@@ -39,7 +40,8 @@ class NativePullBinder:
     """One binder per connection generation. PullTransport serializes each queue group."""
 
     def __init__(self, importer, *, generation, is_live, wait_activity, wait_reusable, confirm_drained,
-                 max_wr_bytes, queue_depth, borrow_gpu=None, fill_lanes=None, fill_options=None, **options):
+                 max_wr_bytes, queue_depth, borrow_gpu=None, fill_lanes=None, fill_options=None,
+                 map_bar1=None, bar1_max_bytes=0, **options):
         if (type(generation) is not int or not 0 < generation < 1 << 63
                 or not all(callable(fn) for fn in (is_live, wait_activity, wait_reusable, confirm_drained))
                 or (borrow_gpu is not None and not callable(borrow_gpu))):
@@ -55,6 +57,9 @@ class NativePullBinder:
         self._importer, self._rails = importer, tuple(importer.lanes)
         self._generation, self._live = generation, is_live
         self._wait, self._reuse, self._confirm = wait_activity, wait_reusable, confirm_drained
+        if (map_bar1 is not None and borrow_gpu is not None) or (map_bar1 is None and bar1_max_bytes != 0):
+            raise ValueError("choose one GPU READ provider and set the BAR1 budget only for map_bar1")
+        self._bar1 = None if map_bar1 is None else Bar1ReadPool(importer, map_bar1, bar1_max_bytes)
         self._borrow = borrow_gpu
         self._lock = RLock()
         self._hosts = {}
@@ -98,13 +103,27 @@ class NativePullBinder:
             self._hosts[kind] = target, handle, base, end
             return handle
 
+    def bar1_stats(self):
+        with self._lock:
+            return {} if self._bar1 is None else self._bar1.stats()
+
+    def prepare_gpu(self, target, *, stream):
+        with self._lock:
+            self._check()
+            if self._bar1 is None:
+                raise BindUnsupported("prepare_gpu needs an authorized BAR1 mapper")
+            self._gpu(target, stream)
+
     def _gpu(self, target, stream):
-        if self._borrow is None:
+        if self._borrow is None and self._bar1 is None:
             raise BindUnsupported("site must provide a local GPU destination mapping")
         if (not target.is_cuda or not target.is_contiguous() or stream is None
                 or target.device != stream.device or target.nbytes <= 0):
             raise ValueError("invalid GPU READ target or consumer stream")
         try:
+            if self._bar1 is not None:
+                slices = self._bar1.destinations(target, stream=stream, rails=self._rails, generation=self._generation)
+                return GpuReadGrant(slices, lambda: None, target.data_ptr(), target.nbytes)
             grant = self._borrow(target, stream=stream, rails=self._rails, generation=self._generation)
         except (BindRejected, BindUnsupported):
             raise
@@ -161,6 +180,11 @@ class NativePullBinder:
             if self._open:
                 raise BufferError("close active READ sessions first")
             self._closed = True
+            if self._bar1 is not None:
+                try:
+                    self._bar1.close()
+                except BaseException as exc:
+                    self._fail(self._bar1, "BAR1 READ registration or holder still live", exc)
             while self._hosts:
                 key = next(iter(self._hosts))
                 try:

@@ -16,6 +16,9 @@ int hso_urma_register_host_cache(urma_context_t *ctx, uint64_t va, uint64_t size
                                  hso_urma_host_segment *wire, urma_target_seg_t **result);
 int hso_urma_register_read_local(const hso_urma_lane *lane, uint64_t va, uint64_t size,
                                  urma_target_seg_t **result);
+/* Pass the entire authorized user mapping. Unregister any returned handle before unmapping. */
+int hso_urma_register_read_bar1(const hso_urma_lane *lane, uint64_t va, uint64_t size,
+                                urma_target_seg_t **result);
 int hso_urma_unregister_host_cache(urma_target_seg_t *seg);
 /* Both bind functions transfer any non-null result to the caller, including on error.
  * Release it with hso_urma_release_host_slot after the queue is drained. */

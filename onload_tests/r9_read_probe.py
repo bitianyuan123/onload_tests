@@ -4,6 +4,8 @@ The site factory receives target, source and destination_bytes as keywords. It
 owns setup and returns target, a positive generation, session, synchronous local
 reset(byte) and snapshot() operations, and optional local control_counts().
 The session owns all registrations and releases them in close().
+With --verify-bar1, snapshot() must use CUDA D2H. Before close, verify_bar1()
+independently samples the whole target via BAR1 and the source on the owner.
 """
 
 import argparse
@@ -22,6 +24,24 @@ _FIELDS = ("nbytes", "wrs", "sges", "posts", "completions")
 
 class ProbeError(ValueError):
     pass
+
+
+class WindowReadSession:
+    """Translate probe triples through the same authorized ReadWindow as a sparse gather."""
+
+    def __init__(self, session, view, ref, *, after_close):
+        if not callable(after_close):
+            raise TypeError("probe needs a window and holder teardown callback")
+        self.session, self.view, self.ref = session, view, ref
+        self.after_close = after_close
+
+    def read(self, spans, *, generation):
+        plan = self.view.spans([(self.ref, src, dst, size) for src, dst, size in spans])
+        return self.session.read(plan, generation=generation, fanout=True)
+
+    def close(self):
+        self.session.close()
+        self.after_close()
 
 
 def _spans(step, pattern="clustered", layout="guarded"):
@@ -75,7 +95,23 @@ def _latency(samples):
                 **{f"p{q}": ordered[(q*n - 1) // 100] for q in (50, 95, 99)})
 
 
-def run(factory, *, target, iterations, route="read", warmup=0, pattern="clustered", layout="guarded"):
+def _bar1_check(verify, expected, changes):
+    if any(value != 0 for value in changes.values()):
+        raise ProbeError("missing_or_nonzero_read_controls")
+    check = verify()
+    if (not isinstance(check, dict) or check.get("destination") != "local_non_pin"
+            or check.get("same_context") is not True or type(check.get("read_cqe_errors")) is not int
+            or check["read_cqe_errors"] != 0):
+        raise ProbeError("invalid_bar1_read_binding_or_cqe")
+    for key, data in (("bar1_snapshot", expected), ("source_snapshot", _SOURCE)):
+        if type(check.get(key)) is not bytes or check[key] != data:
+            raise ProbeError(key + "_mismatch")
+    return dict(destination="local_non_pin", same_context=True, read_cqe_errors=0,
+                final_window_checked_bytes=len(expected), owner_source_checked_bytes=len(_SOURCE))
+
+
+def run(factory, *, target, iterations, route="read", warmup=0, pattern="clustered", layout="guarded",
+        verify_bar1=False):
     if target not in ("host", "gpu") or type(iterations) is not int or not 1 <= iterations <= 1_000_000:
         raise ProbeError("invalid_probe_options")
     if route not in ("read", "write") or type(warmup) is not int or not 0 <= warmup <= 100000:
@@ -84,6 +120,8 @@ def run(factory, *, target, iterations, route="read", warmup=0, pattern="cluster
         raise ProbeError("invalid_source_pattern")
     if layout not in ("guarded", "compact"):
         raise ProbeError("invalid_layout")
+    if verify_bar1 and (route, target) != ("read", "gpu"):
+        raise ProbeError("bar1_requires_gpu_read")
     probe = factory(target=target, source=_SOURCE, destination_bytes=_DEST_BYTES)
     session = getattr(probe, "session", None)
     if session is None:
@@ -95,6 +133,10 @@ def run(factory, *, target, iterations, route="read", warmup=0, pattern="cluster
         transfer = getattr(session, route, None)
         if not callable(transfer):
             raise NotImplementedError("no matching transfer method")
+        if verify_bar1:
+            verify = getattr(probe, "verify_bar1", None)
+            if not callable(verify) or not callable(getattr(probe, "control_counts", None)):
+                raise NotImplementedError("missing BAR1 verification or control counters")
         output, elapsed = sha256(), []
         totals, rails = Counter(), Counter()
         for step in range(-warmup, iterations):
@@ -120,6 +162,8 @@ def run(factory, *, target, iterations, route="read", warmup=0, pattern="cluster
             if step >= 0:
                 output.update(actual)
         changes = _delta(before, _controls(probe))
+        if verify_bar1:
+            checks = _bar1_check(verify, expected, changes)
     finally:
         session.close()
 
@@ -132,7 +176,20 @@ def run(factory, *, target, iterations, route="read", warmup=0, pattern="cluster
                 sges_per_wr=totals["sges"] / totals["wrs"], wrs_per_post=totals["wrs"] / totals["posts"],
                 multi_sge_observed=totals["sges"] > totals["wrs"],
                 control_delta=changes, control_complete=None not in changes.values(),
+                **({"bar1": checks} if verify_bar1 else {}),
                 evidence="synthetic_bytes_and_provider_counters_only", physical_path_verified=False)
+
+
+def cqe_diagnostics(exc):
+    from hisparse_onload.urma_pull import ReadCompletionError
+
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, ReadCompletionError) and type(exc.status) is int and 0 < exc.status < 1 << 32:
+            return dict(read_cqe_status=exc.status, drain_unconfirmed=True)
+        exc = exc.__cause__ or exc.__context__
+    return {}
 
 
 def _factory(spec):
@@ -154,17 +211,20 @@ def main(argv=None):
     parser.add_argument("--warmup", type=int, default=0)
     parser.add_argument("--pattern", choices=("clustered", "isolated", "linear"), default="clustered")
     parser.add_argument("--layout", choices=("guarded", "compact"), default="guarded")
+    parser.add_argument("--verify-bar1", action="store_true",
+                        help="require GPU READ, local non-pin binding, idle control plane and independent snapshots")
     args = parser.parse_args(argv)
     try:
         row = run(_factory(args.factory), target=args.target, iterations=args.iterations,
-                  route=args.route, warmup=args.warmup, pattern=args.pattern, layout=args.layout)
+                  route=args.route, warmup=args.warmup, pattern=args.pattern, layout=args.layout,
+                  verify_bar1=args.verify_bar1)
         rc = 0
     except (ImportError, NotImplementedError):
         row, rc = dict(status="BLOCKED", reason="read_provider_unavailable"), 77
     except ProbeError as exc:
         row, rc = dict(status="FAILED", reason=str(exc)), 1
-    except Exception:
-        row, rc = dict(status="FAILED", reason="read_provider_error"), 1
+    except Exception as exc:
+        row, rc = dict(status="FAILED", reason="read_provider_error", **cqe_diagnostics(exc)), 1
     print(json.dumps(row, sort_keys=True, allow_nan=False))
     return rc
 
