@@ -1,8 +1,8 @@
-# 现场 Agent 完整任务 · R9 融合主线的本机行缓存、整页缓存与无缓存对照
+# 现场 Agent 完整任务 · R9 行缓存 p99、C++ 规划、注册区直填和冷热行并行
 
 你负责 A、B 双机上的独立开发和验收。收到任务后直接执行，持续进行假设、修改、对照复测、保留或回滚和独立复验。现场 A 是有 GPU 的推理节点，B 是历史 KV 的远端 DRAM 池。长期主线为 `onload_tests/codex/hisparse-r9-compat`，包含 staged 和 RH2D。hisparse-lab 由另一位开发者负责，不切换、不修改、不合并其工作树。已有人在做 A 发起的 GPU READ 穿刺，先找该工作的当前状态和可信交付，避免干扰运行或重复修改驱动。
 
-**本轮核心任务是第 4.1 节和第 5 节。** 先读[页身份与行缓存设计](r9-row-design.md)、[回放与数据口径](r9-row-history.md)。已有同版本、同设备方向证据可复用，先确认环境和授权未变。先用当前可用的两臂跑通短测，再补方向和容量。把第 6 节的独立优化与复验做到现场归档。
+**本轮核心任务是第 4.2 节和第 5 节。** 第 4.1 节提供共用配置和线性对照。先读[本轮原生优化](r9-row-engine.md)、[成本与反例](r9-row-cost.md)、[页身份与行缓存设计](r9-row-design.md)、[回放与数据口径](r9-row-history.md)。已有同版本、同设备方向证据可复用，先确认环境和授权未变。先用当前可用的两臂跑通短测，再补方向和容量。把第 6 节的独立优化与复验做到现场归档。
 
 ## 工作边界和优先级
 
@@ -14,7 +14,7 @@
 
 ## 1　固定版本，重建可回退环境
 
-先查两机已有仓库、服务、进程和私有配置。需要时从 `git@github.com:bitianyuan123/onload_tests.git`、`git@github.com:bitianyuan123/yuanrong-datasystem.git`、`git@github.com:bitianyuan123/vllm.git` 建本地 clone。根据实际路径填好下面的仓库根变量，每次选一个全新的绝对路径 `RUN_ROOT`。两机使用同一套源码。A 需要 vLLM，B 可以省略。命令按段执行，失败先诊断再恢复，不能把 shell 退出当成工作结束。
+先查两机已有仓库、服务、进程和私有配置。若使用 HTTPS，可从 https://github.com/bitianyuan123/onload_tests.git 及同一组织的对应仓库 fetch。需要时从 `git@github.com:bitianyuan123/onload_tests.git`、`git@github.com:bitianyuan123/yuanrong-datasystem.git`、`git@github.com:bitianyuan123/vllm.git` 建本地 clone。根据实际路径填好下面的仓库根变量，每次选一个全新的绝对路径 `RUN_ROOT`。两机使用同一套源码。A 需要 vLLM，B 可以省略。命令按段执行，失败先诊断再恢复，不能把 shell 退出当成工作结束。
 
 ```bash
 set -euo pipefail
@@ -24,7 +24,7 @@ mkdir -m 700 "$RUN_ROOT"
 export OUT="$RUN_ROOT/evidence"
 mkdir "$OUT"
 branch=codex/hisparse-r9-compat
-code=ec49accf90fc3afd242fed25fa9418e6fc0fc4c5
+code=7c45b1bc21f525300838f7a360e385391e565812
 vcode=bc0c5ce6da5296238aff340b3981d209461cc10c
 flavor=${DS_FLAVOR:-b089}
 case "$flavor" in
@@ -75,6 +75,19 @@ for sym in register_read_pool import_read_pool unimport_read_pool register_read_
   nm -D --defined-only "$R9_URMA_LIB" | grep -E " hso_urma_${sym}$"
 done
 export HISPARSE_URMA_INCLUDE_DIR="$URMA_INCLUDE_DIR"
+cmake -S hisparse_onload/native -B "$RUN_ROOT/row-native" -DCMAKE_BUILD_TYPE=Release \
+  -DHISPARSE_WITH_ROW_ENGINE=ON -DPython3_EXECUTABLE="$(command -v python3)"
+cmake --build "$RUN_ROOT/row-native" -j2 --target _hisparse_rows hisparse_copy test_host_copy
+ctest --test-dir "$RUN_ROOT/row-native" --output-on-failure
+export PYTHONPATH="$RUN_ROOT/row-native:$PYTHONPATH"
+export HISPARSE_ROW_ENGINE=python HISPARSE_ROW_NATIVE_UNPACK=0
+python3 -B -c 'import _hisparse_rows as r; print(r.__file__); assert r.ABI == 1 and callable(r.unpack)'
+HISPARSE_ROW_ENGINE=native HISPARSE_ROW_NATIVE_UNPACK=1 \
+  python3 -B -m pytest -q -rs onload_tests/test_row_engine.py onload_tests/test_row_cache.py \
+  onload_tests/test_row_overlap.py onload_tests/test_r9_row_cost.py onload_tests/test_row_compare.py
+HISPARSE_ROW_ENGINE=native HISPARSE_OPS_LIBRARY="$RUN_ROOT/row-native/libhisparse_copy.so" \
+  python3 -B -m onload_tests.r9_row_cost --mode pull packed --cache rows --planes --move-targets \
+  --steps 100 --warmup 20 --pattern burst spread > "$OUT/cpu-tail-check.jsonl"
 python3 -B -m pytest -q -rs onload_tests/test_pull_*.py onload_tests/test_background_read.py \
   onload_tests/test_read_segments.py onload_tests/test_urma_read_queue.py onload_tests/test_r9_shm_owner_check.py
 python3 -B -m pytest -q -rs onload_tests/test_row_cache.py onload_tests/test_row_compare.py onload_tests/test_r9_row_history.py
@@ -133,7 +146,7 @@ A 主存 READ 完成且 GPU 本地目的映射、写权限、保护区和排空�
 
 ## 4　先建立可用路线的对照
 
-在 A 编译和核对 CUDA 算子。可独立先跑主存能力与 B WRITE，原始 vLLM 扩展未编译时并行修复，不阻塞其他组。沿用原 vLLM 的 C4 换入算子独立测一次，分别对比设备已有计划、CPU 计划上传、逐片复制、UVA 预建和动态计划。记录真实加载库、stream、设备、H2D 字节和保护区。下列命令须在 A 同一 shell 中按已验证能力构建参数。没有对应能力的可选变量留空，记录原因。若某臂在运行时失败，先保存状态、止损和恢复，再用新标签对其余臂补跑。
+在 A 编译和核对 CUDA 算子。可独立先跑主存能力与 B WRITE，原始 vLLM 扩展未编译时并行修复，不阻塞其他组。沿用原 vLLM 的 C4 换入算子独立测一次，分别对比设备已有计划、CPU 计划上传、逐片复制、UVA 预建和动态计划。记录真实加载库、stream、设备、H2D 字节和保护区。下列命令须在 A 同一 shell 中按已验证能力构建参数。没有对应能力的可选变量留空，记录原因。若某臂在运行时失败，先保存状态、排空和恢复，再用新标签对其余臂补跑。
 
 ```bash
 cd "$RUN_ROOT/core"
@@ -255,15 +268,102 @@ compare_r9 sticky-256 --pattern sticky --steps 128 --diagnostic --budget-seconds
 4. **反复优化**。按 `row_plan_ns`、`row_lookup_queue_ns`、`row_sdk_get_ns`、`row_sdk_copy_release_ns`、`row_scatter_ns`、`row_background_ns` 和 CPU/GPU 观测定位。关注小池频繁淘汰、多消费者 CPU 构造、UVA 失败回退、锁竞争、临时槽分批放大、后台挤占与停顿。对突发和 `max_batch_bytes` 单独试小值；验证 `row_rate_skips`、`row_budget_skips`、`row_foreground_overlaps`、`row_fill_errors`、`row_inflight`。用 CPU 参考重放检查计数，真机计时不能在每步等待回填。发现超时、授权变化、短读、scale 不完整或槽复用错误先修正确性。至少复测行池关闭的对照，若时延收益不稳或 p99 退化，维持关闭。
 5. **真实业务的决定性对照**。执行第 5 节多步 decode，与无缓存和整页缓存使用相同 HBM 淘汰、同一批次边界与相同请求到达。先确认每步 `gather_batch` 实际经行目录，真实缺行逐步对齐；若适配器仍绕开该路径，先修复适配与测试。保持首步、持续 decode、整请求和撤销排空四套口径。最后给出推荐容量、阈值、应关闭的负载和证据不足的场景。
 
+### 4.2　必须执行的 C4 长尾、原生规划和分平面对照
+
+本轮决定是否保留优化的主要实验。第 4.1 节创建的线性配置继续保留。下面命令在同一 shell 使用 `r9_cache_grid` 和 `compare_r9`，为 C4 生成独立配置。C4 对象含 64 个 value、64 个 scale 和 64 B padding。`--layout c4 --row-bytes 584` 启用分段几何，单写 `--row-bytes 584` 仍是线性。每批 8 对象各 4 行、32 个移动目的，交替校验全部 18,688 B 及目标保护区。用不同行号、不同步和地址相关源字节核查设备消费与空计划。
+
+```bash
+cd "$RUN_ROOT/core"
+r9_cache_grid c4 64 1 75
+c4_base=("${arms[@]}")
+row_variants() {
+  local tag=$1 engine=$2 planes=$3 unpack=$4 sg=$5 dg=$6
+  local i arm src dst
+  arms=()
+  for ((i=0;i<${#c4_base[@]};i+=3)); do
+    arm=${c4_base[i+1]}
+    src=${c4_base[i+2]}
+    if [[ "$arm" == *-rows ]]; then
+      dst="$RUN_ROOT/private/$tag-$arm.json"
+      python3 -B - "$src" "$dst" "$engine" "$planes" "$unpack" "$sg" "$dg" "$arm" <<'PY'
+import json,sys
+src,dst,engine,planes,unpack,sg,dg,arm=sys.argv[1:]
+with open(src, encoding="utf-8") as f:
+    c=json.load(f)
+r=c["row_cache"]
+r.update(slot_bytes=584,engine=engine)
+if int(planes):
+    r["slot_segments"]=[576,8]
+if arm=="packed-rows":
+    r["native_unpack"]=bool(int(unpack))
+if c["rh2d_mode"]=="staged":
+    r["staged_overlap_granule_bytes"]=int(sg)
+else:
+    r["overlap_granule_bytes"]=int(dg)
+with open(dst,"x",encoding="utf-8") as f:
+    json.dump(c,f)
+PY
+      src=$dst
+    fi
+    add_r9_arm "$arm" "$src"
+  done
+}
+run_c4_pair() {
+  local tag=$1 steps=$2
+  shift 2
+  local pattern
+  for pattern in burst spread; do
+    compare_r9 "$tag-$pattern" --layout c4 --page-rows 64 --row-bytes 584 \
+      --objects 8 --ranges 4 --fanout 1 --warmup 20 --steps "$steps" \
+      --seed 917 --pattern "$pattern" "$@"
+  done
+}
+row_variants py python 0 0 0 0
+run_c4_pair py-check 40 --diagnostic --budget-seconds 480
+row_variants native native 0 0 0 0
+run_c4_pair native-check 40 --diagnostic --reverse --budget-seconds 480
+row_variants planes native 1 0 0 0
+run_c4_pair planes-check 40 --diagnostic --budget-seconds 480
+```
+
+如十路同时启动总耗时过长，先缩减 `c4_base` 至同一路径的成对参数，例如 `c4_base=(--arm packed "$DS_STAGED" --arm packed-rows "$RUN_ROOT/private/c4-packed.json")`。使用新 tag，保留同次进程启动、注册、发布、首步、冷批与回收时间。必须覆盖已具备的每一种路线，不能只测最快的一种。旧版复验以 `b0c0149` 的隔离工作树加本版 `portable_onload_probe.py` 和 `r9_pull_compare.py` 为相同测量入口。用该版未带新字段的配置，只保留 `slot_bytes=584` 等旧字段。两版使用同一份实际 CUDA 复制库，禁止在原有现场验收目录覆盖脚本。
+
+| 实验 | 预期和核对方式 |
+|---|---|
+| `burst` 与 `spread` | 每 20 步分别集中换入 32 行和每步换入 1～2 行。计时步数取 20 的倍数。首次准入、64 KiB 行池、已预热的 staged 参考组应为 95% 唯一命中，整批全中分别约 95% 和 0%。其他准入、RH2D 后台和页池使用实测值。两轨迹不能混作配对重复，按相同轨迹比较各臂输出哈希 |
+| 原版 → Python → 原生 | `row_native_batches == row_batches`，缺模块不能记为通过。拆 `row_plan_ns / row_lookup_queue_ns / row_remap_ns / row_scatter_ns`。核查框架及 `AdmittedPrefix` 的前置校验。CPU 探针从 `PageTransfer.gather_batch` 起测，不能直接比较跨入口的绝对值 |
+| 交错槽 → 分平面 | `row_planar_batches` 等于有效批数。以同样大小的 slab 比较 slot 与实际 A DRAM 地址。核对 `row_cold_segments`、`row_direct_slot_bytes`、read bytes、SGE、WR、post、CQE。只允许双连续段合并。按页孤立一行与连续 4/8/16 行分组，禁止把 SGE 减少直接写成更少的 WR 或门铃 |
+| packed 解包 | 仅 packed-rows 对比 `row_variants unpack native 1 1 0 0`。在同一组命令下复跑 `run_c4_pair` 及 `compare_r9 unpack-partial --layout c4 --row-bytes 584 --objects 8 --ranges 4 --fanout 1 --pattern sticky --steps 128 --warmup 20`。检查 `row_native_unpack_calls`、`row_sdk_copy_bytes`、`row_sdk_get_ns` 和 `row_sdk_copy_release_ns`。CPU 的 partial 负例必须复现或解释。仍有一次 SDK 数据到槽的复制 |
+| 真实 READ 直填 | 源 B 的被授权只读页、A 的 slab 与槽偏移要和 MR、实际 DMA 目的、CUDA 消费地址相符。检查地址关系后只归档布尔结果、长度和归一化偏移。要求没有相同冷载荷的 CPU 重排。前台 READ 与混合后台分开举证 |
+| 热冷交叠 | 阅读[完成协议](r9-row-overlap.md)。只有已证实设备并发粒度和映射安全时，分别给 `row_variants` 的第 5、6 个参数传入实际主存、GPU 粒度，其余保持 0。先 `sticky` 混合负载，再 `spread`。对照串行、仅主存、仅 GPU、通过后组合。若只能独占整片注册区，禁止强开 |
+
+```bash
+# 仅在相应方向的隔离能力验证通过之后执行，未验证方向保持 0。
+sg=${VERIFIED_HOST_GRANULE:-0}
+dg=${VERIFIED_GPU_GRANULE:-0}
+if ((sg > 0 || dg > 0)); then
+  row_variants overlap native 1 0 "$sg" "$dg"
+  compare_r9 overlap-mixed --layout c4 --row-bytes 584 --objects 8 --ranges 4 --fanout 1 \
+    --pattern sticky --steps 128 --diagnostic --budget-seconds 480
+  run_c4_pair overlap-check 100 --diagnostic --budget-seconds 480
+fi
+```
+
+检查 `row_partial_batches`、`row_overlap_batches`、`row_overlap_conflicts`、`row_staged_conflicts`、`row_overlap_prepare_ns`、`row_overlap_cold_ns`、`host_cache_drain_release_ns` 和 `row_overlap_wall_ns`。时间线要证明热 GPU 操作与冷 DMA 有交集。只缩短主机等待、混合批全部串行、后台填充为零时均不得宣称物理并行成功。测试跨 granule 的 value、共享 granule 的 scale、非默认流、目标先写后复用、重叠 view、冷端超时、热事件失败、双边失败和关闭。失败状态下不能发布半行、复用未知在途槽或继续 attention。
+
+对所有具备条件的路线，带入第 5 节持续 decode。分别记录历史行和 decode 新增行同时需要换入的步骤，统计每步 swap/gather 次数。若实现本来已合并，注明证据。若有两次调用，在同层、相同可见性与授权边界内尝试一次提交，分别对关闭池和行池做消融。对不同完成依赖和跨层行禁止强行提前合并。比较总冷字节、页版本替换、CoW、写回和整步 p99。把冷批分布变化和调用次数变化分开。不要人为制造每四步一次的周期去替代真实请求。
+
+诊断轮保留慢样本索引、各批实际缺行和跨页数、计时边界及各阶段原始差分。以完整试次为单位分层重采样，分别汇报 p50/p95/p99、慢批比例、提交线程和全进程 CPU、按 0/1/2/3～8/9～31/32+ 个冷行分组的条件分布。至少保留 p99 对应的真实慢样本。比较同一批样本中的独占阶段，避免各阶段 p99 相加。决选关闭逐步记录，至少 5 对独立进程，每次 ≥1,000 个有效步。启动时间异常时先出短测和定位，不能以 40 步宣称 p99 有效。
+
 ## 5　覆盖实际 HiSparse 工作负载
 
-按主瓶颈选择实验，避免全笛卡尔积。每个新增变量都要有相同轨迹的对照，记录未跑项和原因。优先向模型靠拢。
+本轮还需验证 CPU 规划、H2D 和真实设备并行。按主瓶颈选择实验，避免全笛卡尔积。每个新增变量都要有相同轨迹的对照，记录未跑项和原因。优先向模型靠拢。
 
 | 实验 | 第一轮 | 按证据扩展 |
 |---|---|---|
 | 去重和读放大 | `--fanout 1/2`、`--ranges 1/3/16`、4 对象 | 1/4/16/64 对象，1/2/4/8 路共享。固定唯一字节后扫段数，再固定段数扫字节 |
 | 稀疏和冷热 | `--pattern hot/mixed/cold/sticky`，记录工作集和真实复用距离 | 增大 `--cold-groups` 使冷区超过缓存。补顺序、随机、滑窗、Zipf、热点漂移、同一前缀跨请求和不同 TP 分片。cold 轨迹会循环，不能假定次次冷读 |
-| 实际布局 | 线性、C4 的 576+8 B 与 64 B padding | 热区 block stride、MHA 双平面、不同 dtype/shape、跨页、尾页、value/scale 独立区、错位和边界。便携探针只覆盖线性，使用 C4/推理回放或补现场驱动 |
+| 实际布局 | 线性、C4 的 576+8 B 与 64 B padding | 热区 block stride、MHA 双平面、不同 dtype/shape、跨页、尾页、value/scale 独立区、错位和边界。便携探针已支持线性和 C4，MHA 等使用推理回放或补现场驱动 |
 | 双口和通知 | 单口、另一单口、双口等总信用 | 固定总深度后扫小请求分流、大批条带，SGE 1/2/4，WR list 1/4/8/16，CQ batch 1/8/16/32，深度和 spin 受设备能力约束。与原厂 bonding 分开 |
 | 缓存 | 关闭、WRITE+回填、可用时 READ+回填 | 热缓存为工作集 1/32、1/8、1/2。重复阈值 2/4/8，复用距离默认容量，再设 0 做反证。后台起测额度为测得同形状带宽的 1%、5%、10%，小突发，从一页开始 |
 | 并发与容量 | batch 1、4、16，多个独立请求共享池 | 逐步增加请求、进程、队列和层数，按卡和端口分摊前后台总额。每请求 10 GiB 以上合成历史，容量不足时分级缩放并标记实际物理驻留量 |

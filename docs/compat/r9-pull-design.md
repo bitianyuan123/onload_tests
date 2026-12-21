@@ -1,5 +1,7 @@
 # HiSparse R9 融合主线设计与证据
 
+[行缓存 p99 与 C++ 优化](r9-row-engine.md) · [CPU 配对数据](r9-row-cost.md) · [现场测试与优化](r9-pull-field.md)
+
 [本机页与行缓存设计](r9-row-design.md) · [等容量回放](r9-row-history.md) · [现场 Agent 完整任务](r9-pull-field.md) · [B 端借读](r9-pull-shm.md) · [授权与退役](r9-pull-control.md) · [原生注册和提交](r9-pull-native.md) · [异步回填](r9-pull-cache.md) · [基线逐段分析](r9-decode-read.md)
 
 ## 需求分析与分支选择
@@ -10,8 +12,8 @@
 |---|---|---|
 | onload_tests | `compat/hisparse-abbfde3-b089` · `b528dd7` | 早期 URMA 池化与 staged 对照。沿用现场原工作树 |
 | onload_tests | `codex/rh2d-onload` · `be94a74` → `codex/rh2d-multirail` · `6f9b2a3` | 早期直通及多口融合，保留历史验收和重放 |
-| onload_tests | **`codex/hisparse-r9-compat`** · 行池实现 `ec49acc` | staged + RH2D 长期研究入口。包含 SDK 桥、通用算子、A READ、B WRITE、缓存、原生 URMA 适配和测试。旧主工作目录可能仍在 multirail |
-| onload_tests | `codex/hisparse-lab-staged` · `f6e23d6` → `codex/hisparse-lab-archive02` · `a06aa93` → `codex/hisparse-lab-pool-read` · `7d71439` | 另一位开发者维护的短期路线，保留独立实验。R9 与该线的合并基点为 `51c8583`。仅迁移经过分析的机制 |
+| onload_tests | **`codex/hisparse-r9-compat`** · 原生规划、解包及 C4 对照 `7c45b1b` | staged + RH2D 长期研究入口。包含 SDK 桥、通用算子、A READ、B WRITE、缓存、原生 URMA 适配和测试。旧主工作目录可能仍在 multirail |
+| onload_tests | `codex/hisparse-lab-staged` · `f6e23d6` → `codex/hisparse-lab-archive02` · `a06aa93` → `codex/hisparse-lab-pool-read` · `48e166b` | 另一位开发者维护的短期路线，保留独立实验。R9 与该线的合并基点为 `51c8583`。仅迁移经过分析的机制 |
 | yuanrong-datasystem | `codex/hisparse-r9-compat-b089` · `5c50cdd14`，`codex/hisparse-r9-compat-mainline` · `b308c674a` | 两种配套 SDK、Worker、原生 packed、对象及只读 SHM 租约。选择其中一套配对构建 |
 | vllm | `codex/hisparse-r9-compat` · `bc0c5ce6da` | 框架页表、缺行、私有写回及池关闭排空。设备地址授权由独立 provider 提供 |
 | sglang | `codex/rh2d-multirail` · `381a7c1405` | 现有适配基线。此次没有迁移到新的 READ 准入和回收协议，不能据共享库用例宣称框架已验证 |

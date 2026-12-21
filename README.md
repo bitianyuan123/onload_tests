@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+[行缓存 p99 与 C++ 优化](docs/compat/r9-row-engine.md) · [CPU 配对数据](docs/compat/r9-row-cost.md) · [现场测试与优化](docs/compat/r9-pull-field.md)
+
 **R9 融合研究主线**　[分支关系、READ 与 RH2D 方案](docs/compat/r9-pull-design.md) · [本机页与行缓存设计](docs/compat/r9-row-design.md) · [等容量回放](docs/compat/r9-row-history.md) · [现场 Agent 完整任务](docs/compat/r9-pull-field.md) · [物理注册](docs/compat/r9-pull-native.md) · [授权与退役](docs/compat/r9-pull-control.md) · [后台缓存](docs/compat/r9-pull-cache.md) · [开发机记录](docs/compat/r9-pull-shm.md)
 
 **R9 持续 decode**　[元数据、传输和 HBM 换入](docs/compat/r9-decode-read.md) · [128 步计数](docs/compat/r9-decode-128.jsonl) · [原有 WRITE 与 packed 手册](docs/compat/r9-lease-field.md)

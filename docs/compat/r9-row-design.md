@@ -1,5 +1,7 @@
 # HiSparse 的本机 DRAM 缓存池设计
 
+[行缓存 p99 与 C++ 优化](r9-row-engine.md) · [CPU 配对数据](r9-row-cost.md) · [现场测试与优化](r9-pull-field.md)
+
 [现场执行任务](r9-pull-field.md) · [历史证据和等容量回放](r9-row-history.md) · [R9 主线架构](r9-pull-design.md) · [Lab 同期实现](https://github.com/bitianyuan123/onload_tests/blob/a245a07dd860c41210969391c15a8b2e6a9c6aad/docs/compat/lab-row-cache.md)
 
 ## 1　需求和既有实现
@@ -108,7 +110,7 @@ sequenceDiagram
     P->>D: cancel, drain, discard
 ```
 
-图中 B→A 表示数据方向。A 的后台线程可与后续计算或读取重叠，前台不会等待同一提示的完成。若下一次查找仍未就绪，当前缺行按照原直通路径取齐。重复的后台提示会合并。单 reader 的前台在 `front` 锁内串行维护槽所有权；`changed` 保护目录和待办队列，DMA 等待期间释放此锁。当前实现不承诺同一 reader 上多个并发前台并行，也没有让同批 GPU 冷传输与本地 scatter 并发。先量出此处成本，再评估多队列或分片目录。
+图中 B→A 表示数据方向。A 的后台线程可与后续计算或读取重叠，前台不会等待同一提示的完成。若下一次查找仍未就绪，当前缺行按照原直通路径取齐。重复的后台提示会合并。单 reader 的前台在 `front` 锁内串行维护槽所有权；`changed` 保护目录和待办队列，DMA 等待期间释放此锁。同一 reader 上多个前台依旧串行。同批冷热行可以显式开启[独立 CUDA 流](r9-row-overlap.md)，启用条件及 staged 主存粒度见[行规划器设计](r9-row-engine.md)。
 
 ```mermaid
 stateDiagram-v2
