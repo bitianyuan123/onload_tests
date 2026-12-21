@@ -68,10 +68,10 @@ class _Lane:
 
     def read(self, rows, target, stream=None):
         tx = self.transport
-        keys = tuple(dict.fromkeys(r[0] for r in rows))
         indexed = {}
-        for ref, start, to, n in rows:
-            indexed.setdefault(ref, []).append((ref, start, to, n))
+        for row in rows:
+            indexed.setdefault(row[0], []).append(row)
+        keys = tuple(indexed)
         target_key = _target_key(target, stream)
         for context in tx.imports.windows(keys):
             with context as view:
@@ -168,7 +168,9 @@ class PullTransport:
 
     def _record(self, name, result, ns, rails):
         fields = dict(bytes=result.nbytes, wrs=result.wrs, sges=result.sges, posts=result.posts,
-                      completions=result.completions, transfer_ns=ns, batches=1)
+                      completions=result.completions, transfer_ns=ns, batches=1,
+                      wr_plan_ns=getattr(result, "plan_ns", 0),
+                      native_plans=int(getattr(result, "native_plan", False)))
         fields.update({f"rail_{i}_bytes": result.by_rail.get(rail, 0) for i, rail in enumerate(rails)})
         self._add(**{name + "_" + k: v for k, v in fields.items()})
 

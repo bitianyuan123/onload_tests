@@ -9,6 +9,7 @@ from time import monotonic_ns, perf_counter_ns
 
 from . import ops, row_io
 from .row_directory import RowDirectory
+from .row_policy import RowPolicy
 
 
 def allocate_slab(nbytes):
@@ -21,7 +22,7 @@ class RowCache:
     def __init__(self, tx, *, capacity_bytes, slot_bytes, admission_hits=None,
                  protected_percent=75, history_entries=8192, reuse_window_bytes=None,
                  background_read=None, overlap_granule_bytes=0, engine=None, slot_segments=None,
-                 staged_overlap_granule_bytes=0, native_unpack=None):
+                 staged_overlap_granule_bytes=0, native_unpack=None, adaptive=None):
         direct = tx.rh2d_mode == "required"
         granule = overlap_granule_bytes
         if (type(granule) is not int or granule < 0 or granule & (granule - 1)
@@ -68,9 +69,13 @@ class RowCache:
         self.unpack = self.engine.unpack if native_unpack else None
         self.planes = None if slot_segments is None else row_io.plane_layout(slot_segments, slots, slot_bytes)
         self.scratch = min(256, max(1, slots // 8)) if not direct and admission_hits > 1 else 0
+        self.page_bindings = row_io.PageBindings() if self.engine is not None else None
+        self.policy = RowPolicy(adaptive, direct=direct) if adaptive is not None else None
+        if self.policy is not None:
+            self.scratch = max(self.scratch, self.policy.cost.scratch_slots)
         if slots <= self.scratch:
             raise ValueError("delayed staged admission also requires a transient slot")
-        self.directory = RowDirectory(slots - self.scratch, admission_hits=admission_hits,
+        self.directory = RowDirectory(slots - self.scratch, engine=self.engine, admission_hits=admission_hits,
                                       protected_percent=protected_percent, history_entries=history_entries,
                                       reuse_window_bytes=capacity_bytes if reuse_window_bytes is None else reuse_window_bytes)
         self.front = RLock()
@@ -177,6 +182,10 @@ class RowCache:
             self.changed.wait_for(lambda: not self.active or not any(matches(k) for k in self.active))
             self._check()
             self.directory.discard(scope, refs)
+            if self.policy is not None:
+                self.policy.last_skipped = ()
+            if self.page_bindings is not None:
+                self.page_bindings.clear()
 
     def wait_prefetch(self):
         with self.changed:
@@ -198,6 +207,10 @@ class RowCache:
             with self.changed:
                 self._check()
                 self.directory.discard()
+                if self.policy is not None:
+                    self.policy.last_skipped = ()
+                if self.page_bindings is not None:
+                    self.page_bindings.clear()
                 self.closed = True
                 self.slab = None
 
@@ -266,7 +279,7 @@ class RowCache:
                 try:
                     pages = tuple(dict.fromkeys(page for page, _ in slots))
                     with self._guard(pages):
-                        self.pull.read_rows(self.slab, list(row_io.transfers(slots, self.stride, self.planes)), background=True)
+                        self.pull.read_rows(self.slab, row_io.transfer_list(slots, self.stride, self.planes, self.engine), background=True)
                 except Exception as exc:
                     with self.changed:
                         self.counts["row_fill_errors"] += 1
@@ -292,7 +305,7 @@ class RowCache:
                 self.changed.notify_all()
                 self._kick()
 
-    def _stage(self, tx, hits, admit, consumers, outputs, stream, request_id, counts):
+    def _stage(self, tx, hits, admit, consumers, outputs, stream, request_id, counts, parallel):
         if len(consumers) == len(hits):
             counts.update(row_io.scatter(self.slab, hits, consumers, outputs, stream))
             return
@@ -312,18 +325,19 @@ class RowCache:
             with self.changed:
                 slots = self.directory.reserve(admit[i*limit:(i+1)*limit], protected)
             temp = transient[i*self.scratch:(i+1)*self.scratch]
-            cold = dict(slots)
-            cold.update((key, limit + j) for j, key in enumerate(temp))
+            cold = dict(slots) if temp else slots
+            if temp:
+                cold.update((key, limit + j) for j, key in enumerate(temp))
             if cold:
-                begin = perf_counter_ns()
-                parts = list(row_io.transfers(cold, self.stride, self.planes))
-                counts["row_cold_segments"] += len(parts)
-                counts["row_cold_plan_ns"] += perf_counter_ns() - begin
                 ticket = None
                 try:
-                    if protected and self.staged_overlap is not None:
+                    begin = perf_counter_ns()
+                    parts = row_io.transfer_list(cold, self.stride, self.planes, self.engine)
+                    counts["row_cold_segments"] += len(parts)
+                    counts["row_cold_plan_ns"] += perf_counter_ns() - begin
+                    if protected and parallel and self.staged_overlap is not None:
                         if row_io.separate_slots(self.slab, protected, parts, self.stride, self.planes,
-                                                 self.staged_granule):
+                                                 self.staged_granule, self.engine):
                             ticket = self.staged_overlap.submit(self.slab, protected, consumers, outputs, stream, counts)
                         else:
                             counts["row_staged_conflicts"] += 1
@@ -349,7 +363,7 @@ class RowCache:
                 counts["row_fill_bytes"] += sum(k[0].width for k in slots)
                 counts["row_fills"] += len(slots)
                 counts["row_transient"] += len(temp)
-            counts.update(row_io.scatter(self.slab, {**protected, **cold}, consumers, outputs, stream))
+            counts.update(row_io.scatter(self.slab, {**protected, **cold} if protected else cold, consumers, outputs, stream))
             protected = {}
         if self.pull is not None:
             self.pull._add(selected_bytes=counts["row_selected_bytes"] - counts["row_hit_bytes"],
@@ -357,12 +371,24 @@ class RowCache:
                            calls=int(len(consumers) > len(hits)))
 
     def gather(self, tx, items, stream, request_id):
+        with self._prepared(tx, items, stream, request_id) as dispatch:
+            dispatch()
+
+    @contextmanager
+    def _prepared(self, tx, items, stream, request_id):
         start = perf_counter_ns()
-        pages, consumers, outputs = row_io.plan(tx.store, items, self.stride, self.planes, self.engine, self.slab)
+        with self.front:
+            self._check()
+            pages, consumers, outputs = row_io.plan(tx.store, items, self.stride, self.planes, self.engine,
+                                                    self.slab, self.page_bindings)
+            planned = perf_counter_ns()
+            yield lambda: self._gather(tx, pages, consumers, outputs, stream, request_id, start, planned)
+
+    def _gather(self, tx, pages, consumers, outputs, stream, request_id, start, planned):
         if not consumers:
             return
-        planned = perf_counter_ns()
-        with self.front, self._guard(tuple(pages.values())):
+        nested_ns = 0
+        with self._guard(tuple(pages.values())):
             try:
                 with self.changed:
                     self.demand = True
@@ -381,17 +407,36 @@ class RowCache:
                     counts["row_planar_batches"] = 1
                 counts["row_plan_ns"] = planned - start
                 counts["row_lookup_queue_ns"] = perf_counter_ns() - planned
+                parallel = True
+                if self.policy is not None:
+                    decide = perf_counter_ns()
+                    route = self.policy.choose(consumers, hits, admit, counts, self.engine,
+                                               self.overlap is not None or self.staged_overlap is not None,
+                                               self.scratch)
+                    parallel = bool(counts["row_parallel_candidates"])
+                    if route == "bypass":
+                        counts["row_reread_bytes"] = counts["row_hit_bytes"]
+                        counts["row_reread_unique_bytes"] = counts["row_unique_hit_bytes"]
+                        hits = {}
+                        cold, actual = row_io.split(consumers, outputs, hits, self.stride)
+                        for key, value in actual.items():
+                            counts[key] = value
+                    if route in ("stream", "bypass"):
+                        counts["row_admission_skipped"] = len(admit)
+                        admit = []
+                    counts["row_policy_ns"] = perf_counter_ns() - decide
                 full_hits = len(outputs) - len(cold)
                 selected = counts["row_selected_bytes"]
                 logical = sum(page.ref.size for page, *_ in outputs)
                 if self.executor is None:
-                    self._stage(tx, hits, admit, consumers, outputs, stream, request_id, counts)
+                    self._stage(tx, hits, admit, consumers, outputs, stream, request_id, counts, parallel)
                     counts["read_host_cache_pages"] = full_hits
                     path, n = "row_staged", len(outputs)
                 else:
                     ticket = None
-                    if cold and hits and self.overlap is not None:
+                    if cold and hits and parallel and self.overlap is not None:
                         ticket = self.overlap.submit(self.slab, hits, consumers, outputs, stream, counts)
+                    cold_started = perf_counter_ns()
                     try:
                         if cold:
                             if tx.pull_foreground:
@@ -399,13 +444,12 @@ class RowCache:
                             else:
                                 tx._owner_gather(cold, stream, request_id)
                     finally:
-                        start = perf_counter_ns()
+                        returned = perf_counter_ns()
+                        if cold:
+                            nested_ns = returned - cold_started
                         if ticket is not None:
-                            # The cold path already accounts for its own time in read_ns.
-                            start -= self.overlap.finish(ticket, counts, start)
+                            self.overlap.finish(ticket, counts, returned)
                     if ticket is None:
-                        if self.overlap is not None:
-                            start -= counts.get("row_overlap_conflict_ns", 0)
                         counts.update(row_io.scatter(self.slab, hits, consumers, outputs, stream))
                     logical -= sum(ref.size for ref, *_ in cold)
                     selected = counts["row_hit_bytes"]
@@ -413,8 +457,6 @@ class RowCache:
                     with self.changed:
                         self._check()
                         self._offer(admit)
-                if tx.profile:
-                    tx._record("read", start, logical, selected, path, counts, pages=n)
             except ops.DrainError:
                 self._poison((outputs, stream))
                 raise
@@ -422,3 +464,7 @@ class RowCache:
                 with self.changed:
                     self.demand = False
                     self._kick()
+        if tx.profile:
+            counts["row_e2e_ns"] = perf_counter_ns() - start
+            counts["row_nested_read_ns"] = nested_ns
+            tx._record("read", start + nested_ns, logical, selected, path, counts, pages=n)

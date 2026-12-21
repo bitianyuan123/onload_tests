@@ -9,6 +9,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from hisparse_onload import RowLayout, ops, row_io
+from hisparse_onload.layout import Segment
+from hisparse_onload.row_directory import Page, RowDirectory
+from hisparse_onload.row_policy import runs
 from hisparse_onload.testing import load_test_sdk
 from . import portable_onload_probe as probe
 from .r9_pull_loopback import _C4, direct_mock
@@ -175,3 +178,124 @@ class RowEngineTests(TestCase):
             cached(engine="python", native_unpack=True)
         with self.assertRaises(ValueError):
             cached(engine="native", native_unpack=True)
+
+
+@skipUnless(find_spec("_hisparse_rows"), "build HISPARSE_WITH_ROW_ENGINE")
+class NativeDirectoryTests(TestCase):
+    def setUp(self):
+        import _hisparse_rows
+
+        self.native = _hisparse_rows
+        self.a = Page(self, "a", 0, _C4)
+        self.b = Page(self, "b", 0, _C4)
+
+    def test_run_counts_and_exact_placement(self):
+        equivalent = Page(self, "a", 0, _C4)
+        keys = [(self.a, 0), (self.b, 5), (equivalent, 1), (equivalent, 2), (self.a, 4), (self.b, 3)]
+        consumers = dict.fromkeys(keys)
+        for mask in range(1 << len(keys)):
+            hits = {k: i for i, k in enumerate(keys) if mask & (1 << i)}
+            self.assertEqual(self.native.features(consumers, hits), runs(consumers, hits))
+            for planes in (None, row_io.plane_layout([576, 8], 8, 600)):
+                self.assertEqual(row_io.transfer_list(hits, 600, planes, self.native),
+                                 list(row_io.transfers(hits, 600, planes)))
+        self.assertEqual(self.native.features({}, {}), (0, 0))
+        layout = RowLayout(4, 64, (Segment(0, 4, 4), Segment(16, 8, 4)))
+        padded = Page(self, "padded", 0, layout)
+        unsorted = dict.fromkeys((padded, i) for i in (3, 0, 2, 1))
+        for hits, expected in (({}, (5, 5)), ({(padded, 1): 2}, (5, 5)), ({(padded, 3): 0}, (5, 4))):
+            self.assertEqual(self.native.features(unsorted, hits), expected)
+            self.assertEqual(runs(unsorted, hits), expected)
+        for invalid in ({(self.a, 64): 0}, {(self.a, 1): 1 << 62}):
+            with self.assertRaises(ValueError):
+                self.native.transfers(invalid, 600, None)
+
+    def test_page_identity_refresh_and_drain(self):
+        bindings = row_io.PageBindings()
+        store = Mock()
+        store.cached_read_version.side_effect = (0, 0, 1, 1)
+        ref = object()
+        first = bindings.bind(store, ref, _C4)
+        self.assertIs(first, bindings.bind(store, ref, _C4))
+        renewed = bindings.bind(store, ref, _C4)
+        self.assertEqual(renewed.version, 1)
+        self.assertNotEqual(first, renewed)
+        bindings.clear()
+        self.assertIsNot(renewed, bindings.bind(store, ref, _C4))
+        self.assertEqual(store.cached_read_version.call_count, 4)
+
+    def test_registered_and_device_granules_match_reference(self):
+        slab = zeros(64 * 584)
+        target = SimpleNamespace(data_ptr=lambda: 0x400000)
+        physical = row_io.plane_layout([576, 8], 64, 584)
+        outputs = row_io.NativeOutputs(self.native)
+        outputs.append((self.a, target, _C4, physical, 584))
+        segments = row_io._slot_segments(_C4, physical, _C4)
+        outputs.records.append((self.a, [], 64, 64, _C4.page_bytes, segments,
+                                target.data_ptr(), _C4.page_bytes, 1))
+        hits = {(self.a, 0): 0}
+        for slot in (1, 8, 16, 17, 32, 63):
+            consumers = {(self.a, 0): [(0, 0)], (self.a, 1): [(0, slot)]}
+            cold = list(row_io.transfers({(self.a, 1): slot}, 584, physical))
+            for granule in (2, 64, 128, 256, 4096):
+                args = slab, hits, cold, 584, physical, granule
+                self.assertEqual(row_io.separate_slots(*args), row_io.separate_slots(*args, self.native))
+                self.assertEqual(row_io._separate_granules(hits, consumers, outputs, granule),
+                                 row_io._separate_granules(hits, consumers, list(outputs), granule))
+        with self.assertRaises(ValueError):
+            self.native.separate_targets(outputs.records, consumers, hits, 0)
+
+    def test_directory_failures_preserve_residents(self):
+        directory = RowDirectory(3, engine=self.native)
+        a, b, c, d, e = [(self.a, i) for i in range(5)]
+        directory.publish(directory.reserve([a, b]))
+        directory.cancel(directory.reserve([c]))
+        initial = directory.stats()
+        for keys, pinned, exc in (([d, e], (a, b), BufferError), ([c, c], (), ValueError),
+                                  ([a], (), ValueError)):
+            with self.assertRaises(exc):
+                directory.reserve(keys, pinned)
+            self.assertEqual(directory.stats(), initial)
+        with self.assertRaises(ValueError):
+            directory.publish({c: 2, a: 1})
+        self.assertEqual(directory.pages, {self.a: {0: 0, 1: 1}})
+        slots = directory.reserve([c, d], (a,))
+        self.assertEqual(slots, {c: 1, d: 2})
+        directory.publish(slots)
+        self.assertEqual(directory.pages, {self.a: {0: 0, 2: 1, 3: 2}})
+
+    def test_delayed_admission_matches_python_with_bounded_history(self):
+        for limit in (1, 5, 50):
+            for window in (0, 584 * 4):
+                args = dict(admission_hits=3, history_entries=limit, reuse_window_bytes=window)
+                reference = RowDirectory(8, **args)
+                native = RowDirectory(8, engine=self.native, **args)
+                for i in range(40):
+                    consumers = {(self.a, i % 3): [(0, 0)], (self.b, i % 7): [(1, 1)], (self.b, 10): [(1, 2)]}
+                    expected = reference.observe(consumers)
+                    self.assertEqual(expected, native.observe_native(self.native, consumers)[:2])
+                    self.assertEqual(reference._history, native._history)
+                    self.assertEqual(reference.stats(), native.stats())
+
+    def test_array_pairs_and_fallback(self):
+        class Ref:
+            durable, size = False, _C4.page_bytes
+
+        ref, dst, store = Ref(), bytearray(_C4.page_bytes), Mock()
+
+        def planned(pairs):
+            return row_io.plan(store, [(ref, dst, _C4, _C4, pairs)], 584, engine=self.native)[1]
+
+        pairs = [(2, 6), (1, 2), (1, 2)]
+        expected = planned(pairs)
+        for dtype in ("i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8", ">i8"):
+            array = np.array(pairs, dtype=dtype)
+            self.assertEqual(planned(array), expected)
+            self.assertEqual(planned(np.asfortranarray(array)), expected)
+            self.assertEqual(planned(list(array)), expected)
+            self.assertEqual(planned([tuple(row) for row in array]), expected)
+        for dtype in ("i1", "i2", "i4", "i8"):
+            with self.assertRaises(ValueError):
+                planned(np.array([[-1, 0]], dtype=dtype))
+        with self.assertRaises(ValueError):
+            planned(np.array([[0, 1 << 63]], dtype=np.uint64))

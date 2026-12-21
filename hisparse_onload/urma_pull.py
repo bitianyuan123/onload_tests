@@ -5,8 +5,9 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from heapq import heapreplace
 from math import isfinite
+import os
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
 from .multirail import Completion, PostRejected
 from .ops import DrainError, _quarantined
@@ -24,6 +25,8 @@ class ReadResult:
     posts: int
     completions: int
     by_rail: dict
+    native_plan: bool = False
+    plan_ns: int = 0
 
 
 def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold,
@@ -40,12 +43,19 @@ def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_s
         runs = sorted(transposed, key=lambda part: part[1])
     else:
         runs, _ = _destination_order(transposed, destination_bytes, source_bytes)
+    return _route(runs, total, rails, max_wr_bytes, max_dst_sge, threshold, contiguous, next_rail)
+
+
+def _route(runs, total, rails, max_wr_bytes, max_dst_sge, threshold, contiguous, next_rail, requests=None):
     count = min(len(rails), total) if total >= threshold else 1
     home = 0
     if contiguous and count == 1 and len(rails) > 1:
         request_id = current_request()
         home = next_rail if request_id is None else affinity_rail(request_id, len(rails))
-    requests = tuple(_work_requests(home, runs, max_wr_bytes, max_dst_sge))
+    if requests is None:
+        requests = tuple(_work_requests(home, runs, max_wr_bytes, max_dst_sge))
+    elif home:
+        requests = tuple(WriteRequest(home, w.dst_offset, w.src_sges, w.nbytes) for w in requests)
     if count > 1:
         requests = _balance(requests, count, total, runs, max_wr_bytes, max_dst_sge, contiguous)
     if len(requests) > 65536:
@@ -119,6 +129,13 @@ class RegisteredReadSession:
         self._threshold = _bounded_integer(stripe_threshold_bytes, "stripe_threshold_bytes", 1)
         if self._max_sge > 6 or self._chain > 32 or self._max_bytes >= 1 << 32:
             raise ValueError("READ limits exceed the native ABI")
+        self._native_plan = None
+        planner = os.getenv("HISPARSE_READ_PLANNER", "python")
+        if planner == "native":
+            from _hisparse_read_plan import plan
+            self._native_plan = plan
+        elif planner != "python":
+            raise ValueError("expected python or native READ planner")
         self._live = is_live
         self._reuse = wait_reusable
         self._group = group
@@ -161,6 +178,24 @@ class RegisteredReadSession:
             flat.append((self._starts[i] + offset, _bounded_integer(dst, "destination", 0), n))
         return flat
 
+    def _requests(self, spans, fanout):
+        self._planned_natively = False
+        if self._native_plan is not None:
+            try:
+                runs, total, requests = self._native_plan(
+                    spans, self._sizes if self._starts is not None else None, self._source, self._destination,
+                    self._max_bytes, self._max_sge, fanout, WriteRequest)
+            except NotImplementedError:
+                pass
+            else:
+                self._planned_natively = True
+                return _route(runs, total, self._rails, self._max_bytes, self._max_sge, self._threshold,
+                              self._contiguous, self._next_rail, requests)
+        if self._starts is not None:
+            spans = self._indexed_spans(spans)
+        return _plan(spans, self._source, self._destination, self._rails, self._max_bytes, self._max_sge,
+                     self._threshold, contiguous=self._contiguous, next_rail=self._next_rail, fanout=fanout)
+
     def read(self, spans, *, generation, fanout=False):
         """Use (src, dst, n) for one extent or (index, src, dst, n) for a tuple of extents."""
         if type(generation) is not int or generation != self._generation or type(fanout) is not bool:
@@ -168,17 +203,15 @@ class RegisteredReadSession:
         with self._lock:
             self._check()
             deadline = monotonic() + self._timeout
-            if self._starts is not None:
-                spans = self._indexed_spans(spans)
-            requests = _plan(spans, self._source, self._destination, self._rails, self._max_bytes,
-                             self._max_sge, self._threshold, contiguous=self._contiguous, next_rail=self._next_rail,
-                             fanout=fanout)
+            started = perf_counter_ns()
+            requests = self._requests(spans, fanout)
+            plan_ns = perf_counter_ns() - started
             if self._next + len(requests) > 1 << 64:
                 raise OverflowError("rotate exhausted READ session")
             self._fence(deadline)
             self._check()
             try:
-                result = self._transfer(requests, deadline)
+                result = self._transfer(requests, deadline, plan_ns)
             except BaseException as exc:
                 self._quarantine()
                 raise DrainError("READ could not be confirmed, retain both registrations and source lease") from exc
@@ -189,7 +222,7 @@ class RegisteredReadSession:
                 self._next_rail = (self._next_rail + 1) % len(self._rails)
             return result
 
-    def _transfer(self, requests, deadline):
+    def _transfer(self, requests, deadline, plan_ns):
         waiting = {}
         for wr in requests:
             waiting.setdefault(self._rails[wr.rail], deque()).append(wr)
@@ -247,7 +280,8 @@ class RegisteredReadSession:
         if completed and self._group.wait_visible(timeout_s=self._remaining(deadline)) is not None:
             raise DrainError("READ data visibility unknown")
         self._remaining(deadline)
-        return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, dict(moved))
+        return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, dict(moved),
+                                     self._planned_natively, plan_ns)
 
     @property
     def rails(self):

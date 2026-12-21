@@ -32,6 +32,26 @@ class NativeOutputs(list):
         self.targets = {}
 
 
+class PageBindings:
+    """Small direct-mapped identity cache. The reader serializes lookup and discard."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self._pages = [None] * 128
+
+    def bind(self, store, ref, src):
+        version = store.cached_read_version(ref)
+        addr = id(ref)
+        index = ((addr >> 4) ^ (addr >> 12)) & 127
+        page = self._pages[index]
+        if (page is None or page.scope is not store or page.ref is not ref or page.layout is not src
+                or page.version != version):
+            page = self._pages[index] = Page(store, ref, version, src)
+        return page
+
+
 @lru_cache(maxsize=128)
 def _slot_segments(source, physical, target):
     if tuple(s.length for s in source.segments) != tuple(s.length for s in physical.segments):
@@ -62,10 +82,12 @@ def _pairs(pairs):
     return row_pairs(pairs).tolist()
 
 
-def plan(store, items, stride, planes=None, engine=None, slab=None):
+def plan(store, items, stride, planes=None, engine=None, slab=None, bindings=None):
     pages, consumers = {}, {}
     outputs = NativeOutputs(engine) if engine is not None else []
     buffers, intervals = {}, []
+    raw_pairs = getattr(engine, "PAIR_BUFFER", False)
+    last_src = last_target = None
     for ref, dst, src, target, pairs in items:
         if id(dst) not in buffers:
             buf = ops._bytes(dst, True)
@@ -79,8 +101,14 @@ def plan(store, items, stride, planes=None, engine=None, slab=None):
                 outputs.targets[id(dst)] = buf
         _, base, bound = buffers[id(dst)]
         if engine is not None:
-            rows = _pairs(pairs)
-            if not rows:
+            if raw_pairs and (type(pairs) in (list, tuple) or
+                              (type(pairs) is np.ndarray and pairs.ndim == 2 and pairs.shape[1] == 2
+                               and pairs.dtype.kind in "iu" and pairs.dtype.isnative
+                               and pairs.flags.c_contiguous)):
+                rows = pairs
+            else:
+                rows = _pairs(pairs)
+            if not len(rows):
                 continue
         else:
             spans = compile_spans(src, target, pairs, ref.size, bound)
@@ -92,14 +120,17 @@ def plan(store, items, stride, planes=None, engine=None, slab=None):
             raise ValueError("row residency requires one volatile immutable page per object")
         page = pages.get(ref)
         if page is None:
-            page = pages[ref] = Page(store, ref, store.cached_read_version(ref), src)
+            page = pages[ref] = (bindings.bind(store, ref, src) if bindings is not None
+                                 else Page(store, ref, store.cached_read_version(ref), src))
         elif page.layout != src:
             raise ValueError("inconsistent source layout in one row demand")
-        physical = planes or slot_layout(src, stride)[0]
+        if src is not last_src or target is not last_target:
+            physical = planes or slot_layout(src, stride)[0]
+            if engine is not None or planes is not None:
+                segments = _slot_segments(src, physical, target)
+            last_src, last_target = src, target
         group = len(outputs)
         outputs.append((page, dst, target, physical, page.width))
-        if engine is not None or planes is not None:
-            segments = _slot_segments(src, physical, target)
         if engine is not None:
             outputs.records.append((page, rows, src.page_rows, target.page_rows, target.page_bytes,
                                     segments, base, bound, id(dst)))
@@ -110,7 +141,13 @@ def plan(store, items, stride, planes=None, engine=None, slab=None):
         for source, index in rows:
             consumers.setdefault((page, source), []).append((group, index))
     if engine is not None:
-        return pages, engine.plan(outputs.records), outputs
+        try:
+            consumers = engine.plan(outputs.records)
+        except TypeError:
+            # Nested array-likes and NumPy scalars use the full compatibility parser.
+            outputs.records = [(r[0], _pairs(r[1]), *r[2:]) for r in outputs.records]
+            consumers = engine.plan(outputs.records)
+        return pages, consumers, outputs
     intervals.sort()
     if any(end > lower for (_, end), (lower, _) in zip(intervals, intervals[1:])):
         raise ValueError("overlapping cache row destinations")
@@ -139,6 +176,12 @@ def transfers(slots, stride, planes=None):
                 previous, start, target, length = page, src, dst, s.length
         if previous is not None:
             yield previous.ref, start, target, length
+
+
+def transfer_list(slots, stride, planes=None, engine=None):
+    if engine is not None and hasattr(engine, "transfers"):
+        return engine.transfers(slots, stride, planes)
+    return list(transfers(slots, stride, planes))
 
 
 def fill_packed(tx, slab, parts, unpack=None):
@@ -207,6 +250,8 @@ def _separate_granules(hits, consumers, outputs, granule):
     # plan() already proved byte disjointness. Only the two boundary granules can be shared.
     if granule == 1:
         return True
+    if isinstance(outputs, NativeOutputs) and hasattr(outputs.engine, "separate_targets"):
+        return outputs.engine.separate_targets(outputs.records, consumers, hits, granule)
     edges = {}
     for key, rows in consumers.items():
         hot = key in hits
@@ -221,10 +266,12 @@ def _separate_granules(hits, consumers, outputs, granule):
     return True
 
 
-def separate_slots(slab, hits, cold, stride, planes, granule):
+def separate_slots(slab, hits, cold, stride, planes, granule, engine=None):
     if granule == 1:
         return True
     base = slab.data_ptr() if ops._tensor(slab) else slab.ctypes.data
+    if engine is not None and hasattr(engine, "separate_slots"):
+        return engine.separate_slots(engine.transfers(hits, stride, planes), cold, base, granule)
     edges = set()
     for _, _, offset, length in transfers(hits, stride, planes):
         edges.add((base + offset) // granule)
@@ -324,6 +371,9 @@ def scatter(slab, slots, consumers, outputs, stream):
 
 
 def split(consumers, outputs, hits, stride):
+    if isinstance(outputs, NativeOutputs) and not hits:
+        _, misses, _, totals = outputs.engine.partition(consumers, {}, {}, {}, 0, False)
+        return split_result(consumers, outputs, hits, misses, totals)
     misses = {}
     hit_bytes = hit_unique = hit_requests = selected = unique = requests = 0
     for key, rows in consumers.items():

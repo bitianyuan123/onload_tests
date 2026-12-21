@@ -62,7 +62,7 @@ def _batch(refs, data, dst, step, pattern, move_targets, cold):
     return items, expected
 
 
-def _open(mode, cache, planes):
+def _open(mode, cache, planes, adaptive=None):
     sdk = load_test_sdk()
     client = PoolKV() if mode == "pull" else _PackedKV()
     kw = dict(namespace="row-cost", integrity_mode="standard", profile=True)
@@ -73,6 +73,8 @@ def _open(mode, cache, planes):
         link = Loopback(client, owner, staging=np.zeros(_CAPACITY, np.uint8))
         reader._hisparse_pull, reader._hisparse_pull_foreground = link.tx, True
     config = dict(capacity_bytes=_CAPACITY, slot_bytes=_WIDTH) if cache == "rows" else None
+    if adaptive is not None:
+        config["adaptive"] = adaptive
     if planes:
         config["slot_segments"] = [576, 8]
     with patch("hisparse_onload.row_cache.allocate_slab", lambda n: np.zeros(n, np.uint8)):
@@ -111,11 +113,11 @@ def _quantiles(samples):
     return result
 
 
-def run(mode, pattern, cache, *, steps=256, warmup=16, move_targets=False, planes=False, profile=False):
+def run(mode, pattern, cache, *, steps=256, warmup=16, move_targets=False, planes=False, profile=False, adaptive=None):
     if (mode not in ("packed", "pull") or pattern not in _PATTERNS or cache not in ("off", "rows")
-            or steps < 1 or warmup < 0 or (planes and cache != "rows")):
+            or steps < 1 or warmup < 0 or ((planes or adaptive is not None) and cache != "rows")):
         raise ValueError("invalid staged row experiment")
-    owner, client, tx, link = _open(mode, cache, planes)
+    owner, client, tx, link = _open(mode, cache, planes, adaptive)
     data = [np.random.default_rng(i).bytes(_C4.page_bytes) for i in range(8)]
     refs = [owner.put(f"c4-{i}", raw) for i, raw in enumerate(data)]
     release = tx.retain_read_cache(refs)
@@ -149,7 +151,7 @@ def run(mode, pattern, cache, *, steps=256, warmup=16, move_targets=False, plane
             cumulative = tx._counts.get("row_unique_hits", 0)
             actual_cold = _ROWS - (cumulative - last_hits)
             last_hits = cumulative
-            if actual_cold != (len(cold) if cache == "rows" else _ROWS):
+            if adaptive is None and actual_cold != (len(cold) if cache == "rows" else _ROWS):
                 raise AssertionError(f"unexpected cold batch at step {step}")
             misses.append(actual_cold)
             history.update((i, source) for i, item in enumerate(items) for source, _ in item[-1])
@@ -202,6 +204,10 @@ def run(mode, pattern, cache, *, steps=256, warmup=16, move_targets=False, plane
                   library_sha256=sha256(Path(library._name).read_bytes()).hexdigest() if library else None,
                   env_engine=os.getenv("HISPARSE_ROW_ENGINE"), native_batches=native_batches,
                   queue={k: diff.get("pull_staged_" + k, 0) for k in ("wrs", "sges", "posts", "completions")},
+                  adaptive=adaptive,
+                  policy_counts={k: v for k, v in diff.items() if k.startswith("row_policy_")},
+                  planner=os.getenv("HISPARSE_READ_PLANNER", "python"),
+                  native_read_batches=diff.get("pull_staged_native_plans", 0),
                   native_unpack_calls=diff.get("row_native_unpack_calls", 0),
                   evictions=diff.get("row_evictions", 0),
                   per_batch_ns={k: round(v/steps, 1) for k, v in diff.items()
@@ -221,6 +227,7 @@ def main(argv=None):
     parser.add_argument("--move-targets", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--planes", action="store_true", help="split value and scale in the row slab")
+    parser.add_argument("--adaptive", type=json.loads, help="row policy mapping for row arms")
     parser.add_argument("--tag", default="local")
     args = parser.parse_args(argv)
     digests = {}
@@ -228,7 +235,8 @@ def main(argv=None):
         for mode in args.mode:
             for cache in args.cache:
                 report = run(mode, pattern, cache, steps=args.steps, warmup=args.warmup,
-                             move_targets=args.move_targets, profile=args.profile, planes=args.planes and cache == "rows")
+                             move_targets=args.move_targets, profile=args.profile, planes=args.planes and cache == "rows",
+                             adaptive=args.adaptive if cache == "rows" else None)
                 if digests.setdefault(pattern, report["output_sha256"]) != report["output_sha256"]:
                     raise AssertionError("different outputs on the same workload")
                 print(json.dumps(dict(report, tag=args.tag), sort_keys=True), flush=True)

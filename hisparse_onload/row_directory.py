@@ -23,7 +23,7 @@ class Page:
 
 class RowDirectory:
     def __init__(self, slots, *, admission_hits=1, protected_percent=75, history_entries=8192,
-                 reuse_window_bytes=0):
+                 reuse_window_bytes=0, engine=None):
         if any(type(n) is not int or n < 1 for n in (slots, admission_hits, history_entries)):
             raise ValueError("positive slot, history and admission limits required")
         if type(protected_percent) is not int or not 0 <= protected_percent < 100:
@@ -31,6 +31,10 @@ class RowDirectory:
         if type(reuse_window_bytes) is not int or reuse_window_bytes < 0:
             raise ValueError("invalid row reuse window")
         self.limit = slots
+        self._reserve = getattr(engine, "reserve", None)
+        self._publish = getattr(engine, "publish", None)
+        self._admit = (getattr(engine, "admit", None)
+                       if max(reuse_window_bytes, admission_hits, history_entries) < 1 << 63 else None)
         self.threshold = admission_hits
         self.history_limit = history_entries
         self.window = reuse_window_bytes
@@ -78,8 +82,12 @@ class RowDirectory:
     def observe_native(self, engine, consumers):
         hits, misses, pending, counters = engine.partition(
             consumers, self.pages, self._recent, self._protected, self.protected_limit, self.threshold > 1)
-        if self.threshold == 1:
+        if self.threshold == 1 or not pending:
             admit = pending
+        elif self._admit is not None and self._position + counters[1] < 1 << 63:
+            admit, distant = self._admit(pending, self._history, self._position, self.window,
+                                         self.threshold, self.history_limit)
+            self.distant += distant
         else:
             admit = []
             for key, offset in pending:
@@ -97,6 +105,13 @@ class RowDirectory:
 
     def reserve(self, keys, pinned=()):
         """Withdraw victims before DMA. Reserved slots stay invisible until publish."""
+        if self._reserve is not None:
+            if type(keys) not in (list, tuple):
+                keys = tuple(keys)
+            slots, self._next, evicted = self._reserve(
+                keys, pinned, self.pages, self._recent, self._protected, self._free, self._next, self.limit)
+            self.evictions += evicted
+            return slots
         keys = tuple(keys)
         vacancies = self.limit - self._next + len(self._free)
         need = max(0, len(keys) - vacancies)
@@ -127,6 +142,9 @@ class RowDirectory:
         return result
 
     def publish(self, reserved):
+        if self._publish is not None:
+            self._publish(reserved, self.pages, self._recent, self._history)
+            return
         for key, slot in reserved.items():
             page, row = key
             self.pages.setdefault(page, {})[row] = slot

@@ -7,7 +7,7 @@ from types import MappingProxyType
 
 from .layout import _small_pairs, compile_spans, row_pairs
 from .prefix_snapshot import retain_resolved
-from .ops import _bytes, _tensor
+from .ops import DrainError, _bytes, _tensor
 from .portable import PageSchema
 
 
@@ -132,11 +132,48 @@ class AdmittedPrefix:
             raise ValueError("overlapping physical destination slots")
         return items
 
+    def _row_items(self, misses, destinations):
+        groups, targets = {}, {}
+        for entry in misses:
+            if (not isinstance(entry, MissingRows) or type(entry.page) is not int
+                    or not 0 <= entry.page < len(self) or entry.role not in self._pages[entry.page][0]):
+                raise ValueError("miss outside the admitted page or role")
+            key = entry.page, entry.role
+            pairs = entry.pairs
+            if key in groups:
+                pairs = row_pairs(groups[key]).tolist() + row_pairs(pairs).tolist()
+            groups[key] = pairs
+        for (page, role), pairs in groups.items():
+            if not len(pairs):
+                row_pairs(pairs)
+                continue
+            if role not in targets:
+                target = destinations[role]
+                device = target.device.type if _tensor(target) else "cpu"
+                if device != self.capabilities.device:
+                    raise ValueError("miss plan destination device changed")
+                targets[role] = target
+            refs, layouts = self._pages[page]
+            src, dst = layouts[role]
+            yield refs[role], targets[role], src, dst, pairs
+
     def gather(self, misses, destinations, *, stream=None, request_id=None):
         """Only a successful return permits attention to consume this step."""
         with self._lock:
             if not self._active:
                 raise RuntimeError("closed or failed admission")
+            cache = getattr(self._transfer, "row_cache", None)
+            if cache is not None and cache.engine is not None:
+                items = self._row_items(misses, destinations)
+                dispatched = False
+                try:
+                    with cache._prepared(self._transfer, items, stream, request_id) as dispatch:
+                        dispatched = True
+                        return dispatch()
+                except BaseException as exc:
+                    if dispatched or isinstance(exc, (DrainError, PermissionError, RuntimeError)):
+                        self._active = False
+                    raise
             items = self._prepare(misses, destinations)
             if items:
                 try:
