@@ -152,6 +152,40 @@ def review(directory, group="path", cv_limit=5, *, result=None):
                 paired_changes=result["paired_changes"])
 
 
+def trial_rows(directory, group, cv_limit):
+    """Keep the policy and independent trial with each distribution, without site identifiers."""
+    from .r9_batch_tail import analyze
+
+    result = matrix.compare(directory)
+    report = review(directory, group, cv_limit, result=result)
+    plan = strict_json((directory / "plan.json").read_bytes())
+    require(result["plan_id"] == matrix._hash(plan), "trial plan changed")
+    fields = set("""tokens_per_s tokens_per_s_with_teardown cpu_ms_per_token samples selected_bytes
+        steady_active_batch_p50_ms steady_active_batch_p95_ms steady_active_batch_p99_ms
+        steady_active_batches steady_active_s steady_batch_tokens_per_s steady_batch_s steady_batch_samples
+        steady_batch_p99_ms decode_active_s onload_p50_ms onload_p95_ms onload_p99_ms
+        publish_ns release_pool_ns build_payload_ns placement_ns seal_submitted seal_confirmed seal_inline
+        seal_wait_ns seal_commit_ns seal_release_ns seal_poll_ns seal_fence_ns seal_backpressure_ns
+        seal_batch_groups seal_batch_pages read_native_calls read_native_ns sparse_copy_bytes
+        owner_native_calls owner_native_ns device_rpc_ns owner_transfer_ns""".split())
+    for index, (phase, arm) in enumerate(plan["jobs"]):
+        if phase == "check":
+            continue
+        name = f"{phase}-{arm}"
+        run = strict_json((directory / (name + ".json")).read_bytes())
+        require(run["capture_id"] == matrix._hash([plan, name]), "foreign trial")
+        metrics = result["trials"][arm][int(phase[1:]) - 1]
+        keep = {k: v for k, v in metrics.items() if k in fields or k.startswith(("decode_write_", "history_write_"))}
+        row = dict(plan_id=report["plan_id"], status=report["status"], exclusions=report["exclusions"],
+                   case=plan["case"], phase=phase, job=index, arm=arm, diagnostic=plan["diagnostic"],
+                   env=plan["policies"].get(arm, {}).get("env", {}), metrics=keep)
+        if plan["workload"].get("decode_writeback"):
+            intervals = run["replay"]["steady_decode"]["intervals"]
+            if not intervals["rotated"]["samples"] and not intervals["admit_or_release"]["samples"]:
+                row["tail"] = analyze(run)
+        yield row
+
+
 def _input(path):
     data = strict_json(path.read_bytes()) if path else {}
     require(isinstance(data, dict), "expected a JSON object")
@@ -168,6 +202,7 @@ def main(argv=None):
             cmd.add_argument("--out", type=Path, required=True)
             cmd.add_argument("--max-cv-pct", type=float, default=5)
         if name == "compare":
+            cmd.add_argument("--trial-rows", action="store_true", help="one compact JSON record per timed arm and round")
             continue
         cmd.add_argument("--case", choices=matrix.CASES, default="origin")
         cmd.add_argument("--five", action="store_true", help="add HBM, framework pinned and local DataSystem")
@@ -180,6 +215,7 @@ def main(argv=None):
         cmd.add_argument("--system-interval-ms", type=int, default=0)
         if name == "run":
             budget_args(cmd)
+            cmd.add_argument("--resume", action="store_true", help="reuse signed verification jobs after exit 75, before any timing jobs")
             for flag in ("config", "deployment-manifest", "evidence-key-file"):
                 cmd.add_argument("--" + flag, type=Path, required=True)
             cmd.add_argument("--consumer-id", required=True)
@@ -187,6 +223,11 @@ def main(argv=None):
     a = parser.parse_args(argv)
     try:
         if a.command == "compare":
+            if a.trial_rows:
+                rows = [json.dumps(r, allow_nan=False, separators=(",", ":"))
+                        for r in trial_rows(a.out, a.group, a.max_cv_pct)]
+                print("\n".join(rows))
+                return 0
             result = review(a.out, a.group, a.max_cv_pct)
         else:
             result = plan(a.case, five=a.five, group=a.group, workload=_input(a.workload),

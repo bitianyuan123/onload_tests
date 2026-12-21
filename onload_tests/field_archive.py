@@ -267,7 +267,7 @@ def run_summary(run):
                                  "issued_shards referenced_shard_bytes topk_rows unique_selected_rows miss_rows "
                                  "onload_ns attention_ns attention_batches release_pool_ns hot_hit_unique_rows "
                                  "duplicate_selections selected_onload_bytes verification_ns verified_attention_outputs "
-                                 "publish_workers close_batch_size sdk_current_window_bytes configured_rail_count device_gather_limit "
+                                 "publish_workers publish_layers close_batch_size sdk_current_window_bytes configured_rail_count device_gather_limit "
                                  "native_pinned_allocate_ns native_pinned_pool_bytes native_pinned_registered_bytes "
                                  "native_pinned_kernel_calls native_pinned_plan_bytes native_pinned_plan_ns "
                                  "native_pinned_submit_ns native_pinned_drain_ns native_pinned_unregisters native_pinned_unpin_ns "

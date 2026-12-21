@@ -175,10 +175,13 @@ class ReplayKV:
             raise ValueError("local_copy must be packed or spans")
         self.local_pinned, self.local_copy, self.verify = local_pinned, local_copy, verify
         self.store, self.owner_id, self.consumer_id = store, owner_id, consumer_id
-        self.publish_workers, self.close_batch_size = 0, 1
+        self.publish_workers, self.publish_layers, self.close_batch_size = 0, 1, 1
         if store is not None:
             supports_batch = callable(getattr(store, "put_batch", None))
             self.publish_workers = int(os.getenv("HISPARSE_PUBLISH_WORKERS", "1" if supports_batch else "0"))
+            self.publish_layers = int(os.getenv("HISPARSE_PUBLISH_LAYERS", "1"))
+            if not 1 <= self.publish_layers <= 32 or (self.publish_layers > 1 and not self.publish_workers):
+                raise ValueError("HISPARSE_PUBLISH_LAYERS requires put_batch and a layer count in [1, 32]")
             self.close_batch_size = int(os.getenv("HISPARSE_CLOSE_BATCH_SIZE", "256"))
             if self.publish_workers < 0 or not 1 <= self.close_batch_size <= 500:
                 raise ValueError("publish_workers must be nonnegative and close_batch_size must be in [1, 500]")
@@ -278,9 +281,10 @@ class ReplayKV:
     def _history_objects(self, request_id, layer, page):
         return self.shape.objects(request_id, layer, page)
 
-    def _publish_layer(self, state, request_id, layer, page_count, first=0):
+    def _publish_history_batch(self, state, request_id, pages_per_layer, first, page_count):
         def items():
-            for page in range(first, first + page_count):
+            for ordinal in range(first, first + page_count):
+                layer, page = divmod(ordinal, pages_per_layer)
                 start = perf_counter_ns()
                 objects = self._history_objects(request_id, layer, page)
                 self.counts["build_payload_ns"] += perf_counter_ns() - start
@@ -299,8 +303,8 @@ class ReplayKV:
         if len(refs) != page_count * parts:
             raise RuntimeError("incomplete private KV batch")
         for index, ref in enumerate(refs):
-            page, i = divmod(index, parts)
-            page += first
+            offset, i = divmod(index, parts)
+            layer, page = divmod(first + offset, pages_per_layer)
             if ref.op_id != f"{layer}/{page}/{i}":
                 raise RuntimeError("private KV batch returned an unexpected operation")
             state.pages[layer, page, i] = ref
@@ -335,14 +339,25 @@ class ReplayKV:
 
     def _write_history(self, state, request_id):
         n = (self.context_rows + self.shape.page_rows - 1) // self.shape.page_rows
+        if self.publish_workers:
+            limit = self.publish_layers * n
+            if self.publish_layers > 1:
+                limit = min(limit, 256 // len(self.layouts), max(1, self.store.window_bytes // self.shape.page_bytes))
+            if self.lifecycle and self.lifecycle.writer is not None:
+                limit = min(limit, self.lifecycle.write_bytes // self.shape.page_bytes)
+            for layer in range(0, self.layers, self.publish_layers):
+                end = min(layer + self.publish_layers, self.layers) * n
+                for first in range(layer * n, end, limit):
+                    self._publish_history_batch(state, request_id, n, first, min(limit, end - first))
+        else:
+            self._publish_unbatched(state, request_id, n)
+        with self._placement_lock:
+            self._check_placement(state, state.pages.values(), True)
+        if state.scope is not None and self.transfer.pull is not None:
+            self.transfer.for_store(state.scope.store).prepare_reads(state.pages.values())
+
+    def _publish_unbatched(self, state, request_id, n):
         for layer in range(self.layers):
-            if self.publish_workers:
-                group = n
-                if self.lifecycle and self.lifecycle.writer is not None:
-                    group = self.lifecycle.write_bytes // self.shape.page_bytes
-                for first in range(0, n, group):
-                    self._publish_layer(state, request_id, layer, min(group, n - first), first)
-                continue
             for page in range(n):
                 start = perf_counter_ns()
                 objects = self._history_objects(request_id, layer, page)
@@ -358,10 +373,6 @@ class ReplayKV:
                     self.counts["created_objects"] += 1
                 self.counts["publish_ns"] += perf_counter_ns() - start
                 del objects, raw
-        with self._placement_lock:
-            self._check_placement(state, state.pages.values(), True)
-        if state.scope is not None and self.transfer.pull is not None:
-            self.transfer.for_store(state.scope.store).prepare_reads(state.pages.values())
 
     def _pack_local(self, state, layer, pages):
         count = 0
@@ -945,7 +956,7 @@ class ReplayKV:
         return {
             **stats, "row_cache": row_cache.stats() if row_cache is not None else None,
             "host_cache": self.cache.stats() if self.cache is not None else None, "cache_phases": phases,
-            "publish_workers": self.publish_workers, "close_batch_size": self.close_batch_size,
+            "publish_workers": self.publish_workers, "publish_layers": self.publish_layers, "close_batch_size": self.close_batch_size,
             "local_copy": self.local_copy if self.local_pinned else None,
             "batch_layer_onload_ns": {kind: {"samples": len(samples), "quantiles": _quantiles(samples)}
                                       for kind, samples in self.onload_samples.items()},

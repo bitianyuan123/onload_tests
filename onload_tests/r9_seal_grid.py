@@ -52,6 +52,11 @@ def grid(case, workload, shared, *, extended=False, trace_limit=0):
         add("g4", "one", SEAL_BATCH_PAGES=4)
         add("g4fence", "g4", REPLAY_SEAL_FENCE=1)
         add("g4d1", "g4", PRIVATE_DATA_RECEIPT=1)
+        add("g4d1fence", "g4d1", REPLAY_SEAL_FENCE=1)
+        if shared.get("env", {}).get("HISPARSE_PUBLISH_WORKERS", 1):
+            add("g4d1layers4", "g4d1", PUBLISH_LAYERS=4)
+            add("g4d1pub4", "g4d1", PUBLISH_WORKERS=4)
+            add("g4d1pub4layers4", "g4d1pub4", PUBLISH_LAYERS=4)
         add("g4nx", "g4d1", SEAL_NX_WORKERS=4)
         add("g4nxfence", "g4nx", REPLAY_SEAL_FENCE=1)
         add("g16nx", "g4nx", SEAL_BATCH_PAGES=16, SEAL_BATCH_POLLS=4)

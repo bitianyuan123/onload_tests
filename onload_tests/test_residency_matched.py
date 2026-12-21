@@ -142,6 +142,15 @@ class MatchedTests(unittest.TestCase):
             self.assertIn("insufficient_distinct_batch_intervals", result["exclusions"])
             self.assertNotIn("no_confirmed_steady_direct_read", result["exclusions"])
             self.assertNotIn("/private/", json.dumps(result))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(matched.main(["compare", "--out", d, "--trial-rows"]), 0)
+            rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual([r["arm"] for r in rows], list(matched.PAIR))
+            self.assertTrue(all(r["plan_id"] == result["plan_id"] and r["phase"] == "r1" for r in rows))
+            self.assertEqual(rows[0]["metrics"]["tokens_per_s"], result["medians"]["staged"]["tokens_per_s"])
+            self.assertNotIn("tail", rows[0])
+            self.assertNotIn("/private/", output.getvalue())
             for phase in ("check", "r1"):
                 path = out / f"{phase}-required.json"
                 row = json.loads(path.read_bytes())

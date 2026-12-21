@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import sys
 from .field_budget import Budget, Deferred, budget_args
 
 ROUTES = {
+    "rounds": ("staged", "rounds", False),
     "packed": ("staged", "packed", False),
     "write": ("required", "owner", False),
     "pull-host": ("staged", "pull", False),
@@ -24,8 +26,8 @@ ROUTES = {
 
 
 def _check_arms(names):
-    if not ({"write", "pull-gpu"} < set(names) <= {"write", "pull-gpu", "packed", "pull-host"}):
-        raise ValueError("require pure write, pull-gpu and at least one of packed or pull-host")
+    if not ({"write", "pull-gpu"} < set(names) <= {"write", "pull-gpu", "rounds", "packed", "pull-host"}):
+        raise ValueError("require pure write, pull-gpu and at least one of rounds, packed or pull-host")
 
 
 def _check_route(name, row):
@@ -76,8 +78,10 @@ def _check_route(name, row):
                 or tx.get("read_pull_staged_pages", 0) != (0 if direct else pages)
                 or row["measured_source_bytes"] is not None):
             raise ValueError(f"{name} incomplete READ accounting")
-    elif name == "packed" and (sdk.get("read_native_calls", 0) <= 0 or row["measured_source_bytes"] != unique):
-        raise ValueError("packed baseline requires exact uncached materialization")
+    elif name in ("rounds", "packed"):
+        if (sdk.get("read_native_calls", 0) <= 0 or row["measured_source_bytes"] != unique
+                or row.get("planned_source_bytes") != unique or row.get("cold_group_bytes") != unique):
+            raise ValueError(f"{name} baseline requires exact uncached materialization")
 
 
 def _rh2d_comparison(rows, diagnostic):
@@ -177,6 +181,9 @@ def review(rows, *, require_rh2d=False, diagnostic=False):
                           cache_drain_ns=row.get("cache_drain_ns"), target_ns=row.get("target_ns"),
                           bar1_prepare_ns=row.get("bar1_prepare_ns"), target_release_ns=row.get("target_release_ns"),
                           sdk_materialized=row["measured_source_bytes"], foreground_read_bytes=fg,
+                          reader={k: sdk.get(k, 0) for k in (
+                              "read_native_calls", "read_native_keys", "read_native_ns", "sparse_copy_bytes",
+                              "sparse_copy_ns", "sparse_contiguous_bytes", "sparse_split_plans")},
                           background_read_bytes=bg, combined_read_bytes=None if fg is None else fg + bg,
                           local_hits=tx.get("read_host_cache_pages", 0), owner_batches=tx.get("read_owner_batches", 0),
                           counters={k: v for k, v in tx.items() if k.startswith(("pull_", "row_"))},
@@ -242,7 +249,10 @@ def main(argv=None):
                 command += ["--step-output", str(args.out / (name + "-steps.jsonl"))]
             report = args.out / (name + ".json")
             with gate.job("arm"), report.open("xb") as out:
-                rc = subprocess.run(command, stdout=out).returncode
+                env = os.environ.copy()
+                if name in ("rounds", "packed", "packed-rows"):
+                    env["HISPARSE_PACKED_INTERVALS"] = "0" if name == "rounds" else "1"
+                rc = subprocess.run(command, stdout=out, env=env).returncode
                 if rc:
                     return 77 if rc == 77 else 1
             rows[name] = json.loads(report.read_bytes())

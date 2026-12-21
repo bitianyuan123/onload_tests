@@ -109,7 +109,7 @@ class TestRowCompare(TestCase):
             compare.review({"packed": _evidence("packed-rows")})
 
     def test_cli_propagates_hybrid_only_to_required_rows(self):
-        def run(command, stdout):
+        def run(command, stdout, env):
             name = command[command.index("--config") + 1]
             self.assertEqual(command[command.index("--pattern") + 1], "sticky")
             self.assertEqual("--hybrid" in command, name in ("pull-gpu-rows", "write-rows"))

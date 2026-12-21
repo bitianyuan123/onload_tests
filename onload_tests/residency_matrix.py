@@ -2,6 +2,7 @@
 import argparse
 from dataclasses import asdict
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -26,7 +27,7 @@ CASES = dict(origin={}, split=dict(layout="split-kv"),
                         cache_warmup_steps=1),
              capacity=dict(requests=8, steps=12, layers=40, context_rows=65536, page_rows=256, heads=8,
                            head_dim=128, hot_rows=64, topk=16, cache_warmup_steps=2))
-TUNABLE = counters.TUNING + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
+TUNABLE = counters.TUNING + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
            "HISPARSE_SCOPED_READS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
            "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_BATCH_ACQUIRE",
            "HISPARSE_DIRECT_DEPTH", "HISPARSE_DIRECT_CONCURRENT",
@@ -93,6 +94,9 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
             opts["env"] = env = {"HISPARSE_PRIVATE_TAIL_BYTES": active * work.layers * page, **env}
         require(env.get("HISPARSE_DIRECT_DEPTH", 1) in (1, 2, 4, 8), "unsupported direct depth")
         require(env.get("HISPARSE_WRITE_PIPELINE", 0) in (0, 1, 2, 4), "unsupported write depth")
+        publish_layers = env.get("HISPARSE_PUBLISH_LAYERS", 1)
+        require(1 <= publish_layers <= 32 and (publish_layers == 1 or env.get("HISPARSE_PUBLISH_WORKERS", 1)),
+                "invalid history publication group")
         chunk = env.get("HISPARSE_SPARSE_CHUNK_BYTES", 0)
         policy = env.get("HISPARSE_READ_POLICY", 0)
         require(chunk < (1 << 63) and env.get("HISPARSE_CHUNK_INDEX_MAX_BPS", 0) <= 10000, "invalid sparse chunk")
@@ -205,7 +209,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
                     "concurrent RH2D requires confirmed CQ isolation and no host cache")
         require(all(env.get(k, 0) in (0, 1) for k in TUNABLE if k not in (
             *counters.SPARSE_TUNING, *counters.STAGED_TUNING,
-            "HISPARSE_PUBLISH_WORKERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
+            "HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
             "HISPARSE_SEAL_TRACE_LIMIT", "HISPARSE_SEAL_BATCH_PAGES", "HISPARSE_SEAL_BATCH_POLLS", "HISPARSE_SEAL_NX_WORKERS", "HISPARSE_TAIL_ARENA",
             "HISPARSE_ASYNC_SEAL_WORKERS", "HISPARSE_ASYNC_SEAL_DEPTH", "HISPARSE_PACK_MAX_COPIES", "HISPARSE_PACK_REUSE_BYTES",
             "HISPARSE_UVA_MIN_SPANS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
@@ -390,6 +394,8 @@ def validate(run, p, phase, arm):
             if opts["host_cache_fill"] == "dualreg":
                 from .staged_fill_probe import validate_counters
                 validate_counters(cache, data["sdk"], run["system_page_bytes"], owner_fill=run["owner_fill"])
+        require(data.get("publish_layers", 1) == opts["env"].get("HISPARSE_PUBLISH_LAYERS", 1),
+                "history publication group differs from plan")
         transfer = data["transfer"]
         require(transfer.get("read_selected_bytes", 0) == data["selected_onload_bytes"]
                 and transfer.get("read_pages", 0) == data["issued_shards"] and not transfer.get("read_rh2d_fallback_pages"),
@@ -581,15 +587,99 @@ def compare(directory):
                 paired_changes=deltas, trials=rows)
 
 
+def _resume_inputs(a, p):
+    from .replay_evidence import _file_sha, _sealed, _TUNING_VARIABLES, resolve_client_options
+
+    key = a.evidence_key_file.read_bytes()
+    require(len(key) >= 32, "invalid site comparison key")
+    config = resolve_client_options(json.loads(a.config.read_bytes())) if p["policies"] else None
+    root = Path(__file__).resolve().parent
+    sources = {str(f): _file_sha(f) for base in (root, root.parent / "hisparse_onload")
+               for f in base.glob("*.py") if not f.name.startswith("test_")}
+    env = {k: v for k, v in os.environ.items() if k not in TUNABLE and
+           (k in _TUNING_VARIABLES or k.startswith(("HISPARSE_", "DS_UB_", "URMA_", "CUDA_", "R9_URMA_"))
+            or k in ("PYTHONPATH", "LD_LIBRARY_PATH", "LD_PRELOAD"))}
+    libraries = {k: _file_sha(env[k]) for k in ("HISPARSE_OPS_LIBRARY", "R9_URMA_LIB") if env.get(k)}
+    affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+    return _sealed(key, "resume-inputs-v1", [p, getattr(a, "group", None), a.consumer_id, a.owner_id,
+                   str(a.out.resolve()), _file_sha(a.deployment_manifest), config, env, affinity, libraries,
+                   sys.executable, sys.version, sources])
+
+
+def _prefix_tag(a, p, inputs, count, peak):
+    from .replay_evidence import _file_sha, _sealed
+
+    require(type(count) is int and 0 < count <= len(p["arms"]), "only verification jobs can be resumed")
+    require(isinstance(peak, dict) and set(peak) <= set(p["arms"]) and
+            all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in peak.values()), "invalid cost data")
+    files = []
+    for i, (phase, arm) in enumerate(p["jobs"]):
+        stem = f"{phase}-{arm}"
+        suffixes = [".json"]
+        if p["diagnostic"]:
+            suffixes.append(".jsonl")
+        if p.get("system_interval_ms"):
+            suffixes.append(".system.jsonl")
+        for suffix in suffixes:
+            path = a.out / (stem + suffix)
+            require(not path.is_symlink() and (path.is_file() if i < count else not path.exists()),
+                    "incomplete prefix or unexpected later capture")
+            if i < count:
+                files.append(_file_sha(path))
+    return _sealed(a.evidence_key_file.read_bytes(), "resume-prefix-v1", [inputs, count, peak, files])
+
+
+def _jobs(a, p, budget):
+    from .field_archive import strict_json
+
+    marker = a.out / ".resume.json"
+    plan_file = a.out / "plan.json"
+    done, inputs = 0, None
+    if getattr(a, "resume", False):
+        saved = strict_json(plan_file.read_bytes())
+        p["trial_id"] = saved["trial_id"]
+        require(_hash(saved) == _hash(p), "resumed plan differs from the original trial")
+        require(marker.is_file() and not marker.is_symlink() and marker.stat().st_size < 4096,
+                "missing or invalid verification checkpoint")
+        state = strict_json(marker.read_bytes())
+        done = state["completed"]
+        inputs = _resume_inputs(a, p)
+        expected = _prefix_tag(a, p, inputs, done, state["peak"])
+        require(hmac.compare_digest(expected, state["tag"]), "resume inputs or captures changed")
+        for phase, arm in p["jobs"][:done]:
+            stem = f"{phase}-{arm}"
+            run = strict_json((a.out / (stem + ".json")).read_bytes())
+            require(run["capture_id"] == _hash([p, stem]), "foreign capture")
+            validate(run, p, phase, arm)
+        budget.peak.update(state["peak"])
+        marker.unlink()
+        print(f"Revalidated {done} completed jobs, resuming the same trial", file=sys.stderr, flush=True)
+    else:
+        a.out.mkdir(mode=0o700, parents=True, exist_ok=False)
+        plan_file.write_text(json.dumps(p, allow_nan=False) + "\n")
+    for i, (phase, arm) in enumerate(p["jobs"][done:], done):
+        try:
+            with budget.job(arm):
+                if inputs is None and budget.limit is not None:
+                    inputs = _resume_inputs(a, p)
+                yield phase, arm
+        except Deferred as exc:
+            if 0 < i <= len(p["arms"]):
+                require(inputs == _resume_inputs(a, p), "site inputs changed during capture")
+                state = dict(completed=i, peak=budget.peak, tag=_prefix_tag(a, p, inputs, i, budget.peak))
+                with marker.open("x") as stream:
+                    json.dump(state, stream, allow_nan=False)
+                exc.args[0].update(resumable=True, completed_total=i)
+            raise
+
+
 def run(a, p):
     if p["policies"]:
         require(a.config and a.consumer_id and a.owner_id and a.consumer_id != a.owner_id,
                 "provide the private config and distinct A/B worker IDs")
     require(a.deployment_manifest and a.evidence_key_file, "provide site evidence")
     budget = Budget(getattr(a, "budget_seconds", None), getattr(a, "deadline_unix", None))
-    a.out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    (a.out / "plan.json").write_text(json.dumps(p, allow_nan=False) + "\n")
-    for phase, arm in p["jobs"]:
+    for phase, arm in _jobs(a, p, budget):
         name = f"{phase}-{arm}"
         output = a.out / (name + ".json")
         cmd = [sys.executable, "-m", "onload_tests.replay", *flags(p, phase, arm), "--output", output,
@@ -602,16 +692,15 @@ def run(a, p):
         env = {k: v for k, v in os.environ.items() if k not in TUNABLE}
         env.update({k: str(v) for k, v in p["policies"].get(arm, {}).get("env", {}).items()})
         env["HISPARSE_CAPTURE_ID"] = _hash([p, name])
-        with budget.job(arm):
-            print("Executing", name, file=sys.stderr, flush=True)
-            if p.get("system_interval_ms"):
-                from .system_observe import run_with_observer
-                status = run_with_observer(cmd, env, a.out / (name + ".jsonl"), a.out / (name + ".system.jsonl"),
-                                           p["system_interval_ms"])
-            else:
-                status = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL).returncode
-            require(status == 0, f"{name} failed on site, excluded from comparison")
-            validate(json.loads(output.read_bytes()), p, phase, arm)
+        print("Executing", name, file=sys.stderr, flush=True)
+        if p.get("system_interval_ms"):
+            from .system_observe import run_with_observer
+            status = run_with_observer(cmd, env, a.out / (name + ".jsonl"), a.out / (name + ".system.jsonl"),
+                                       p["system_interval_ms"])
+        else:
+            status = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL).returncode
+        require(status == 0, f"{name} failed on site, excluded from comparison")
+        validate(json.loads(output.read_bytes()), p, phase, arm)
     return compare(a.out)
 
 
@@ -619,6 +708,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("plan", "run", "compare"))
     budget_args(parser)
+    parser.add_argument("--resume", action="store_true", help="reuse signed verification jobs after exit 75, before any timing jobs")
     parser.add_argument("--arms", default=",".join(ARMS))
     parser.add_argument("--case", choices=CASES, default="origin")
     parser.add_argument("--pinned-copy", choices=("vllm", "spans", "packed"), default="vllm")
@@ -631,6 +721,7 @@ def main(argv=None):
     parser.add_argument("--system-interval-ms", type=int, default=0)
     a = parser.parse_args(argv)
     try:
+        require(not a.resume or a.command == "run", "--resume is for run only")
         require(a.command != "compare" or not a.system_interval_ms, "compare uses the recorded sampling interval")
         require(a.command == "plan" or a.out, "specify --out")
         if a.command == "compare":

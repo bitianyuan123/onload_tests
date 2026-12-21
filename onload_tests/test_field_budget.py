@@ -3,9 +3,11 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -50,6 +52,71 @@ class FieldBudgetTests(TestCase):
             launch.assert_not_called()
             self.assertEqual(budget.inspect(out)["completed"], 0)
 
+    def test_resume_accepts_only_intact_checks_from_same_trial_and_site(self):
+        clock, launched = [0], []
+
+        def replay(cmd, env, stdout):
+            path = Path(cmd[cmd.index("--output") + 1])
+            phase, arm = path.stem.split("-")
+            launched.append(path.stem)
+            p = json.loads((path.parent / "plan.json").read_bytes())
+            row, _ = _capture(p, phase, arm)
+            row["layer_trace_enabled"] = False
+            row["provenance"]["client_id"] = "b" * 64
+            self.assertEqual(row["capture_id"], env["HISPARSE_CAPTURE_ID"])
+            path.write_text(json.dumps(row))
+            clock[0] += 334 if arm == "staged" else 255
+            return SimpleNamespace(returncode=0)
+
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr, \
+                patch.object(budget.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(matrix.subprocess, "run", side_effect=replay):
+            root = Path(tmp)
+            out = root / "trial"
+            marker = out / ".resume.json"
+            (root / "opts").write_text('{"credential": "private"}')
+            (root / "config").write_text(json.dumps(dict(client_options_file=str(root / "opts"))))
+            (root / "site").write_text("{}")
+            (root / "key").write_bytes(b"k" * 32)
+            (root / "work").write_text(json.dumps(dict(requests=1, layers=1, steps=4,
+                max_active=1, batch_size=1, cache_warmup_steps=1, decode_writeback=False)))
+            args = ["run", "--case", "screen", "--rounds", "1", "--workload", str(root / "work"),
+                    "--config", str(root / "config"), "--consumer-id", "a", "--owner-id", "b",
+                    "--deployment-manifest", str(root / "site"), "--evidence-key-file", str(root / "key"),
+                    "--out", str(out)]
+            self.assertEqual(matched.main([*args, "--budget-seconds", "600"]), 75, stderr.getvalue())
+            self.assertTrue(json.loads(stderr.getvalue().splitlines()[-1])["resumable"])
+            self.assertNotIn("private", marker.read_text())
+            plan = (out / "plan.json").read_bytes()
+            resume = [*args, "--resume", "--budget-seconds", "3600"]
+            self.assertEqual(matched.main([*resume, "--rounds", "3"]), 1)
+            for path in (root / "site", root / "opts", root / "key", out / "check-staged.json"):
+                with self.subTest(path=path):
+                    original = path.read_bytes()
+                    path.write_bytes(b'{"changed":true}' if path.name == "opts" else original + b" ")
+                    self.assertEqual(matched.main(resume), 1)
+                    path.write_bytes(original)
+            with patch.dict(os.environ, CUDA_VISIBLE_DEVICES="different"):
+                self.assertEqual(matched.main(resume), 1)
+            unexpected = out / "r1-required.json"
+            unexpected.write_text("{}")
+            self.assertEqual(matched.main(resume), 1)
+            unexpected.unlink()
+            self.assertEqual(matched.main([*resume, "--budget-seconds", "300"]), 75)
+            self.assertEqual(launched, ["check-staged", "check-required"])
+            self.assertEqual(matched.main(resume), 0, stderr.getvalue())
+            self.assertEqual(json.loads(stdout.getvalue())["status"], "EXPLORATORY_ONLY")
+            self.assertEqual((out / "plan.json").read_bytes(), plan)
+            self.assertFalse(marker.exists())
+            self.assertEqual(matched.main(resume), 1)
+            self.assertEqual(launched, ["check-staged", "check-required", "r1-staged", "r1-required"])
+
+            # A break between timed arms would invalidate their pairing.
+            out = root / "partial"
+            self.assertEqual(matched.main([*args[:-1], str(out), "--budget-seconds", "950"]), 75)
+            self.assertFalse((out / ".resume.json").exists())
+            self.assertTrue((out / "r1-staged.json").is_file())
+
     def test_shortened_plan_and_exploratory_comparison(self):
         screen = matched.plan("screen", rounds=1)
         self.assertEqual(len(screen["jobs"]), 4)
@@ -71,12 +138,15 @@ class FieldBudgetTests(TestCase):
                 row["provenance"]["client_id"] = "b" * 64
                 path = root / f"{phase}-{arm}.json"
                 if (phase, arm) == ("check", "staged"):
-                    data = dict(row["data"], onload_ns=1000000, decode_written_bytes=256, decode_committed_bytes=4096)
+                    data = dict(row["data"], onload_ns=1000000, verification_ns=125000,
+                                decode_written_bytes=256, decode_committed_bytes=4096)
                     path.write_text(json.dumps(dict(row, data=data)))
                     report = budget.inspect(root)
                     self.assertEqual(report["unpriced_jobs"], {"required": 2})
                     self.assertEqual(report["completed"], 1)
                     self.assertEqual(report["captures"][0]["onload_s"], .001)
+                    self.assertEqual(report["captures"][0]["verification_s"], .000125)
+                    self.assertEqual(report["captures"][0]["verified_attention_outputs"], 4)
                     self.assertEqual(report["captures"][0]["committed_over_new_kv"], 16)
                 path.write_text(json.dumps(row))
             report = matched.review(root)

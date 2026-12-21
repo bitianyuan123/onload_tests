@@ -117,6 +117,7 @@ class DeferredSeals:
         self.pending = []
         self.age = 0
         self.jobs = deque()
+        self.inflight = 0
         self.executor = None
         self.failure = None
         self.held = 0
@@ -128,47 +129,60 @@ class DeferredSeals:
         return mode == "staged" or (mode == "required" and self.allow_direct)
 
     def _complete(self, job):
-        future, tail, install, position = job
-        tx = tail.transfer
-        start = perf_counter_ns() if tx.profile else 0
+        future, pages = job
+        start = perf_counter_ns() if pages[0][0].transfer.profile else 0
         try:
             while True:
                 try:
-                    if position is None:
-                        ref, cost = future.result()
-                    else:
-                        refs, cost, prepared = future.result()
-                        ref = refs[position]
-                        if position:
-                            cost = 0
+                    result = future.result()
                     break
                 except BaseException as exc:
                     if future.done():
                         raise
                     self.failure = self.failure or type(exc).__name__
-            if ref.size != tail.size:
-                raise ValueError("decode seal size changed")
-            install(ref)
-            if self.trace_limit:
-                marker = self._marks.pop(id(tail), None)
-                if marker is not None:
-                    marker["installed_ns"] = perf_counter_ns()
-            if tx.profile:
-                with tx._lock:
-                    tx._counts["seal_commit_ns"] += cost
-                    tx._counts["seal_confirmed"] += 1
-                    if position == 0:
-                        tx._counts["seal_prepare_ns"] += prepared
-                        tx._counts["seal_batch_groups"] += 1
-                        tx._counts["seal_batch_pages"] += len(refs)
+            if len(pages) == 1:
+                ref, cost = result
+                refs = (ref,)
+            else:
+                refs, cost, prepared = result
         except BaseException as exc:
-            if self.failure is None:
-                self.failure = type(exc).__name__
-        finally:
-            self.held -= tail.size
-            if tx.profile:
-                with tx._lock:
-                    tx._counts["seal_wait_ns"] += perf_counter_ns() - start
+            self.failure = self.failure or type(exc).__name__
+            refs = None
+
+        for position, (tail, install) in enumerate(pages):
+            tx = tail.transfer
+            if position and tx.profile:
+                start = perf_counter_ns()
+            installed = False
+            try:
+                if refs is None:
+                    continue
+                ref = refs[position]
+                if ref.size != tail.size:
+                    raise ValueError("decode seal size changed")
+                install(ref)
+                installed = True
+                if self.trace_limit:
+                    marker = self._marks.pop(id(tail), None)
+                    if marker is not None:
+                        marker["installed_ns"] = perf_counter_ns()
+            except BaseException as exc:
+                self.failure = self.failure or type(exc).__name__
+            finally:
+                self.inflight -= 1
+                self.held -= tail.size
+                if tx.profile:
+                    with tx._lock:
+                        counts = tx._counts
+                        counts["seal_wait_ns"] += perf_counter_ns() - start
+                        if installed:
+                            counts["seal_confirmed"] += 1
+                        if installed and not position:
+                            counts["seal_commit_ns"] += cost
+                            if len(pages) > 1:
+                                counts["seal_prepare_ns"] += prepared
+                                counts["seal_batch_groups"] += 1
+                                counts["seal_batch_pages"] += len(pages)
 
     def _flush(self):
         if not self.pending:
@@ -195,8 +209,8 @@ class DeferredSeals:
             self.held -= sum(tail.size for tail, _, _ in entries)
             _abort_group(entries)
             raise
-        for i, (tail, _, install) in enumerate(entries):
-            self.jobs.append((future, tail, install, i if len(entries) > 1 else None))
+        self.jobs.append((future, tuple((tail, install) for tail, _, install in entries)))
+        self.inflight += len(entries)
 
     def _fail(self, exc):
         self.failure = self.failure or type(exc).__name__
@@ -221,7 +235,7 @@ class DeferredSeals:
     def _reap(self, drain=False, transfer=None):
         for _ in range(len(self.jobs)):
             job = self.jobs.popleft()
-            if (drain and (transfer is None or job[1].transfer is transfer)) or job[0].done():
+            if job[0].done() or (drain and (transfer is None or any(tail.transfer is transfer for tail, _ in job[1]))):
                 self._complete(job)
             else:
                 self.jobs.append(job)
@@ -249,7 +263,7 @@ class DeferredSeals:
             if self.pending and self.pending[0][0].transfer.store.sealed_batch_domain != domain:
                 self._flush()
         while (self.jobs or self.pending) and (
-                len(self.jobs) + len(self.pending) >= self.depth or self.held + tail.size > store.window_bytes // 4
+                self.inflight + len(self.pending) >= self.depth or self.held + tail.size > store.window_bytes // 4
                 or store.window_bytes - store.window_used < tail.size):
             self._flush()
             before = perf_counter_ns() if tx.profile else 0
@@ -288,7 +302,7 @@ class DeferredSeals:
                 counts["seal_enqueue_ns"] += perf_counter_ns() - start
                 counts["seal_inline" if inline else "seal_submitted"] += 1
                 counts["seal_borrowed_bytes" if borrow else "seal_copy_bytes"] += tail.size
-                counts["seal_peak"] = max(counts["seal_peak"], len(self.jobs) + len(self.pending))
+                counts["seal_peak"] = max(counts["seal_peak"], self.inflight + len(self.pending))
                 if inline:
                     counts["seal_commit_ns"] += cost
 

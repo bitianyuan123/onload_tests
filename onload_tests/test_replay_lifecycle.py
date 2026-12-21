@@ -143,14 +143,14 @@ class ReplayLifecycleTests(unittest.TestCase):
 
     def test_failed_publication_closes_partial_request_and_all_peers(self):
         kv = self.backend()
-        write = kv._publish_layer
+        write = kv._publish_history_batch
 
         def fail_after_partial(state, rid, *args):
             write(state, rid, *args)
             if rid == 0:
                 raise OSError("lost receipt")
 
-        with (patch.object(kv, "_publish_layer", fail_after_partial),
+        with (patch.object(kv, "_publish_history_batch", fail_after_partial),
               patch.object(kv, "layer", side_effect=AssertionError("premature attention")),
               self.assertRaisesRegex(OSError, "lost receipt")):
             run_replay(self.spec, kv, max_active=2, batch_size=1)

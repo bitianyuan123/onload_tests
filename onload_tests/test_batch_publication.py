@@ -47,6 +47,64 @@ class BatchPublicationTests(unittest.TestCase):
                 self.assertFalse(client.objects)
         self.assertEqual(len(set(signatures)), 1)
 
+    def test_cross_layer_publication_respects_split_order_and_window(self):
+        spec = ReplaySpec(requests=2, steps=3, context_rows=12, layers=5, topk=4, hot_rows=8,
+                          pattern="controlled", miss_count=2)
+        shape = KVShape(4, 1, 2, layout="split-kv")
+        signatures = set()
+        for layers, window, groups in ((1, 32, 5), (4, 32, 2), (4, 5, 4)):
+            options = dict(HISPARSE_PUBLISH_WORKERS="2", HISPARSE_PUBLISH_LAYERS=str(layers),
+                           HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_INTEGRITY_MODE="1", HISPARSE_PROFILE="1")
+            with self.subTest(layers=layers, window=window), patch.dict(os.environ, options):
+                client = NativeKVFixture()
+                store = fixture_store(window * shape.page_bytes, client=client)
+                kv = ReplayKV(shape, context_rows=12, layers=5, hot_rows=8, store=store)
+                try:
+                    replay = run_replay(spec, kv, max_active=1, batch_size=1)
+                finally:
+                    kv.close()
+                stats = kv.stats()
+                signatures.add((replay["trace_id"], replay["batch_schedule_id"], stats["selected_onload_bytes"]))
+                self.assertEqual(stats["created_objects"], 60)
+                self.assertEqual(stats["verified_attention_outputs"], 30)
+                self.assertEqual(stats["publish_layers"], layers)
+                self.assertEqual(stats["sdk"]["write_confirm_calls"], 2 * groups)
+                self.assertEqual(stats["sdk"]["write_intent_verify_calls"], 2 * groups)
+                self.assertEqual(stats["sdk"]["write_data_receipts"], 60)
+                self.assertLessEqual(store.peak_window_bytes, store.window_bytes)
+                self.assertFalse(client.objects or store.window_used)
+        self.assertEqual(len(signatures), 1)
+
+    def test_origin_history_batch_confirmation_count(self):
+        shape = KVShape(16, 2, 32, "float16")
+        for layers, workers in ((1, 1), (4, 1), (1, 4), (4, 4)):
+            with self.subTest(layers=layers, workers=workers), patch.dict(os.environ,
+                    HISPARSE_PROFILE="1", HISPARSE_PUBLISH_WORKERS=str(workers), HISPARSE_PUBLISH_LAYERS=str(layers),
+                    HISPARSE_PRIVATE_DATA_RECEIPT="1", HISPARSE_INTEGRITY_MODE="1"):
+                client = NativeKVFixture()
+                store = fixture_store(1 << 20, client=client)
+                kv = ReplayKV(shape, context_rows=512, layers=4, hot_rows=16, store=store)
+                try:
+                    kv.admit(0)
+                    self.assertEqual(len(kv.requests[0].pages), 128)
+                finally:
+                    kv.close()
+                snapshot = store.profile_snapshot()
+                for key in ("commits", "write_intent_set_calls", "write_data_set_calls"):
+                    self.assertEqual(snapshot[key], 128)
+                for key in ("write_intent_verify_calls", "write_confirm_calls"):
+                    self.assertEqual(snapshot[key], 4 // layers)
+                self.assertEqual(snapshot["write_confirm_bytes"], 524288)
+                self.assertEqual(store.peak_window_bytes, layers * 131072)
+                self.assertFalse(client.objects or store.window_used)
+
+    def test_invalid_history_grouping(self):
+        for layers, workers in ((0, 1), (33, 1), (2, 0)):
+            with self.subTest(layers=layers, workers=workers), patch.dict(os.environ,
+                    HISPARSE_PUBLISH_LAYERS=str(layers), HISPARSE_PUBLISH_WORKERS=str(workers)):
+                with self.assertRaisesRegex(ValueError, "PUBLISH_LAYERS"):
+                    ReplayKV(KVShape(2, 1, 2), context_rows=4, layers=1, hot_rows=2, store=fixture_store(128))
+
     def test_legacy_sdk_and_malformed_batch(self):
         client = NativeKVFixture()
         store = fixture_store(128, client=client)

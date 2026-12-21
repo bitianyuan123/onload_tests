@@ -85,9 +85,10 @@ def inspect(directory):
         totals["wall_s"] += wall
         totals["check_s" if phase == "check" else "trial_s"] += wall
         phases = {k[:-3] + "_s": round(data[k] / 1e9, 6) for k in (
-            "publish_ns", "onload_ns", "decode_writeback_ns", "release_pool_ns") if k in data}
-        phases.update({k: data[k] for k in ("decode_commits", "decode_tail_updates", "decode_written_bytes",
-                                              "decode_committed_bytes") if k in data})
+            "publish_ns", "onload_ns", "attention_ns", "verification_ns", "decode_writeback_ns",
+            "release_pool_ns") if k in data}
+        phases.update({k: data[k] for k in ("verified_attention_outputs", "decode_commits", "decode_tail_updates",
+                                              "decode_written_bytes", "decode_committed_bytes") if k in data})
         if data.get("decode_written_bytes") and "decode_committed_bytes" in data:
             phases["committed_over_new_kv"] = data["decode_committed_bytes"] / data["decode_written_bytes"]
         q = data.get("residency_timings", {}).get("onload_ns", {})

@@ -1,12 +1,12 @@
 import os
-from threading import get_ident
+from threading import Event, get_ident
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from hisparse_onload import PageTransfer, RowLayout
 from hisparse_onload.async_seal import DeferredSeals
 from hisparse_onload.pull_transport import PullTransport
-from hisparse_onload.testing import NativeKVFixture, fixture_store
+from hisparse_onload.testing import NativeKVFixture, fixture_store, load_test_sdk
 from .r9_seal_grid import grid
 from .r9_seal_probe import run
 from .residency_matrix import plan
@@ -98,7 +98,8 @@ class GroupTests(TestCase):
         self.assertFalse(self.client.objects)
         self.submit(1)
         self.queue.poll()
-        self.assertEqual(len(self.queue.jobs), 2)
+        self.assertEqual(self.queue.inflight + len(self.receipts), 2)
+        self.assertFalse(self.queue.pending)
         self.submit(2)
         self.queue.drain(transfer=self.writers[2])
         self.queue.close()
@@ -108,6 +109,92 @@ class GroupTests(TestCase):
         self.assertEqual(sdk["write_receipt_verify_calls"], 2)
         self.assertEqual(sdk["write_intent_verify_calls"], 2)
         self.assertFalse(self.queue.nx_pool)
+
+    def test_one_poll_and_one_completion_per_group_keep_per_page_budget(self):
+        self.start(HISPARSE_SEAL_TRACE_LIMIT="4")
+        writer = self.writers[0].store
+        ready, release = Event(), Event()
+        commit = writer.commit_sealed_batch
+
+        def blocked(*args, **kwargs):
+            ready.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return commit(*args, **kwargs)
+
+        with patch.object(writer, "commit_sealed_batch", blocked):
+            try:
+                for i in range(4):
+                    self.submit(i)
+                self.assertTrue(ready.wait(2))
+                self.assertEqual((len(self.queue.jobs), self.queue.inflight, self.queue.held), (1, 4, 16))
+                future = self.queue.jobs[0][0]
+                with patch.object(future, "done", wraps=future.done) as done, \
+                        patch.object(future, "result", wraps=future.result) as result:
+                    self.queue.poll()
+                    done.assert_called_once()
+                    result.assert_not_called()
+                    release.set()
+                    self.queue.drain(transfer=self.writers[-1])
+                    result.assert_called_once()
+            finally:
+                release.set()
+                self.queue.close()
+        self.assertEqual(self.queue.inflight, 0)
+        self.assertEqual(self.tx.stats()["seal_peak"], 4)
+        self.assertTrue(all(p["installed_ns"] for p in self.queue.trace[0]["pages"]))
+        self.check(4)
+
+    def test_backpressure_waits_for_one_full_group_and_drain_skips_unrelated_group(self):
+        self.start(HISPARSE_SEAL_BATCH_PAGES="2", HISPARSE_ASYNC_SEAL_DEPTH="2")
+        writer = self.writers[0].store
+        ready, release = Event(), Event()
+        commit = writer.commit_sealed_batch
+
+        def blocked(*args, **kwargs):
+            ready.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return commit(*args, **kwargs)
+
+        from concurrent.futures import wait
+
+        def unblock(futures, **kwargs):
+            submitted = list(futures)
+            self.assertEqual(len(submitted), 1)
+            release.set()
+            return wait(submitted, **kwargs)
+
+        with patch.object(writer, "commit_sealed_batch", blocked), patch("hisparse_onload.async_seal.wait", unblock):
+            try:
+                self.submit(0)
+                self.submit(1)
+                self.assertTrue(ready.wait(2))
+                self.queue.drain(transfer=self.writers[2])
+                self.assertFalse(self.receipts)
+                self.assertEqual(self.queue.inflight, 2)
+                self.submit(2)
+                self.assertEqual(len(self.receipts), 2)
+                self.submit(3)
+            finally:
+                release.set()
+                self.queue.close()
+        self.check(4)
+        self.assertEqual(self.tx.stats()["seal_backpressure_events"], 1)
+        self.assertEqual(self.tx.stats()["seal_peak"], 2)
+
+    def test_failed_install_reports_failure_and_releases_group(self):
+        self.start()
+        self.receipts = Mock()
+        self.receipts.append.side_effect = [None, ValueError(), None, None]
+        for i in range(4):
+            self.submit(i)
+        with self.assertRaisesRegex(RuntimeError, "seal failed"):
+            self.queue.close()
+        self.assertEqual(self.receipts.append.call_count, 4)
+        self.assertEqual(self.tx.stats()["seal_confirmed"], 3)
+        self.assertEqual(self.queue.inflight, 0)
+        self.assertFalse(self.queue.held or self.root.window_used)
 
     def test_lost_group_reply_checks_each_request(self):
         self.start()
@@ -175,7 +262,37 @@ class GroupTests(TestCase):
             self.assertEqual(len(results), 2)
             self.assertEqual(results[0]["verified"], 4)
             self.assertEqual(results[0]["write_data_set_calls"], 2 if multi else 4)
+            if multi:
+                self.assertEqual(results[0]["timed_sdk_calls"], 6 if receipt else 10)
             self.assertFalse(client.objects)
+
+    def test_probe_integrity_override_and_timed_logical_calls(self):
+        def open_fixture(options, *, host_only):
+            self.assertTrue(host_only)
+            return load_test_sdk().HiSparseStore(client, 131072, namespace=options["namespace"],
+                                                 profile=options["profile"], integrity_mode=options["integrity_mode"])
+
+        schedules = [(1, 1, False), (1, 1, True), (4, 1, True), (4, 4, True), (16, 4, True)]
+        for mode, totals in (("strict", (80, 48, 36, 36, 33)), ("standard", (96, 64, 40, 40, 34))):
+            previous = "standard" if mode == "strict" else "strict"
+            config = dict(integrity_mode=previous)
+            for (group, workers, receipt), total in zip(schedules, totals, strict=True):
+                client = Owner()
+                with self.subTest(mode=mode, group=group, workers=workers, receipt=receipt), \
+                        patch("onload_tests.r9_seal_probe.open_store", open_fixture):
+                    row, = run(config, pages=16, group=group, workers=workers, rounds=1, page_bytes=4096,
+                               receipt=receipt, multi=False, integrity_mode=mode)
+                    self.assertEqual(row["integrity_mode"], mode)
+                    self.assertEqual(row["timed_sdk_calls"], total)
+                    self.assertEqual(row["write_confirm_calls"], 16 // group if mode == "standard" else 0)
+                    self.assertEqual(row["write_confirm_bytes"], 65536 if mode == "standard" else 0)
+                    self.assertEqual(row["write_confirm_ns"] > 0, mode == "standard")
+                    self.assertFalse(client.objects)
+                    self.assertEqual(config["integrity_mode"], previous)
+        with patch("onload_tests.r9_seal_probe.open_store", open_fixture):
+            row, = run({"integrity_mode": "standard"}, pages=1, group=1, workers=1, rounds=1, page_bytes=64,
+                       receipt=False, multi=False)
+        self.assertEqual((row["integrity_mode"], row["timed_sdk_calls"]), ("standard", 6))
 
     def test_window_pressure_flushes_partial_group(self):
         self.start()
@@ -204,6 +321,12 @@ class GroupTests(TestCase):
             for arm in ("staged", "required"):
                 self.assertEqual(cases["g16nx"][arm]["env"]["HISPARSE_SEAL_BATCH_POLLS"], 4)
                 self.assertEqual(cases["g4multipin"][arm]["env"]["HISPARSE_TAIL_ARENA"], 2)
+                self.assertEqual(cases["g4d1layers4"][arm]["env"],
+                                 {**cases["g4d1"][arm]["env"], "HISPARSE_PUBLISH_LAYERS": 4})
+                self.assertEqual(cases["g4d1pub4layers4"][arm]["env"],
+                                 {**cases["g4d1layers4"][arm]["env"], "HISPARSE_PUBLISH_WORKERS": 4})
+                self.assertEqual(cases["g4d1fence"][arm]["env"],
+                                 {**cases["g4d1"][arm]["env"], "HISPARSE_REPLAY_SEAL_FENCE": 1})
         traces = grid("screen", {}, {}, extended=True, trace_limit=12)
         self.assertEqual(traces["g16nx"]["required"]["env"]["HISPARSE_SEAL_TRACE_LIMIT"], 12)
         with self.assertRaises(ValueError):
