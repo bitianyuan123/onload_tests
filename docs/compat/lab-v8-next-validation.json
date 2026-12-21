@@ -1,0 +1,605 @@
+{
+  "code": "b9602e791f5eca28beca7d0e2a8910b9cc7cc717",
+  "scope": "CPU Worker replay and host profiling only. No physical GPU, UDMA, real device CQ or ARM SPE test. The graph and GPU kernels were cross-built, not executed.",
+  "lab": "45fe4a1ccdae192987f0ef3e867b910e5b80cce5",
+  "vllm": "31c9d6cc8950172e767c019109c39cbb39944166",
+  "archive_stats_sha256": "96b85bb38aa5769814c0542aeabec0b2cd7d5662d82b54967073de0a70bfb122",
+  "sdk_suites": {
+    "v8": {
+      "sdk_revision": "5c50cdd14138aab4a429ae292067805af2327e1b",
+      "passed": 373,
+      "skipped": 28,
+      "subtests_passed": 265
+    },
+    "b089": {
+      "sdk_revision": "a6a85130efbbafa4f3455691986e394bf471041f",
+      "passed": 372,
+      "skipped": 29,
+      "subtests_passed": 265
+    },
+    "mainline": {
+      "sdk_revision": "a752d93c62b68345120607ee5621987c4ad1583e",
+      "passed": 372,
+      "skipped": 29,
+      "subtests_passed": 265
+    },
+    "r9-b089": {
+      "sdk_revision": "e4abc8c60d0808ece9b27cb0b581005e8e406cff",
+      "passed": 373,
+      "skipped": 28,
+      "subtests_passed": 265
+    },
+    "r9-mainline": {
+      "sdk_revision": "3cc528f1c426a578e22ccb9f16acde42eea6710b",
+      "passed": 373,
+      "skipped": 28,
+      "subtests_passed": 265
+    }
+  },
+  "test_selection": "pytest -q -rs onload_tests/test_lab*.py onload_tests/test_{packed_reads,write_pipeline,cache_groups}.py with each SDK hisparse.py; CUDA device tests skipped, plus R9-only test on the two Lab SDKs. No performance override in the test environment.",
+  "build": {
+    "host": "Release + HISPARSE_WITH_LAB_PLAN and URMA headers, CTest passed",
+    "mock": "lab_urma_check.sh passed, including 300 generic/compact comparisons, OOO, drain and CQE faults",
+    "armv9_a": "cross compile only, -Wall -Wextra -Werror, no run",
+    "arm_objects": [
+      "arm-batch",
+      "arm-lab_issuer",
+      "arm-lab_issuer_io",
+      "arm-lab_notify",
+      "arm-plan",
+      "arm-refill",
+      "arm-rows"
+    ],
+    "cuda": "SM89 CUDA 13 CMake and 12.8 standalone (build-only glibc math compatibility includes); gate and queue 3 passed, 17 hardware skips per build"
+  },
+  "controls": [
+    {
+      "budget_bytes": 37440,
+      "actual_rows": 64,
+      "steps": 128,
+      "cold_only": 128,
+      "mixed": 0,
+      "hot": 0,
+      "gpu_hit_rows": 0,
+      "gpu_miss_rows": 14101,
+      "direct_bytes": 8234984,
+      "arms": [
+        {
+          "arm": "queue",
+          "direct_issuer_batches": 0,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 0,
+          "gpu_notice_calls": 128
+        },
+        {
+          "arm": "early",
+          "direct_issuer_batches": 0,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 512,
+          "gpu_notice_calls": 128
+        },
+        {
+          "arm": "issuer",
+          "direct_issuer_batches": 128,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 0,
+          "gpu_notice_calls": 128
+        },
+        {
+          "arm": "overlap",
+          "direct_issuer_batches": 128,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 512,
+          "gpu_notice_calls": 128
+        }
+      ]
+    },
+    {
+      "budget_bytes": 74880,
+      "actual_rows": 128,
+      "steps": 128,
+      "cold_only": 2,
+      "mixed": 126,
+      "hot": 0,
+      "gpu_hit_rows": 6664,
+      "gpu_miss_rows": 7437,
+      "direct_bytes": 4343208,
+      "arms": [
+        {
+          "arm": "queue",
+          "direct_issuer_batches": 0,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 0,
+          "gpu_notice_calls": 128
+        },
+        {
+          "arm": "early",
+          "direct_issuer_batches": 0,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 512,
+          "gpu_notice_calls": 128
+        },
+        {
+          "arm": "issuer",
+          "direct_issuer_batches": 128,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 0,
+          "gpu_notice_calls": 128
+        },
+        {
+          "arm": "overlap",
+          "direct_issuer_batches": 128,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 512,
+          "gpu_notice_calls": 128
+        }
+      ]
+    },
+    {
+      "budget_bytes": 112320,
+      "actual_rows": 192,
+      "steps": 128,
+      "cold_only": 2,
+      "mixed": 94,
+      "hot": 32,
+      "gpu_hit_rows": 11733,
+      "gpu_miss_rows": 2368,
+      "direct_bytes": 1382912,
+      "arms": [
+        {
+          "arm": "queue",
+          "direct_issuer_batches": 0,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 0,
+          "gpu_notice_calls": 96
+        },
+        {
+          "arm": "early",
+          "direct_issuer_batches": 0,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 384,
+          "gpu_notice_calls": 96
+        },
+        {
+          "arm": "issuer",
+          "direct_issuer_batches": 96,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 0,
+          "gpu_notice_calls": 96
+        },
+        {
+          "arm": "overlap",
+          "direct_issuer_batches": 96,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 384,
+          "gpu_notice_calls": 96
+        }
+      ]
+    },
+    {
+      "budget_bytes": 262144,
+      "actual_rows": 448,
+      "steps": 128,
+      "cold_only": 2,
+      "mixed": 3,
+      "hot": 123,
+      "gpu_hit_rows": 13413,
+      "gpu_miss_rows": 688,
+      "direct_bytes": 401792,
+      "arms": [
+        {
+          "arm": "queue",
+          "direct_issuer_batches": 0,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 0,
+          "gpu_notice_calls": 5
+        },
+        {
+          "arm": "early",
+          "direct_issuer_batches": 0,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 20,
+          "gpu_notice_calls": 5
+        },
+        {
+          "arm": "issuer",
+          "direct_issuer_batches": 5,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 0,
+          "gpu_notice_calls": 5
+        },
+        {
+          "arm": "overlap",
+          "direct_issuer_batches": 5,
+          "gpu_status_calls": 0,
+          "gpu_credit_bytes": 20,
+          "gpu_notice_calls": 5
+        }
+      ]
+    }
+  ],
+  "output_sha256_cpu_reference": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+  "write_cases": {
+    "local-overlap": {
+      "page_transfer": {
+        "write_base_read_bytes": 1160640,
+        "write_base_cache_hits": 0,
+        "write_base_cache_hit_bytes": 0,
+        "commits": 32,
+        "committed_bytes": 1198080,
+        "write_data_receipts": 0
+      },
+      "background_snapshots": {
+        "acknowledged": 0,
+        "commits": 0,
+        "frozen_bytes": 0
+      },
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": false,
+        "keys": 288,
+        "live_sample": 6,
+        "probed_keys": 288,
+        "remaining": 0,
+        "versions": 96
+      }
+    },
+    "local-overlap-async": {
+      "page_transfer": {
+        "write_base_read_bytes": 0,
+        "write_base_cache_hits": 0,
+        "write_base_cache_hit_bytes": 0,
+        "commits": 32,
+        "committed_bytes": 1198080,
+        "write_data_receipts": 0
+      },
+      "background_snapshots": {
+        "acknowledged": 32,
+        "commits": 32,
+        "frozen_bytes": 1198080
+      },
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": false,
+        "keys": 288,
+        "live_sample": 6,
+        "probed_keys": 288,
+        "remaining": 0,
+        "versions": 96
+      }
+    },
+    "local-overlap-base": {
+      "page_transfer": {
+        "write_base_read_bytes": 0,
+        "write_base_cache_hits": 31,
+        "write_base_cache_hit_bytes": 1160640,
+        "commits": 32,
+        "committed_bytes": 1198080,
+        "write_data_receipts": 0
+      },
+      "background_snapshots": {
+        "acknowledged": 0,
+        "commits": 0,
+        "frozen_bytes": 0
+      },
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": false,
+        "keys": 288,
+        "live_sample": 6,
+        "probed_keys": 288,
+        "remaining": 0,
+        "versions": 96
+      }
+    },
+    "local-overlap-base-receipt": {
+      "page_transfer": {
+        "write_base_read_bytes": 0,
+        "write_base_cache_hits": 31,
+        "write_base_cache_hit_bytes": 1160640,
+        "commits": 32,
+        "committed_bytes": 1198080,
+        "write_data_receipts": 32
+      },
+      "background_snapshots": {
+        "acknowledged": 0,
+        "commits": 0,
+        "frozen_bytes": 0
+      },
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": true,
+        "keys": 192,
+        "live_sample": 4,
+        "probed_keys": 288,
+        "remaining": 0,
+        "versions": 96
+      }
+    },
+    "local-overlap-checkpoints": {
+      "page_transfer": {
+        "write_base_read_bytes": 0,
+        "write_base_cache_hits": 0,
+        "write_base_cache_hit_bytes": 0,
+        "commits": 8,
+        "committed_bytes": 299520,
+        "write_data_receipts": 0
+      },
+      "background_snapshots": {
+        "acknowledged": 32,
+        "commits": 8,
+        "frozen_bytes": 299520
+      },
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": false,
+        "keys": 216,
+        "live_sample": 6,
+        "probed_keys": 216,
+        "remaining": 0,
+        "versions": 72
+      }
+    },
+    "local-overlap-private": {
+      "page_transfer": {
+        "write_base_read_bytes": 0,
+        "write_base_cache_hits": 0,
+        "write_base_cache_hit_bytes": 0,
+        "commits": 1,
+        "committed_bytes": 37440,
+        "write_data_receipts": 0
+      },
+      "background_snapshots": {
+        "acknowledged": 32,
+        "commits": 1,
+        "frozen_bytes": 37440
+      },
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": false,
+        "keys": 195,
+        "live_sample": 6,
+        "probed_keys": 195,
+        "remaining": 0,
+        "versions": 65
+      }
+    },
+    "local-overlap-receipt": {
+      "page_transfer": {
+        "write_base_read_bytes": 1160640,
+        "write_base_cache_hits": 0,
+        "write_base_cache_hit_bytes": 0,
+        "commits": 32,
+        "committed_bytes": 1198080,
+        "write_data_receipts": 32
+      },
+      "background_snapshots": {
+        "acknowledged": 0,
+        "commits": 0,
+        "frozen_bytes": 0
+      },
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": true,
+        "keys": 192,
+        "live_sample": 4,
+        "probed_keys": 288,
+        "remaining": 0,
+        "versions": 96
+      }
+    }
+  },
+  "two_worker_scope": "Two real isolated B089 worker processes on one host with local etcd, existing compiled DS binaries, pinned Python SDK surfaces, CPU tensors and mock URMA provider. Counts below are software-protocol evidence. The earlier integration runs predate the optional backoff and credit-yield adjustment.",
+  "two_worker": [
+    {
+      "sdk": "b089",
+      "source": "pool",
+      "tail": "commit",
+      "snapshots": null,
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "direct_bytes": 4343208,
+      "direct_control_calls": 0,
+      "direct_issuer_batches": 128,
+      "direct_wr_count": 12573,
+      "direct_cqe_count": 12573,
+      "gpu_miss_rows": 7437,
+      "source_copy_at_setup": 0,
+      "private_base_hits": null
+    },
+    {
+      "sdk": "b089",
+      "source": "pool",
+      "tail": "private",
+      "snapshots": 8,
+      "reclaim": {
+        "clients": 2,
+        "keys": 216,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 72
+      },
+      "direct_bytes": 4343208,
+      "direct_control_calls": 0,
+      "direct_issuer_batches": 128,
+      "direct_wr_count": 12573,
+      "direct_cqe_count": 12573,
+      "gpu_miss_rows": 7437,
+      "source_copy_at_setup": 0,
+      "private_base_hits": null
+    },
+    {
+      "sdk": "b089",
+      "source": "arena",
+      "tail": "commit",
+      "snapshots": null,
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "direct_bytes": 4343208,
+      "direct_control_calls": 0,
+      "direct_issuer_batches": 128,
+      "direct_wr_count": 12573,
+      "direct_cqe_count": 12573,
+      "gpu_miss_rows": 7437,
+      "source_copy_at_setup": 2396160,
+      "private_base_hits": null
+    },
+    {
+      "sdk": "b089",
+      "source": "local-lease",
+      "tail": "commit",
+      "snapshots": null,
+      "reclaim": {
+        "versions": 96,
+        "keys": 288,
+        "clients": 2,
+        "live_sample": 6,
+        "remaining": 0
+      },
+      "direct_bytes": 4343208,
+      "direct_control_calls": 0,
+      "direct_issuer_batches": 128,
+      "direct_wr_count": 0,
+      "direct_cqe_count": 0,
+      "gpu_miss_rows": 7437,
+      "source_copy_at_setup": null,
+      "private_base_hits": null
+    },
+    {
+      "sdk": "v8",
+      "source": "pool",
+      "tail": "commit",
+      "snapshots": null,
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": true,
+        "keys": 192,
+        "live_sample": 4,
+        "probed_keys": 288,
+        "remaining": 0,
+        "versions": 96
+      },
+      "direct_bytes": 4343208,
+      "direct_control_calls": 0,
+      "direct_issuer_batches": 128,
+      "direct_wr_count": 12573,
+      "direct_cqe_count": 12573,
+      "gpu_miss_rows": 7437,
+      "source_copy_at_setup": 0,
+      "private_base_hits": null
+    },
+    {
+      "sdk": "v8",
+      "source": "pool",
+      "tail": "private",
+      "snapshots": 32,
+      "reclaim": {
+        "clients": 2,
+        "data_receipt": true,
+        "keys": 192,
+        "live_sample": 4,
+        "probed_keys": 288,
+        "remaining": 0,
+        "versions": 96
+      },
+      "direct_bytes": 4343208,
+      "direct_control_calls": 0,
+      "direct_issuer_batches": 128,
+      "direct_wr_count": 12573,
+      "direct_cqe_count": 12573,
+      "gpu_miss_rows": 7437,
+      "source_copy_at_setup": 0,
+      "private_base_hits": null
+    },
+    {
+      "sdk": "v8",
+      "source": "local-lease",
+      "tail": "commit",
+      "snapshots": null,
+      "reclaim": {
+        "versions": 96,
+        "keys": 192,
+        "probed_keys": 288,
+        "clients": 2,
+        "live_sample": 4,
+        "data_receipt": true,
+        "remaining": 0
+      },
+      "direct_bytes": 4343208,
+      "direct_control_calls": 0,
+      "direct_issuer_batches": 128,
+      "direct_wr_count": 0,
+      "direct_cqe_count": 0,
+      "gpu_miss_rows": 7437,
+      "source_copy_at_setup": null,
+      "private_base_hits": 31
+    }
+  ],
+  "warm_second": [
+    {
+      "policy": "normal",
+      "warmup": 3,
+      "measured": 24,
+      "total_requests": 1,
+      "measured_requests": 0,
+      "frozen": 0
+    },
+    {
+      "policy": "collect",
+      "warmup": 3,
+      "measured": 24,
+      "total_requests": 1,
+      "measured_requests": 0,
+      "frozen": 0
+    },
+    {
+      "policy": "freeze",
+      "warmup": 3,
+      "measured": 24,
+      "total_requests": 1,
+      "measured_requests": 0,
+      "frozen": 181510
+    }
+  ],
+  "client_perf": {
+    "status": "CAPTURED",
+    "reason": "captured",
+    "lost_samples": 0,
+    "raw_sample_events": 4644,
+    "phase_samples": {
+      "foreground": 950,
+      "issuer": 212,
+      "other": 0,
+      "outside": 3473,
+      "warmup": 9
+    },
+    "issuer_cold_samples": 24,
+    "stat": "CAPTURED",
+    "spe": "UNAVAILABLE",
+    "note": "Single-CPU diagnostic, not an A/B throughput result. The 24 cold samples are insufficient for ranking stages."
+  },
+  "single_cpu_credit_probe_ns": {
+    "budget-74880": 729285108,
+    "credit2": 28872072
+  },
+  "single_cpu_credit_probe_note": "One 128-step CPU-only trajectory per variant on a single shared CPU. budget-74880 used the original busy wait. credit2 checked time every 256 polls and yielded after 50 us. Diagnostic only; no confidence interval.",
+  "field_checks": {
+    "bash_blocks": 6,
+    "dry_run_groups": 16,
+    "variants_checked": 135,
+    "client_capture_dry_runs": [
+      "remote record",
+      "local stat"
+    ]
+  }
+}
