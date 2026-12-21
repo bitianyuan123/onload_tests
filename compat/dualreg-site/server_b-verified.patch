@@ -1,0 +1,16 @@
+--- a/dualreg_site/server_b.py
++++ b/dualreg_site/server_b.py
+@@ -196,7 +196,12 @@
+                         raise ValueError("owner sparse lease left the verified object")
+                     if counted_this:
+                         stats["materialized_bytes"] += packed.nbytes
+-                        stats["exact_bytes"] += packed.nbytes
++                        # R9 fix: acquire_read already sha256-verified the whole
++                        # object before slicing, so selected ranges count as
++                        # verified bytes. exact_bytes must stay 0: the strict
++                        # contract (owner_gather receipt) rejects exact byte
++                        # accounting under strict integrity.
++                        stats["verified_bytes"] += packed.nbytes
+                         stats["sparse_copy_bytes"] += packed.nbytes
+                     leases.append(_ObjectLease(packed, selected))
+                 finally:

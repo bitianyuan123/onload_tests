@@ -912,6 +912,48 @@ class DeviceGatherTests(unittest.TestCase):
         self.assertEqual(bytes(self.dst[:16]), self.payload[80:96])
         self.service.close()
 
+    def test_strict_whole_object_verified_before_slice_and_fanout(self):
+        ref = self.exact("strict")
+        released = []
+
+        def verified_slices(requests):
+            (first, spans), (second, other) = requests
+            self.assertEqual((first, spans), (second, other))
+            with self.owner.acquire_read(first) as whole:
+                packed = b"".join(whole.view[start:start + size] for start, size in spans)
+            leases = [SimpleNamespace(view=memoryview(packed), ranges=spans,
+                                      release=lambda: released.append(True)) for _ in requests]
+            return leases, dict(materialized_bytes=len(packed), verified_bytes=len(packed), exact_bytes=0,
+                                native_calls=1, native_keys=1, native_ns=0, checksum_ns=0,
+                                sparse_copy_bytes=len(packed))
+
+        self.owner.acquire_sparse_reads = verified_slices
+        self.tx.gather_batch([self.sparse_item(ref, [(1, 0)]), self.sparse_item(ref, [(1, 1)])])
+        self.assertEqual(bytes(self.dst[:32]), self.payload[16:32] * 2)
+        self.assertEqual(self.total("owner_raw_cold_bytes"), 16)
+        self.assertEqual(self.total("owner_planned_bytes"), 256)
+        self.assertEqual(self.total("owner_verified_bytes"), 256)
+        self.assertEqual(self.total("owner_exact_bytes"), 0)
+        self.assertEqual(self.total("owner_materialized_bytes"), 256)
+        self.assertEqual(len(released), 2)
+        self.assertEqual(self.owner.window_used, 0)
+
+    def test_strict_mislabeled_exact_bytes_fail_before_binding(self):
+        ref = self.exact("strict")
+        acquire = self.owner.acquire_sparse_reads
+
+        def mislabel(requests):
+            leases, stats = acquire(requests)
+            stats["exact_bytes"], stats["verified_bytes"] = stats["verified_bytes"], 0
+            return leases, stats
+
+        self.owner.acquire_sparse_reads = mislabel
+        with self.assertRaises(DrainError):
+            self.tx.gather(*self.sparse_item(ref, [(1, 0)]))
+        self.assertNotIn("bind", self.log)
+        self.assertNotIn("visible", self.log)
+        self.assertEqual(self.owner.window_used, 0)
+
     def test_exact_indexed_strict_aligns_only_verified_blocks(self):
         ref = self.exact("strict", budget=1024)
         self.tx.gather(*self.sparse_item(ref, [(1, 0), (35, 1)]))

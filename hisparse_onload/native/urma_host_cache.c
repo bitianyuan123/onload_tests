@@ -38,24 +38,34 @@ int hso_urma_unregister_host_cache(urma_target_seg_t *seg)
     return seg && urma_unregister_seg(seg) == URMA_SUCCESS ? 0 : -EIO;
 }
 
-int hso_urma_bind_host_slot(const hso_urma_lane *lane, uint64_t source_va, uint64_t size,
-                            const hso_urma_slice *borrowed_source, const hso_urma_host_segment *wire,
-                            uint64_t offset, hso_urma_binding **result)
+static int bind_write_slot(const hso_urma_lane *lane, uint64_t source_va, uint64_t size,
+                           const hso_urma_slice *borrowed_source, const hso_urma_host_segment *wire,
+                           uint64_t offset, uint64_t dest_size, bool gpu, hso_urma_binding **result)
 {
-    if (!lane || !lane->send || !lane->peer || !lane->send->urma_ctx || !source_va || !size ||
-        size > UINT64_MAX - source_va || !wire || !result)
+    if (!result)
         return -EINVAL;
     *result = NULL;
-    if (offset > wire->length || size > wire->length - offset || wire->length > UINT64_MAX - wire->va)
+    if (!lane || !lane->send || !lane->peer || !lane->send->urma_ctx || !source_va || !size ||
+        size > UINT64_MAX - source_va || !wire || !wire->va || !dest_size)
+        return -EINVAL;
+    if (offset > wire->length || dest_size > wire->length - offset || wire->length > UINT64_MAX - wire->va)
         return -ERANGE;
-    if (wire->uasid != lane->peer->id.uasid || memcmp(wire->eid, lane->peer->id.eid.raw, sizeof(wire->eid)))
+    if (lane->peer->urma_ctx != lane->send->urma_ctx || wire->uasid != lane->peer->id.uasid ||
+        memcmp(wire->eid, lane->peer->id.eid.raw, sizeof(wire->eid)))
         return -EXDEV;
     urma_seg_t remote = {.ubva.va = wire->va, .ubva.uasid = wire->uasid, .len = wire->length,
                          .attr.value = wire->attr, .token_id = wire->token_id};
     memcpy(remote.ubva.eid.raw, wire->eid, sizeof(wire->eid));
-    if (remote.attr.bs.token_policy != URMA_TOKEN_PLAIN_TEXT ||
-        remote.attr.bs.access != (URMA_ACCESS_READ | URMA_ACCESS_WRITE))
+    const uint32_t rw = URMA_ACCESS_READ | URMA_ACCESS_WRITE;
+    if (gpu) {
+        /* The authenticated BAR1 grant is a kernel export, not a host-cache registration. */
+        urma_seg_attr_t expected = {.bs = {.token_policy = URMA_TOKEN_NONE, .non_pin = 1,
+                                          .access = rw | URMA_ACCESS_ATOMIC}};
+        if (wire->token || remote.attr.value != expected.value)
+            return -EACCES;
+    } else if (!wire->token || remote.attr.bs.token_policy != URMA_TOKEN_PLAIN_TEXT || remote.attr.bs.access != rw) {
         return -EACCES;
+    }
     host_slot *s = calloc(1, sizeof(*s));
     if (!s)
         return -ENOMEM;
@@ -81,17 +91,33 @@ int hso_urma_bind_host_slot(const hso_urma_lane *lane, uint64_t source_va, uint6
         return -ERANGE;
     s->source.offset = source_va - seg->ubva.va;
     s->source.size = size;
-    urma_import_seg_flag_t flags = {.bs = {.access = URMA_ACCESS_WRITE, .mapping = URMA_SEG_NOMAP}};
+    urma_import_seg_flag_t flags = {.bs = {.access = gpu ? rw : URMA_ACCESS_WRITE, .mapping = URMA_SEG_NOMAP}};
     urma_token_t token = {.token = wire->token};
     s->destination.segment = urma_import_seg(ctx, &remote, &token, 0, flags);
     if (!s->destination.segment)
         return -ENODEV;
-    if (s->destination.segment->seg.ubva.va != remote.ubva.va ||
-        s->destination.segment->seg.len != remote.len)
-        return -ERANGE;
+    const urma_seg_t *imported = &s->destination.segment->seg;
+    if (s->destination.segment->urma_ctx != ctx || imported->ubva.va != wire->va || imported->len != wire->length ||
+        imported->ubva.uasid != wire->uasid || memcmp(imported->ubva.eid.raw, wire->eid, sizeof(wire->eid)) ||
+        imported->token_id != wire->token_id || imported->attr.value != wire->attr)
+        return -EPROTO;
     s->destination.offset = offset;
-    s->destination.size = size;
+    s->destination.size = dest_size;
     return 0;
+}
+
+int hso_urma_bind_host_slot(const hso_urma_lane *lane, uint64_t source_va, uint64_t size,
+                            const hso_urma_slice *borrowed_source, const hso_urma_host_segment *wire,
+                            uint64_t offset, hso_urma_binding **result)
+{
+    return bind_write_slot(lane, source_va, size, borrowed_source, wire, offset, size, false, result);
+}
+
+int hso_urma_bind_gpu_slot(const hso_urma_lane *lane, uint64_t source_va, uint64_t source_size,
+                           const hso_urma_slice *borrowed_source, const hso_urma_host_segment *wire,
+                           uint64_t offset, uint64_t dest_size, hso_urma_binding **result)
+{
+    return bind_write_slot(lane, source_va, source_size, borrowed_source, wire, offset, dest_size, true, result);
 }
 
 int hso_urma_release_host_slot(hso_urma_binding *binding)

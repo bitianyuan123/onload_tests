@@ -7,8 +7,10 @@ static urma_context_t consumer[2] = {{.uasid = 7}, {.uasid = 7}};
 static int active_local;
 static int register_attempts;
 static int reject_attempt;
+static int corrupt_import;
 
 void *fixture_host_context(int index) { return &consumer[index]; }
+void fixture_corrupt_import(int flag) { corrupt_import = flag; }
 int fixture_active_segments(void) { return active_local; }
 void fixture_fail_register(int n) { register_attempts = 0; reject_attempt = n; }
 
@@ -46,15 +48,22 @@ urma_status_t urma_unregister_seg(urma_target_seg_t *segment)
 urma_target_seg_t *urma_import_seg(urma_context_t *ctx, urma_seg_t *seg, urma_token_t *token,
                                    uint64_t addr, urma_import_seg_flag_t flags)
 {
-    if (!token->token || flags.bs.mapping != URMA_SEG_NOMAP || addr ||
-        (flags.bs.access != URMA_ACCESS_WRITE && flags.bs.access != URMA_ACCESS_READ) ||
-        (flags.bs.access == URMA_ACCESS_READ && seg->attr.bs.access != URMA_ACCESS_READ))
+    if (flags.bs.mapping != URMA_SEG_NOMAP || addr)
         return NULL;
+    if (seg->attr.value == 0x9c0) {
+        if (token->token || flags.bs.cacheable || flags.bs.access != (URMA_ACCESS_READ | URMA_ACCESS_WRITE))
+            return NULL;
+    } else if (!token->token || (flags.bs.access != URMA_ACCESS_WRITE && flags.bs.access != URMA_ACCESS_READ) ||
+               (flags.bs.access == URMA_ACCESS_READ && seg->attr.bs.access != URMA_ACCESS_READ)) {
+        return NULL;
+    }
     urma_target_seg_t *segment = calloc(1, sizeof(*segment));
     if (!segment)
         return NULL;
     segment->urma_ctx = ctx;
     segment->seg = *seg;
+    if (corrupt_import)
+        segment->seg.token_id ^= 1;
     ++active_local;
     return segment;
 }

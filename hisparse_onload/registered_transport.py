@@ -320,6 +320,8 @@ class DataSystemPoolEndpoint:
                 if counts is None or not {"verified_bytes", "exact_bytes"} <= counts.keys():
                     stats["owner_unmeasured_integrity_groups"] += 1
                 else:
+                    if counts["exact_bytes"] and integrity and integrity[0] == "strict":
+                        raise ValueError("unverified owner bytes under strict integrity")
                     stats["owner_verified_bytes"] += counts["verified_bytes"]
                     stats["owner_exact_bytes"] += counts["exact_bytes"]
                 if counts is not None:

@@ -1,5 +1,6 @@
 import ctypes as C
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import json
 import os
 from pathlib import Path
@@ -22,10 +23,10 @@ from hisparse_onload.registered_transport import RegisteredRailTransport
 from hisparse_onload.testing import fixture_store
 from hisparse_onload.urma_host_cache import (
     CONTEXT, GRANT, LANE, SOURCE_SLICE, HostWriteQueues, NativeHostCacheExporter, NativeHostSlotRegistrar,
-    coherent_host_visibility,
+    _Segment, coherent_host_visibility,
 )
 from hisparse_onload.urma_owner import (
-    _Binding, OwnerQueueStats, OwnerWriteGroup, load_write_library, open_registered_pool_endpoint,
+    _Binding, _CQE, _Range, OwnerQueueStats, OwnerWriteGroup, load_write_library, open_registered_pool_endpoint,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,6 +121,54 @@ class TestHostSlotTransport(unittest.TestCase):
         self.provider = MultiRailProvider(RegisteredRailTransport(endpoint, self.exporter), self.rails,
                                           stripe_threshold_bytes=8, max_wr_bytes=16, max_src_sge=2, queue_depth=2,
                                           profile=True)
+
+    def test_kernel_gpu_slot_import_gather_and_revoke(self):
+        lib = self.lib
+        bind = lib.hso_urma_bind_gpu_slot
+        ptr, u64 = C.c_void_p, C.c_uint64
+        bind.argtypes = [ptr, u64, u64, ptr, C.POINTER(_Segment), u64, u64, C.POINTER(ptr)]
+        data = (C.c_uint8 * 10)(*range(10))
+        queue = lib.test_queue_new(1, data, self.slab.data_ptr(), len(data))
+        self.addCleanup(lib.test_queue_free, queue)
+        lane, borrowed = queue.contents.lane, queue.contents.source
+        view = C.addressof(data) + 1
+        wire = _Segment(uasid=7, token_id=43, va=self.slab.data_ptr(), length=len(self.slab), attr=0x9c0)
+        handle = ptr()
+        for source in (borrowed, None):
+            with self.subTest(borrowed=source is not None):
+                self.slab.fill_(0xee)
+                self.assertEqual(bind(lane, view, 8, source, wire, 13, 3, C.byref(handle)), 0)
+                try:
+                    self.assertEqual(lib.fixture_active_segments(), 1 if source else 2)
+                    binding = C.cast(handle, C.POINTER(_Binding)).contents
+                    ranges = (_Range * 2)((0, 1), (6, 2))
+                    status = C.c_int()
+                    post = lib.hso_urma_post_write
+                    args = (lane, binding.source, binding.destination)
+                    self.assertNotEqual(post(*args, 1, ranges, 2, 40, C.byref(status)), 0)
+                    self.assertEqual(post(*args, 0, ranges, 2, 41, C.byref(status)), 0)
+                    event = _CQE()
+                    self.assertEqual(lib.hso_urma_poll(lane, C.byref(event), 1), 1)
+                    self.assertEqual((event.wr_id, event.nbytes, event.status), (41, 3, 0))
+                    self.assertEqual(self.slab[12:17].tolist(), [0xee, 1, 7, 8, 0xee])
+                finally:
+                    self.assertEqual(lib.hso_urma_release_host_slot(handle), 0)
+                self.assertEqual(lib.fixture_active_segments(), 0)
+        self.assertEqual(lib.hso_urma_bind_host_slot(lane, view, 8, borrowed, wire, 13, C.byref(handle)), -errno.EACCES)
+        self.assertFalse(handle)
+        for field, val, err in (("token", 7, errno.EACCES), ("attr", 0x9c1, errno.EACCES),
+                                ("attr", 0x9e0, errno.EACCES), ("uasid", 4, errno.EXDEV),
+                                ("length", 15, errno.ERANGE)):
+            with self.subTest(field=field, value=val):
+                bad = _Segment.from_buffer_copy(wire)
+                setattr(bad, field, val)
+                self.assertEqual(bind(lane, view, 8, borrowed, bad, 13, 3, C.byref(handle)), -err)
+                self.assertFalse(handle)
+        lib.fixture_corrupt_import(1)
+        self.addCleanup(lib.fixture_corrupt_import, 0)
+        self.assertEqual(bind(lane, view, 8, None, wire, 13, 3, C.byref(handle)), -errno.EPROTO)
+        self.assertEqual(lib.hso_urma_release_host_slot(handle), 0)
+        self.assertEqual(lib.fixture_active_segments(), 0)
 
     def register_mock_cpu(self):
         # Only CUDA pinning is substituted. The native A register/B import/WRITE/barrier/revoke path still executes.
