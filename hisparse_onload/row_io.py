@@ -5,6 +5,8 @@ from contextlib import ExitStack
 from functools import lru_cache
 from time import perf_counter_ns
 
+import numpy as np
+
 from . import ops
 from .layout import RowLayout, Segment, _small_pairs, compile_spans, row_pairs
 from .row_directory import Page
@@ -22,48 +24,121 @@ def slot_layout(source, stride):
     return RowLayout(1, stride, tuple(segments)), offset
 
 
-def plan(store, items, stride):
-    pages, consumers, outputs = {}, {}, []
+class NativeOutputs(list):
+    def __init__(self, engine):
+        super().__init__()
+        self.engine = engine
+        self.records = []
+        self.targets = {}
+
+
+@lru_cache(maxsize=128)
+def _slot_segments(source, physical, target):
+    if tuple(s.length for s in source.segments) != tuple(s.length for s in physical.segments):
+        raise ValueError("cache planes must match the stored segments")
+    if tuple(s.length for s in source.segments) != tuple(s.length for s in target.segments):
+        raise ValueError("logical segment lengths do not match")
+    return tuple((a.offset, a.stride, b.offset, b.stride, a.length)
+                 for a, b in zip(physical.segments, target.segments))
+
+
+def plane_layout(widths, slots, stride):
+    if (type(widths) not in (tuple, list) or not widths or any(type(n) is not int or n <= 0 for n in widths)
+            or sum(widths) > stride):
+        raise ValueError("expected positive slot segments within one row")
+    segments, base = [], 0
+    for n in widths:
+        segments.append(Segment(base, n, n))
+        base += slots * n
+    return RowLayout(slots, slots * stride, tuple(segments))
+
+
+def _pairs(pairs):
+    if type(pairs) is np.ndarray and pairs.ndim == 2 and pairs.shape[1] == 2 and pairs.dtype.kind in "iu":
+        return pairs.tolist()
+    if type(pairs) in (list, tuple) and all(type(p) in (list, tuple) and len(p) == 2
+                                            and type(p[0]) is int and type(p[1]) is int for p in pairs):
+        return pairs
+    return row_pairs(pairs).tolist()
+
+
+def plan(store, items, stride, planes=None, engine=None, slab=None):
+    pages, consumers = {}, {}
+    outputs = NativeOutputs(engine) if engine is not None else []
     buffers, intervals = {}, []
     for ref, dst, src, target, pairs in items:
         if id(dst) not in buffers:
             buf = ops._bytes(dst, True)
             device = str(buf.device) if ops._tensor(buf) else "cpu"
+            if device == "cpu" and slab is not None and np.shares_memory(buf, ops._bytes(slab, False)):
+                raise ValueError("cache destinations must not alias the row slab")
             if buffers and device != next(iter(buffers.values()))[0]:
                 raise ValueError("mixed row destination devices")
             buffers[id(dst)] = device, buf.data_ptr() if ops._tensor(buf) else buf.ctypes.data, len(buf)
+            if engine is not None:
+                outputs.targets[id(dst)] = buf
         _, base, bound = buffers[id(dst)]
-        spans = compile_spans(src, target, pairs, ref.size, bound)
-        if not len(spans):
-            continue
-        intervals.extend((base + offset, base + offset + n) for _, offset, n in spans.tolist())
-        if ref.durable or not isinstance(src, RowLayout) or ref.size != src.page_bytes:
+        if engine is not None:
+            rows = _pairs(pairs)
+            if not rows:
+                continue
+        else:
+            spans = compile_spans(src, target, pairs, ref.size, bound)
+            if not len(spans):
+                continue
+            intervals.extend((base + offset, base + offset + n) for _, offset, n in spans.tolist())
+        if (ref.durable or not isinstance(src, RowLayout) or ref.size != src.page_bytes
+                or not isinstance(target, RowLayout)):
             raise ValueError("row residency requires one volatile immutable page per object")
         page = pages.get(ref)
         if page is None:
             page = pages[ref] = Page(store, ref, store.cached_read_version(ref), src)
         elif page.layout != src:
             raise ValueError("inconsistent source layout in one row demand")
-        physical, width = slot_layout(src, stride)
+        physical = planes or slot_layout(src, stride)[0]
         group = len(outputs)
-        outputs.append((page, dst, target, physical, width))
+        outputs.append((page, dst, target, physical, page.width))
+        if engine is not None or planes is not None:
+            segments = _slot_segments(src, physical, target)
+        if engine is not None:
+            outputs.records.append((page, rows, src.page_rows, target.page_rows, target.page_bytes,
+                                    segments, base, bound, id(dst)))
+            continue
         rows = _small_pairs(pairs)
         if rows is None or len(rows) * len(src.segments) != len(spans):
             rows = row_pairs(pairs).tolist()
         for source, index in rows:
             consumers.setdefault((page, source), []).append((group, index))
+    if engine is not None:
+        return pages, engine.plan(outputs.records), outputs
     intervals.sort()
     if any(end > lower for (_, end), (lower, _) in zip(intervals, intervals[1:])):
         raise ValueError("overlapping cache row destinations")
     return pages, consumers, outputs
 
 
-def transfers(slots, stride):
-    for (page, row), slot in slots.items():
-        base = slot * stride
-        for s in page.layout.segments:
-            yield page.ref, s.offset + row * s.stride, base, s.length
-            base += s.length
+def transfers(slots, stride, planes=None):
+    if planes is None:
+        for (page, row), slot in slots.items():
+            base = slot * stride
+            for s in page.layout.segments:
+                yield page.ref, s.offset + row * s.stride, base, s.length
+                base += s.length
+        return
+    for i, plane in enumerate(planes.segments):
+        previous = None
+        for (page, row), slot in slots.items():
+            s = page.layout.segments[i]
+            src = s.offset + row * s.stride
+            dst = plane.offset + slot * plane.stride
+            if previous is page and src == start + length and dst == target + length:
+                length += s.length
+            else:
+                if previous is not None:
+                    yield previous.ref, start, target, length
+                previous, start, target, length = page, src, dst, s.length
+        if previous is not None:
+            yield previous.ref, start, target, length
 
 
 def fill_packed(tx, slab, parts):
@@ -99,9 +174,11 @@ def fill_packed(tx, slab, parts):
                    row_sdk_copy_release_ns=perf_counter_ns()-received)
 
 
-def scatter(slab, slots, consumers, outputs, stream):
-    if not slots:
-        return Counter()
+def _scatter_groups(slab, slots, consumers, outputs):
+    if isinstance(outputs, NativeOutputs):
+        spans = outputs.engine.remap(outputs.records, slots, consumers, len(slab))
+        return [(slab, outputs.targets[i], np.frombuffer(data, dtype=np.int64).reshape(-1, 3))
+                for i, data in spans.items()]
     groups = {}
     for key, slot in slots.items():
         for i, dst in consumers[key]:
@@ -110,16 +187,128 @@ def scatter(slab, slots, consumers, outputs, stream):
             if index not in groups:
                 groups[index] = (slab, target, physical, layout, [])
             groups[index][-1].append((slot, dst))
-    copies = list(groups.values())
+    return list(groups.values())
+
+
+def _submit_hot(copies, stream):
+    if len(copies[0]) == 3:
+        return ops._gather_planned(copies, stream)
+    return ops.gather_cached_batch(copies, stream=stream)
+
+
+def _separate_granules(hits, consumers, outputs, granule):
+    # plan() already proved byte disjointness. Only the two boundary granules can be shared.
+    if granule == 1:
+        return True
+    edges = {}
+    for key, rows in consumers.items():
+        hot = key in hits
+        for i, dst in rows:
+            _, target, layout, _, _ = outputs[i]
+            base = target.data_ptr()
+            for segment in layout.segments:
+                end = base + layout.end(dst, segment)
+                for edge in ((end - segment.length) // granule, (end - 1) // granule):
+                    if edges.setdefault(edge, hot) != hot:
+                        return False
+    return True
+
+
+def separate_slots(slab, hits, cold, stride, planes, granule):
+    if granule == 1:
+        return True
+    base = slab.data_ptr() if ops._tensor(slab) else slab.ctypes.data
+    edges = set()
+    for _, _, offset, length in transfers(hits, stride, planes):
+        edges.add((base + offset) // granule)
+        edges.add((base + offset + length - 1) // granule)
+    return all((base + offset) // granule not in edges and
+               (base + offset + length - 1) // granule not in edges
+               for _, _, offset, length in cold)
+
+
+class HotScatter:
+    """One side stream per serialized reader. The enclosing guard outlives both writers."""
+
+    def __init__(self, granule):
+        self.granule = granule
+        self.stream = None
+
+    def _select_stream(self, target, consumer):
+        import torch
+
+        if consumer is None:
+            consumer = torch.cuda.current_stream(target.device)
+        if consumer.device != target.device:
+            raise ValueError("row consumer stream belongs to a different device")
+        with torch.cuda.stream(consumer):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("overlapped row reads require eager execution")
+        if self.stream is None or self.stream.device != target.device or self.stream == consumer:
+            self.stream = torch.cuda.Stream(device=target.device)
+        if self.stream == consumer:
+            return None
+        self.stream.wait_stream(consumer)
+        return self.stream
+
+    def submit(self, slab, hits, consumers, outputs, stream, counts):
+        start = perf_counter_ns()
+        target = outputs[0][1]
+        if not ops._tensor(target) or not target.is_cuda:
+            counts["row_overlap_cpu_skips"] += 1
+            return None
+        if not _separate_granules(hits, consumers, outputs, self.granule):
+            counts["row_overlap_conflicts"] += 1
+            counts["row_overlap_conflict_ns"] = perf_counter_ns() - start
+            return None
+        side = self._select_stream(target, stream)
+        if side is None:
+            counts["row_overlap_stream_skips"] += 1
+            return None
+        copies = _scatter_groups(slab, hits, consumers, outputs)
+        ready = perf_counter_ns()
+        done = _submit_hot(copies, side)
+        submitted = perf_counter_ns()
+        counts["row_overlap_prepare_ns"] = ready - start
+        counts["host_cache_submit_ns"] = submitted - ready
+        return done, start, submitted
+
+    @staticmethod
+    def finish(ticket, counts, returned):
+        done, start, submitted = ticket
+        try:
+            done.wait()
+        except BaseException as exc:
+            ops._quarantined.append(ticket)
+            raise ops.DrainError("hot row completion unconfirmed") from exc
+        if done.copied_bytes != counts["row_hit_bytes"]:
+            raise ops.DrainError("unexpected hot row completion length")
+        drained = perf_counter_ns()
+        counts.update(getattr(done, "mapped_stats", {}))
+        counts.update(row_overlap_batches=1, row_overlap_cold_ns=returned - submitted,
+                      row_overlap_wall_ns=drained - start, host_cache_drain_release_ns=drained - returned,
+                      row_scatter_ns=counts["host_cache_submit_ns"] + drained - returned)
+        return submitted - start
+
+
+def scatter(slab, slots, consumers, outputs, stream):
+    if not slots:
+        return Counter()
+    prepare = perf_counter_ns()
+    copies = _scatter_groups(slab, slots, consumers, outputs)
     started = perf_counter_ns()
-    counters = Counter()
+    counters = Counter(row_remap_ns=started - prepare)
     if ops._tensor(copies[0][1]) and copies[0][1].is_cuda:
-        done = ops.gather_cached_batch(copies, stream=stream)
+        done = _submit_hot(copies, stream)
         submitted = perf_counter_ns()
         done.wait()
         counters.update(getattr(done, "mapped_stats", {}))
         counters["host_cache_submit_ns"] = submitted - started
         counters["host_cache_drain_release_ns"] = perf_counter_ns() - submitted
+    elif isinstance(outputs, NativeOutputs):
+        src = ops._bytes(slab, False)
+        for _, dst, spans in copies:
+            ops._host_copy(src, dst, spans)
     else:
         for item in copies:
             ops.gather_rows(*item, stream=stream).wait()
@@ -131,7 +320,7 @@ def split(consumers, outputs, hits, stride):
     misses = {}
     hit_bytes = hit_unique = hit_requests = selected = unique = requests = 0
     for key, rows in consumers.items():
-        width = slot_layout(key[0].layout, stride)[1]
+        width = key[0].width
         size = len(rows) * width
         requests += len(rows)
         selected += size
@@ -143,6 +332,11 @@ def split(consumers, outputs, hits, stride):
         else:
             for group, dst in rows:
                 misses.setdefault(group, []).append((key[1], dst))
+    return split_result(consumers, outputs, hits, misses, (selected, unique, requests, hit_bytes, hit_unique, hit_requests))
+
+
+def split_result(consumers, outputs, hits, misses, totals):
+    selected, unique, requests, hit_bytes, hit_unique, hit_requests = totals
     cold = [(outputs[i][0].ref, outputs[i][1], outputs[i][0].layout, outputs[i][2], rows)
             for i, rows in misses.items()]
     counts = Counter(row_requests=requests, row_hits=hit_requests, row_unique=len(consumers),

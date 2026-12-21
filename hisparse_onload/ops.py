@@ -609,6 +609,32 @@ def gather_cached_batch(items, *, stream=None):
             rows = spans.tolist()
             prepared.append((src, dst, rows))
             copied += sum(size for _, _, size in rows)
+    return _submit_cached(prepared, stream, copied)
+
+
+def _gather_planned(copies, stream):
+    """Submit the slot and target spans checked by the native row planner."""
+    import torch
+
+    source = copies[0][0]
+    if (not _tensor(source) or source.device.type != "cpu" or source.dtype != torch.uint8
+            or source.ndim != 1 or not source.is_contiguous() or not source.is_pinned()):
+        raise ValueError("expected pinned row slab")
+    if stream is None:
+        stream = torch.cuda.current_stream(copies[0][1].device)
+    prepared, copied = [], 0
+    for src, dst, spans in copies:
+        if src is not source or not dst.is_cuda or stream.device != dst.device:
+            raise ValueError("invalid row source or destination")
+        rows = spans.tolist()
+        prepared.append((src, dst, rows))
+        copied += sum(size for _, _, size in rows)
+    return _submit_cached(prepared, stream, copied)
+
+
+def _submit_cached(prepared, stream, copied):
+    import torch
+
     if not prepared:
         return Completion()
     with torch.cuda.stream(stream):

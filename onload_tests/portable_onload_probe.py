@@ -82,11 +82,22 @@ def _payload(seed, page, rows, width):
     return np.random.default_rng([seed, page]).integers(0, 255, (rows, width), dtype=np.uint8)
 
 
+def _c4_bytes(data, poison):
+    pages = (len(data) + 63) // 64
+    result = np.full((pages, 37440), poison, dtype=np.uint8)
+    for page in range(pages):
+        rows = data[64*page:64*page+64]
+        result[page, :576*len(rows)] = rows[:, :576].ravel()
+        result[page, 36864:36864+8*len(rows)] = rows[:, 576:].ravel()
+    return result.ravel()
+
+
 def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout=1):
     sticky = pattern == "sticky"
+    tail = pattern in ("burst", "spread")
     hot = pattern == "hot" or (pattern == "mixed" and step % 2 == 0)
     position = 0 if hot else step if pattern == "cold" else step // 2
-    group = 0 if hot or sticky else int(pattern == "mixed") + position % cold_groups
+    group = 0 if hot or sticky or tail else int(pattern == "mixed") + position % cold_groups
     expected = np.full((objects * fanout * ranges * 2 + 1, width), 255, np.uint8)
     misses = []
     fixed = max(1, ranges // 2)
@@ -100,16 +111,21 @@ def _plan(step, seed, objects, ranges, pattern, rows, width, cold_groups, fanout
             i = obj * fanout + replica
             pairs = []
             for j in range(ranges):
-                if sticky:
+                if tail:
+                    k = obj * ranges + j
+                    phase = step % 20 if step >= 0 else -1
+                    cold = phase == 19 if pattern == "burst" else phase*32//20 <= k < (phase+1)*32//20
+                    offset = j + (4 * (1 + (step // 20) % 15) if cold else 0)
+                elif sticky:
                     offset = j if j < fixed else fixed + (slide + j - fixed + replica) % (rows - fixed)
                 else:
                     offset = position + 2 * (j + replica)
                 row = (seed + page + offset) % rows
-                slot = 1 + 2 * (i * ranges + j)
+                slot = 1 + 2 * ((i * ranges + j + step) % 32 if tail else i * ranges + j)
                 pairs.append((row, slot))
                 expected[slot] = payload[row]
             misses.append(MissingRows(page * fanout + replica, "kv", pairs))
-    return "sticky" if sticky else "hot" if hot else "cold", misses, expected.ravel()
+    return pattern if tail or sticky else "hot" if hot else "cold", misses, expected.ravel()
 
 
 def row_accounting(route, selected, unique, width, pages, steps):
@@ -141,24 +157,35 @@ def row_accounting(route, selected, unique, width, pages, steps):
 
 def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10, seed=1, objects=4,
         ranges=2, row_bytes=576, page_rows=64, pattern="mixed", cold_groups=4, announce=None,
-        group_refs=True, warm_ranges=False, fanout=1, step_records=None, hybrid=False):
+        group_refs=True, warm_ranges=False, fanout=1, step_records=None, hybrid=False, layout="linear"):
     _settings(config, writer_config, mode, device, hybrid)
     if (any(type(n) is not int or n < 1 for n in (objects, ranges, row_bytes, page_rows, steps, cold_groups, fanout))
             or type(seed) is not int or seed < 0 or type(warmup) is not int or warmup < 0
-            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed", "sticky")
+            or fanout > 64 or ranges > max(1, page_rows // 2) or pattern not in ("hot", "cold", "mixed", "sticky", "burst", "spread")
             or (pattern == "sticky" and ranges < 2)):
         raise ValueError("invalid trace dimensions or seed")
-    count = objects * (1 if pattern in ("hot", "sticky") else cold_groups + int(pattern == "mixed"))
-    page = page_rows * row_bytes
+    if layout not in ("linear", "c4") or (layout == "c4" and (page_rows, row_bytes) != (64, 584)):
+        raise ValueError("use 64 x 584 for C4")
+    if pattern in ("burst", "spread") and (objects, ranges, fanout, page_rows) != (8, 4, 1, 64):
+        raise ValueError("tail comparison requires 8 objects, 4 ranges, fanout 1, 64 rows")
+    count = objects * (1 if pattern in ("hot", "sticky", "burst", "spread") else cold_groups + int(pattern == "mixed"))
+    if layout == "c4":
+        from hisparse_onload.layout import Segment
+        physical = RowLayout(64, 37440, (Segment(0, 576, 576), Segment(36864, 8, 8)))
+    else:
+        physical = RowLayout.linear(page_rows, row_bytes)
+    page = physical.page_bytes
     if any(cfg["window_bytes"] < page for cfg in (config, writer_config or config)):
         raise ValueError("each SDK window must fit one object")
     namespace = "portable-" + uuid4().hex
     if announce:
         announce(namespace, count)
     reader_config = dict(config, namespace=namespace, profile=True, rh2d_mode=mode)
-    dst, reset, fence, visible = _destination(device, (2 * ranges * objects * fanout + 1) * row_bytes)
+    slots = 2 * ranges * objects * fanout + 1
+    destination_bytes = ((slots + 63) // 64) * page if layout == "c4" else slots * row_bytes
+    dst, reset, fence, visible = _destination(device, destination_bytes)
     schema = PageSchema(sha256(b"portable-onload-v1").hexdigest(), 0, 1, 0, 1,
-                        (ShardLayout("kv", "u8", (row_bytes,), RowLayout.linear(page_rows, row_bytes)),))
+                        (ShardLayout("kv", "u8", (row_bytes,), physical),))
     context = ExitStack()
     inventory, refs = [], []
     retained = [context, dst]
@@ -181,7 +208,8 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         for i, prefix in enumerate(prefixes):
             op, pub = f"data-{i}", f"pub-{i}"
             inventory.extend((op, pub))
-            ref = writer.put(op, _payload(seed, i, page_rows, row_bytes).tobytes())
+            payload = _payload(seed, i, page_rows, row_bytes)
+            ref = writer.put(op, (_c4_bytes(payload, 254) if layout == "c4" else payload).tobytes())
             writer.publish_manifest(schema.page_key(prefix), {"kv": ref}, op_id=pub, required_roles={"kv"})
             refs.append(ref)
         publication = perf_counter_ns() - start
@@ -210,6 +238,8 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 before = _counters(tx)
                 last = before
             label, misses, expected = _plan(step, seed, objects, ranges, pattern, page_rows, row_bytes, cold_groups, fanout)
+            if layout == "c4":
+                expected = _c4_bytes(expected.reshape(-1, row_bytes), 255)
             prior = tx.stats()
             reset()
             fence()
@@ -300,7 +330,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         if not np.array_equal(visible(), expected) or unchanged != tx.stats():
             raise AssertionError("all-hit step submitted a transfer or changed a slot")
         timing = {}
-        for group in ("all", "hot", "cold", "sticky"):
+        for group in ("all", "hot", "cold", "sticky", "burst", "spread"):
             rows = [s for s in samples if group == "all" or s[0] == group]
             if rows:
                 metrics = ("call_ns", "thread_cpu_ns", "wall_ns", "submit_accounted_ns")
@@ -331,7 +361,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         raise
     return dict(status="verified", namespace=namespace, cleanup="purged", capabilities=asdict(caps),
                 trace=dict(steps=steps, warmup=warmup, seed=seed, objects=objects, published=count, ranges=ranges, fanout=fanout,
-                           row_bytes=row_bytes, page_rows=page_rows, pattern=pattern, cold_groups=cold_groups),
+                           row_bytes=row_bytes, page_rows=page_rows, pattern=pattern, cold_groups=cold_groups, layout=layout),
                 publication_ns=publication, publication=writes, admission_ns=admit_ns, admission=admission_delta,
                 unique_source_bytes=unique, cold_group_bytes=raw, planned_source_bytes=planned,
                 measured_source_bytes=materialized, all_hot_no_steady_cold_evidence=all_hot,
@@ -354,7 +384,8 @@ def main():
     parser.add_argument("--hybrid", action="store_true", help="allow explicit background READ with required cold misses")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--mode", choices=("staged", "required"), required=True)
-    parser.add_argument("--pattern", choices=("hot", "cold", "mixed", "sticky"), default="mixed")
+    parser.add_argument("--layout", choices=("linear", "c4"), default="linear")
+    parser.add_argument("--pattern", choices=("hot", "cold", "mixed", "sticky", "burst", "spread"), default="mixed")
     for name, default in (("steps", 100), ("warmup", 10), ("seed", 1), ("objects", 4), ("ranges", 2), ("fanout", 1),
                           ("row-bytes", 576), ("page-rows", 64), ("cold-groups", 4)):
         parser.add_argument("--" + name, type=int, default=default)

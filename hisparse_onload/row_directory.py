@@ -1,14 +1,24 @@
 """Sparse row residency for immutable, versioned host pages. The caller serializes transitions."""
 
 from collections import OrderedDict
-from typing import NamedTuple
+from dataclasses import dataclass, field
 
 
-class Page(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class Page:
     scope: object
     ref: object
     version: object
     layout: object
+    width: int = field(init=False, compare=False, repr=False)
+    _hash: int = field(init=False, compare=False, repr=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "width", sum(s.length for s in self.layout.segments))
+        object.__setattr__(self, "_hash", hash((self.scope, self.ref, self.version, self.layout)))
+
+    def __hash__(self):
+        return self._hash
 
 
 class RowDirectory:
@@ -39,7 +49,7 @@ class RowDirectory:
         for key in keys:
             page, row = key
             slot = self.pages.get(page, {}).get(row)
-            size = sum(s.length for s in page.layout.segments)
+            size = page.width
             if slot is not None:
                 hits[key] = slot
                 self._recent.pop(key, None)
@@ -50,17 +60,32 @@ class RowDirectory:
             elif self.threshold == 1:
                 admit.append(key)
             else:
-                visits, last = self._history.pop(key, (0, self._position))
-                if self.window and self._position - last > self.window:
-                    self.distant += 1
-                    visits = 0
-                if visits + 1 >= self.threshold:
-                    admit.append(key)
-                self._history[key] = min(visits + 1, self.threshold), self._position + size
-                if len(self._history) > self.history_limit:
-                    self._history.popitem(last=False)
+                self._miss(key, self._position, size, admit)
             self._position += size
         return hits, admit
+
+    def _miss(self, key, position, size, admit):
+        visits, last = self._history.pop(key, (0, position))
+        if self.window and position - last > self.window:
+            self.distant += 1
+            visits = 0
+        if visits + 1 >= self.threshold:
+            admit.append(key)
+        self._history[key] = min(visits + 1, self.threshold), position + size
+        if len(self._history) > self.history_limit:
+            self._history.popitem(last=False)
+
+    def observe_native(self, engine, consumers):
+        hits, misses, pending, counters = engine.partition(
+            consumers, self.pages, self._recent, self._protected, self.protected_limit, self.threshold > 1)
+        if self.threshold == 1:
+            admit = pending
+        else:
+            admit = []
+            for key, offset in pending:
+                self._miss(key, self._position + offset, key[0].width, admit)
+        self._position += counters[1]
+        return hits, admit, misses, counters
 
     def _remove(self, key):
         page, row = key
@@ -87,7 +112,8 @@ class RowDirectory:
                             break
             if len(victims) != need:
                 raise BufferError("not enough unpinned row slots")
-            for queue, key in victims:
+            # Pop reclaimed slots in LRU order so adjacent runs keep ascending addresses.
+            for queue, key in reversed(victims):
                 del queue[key]
                 self._free.append(self._remove(key))
             self.evictions += need

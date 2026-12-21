@@ -114,7 +114,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
-    parser.add_argument("--pattern", choices=("mixed", "hot", "cold", "sticky"), default="mixed")
+    parser.add_argument("--layout", choices=("linear", "c4"), default="linear")
+    parser.add_argument("--pattern", choices=("mixed", "hot", "cold", "sticky", "burst", "spread"), default="mixed")
     for key, default in (("warmup", 0), ("steps", 16), ("seed", 917), ("objects", 4), ("ranges", 3),
                          ("fanout", 2), ("row-bytes", 576), ("page-rows", 64), ("cold-groups", 4)):
         parser.add_argument("--" + key, type=int, default=default)
@@ -122,6 +123,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if len(dict(args.arm)) != len(args.arm) or any(name not in ROUTES for name, _ in args.arm):
         parser.error("each arm once from " + ", ".join(ROUTES))
+    if args.layout == "c4" and (args.page_rows, args.row_bytes) != (64, 584):
+        parser.error("use --page-rows 64 --row-bytes 584 for c4")
+    if args.pattern in ("burst", "spread") and (args.objects, args.ranges, args.fanout, args.page_rows) != (8, 4, 1, 64):
+        parser.error("use --objects 8 --ranges 4 --fanout 1 --page-rows 64 for burst/spread")
     if args.pattern == "sticky" and args.ranges < 2:
         parser.error("sticky requires at least two selected rows")
     gate = Budget(args.budget_seconds, args.deadline_unix)
@@ -132,7 +137,7 @@ def main(argv=None):
             mode, _, hybrid = ROUTES[name]
             command = [sys.executable, "-B", "-m", "onload_tests.portable_onload_probe", "--config", path,
                        "--device", "cuda", "--mode", mode]
-            for k in ("pattern", "warmup", "steps", "seed", "objects", "ranges", "fanout", "row_bytes",
+            for k in ("pattern", "layout", "warmup", "steps", "seed", "objects", "ranges", "fanout", "row_bytes",
                       "page_rows", "cold_groups"):
                 command += ["--" + k.replace("_", "-"), str(getattr(args, k))]
             if hybrid:
