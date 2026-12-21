@@ -238,6 +238,14 @@ class RowCacheTest(TestCase):
         tx.close_reads()
 
     def test_public_probe(self):
+        for pattern in ("sticky", "burst", "spread"):
+            with self.subTest(pattern=pattern):
+                self._public_probe(pattern)
+
+    def _public_probe(self, pattern):
+        c4 = pattern != "sticky"
+        trace = (dict(steps=40, warmup=20, objects=8, fanout=1, ranges=4, layout="c4", row_bytes=584)
+                 if c4 else dict(steps=16, warmup=0, fanout=2, ranges=3))
         sdk = load_test_sdk()
 
         def provider(*, reader, owner, mode, profile, namespace, options):
@@ -255,6 +263,8 @@ class RowCacheTest(TestCase):
             kv.init = Mock()
             config = dict(window_bytes=4 << 20, local=dict(host="test", port=1), integrity_mode="standard",
                           row_cache=settings(direct, slots=96), packed_intervals=arm == "packed-rows")
+            if c4:
+                config["row_cache"]["slot_segments"] = [576, 8]
             if arm != "packed-rows":
                 config.update(read_transport=dict(provider="test"))
             with patch.dict(sys.modules, {"yr.datasystem.hisparse": sdk,
@@ -264,12 +274,17 @@ class RowCacheTest(TestCase):
                     patch("hisparse_onload.session.negotiate", side_effect=cpu_buffer), \
                     patch.object(probe, "_destination", side_effect=lambda _, size: dest("cpu", size)):
                 reports[arm] = probe.run(config, mode="required" if direct else "staged", device="cuda",
-                                         hybrid=direct, steps=16, warmup=0, pattern="sticky", seed=917,
-                                         fanout=2, ranges=3)
+                                         hybrid=direct, pattern=pattern, seed=917, **trace)
             self.assertFalse(kv.objects)
         summary = review(reports)
         self.assertEqual(len(summary["arms"]), 3)
         for name, report in reports.items():
             data = report["evidence"]["transfer"]
-            self.assertGreater(data["row_hits"], 0, name)
-            self.assertGreater(data["row_partial_batches"], 0, name)
+            if c4:
+                self.assertEqual(data["row_planar_batches"], 40)
+                if name != "pull-gpu-rows":
+                    self.assertEqual(data["row_unique_hits"], 1216)
+                    self.assertEqual(data["row_full_hit_batches"], 38 if pattern == "burst" else 0)
+            else:
+                self.assertGreater(data["row_hits"], 0, name)
+                self.assertGreater(data["row_partial_batches"], 0, name)
