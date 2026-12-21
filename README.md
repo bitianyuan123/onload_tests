@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**hisparse-lab 动态行缓存 v7**　[本机成本与动态选择](docs/compat/lab-row-auto-v7.md) · [配对与双 Worker 验证](docs/compat/lab-row-v7-validation.json) · [现场任务与多轮优化，HTTPS](docs/compat/lab-row-cache-field-v7.md)
+
 **hisparse-lab 行缓存 v6**　[设计与性能边界](docs/compat/lab-row-cache-v6.md) · [CPU 和双 Worker 验证](docs/compat/lab-row-v6-validation.json) · [现场验收与多轮优化](docs/compat/lab-row-cache-field-v6.md)
 
 **hisparse-lab 本地 DRAM 行缓存**　[设计、代码及实测边界](docs/compat/lab-row-cache.md) · [7 组同轨迹 CPU 结果](docs/compat/lab-row-cache-cpu.jsonl)
@@ -60,9 +62,9 @@ staged 缓存填充可选择 SDK 整页复制或 B 直接写入 A 的双注册�
 
 ```bash
 branch=codex/rh2d-multirail
-git clone --branch "$branch" git@github.com:bitianyuan123/vllm.git vllm
-git clone --branch "$branch" git@github.com:bitianyuan123/sglang.git sglang
-git clone --branch codex/rh2d-multirail-b089 git@github.com:bitianyuan123/yuanrong-datasystem.git yuanrong-datasystem
+GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git clone --branch "$branch" https://github.com/bitianyuan123/vllm.git vllm
+GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git clone --branch "$branch" https://github.com/bitianyuan123/sglang.git sglang
+GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git clone --branch codex/rh2d-multirail-b089 https://github.com/bitianyuan123/yuanrong-datasystem.git yuanrong-datasystem
 ```
 
 ## 在开发机上验证改动

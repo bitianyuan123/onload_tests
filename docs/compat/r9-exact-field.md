@@ -10,7 +10,7 @@
 
 仅允许从已批准仓库获取代码和在现场做本地试验。不得向外传输、上传、复制文件、日志、补丁、截图、密钥及现场原始数据，不得 push 或开外网服务。仅合成数据。不得修改共享驱动、内核、IOMMU、安全策略、共享集群或清理别人的对象。出现驱动告警、Xid、未知完成、异常注销或迟到写时先隔离、保留源目标和注册，按既有规程排空，停止受影响硬件组，继续可安全执行的其他任务。不得回退 staged 后仍记录为 direct。
 
-在 A、B 分别定位已有 bty clone。缺失时只从 `git@github.com:bitianyuan123/{onload_tests,yuanrong-datasystem,vllm}.git` 的对应仓库 clone。设置以下绝对路径和本地 remote 别名。每个命令块在 Bash 执行。`RUN_ROOT` 必须是新目录。若验证主线，在独立目录设置 `DS_FLAVOR=mainline`，不可将两个版本的 SDK、DSO、worker 和 master 混用。现场稳定栈优先选 B089。
+在 A、B 分别定位已有 bty clone。缺失时只从 `https://github.com/bitianyuan123/{onload_tests,yuanrong-datasystem,vllm}.git` 的对应仓库 clone。设置以下绝对路径。每个命令块在 Bash 执行。`RUN_ROOT` 必须是新目录。若验证主线，在独立目录设置 `DS_FLAVOR=mainline`，不可将两个版本的 SDK、DSO、worker 和 master 混用。现场稳定栈优先选 B089。
 
 ```bash
 set -euo pipefail
@@ -28,7 +28,14 @@ case "${DS_FLAVOR:-b089}" in
 esac
 r9_checkout() {
   local src="$1" branch="$2" commit="$3" dest="$4"
-  git -C "$src" fetch --no-tags "${REMOTE:-bty}" "refs/heads/$branch"
+  local project
+  case "$src" in
+    "$ONLOAD_REPO") project=onload_tests ;;
+    "$DS_REPO") project=yuanrong-datasystem ;;
+    "${VLLM_REPO:-}") project=vllm ;;
+    *) return 2 ;;
+  esac
+  GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -C "$src" fetch --no-tags --no-recurse-submodules "https://github.com/bitianyuan123/$project.git" "refs/heads/$branch"
   git -C "$src" merge-base --is-ancestor "$commit" FETCH_HEAD
   git -C "$src" worktree add --detach "$dest" "$commit"
   test "$(git -C "$dest" rev-parse HEAD)" = "$commit"

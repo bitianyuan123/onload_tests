@@ -14,7 +14,7 @@ staged 缓存填充可选择 SDK 整页复制或 B 直接写入 A 的双注册�
 
 **新开会话**。没有前序结果时，直接复制以下内容。
 
-> 你负责双机 HiSparse onload 现场验收。A 挂 GPU，B 经 URMA 持有 DataSystem 完整 KV。目标是验证远端源页能否写入 A 调用方的 GPU 热槽，以及当 10 GiB/请求的工作集装不进 A 时，多接请求节省的排队是否值得。共享仓为 git@github.com:bitianyuan123/onload_tests.git，分支 codex/rh2d-multirail。现场稳定栈为 openEuler、UMDK B089、GPU driver 570.144；DataSystem 现场 RH 版为 bitianyuan123/yuanrong-datasystem 的 codex/rh2d-multirail-b089，提交 109b09233。框架配套提交 vLLM 16449ff05d、SGLang 58525140f4，仅在真引擎校准时需要。请取得先前 compat/hisparse-abbfde3-b089 的脱敏结果和私有部署资料，核对现场实际版本。先读本仓 docs/compat/rh2d-campaign.md、rh2d-provider-field.md 和 hisparse-capacity-field.md。环境仍占用时先做离线计划。设备空闲后先按 rh2d-multirail-field.md 运行六个短探针，现场核实两块物理 UDMA 同次写入一块 GPU 子视图及设备活动能否重叠；缺 provider 时按该指南独立验证已有驱动能力。再执行本篇命令，验证 B 独占、A 的真实 GPU 子视图、完成可见性及稀疏结果；再做单口双模式配对、受限 A 主存的六组实验、必要的双口测试和真实请求校准。自行定位、修复和复测证据明确的瓶颈，按文末要求产出脱敏报告。独立工具成功、CPU fixture、缺少 provider 或样本不足时，明确标记相应未测项。
+> 你负责双机 HiSparse onload 现场验收。A 挂 GPU，B 经 URMA 持有 DataSystem 完整 KV。目标是验证远端源页能否写入 A 调用方的 GPU 热槽，以及当 10 GiB/请求的工作集装不进 A 时，多接请求节省的排队是否值得。共享仓为 https://github.com/bitianyuan123/onload_tests.git，分支 codex/rh2d-multirail。现场稳定栈为 openEuler、UMDK B089、GPU driver 570.144；DataSystem 现场 RH 版为 bitianyuan123/yuanrong-datasystem 的 codex/rh2d-multirail-b089，提交 109b09233。框架配套提交 vLLM 16449ff05d、SGLang 58525140f4，仅在真引擎校准时需要。请取得先前 compat/hisparse-abbfde3-b089 的脱敏结果和私有部署资料，核对现场实际版本。先读本仓 docs/compat/rh2d-campaign.md、rh2d-provider-field.md 和 hisparse-capacity-field.md。环境仍占用时先做离线计划。设备空闲后先按 rh2d-multirail-field.md 运行六个短探针，现场核实两块物理 UDMA 同次写入一块 GPU 子视图及设备活动能否重叠；缺 provider 时按该指南独立验证已有驱动能力。再执行本篇命令，验证 B 独占、A 的真实 GPU 子视图、完成可见性及稀疏结果；再做单口双模式配对、受限 A 主存的六组实验、必要的双口测试和真实请求校准。自行定位、修复和复测证据明确的瓶颈，按文末要求产出脱敏报告。独立工具成功、CPU fixture、缺少 provider 或样本不足时，明确标记相应未测项。
 
 ## 先验双 UDMA 能力
 

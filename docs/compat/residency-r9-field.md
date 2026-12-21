@@ -16,7 +16,7 @@
 
 ## 一　独立环境和基线
 
-在两个已授权的本地 clone 上执行。设置 `VLLM_REPO`、`ONLOAD_REPO` 为现有仓库绝对路径，`RUN_ROOT` 为新的私有工作目录。以下只创建新工作树。若仓库尚未 clone，来源为 `git@github.com:bitianyuan123/vllm.git` 和 `git@github.com:bitianyuan123/onload_tests.git`。确认 remote 为 bty 仓库后再 fetch，可通过 `REMOTE` 选择正确的本地别名。
+在两个已授权的本地 clone 上执行。设置 `VLLM_REPO`、`ONLOAD_REPO` 为现有仓库绝对路径，`RUN_ROOT` 为新的私有工作目录。以下只创建新工作树。若仓库尚未 clone，来源为 `https://github.com/bitianyuan123/vllm.git` 和 `https://github.com/bitianyuan123/onload_tests.git`。直接从对应的 HTTPS 地址拉取，保留现有远端配置。
 
 ```bash
 set -euo pipefail
@@ -27,7 +27,9 @@ ref=refs/heads/codex/hisparse-r9-compat
 v9=2f33941603bd79ea542be621f704d76238fe2533
 h9=c90fd9f5da25113716aeda373c4095be27e10295
 for repo in "$VLLM_REPO" "$ONLOAD_REPO"; do
-  git -C "$repo" fetch --no-tags "${REMOTE:-bty}" "$ref"
+  project=onload_tests
+  if [[ "$repo" == "$VLLM_REPO" ]]; then project=vllm; fi
+  GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --no-tags --no-recurse-submodules "https://github.com/bitianyuan123/$project.git" "$ref"
 done
 git -C "$VLLM_REPO" worktree add --detach "$RUN_ROOT/v9" "$v9"
 git -C "$ONLOAD_REPO" worktree add --detach "$RUN_ROOT/h9" "$h9"

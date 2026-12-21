@@ -10,7 +10,7 @@
 
 只能使用合成数据。现场可从批准的 bty 仓库 clone、fetch、pull，禁止任何对外传输、推送、上传、开外网服务或粘贴原始内容到外部会话。不得覆盖在途验收、改变共享安全策略、修改内核或驱动、清理他人的进程或对象。使用独立工作树、端口、私有配置、命名空间和日志目录。先检查现有 GPU、UDMA 口、CPU、内存与共享服务占用。硬件告警、Xid、超时后完成未知、错误数据或迟到写触发相关路径停测和隔离，保留源、目的、注册及未决租约，按现场规程排空。能安全独立执行的其他工作继续。
 
-在每台机器上定位 bty 的 `onload_tests`、`yuanrong-datasystem`，A 还要有 `vllm`。都在 `git@github.com:bitianyuan123/` 下。用现成克隆或单独新增只读拉取的克隆。设置下列变量为已核对的绝对路径，`RUN_ROOT` 必须尚不存在。新克隆通常设 `REMOTE=origin`，现有多远端克隆通常为 `bty`。先 B089 再视配套验证主线，每个版本新建目录，不混搭。主线无法加载时单列依赖及错误，完成 B089。
+在每台机器上定位 bty 的 `onload_tests`、`yuanrong-datasystem`，A 还要有 `vllm`。都在 `https://github.com/bitianyuan123/` 下。用现成克隆或单独新增只读拉取的克隆。设置下列变量为已核对的绝对路径，`RUN_ROOT` 必须尚不存在。从 HTTPS 地址直接拉取，无需配置远端别名。先 B089 再视配套验证主线，每个版本新建目录，不混搭。主线无法加载时单列依赖及错误，完成 B089。
 
 ```bash
 set -euo pipefail
@@ -26,7 +26,14 @@ case "${DS_FLAVOR:-b089}" in
 esac
 checkout_staged() {
   local src="$1" branch="$2" rev="$3" dest="$4"
-  git -C "$src" fetch --no-tags "${REMOTE:-bty}" "refs/heads/$branch"
+  local project
+  case "$src" in
+    "$ONLOAD_REPO") project=onload_tests ;;
+    "$DS_REPO") project=yuanrong-datasystem ;;
+    "${VLLM_REPO:-}") project=vllm ;;
+    *) return 2 ;;
+  esac
+  GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -C "$src" fetch --no-tags --no-recurse-submodules "https://github.com/bitianyuan123/$project.git" "refs/heads/$branch"
   git -C "$src" merge-base --is-ancestor "$rev" FETCH_HEAD
   git -C "$src" worktree add --detach "$dest" "$rev"
   test "$(git -C "$dest" rev-parse HEAD)" = "$rev"

@@ -1,6 +1,6 @@
 # 现场 Agent v6 · HiSparse 本地 DRAM 行缓存验收、性能分析与多轮优化
 
-请在 hisparse-lab 双机实验环境独立完成本任务，包含环境核验、正确性、独立进程配对、问题定位、工程修改、复测、保留集验证和本地归档。可用新会话执行。旧任务仍占用 GPU、Worker 或端口时先做构建和 CPU 检查，等资源释放后再测。只用下文固定提交，不重复应用 v5 的补丁，不运行旧的临时脚本。允许向远端拉取公开代码，禁止从现场传出任何文件、日志、补丁和数据。
+请在 hisparse-lab 双机实验环境独立完成本任务，包含环境核验、正确性、独立进程配对、问题定位、工程修改、复测、保留集验证和本地归档。可用新会话执行。旧任务仍占用 GPU、Worker 或端口时先做构建和 CPU 检查，等资源释放后再测。只用下文固定提交，不重复应用 v5 的补丁，不运行旧的临时脚本。仅通过 HTTPS 拉取公开代码，禁止从现场传出任何文件、日志、补丁和数据。
 
 **决策目标**　是否应当在 GPU 的 HBM 热区与 B 的 DataSystem 冷数据之间，利用 A 端**已有的注册主存**缓存近期逐出 HBM 的 C4 行。先把它作为默认关闭的候选。分别回答在何种复用距离、缓存容量、冷行数和传输成本下，减少的 URMA 工作能够覆盖查表、重排、回填和 GPU 消费的新增成本。最终允许结论为只在特定条件开启，或建议关闭。
 
@@ -10,11 +10,12 @@
 
 ## 1　范围与准备
 
-- 仅用授权的隔离测试资源。允许 clone/pull，禁止向外发送任何文件、日志、补丁或数据，禁止 push、提 PR、上传、外部符号查询。不要覆盖他人的未提交修改，不要修改共享驱动、固件、全局网络或生产服务。测试数据、凭据、设备地址和完整跟踪留在现场受控目录。
+- 仅用授权的隔离测试资源。仅通过 HTTPS 拉取公开源码，禁止向外发送任何文件、日志、补丁或数据，禁止 push、提 PR、上传、外部符号查询。不要覆盖他人的未提交修改，不要修改共享驱动、固件、全局网络或生产服务。测试数据、凭据、设备地址和完整跟踪留在现场受控目录。
+- 新目录用 `GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git clone --single-branch -b "$branch" "$https_url" "$dir"`。复用已有检出时，按下列仓库和分支设置变量，用 `GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -C "$dir" fetch --no-recurse-submodules "$https_url" "$branch"`，无需改写原有远端。核对固定提交并另建干净工作树。不要在 URL 中嵌入凭据。
 - 先读 [Worker 与流水设计](lab-worker-pipeline.md)、[上轮证据复算](lab-archive-01.md)、[原环境](lab-environment.md)、[SDK 与系统分析](lab-staged-field.md)以及[剖析方法](lab-profile.md)。使用 Lab 原记录定位环境，逐项核实两端实际版本。原环境曾使用 aarch64、4090 D、SM89、Torch 2.7.1/CUDA 12.6。IP、NUMA、设备、EID、网络模式、DataSystem Worker ID 全部重新探测，只在现场使用。
-- 核心仓库 `git@github.com:bitianyuan123/onload_tests.git`，拉取 `codex/hisparse-lab-pool-read` 到两端独立目录，保留随附文档。固定实现 `2e020ab0c887a5f166a04cc415f52606572ceae6`，A、B 实现须一致。旧 v3 的 `66a6b87` 只作历史对照，禁止再叠加现场旧补丁。
-- 参考源码为 `https://gitcode.com/weixin_43325008/hisparse-lab.git` 的 `feat/hisparse-ds-4090d`，固定 `45fe4a1ccdae192987f0ef3e867b910e5b80cce5`。vLLM 为 `git@github.com:bitianyuan123/vllm.git` 的 `codex/hisparse-r9-compat`，固定 `31c9d6cc8950172e767c019109c39cbb39944166`。大仓库可复用符合提交的干净检出。
-- 从 `git@github.com:bitianyuan123/yuanrong-datasystem.git` 拉取 `codex/hisparse-pool-read-b089` 固定 `a6a85130efbbafa4f3455691986e394bf471041f`。可另建 `codex/hisparse-pool-read-mainline` 固定 `a752d93c62b68345120607ee5621987c4ad1583e` 复验。每版独立使用配套的 Worker、客户端、Python SDK 和原生扩展，在两端按该分支的构建说明构建安装。核实 `yr.datasystem.hisparse.__file__`、`ReadLease.shm_region` 和实际加载的原生库及摘要，多版本不能混用。旧 wheel 缺 `_ShmRegion`。先执行分支的 `tests/python/test_hisparse.py` 及隔离实例的 `TestKVClientMethods.test_hisparse_shm_region`，实物验收依赖后面的 probe。
+- 核心仓库 `https://github.com/bitianyuan123/onload_tests.git`，拉取 `codex/hisparse-lab-pool-read` 到两端独立目录，保留随附文档。固定实现 `2e020ab0c887a5f166a04cc415f52606572ceae6`，A、B 实现须一致。旧 v3 的 `66a6b87` 只作历史对照，禁止再叠加现场旧补丁。
+- 参考源码为 `https://gitcode.com/weixin_43325008/hisparse-lab.git` 的 `feat/hisparse-ds-4090d`，固定 `45fe4a1ccdae192987f0ef3e867b910e5b80cce5`。vLLM 为 `https://github.com/bitianyuan123/vllm.git` 的 `codex/hisparse-r9-compat`，固定 `31c9d6cc8950172e767c019109c39cbb39944166`。大仓库可复用符合提交的干净检出。
+- 从 `https://github.com/bitianyuan123/yuanrong-datasystem.git` 拉取 `codex/hisparse-pool-read-b089` 固定 `a6a85130efbbafa4f3455691986e394bf471041f`。可另建 `codex/hisparse-pool-read-mainline` 固定 `a752d93c62b68345120607ee5621987c4ad1583e` 复验。每版独立使用配套的 Worker、客户端、Python SDK 和原生扩展，在两端按该分支的构建说明构建安装。核实 `yr.datasystem.hisparse.__file__`、`ReadLease.shm_region` 和实际加载的原生库及摘要，多版本不能混用。旧 wheel 缺 `_ShmRegion`。先执行分支的 `tests/python/test_hisparse.py` 及隔离实例的 `TestKVClientMethods.test_hisparse_shm_region`，实物验收依赖后面的 probe。
 - 建立独立的两 Worker 集群，A、B 都用过往验证过的隔离端口、鉴权和容量预算。`DS_BASE` 指向本机 0600 私有 JSON，含 `local.host/port`、`owner.host/port`、可选 `client_options_file`。A 配 local=A、owner=B。B 的授权进程按 owner=B 打开本机 SDK。去掉 host_cache、RH2D、其他插件配置。先用原环境指南核实 A_ID、B_ID、B 独占放置、A 读写、删除及常规 URMA 状态。
 - 早期 B131 现场 RM/CTP 成功，RTP 导入失败，借用只读视图注册失败。当前基线先在两端显式设 CTP 和 arena，重新编译，勿再应用旧的 CTP 或 fast-scatter 补丁。A 端发 READ 或 B 端发 WRITE。DataSystem 自身 `enable_urma` 只影响原有通信路径。单看它或只看 `urma_perftest` 成功均不能证明新代码已上网。先确认真实加载的 liburma、UDMA provider、内核和固件，设备是否单口或 bond，直接节点之间实际可用的 TP 模式。若仅支持其他 TP，先运行同等方向合法的独立探针，按对应 UMDK 版本和本地源码做独立适配、保存差异并重新验证。禁止把 TCP 数据回包伪装为 URMA。
 

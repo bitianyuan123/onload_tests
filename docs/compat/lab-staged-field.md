@@ -17,9 +17,9 @@ umask 077
 mkdir -p "$PRIVATE"
 test -z "$(ls -A "$PRIVATE")"
 cd "$PRIVATE"
-git clone --single-branch -b codex/hisparse-lab-archive02 git@github.com:bitianyuan123/onload_tests.git onload
-git clone --single-branch -b feat/hisparse-ds-4090d https://gitcode.com/weixin_43325008/hisparse-lab.git lab
-git clone --single-branch -b codex/hisparse-r9-compat git@github.com:bitianyuan123/vllm.git vllm
+GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git clone --single-branch -b codex/hisparse-lab-archive02 https://github.com/bitianyuan123/onload_tests.git onload
+GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git clone --single-branch -b feat/hisparse-ds-4090d https://gitcode.com/weixin_43325008/hisparse-lab.git lab
+GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git clone --single-branch -b codex/hisparse-r9-compat https://github.com/bitianyuan123/vllm.git vllm
 export LAB="$PRIVATE/lab" VLLM="$PRIVATE/vllm" LAB_ROOT="$PRIVATE/onload"
 git -C "$LAB" switch --detach 45fe4a1ccdae192987f0ef3e867b910e5b80cce5
 git -C "$VLLM" switch --detach 31c9d6cc8950172e767c019109c39cbb39944166
@@ -38,7 +38,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 ## 2　建立可证实的通信对照
 
 - 原 Lab 的 `153e3f226b2602a402864ca40fbe04332464406a` 两端模板都关闭 URMA。保留这个负对照。若有旧 wheel 和 Worker，先核摘要，再独立跑原环境整页基线。新驱动 `--lab-client` 用该 KVClient 配分支自带页适配器，只支持 `lab-rows/lab-pairs/lab-pins/lab-width/page/lease/page-copy`。原始脚本数据、移植对照、R9 结果分列。旧服务不能直接按多区间协议测试。
-- 独立建立 R9 隔离集群，优先 B089。源码为 `git@github.com:bitianyuan123/yuanrong-datasystem.git`，分支 `codex/hisparse-r9-compat-b089`，提交 `0d7f0353c8870fad21423f55273389f60b22f1d4`。可复核 `codex/hisparse-r9-compat-mainline`，提交 `adc5e55691079823cca0fc8b9b4f92bd64ba5ce4`。每套用同版 A/B Worker、客户端原生绑定和 Python SDK，分别记录实际加载摘要。按照本机已有配套构建方式加 `build.sh -M on` 的 URMA 选项，核实 `USE_URMA` 和正确链接库。基线不开诊断。两份可选补丁在 `patches/`，按 lab-rpc 文档分别建原版、trace、gather、trace+gather 四个隔离构建。性能比较时两边关闭详细日志，保留同等编译优化。
+- 独立建立 R9 隔离集群，优先 B089。源码为 `https://github.com/bitianyuan123/yuanrong-datasystem.git`，分支 `codex/hisparse-r9-compat-b089`，提交 `0d7f0353c8870fad21423f55273389f60b22f1d4`。可复核 `codex/hisparse-r9-compat-mainline`，提交 `adc5e55691079823cca0fc8b9b4f92bd64ba5ce4`。每套用同版 A/B Worker、客户端原生绑定和 Python SDK，分别记录实际加载摘要。按照本机已有配套构建方式加 `build.sh -M on` 的 URMA 选项，核实 `USE_URMA` 和正确链接库。基线不开诊断。两份可选补丁在 `patches/`，按 lab-rpc 文档分别建原版、trace、gather、trace+gather 四个隔离构建。性能比较时两边关闭详细日志，保留同等编译优化。
 - 复用现场可信的集群启动流程和鉴权。指定独立端口、etcd 命名空间、测试对象命名空间及资源预算。不要占用生产实例。按原机容量预留普通对象、副本、在途区间、注册内存及日志开销。先通过同主机、两端各自主读、双向远程读和删除检查，再进入 GPU 测试。
 
 URMA 工具先看本机 `--help`，核实设备是否为物理口或 bond。以下仅保留常见版本的原始用法，实际设备、地址、模式、端口与参数依现场工具调整。只有工具支持且授权端口空闲时运行，两端设备名可不同。

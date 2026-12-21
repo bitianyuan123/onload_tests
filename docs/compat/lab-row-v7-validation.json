@@ -1,0 +1,3320 @@
+{
+  "code": "6e87ec43562adf3a8a50b80c949970c5c41942c3",
+  "base": "f69e0269bdc50c20228fcd0a9438f037f9b082e4",
+  "environment": "4 vCPU 8 GiB x86_64 VM, CPU only. CPU pairs pinned to one vCPU. No physical transport, GPU or model latency measurements.",
+  "tests": {
+    "suite-b089": "314 passed, 7 skipped, 199 subtests passed in 14.60s",
+    "suite-mainline": "314 passed, 7 skipped, 199 subtests passed in 14.64s",
+    "sanlog": "34 passed, 44 subtests passed in 2.49s"
+  },
+  "ctest": "host_copy 1/1",
+  "sanitizers": "address + undefined, detect_leaks=0, native C4 row extension only",
+  "paired": {
+    "prior": {
+      "workload": "a7062c4ecbeba0c9b09013f4bba950b49e8f40d43fabd7b7eee43bc380d60450",
+      "paired_sha256": "0ba14fd8138451e272cb15c43c8ca2688fad728098dfb4c475dba83b7aa1409d",
+      "worker_processes": 16,
+      "args": {
+        "case": "local",
+        "variants": [
+          "off",
+          "s256"
+        ],
+        "engine": "native",
+        "sequence": "decode",
+        "pipeline": "sync",
+        "tail": "commit",
+        "rounds": 8,
+        "steps": 128,
+        "warmup": 32,
+        "iterations": 1024,
+        "tile_pages": 8,
+        "seal_every": 0,
+        "diagnose": false,
+        "fence": false,
+        "fixture": true,
+        "run": true,
+        "policy": "exact"
+      },
+      "order": [
+        [
+          "off",
+          "s256"
+        ],
+        [
+          "s256",
+          "off"
+        ],
+        [
+          "off",
+          "s256"
+        ],
+        [
+          "s256",
+          "off"
+        ],
+        [
+          "off",
+          "s256"
+        ],
+        [
+          "s256",
+          "off"
+        ],
+        [
+          "off",
+          "s256"
+        ],
+        [
+          "s256",
+          "off"
+        ]
+      ],
+      "samples_per_round": {
+        "measured": 128,
+        "active": 127
+      },
+      "candidates": {
+        "s256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 394720,
+              "candidate_ns": 427940,
+              "delta_ns": 33220,
+              "paired_ci95_ns": [
+                -10271,
+                55869
+              ]
+            },
+            "wall": {
+              "baseline_ns": 3520282,
+              "candidate_ns": 3489243,
+              "delta_ns": -31039,
+              "paired_ci95_ns": [
+                -288803,
+                94338
+              ]
+            },
+            "with_write": {
+              "baseline_ns": 4141680,
+              "candidate_ns": 4118888,
+              "delta_ns": -22792,
+              "paired_ci95_ns": [
+                -243375,
+                159005
+              ]
+            }
+          },
+          "decisions": {},
+          "active": {
+            "onload_ns": [
+              298539.9006,
+              305566.7923,
+              7026.8917
+            ],
+            "wall_ns": [
+              3199463.2146,
+              3211637.3376,
+              12174.123
+            ],
+            "thread_cpu_ns": [
+              3200841.5315,
+              3212288.0728,
+              11446.5413
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              23409.687,
+              23409.687
+            ],
+            "read_direct_visible_ns": [
+              53544.314,
+              12061.3661,
+              -41482.9478
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              2595.1486,
+              2595.1486
+            ],
+            "gather_submit_ns": [
+              22180.1152,
+              30233.2195,
+              8053.1043
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              21261.6319,
+              35883.8839,
+              14622.252
+            ],
+            "onload_except_visible_ns": [
+              244995.5866,
+              293505.4262,
+              48509.8396
+            ],
+            "direct_bytes": [
+              7955248.0,
+              102200.0,
+              -7853048.0
+            ],
+            "direct_local_copy_bytes": [
+              7955248.0,
+              102200.0,
+              -7853048.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              13447.0,
+              13447.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              175.0,
+              175.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_hit_fraction": [
+              null,
+              0.9872,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.9872,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              303484.8574,
+              312052.8223,
+              8567.9648
+            ],
+            "wall_ns": [
+              3207922.3525,
+              3221751.5703,
+              13829.2178
+            ],
+            "thread_cpu_ns": [
+              3209313.5254,
+              3222421.0127,
+              13107.4873
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              24036.6123,
+              24036.6123
+            ],
+            "read_direct_visible_ns": [
+              54437.5889,
+              13201.1807,
+              -41236.4082
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              3266.7852,
+              3266.7852
+            ],
+            "gather_submit_ns": [
+              22670.5986,
+              30614.4746,
+              7943.876
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              21568.5137,
+              36309.6426,
+              14741.1289
+            ],
+            "onload_except_visible_ns": [
+              249047.2686,
+              298851.6416,
+              49804.373
+            ],
+            "direct_bytes": [
+              8254256.0,
+              401208.0,
+              -7853048.0
+            ],
+            "direct_local_copy_bytes": [
+              8254256.0,
+              401208.0,
+              -7853048.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              13447.0,
+              13447.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              687.0,
+              687.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_hit_fraction": [
+              null,
+              0.9514,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.9514,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            10005.015748031496,
+            15672.755905511789,
+            15217.181102362229,
+            11809.39370078739,
+            3377.960629921232,
+            2880.8897637794726,
+            -8413.511811023636,
+            5665.448818897654
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": 15388.7294921875,
+            "improved_pairs": 1,
+            "paired_ci95_ns": [
+              310.5283203125,
+              25723.8017578125
+            ]
+          }
+        }
+      }
+    },
+    "automatic": {
+      "workload": "a7062c4ecbeba0c9b09013f4bba950b49e8f40d43fabd7b7eee43bc380d60450",
+      "paired_sha256": "d2472c2892df852575c9d4bdfc130a218714e623d0187aae166cee354b24357e",
+      "worker_processes": 16,
+      "args": {
+        "case": "local",
+        "variants": [
+          "off",
+          "a256"
+        ],
+        "row_epoch": 16,
+        "compare_defaults": false,
+        "sequence": "decode",
+        "pipeline": "sync",
+        "tail": "commit",
+        "rounds": 8,
+        "steps": 128,
+        "warmup": 32,
+        "iterations": 1024,
+        "tile_pages": 8,
+        "seal_every": 0,
+        "diagnose": false,
+        "fence": false,
+        "fixture": true,
+        "run": true,
+        "policy": "exact"
+      },
+      "order": [
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ]
+      ],
+      "samples_per_round": {
+        "measured": 128,
+        "active": 127
+      },
+      "candidates": {
+        "a256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 404471,
+              "candidate_ns": 517688,
+              "delta_ns": 113217,
+              "paired_ci95_ns": [
+                2370,
+                154045
+              ]
+            },
+            "wall": {
+              "baseline_ns": 3495242,
+              "candidate_ns": 4172146,
+              "delta_ns": 676904,
+              "paired_ci95_ns": [
+                -5669,
+                795351
+              ]
+            },
+            "with_write": {
+              "baseline_ns": 4091338,
+              "candidate_ns": 4518197,
+              "delta_ns": 426859,
+              "paired_ci95_ns": [
+                -28468,
+                1137446
+              ]
+            }
+          },
+          "decisions": {},
+          "active": {
+            "onload_ns": [
+              299895.2913,
+              303973.8533,
+              4078.562
+            ],
+            "wall_ns": [
+              3205516.5148,
+              3224655.1703,
+              19138.6555
+            ],
+            "thread_cpu_ns": [
+              3206886.313,
+              3225880.8809,
+              18994.5679
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_direct_visible_ns": [
+              53327.0236,
+              55076.0827,
+              1749.0591
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "gather_submit_ns": [
+              22044.3189,
+              22573.6388,
+              529.3199
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              21222.6919,
+              21637.1309,
+              414.439
+            ],
+            "onload_except_visible_ns": [
+              246568.2677,
+              248897.7707,
+              2329.503
+            ],
+            "direct_bytes": [
+              7955248.0,
+              7955248.0,
+              0.0
+            ],
+            "direct_local_copy_bytes": [
+              7955248.0,
+              7955248.0,
+              0.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              13622.0,
+              13622.0
+            ],
+            "row_hit_fraction": [
+              null,
+              null,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.0,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              304746.2881,
+              309261.8633,
+              4515.5752
+            ],
+            "wall_ns": [
+              3213778.4756,
+              3233436.5303,
+              19658.0547
+            ],
+            "thread_cpu_ns": [
+              3215161.4854,
+              3234497.9541,
+              19336.4688
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_direct_visible_ns": [
+              54288.3906,
+              56037.7656,
+              1749.375
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "gather_submit_ns": [
+              22526.6367,
+              23071.6709,
+              545.0342
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              21530.1992,
+              21972.7256,
+              442.5264
+            ],
+            "onload_except_visible_ns": [
+              250457.8975,
+              253224.0977,
+              2766.2002
+            ],
+            "direct_bytes": [
+              8254256.0,
+              8254256.0,
+              0.0
+            ],
+            "direct_local_copy_bytes": [
+              8254256.0,
+              8254256.0,
+              0.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              14134.0,
+              14134.0
+            ],
+            "row_hit_fraction": [
+              null,
+              null,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.0,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            21356.29133858264,
+            -863.2913385826978,
+            -7174.322834645689,
+            17202.661417322874,
+            2352.0944881889736,
+            -8152.7795275590615,
+            12730.519685039355,
+            -4822.677165354369
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": 22598.0205078125,
+            "improved_pairs": 3,
+            "paired_ci95_ns": [
+              -11666.8291015625,
+              58007.029296875
+            ]
+          }
+        }
+      }
+    },
+    "static": {
+      "workload": "a7062c4ecbeba0c9b09013f4bba950b49e8f40d43fabd7b7eee43bc380d60450",
+      "paired_sha256": "5f0713a8125d58f736d5853dcc4678dc7f6101f4ba5534721c643ce3aa14d7d3",
+      "worker_processes": 16,
+      "args": {
+        "case": "local",
+        "variants": [
+          "off",
+          "s256"
+        ],
+        "compare_defaults": false,
+        "engine": "native",
+        "sequence": "decode",
+        "pipeline": "sync",
+        "tail": "commit",
+        "rounds": 8,
+        "steps": 128,
+        "warmup": 32,
+        "iterations": 1024,
+        "tile_pages": 8,
+        "seal_every": 0,
+        "diagnose": false,
+        "fence": false,
+        "fixture": true,
+        "run": true,
+        "policy": "exact"
+      },
+      "order": [
+        [
+          "off",
+          "s256"
+        ],
+        [
+          "s256",
+          "off"
+        ],
+        [
+          "off",
+          "s256"
+        ],
+        [
+          "s256",
+          "off"
+        ],
+        [
+          "off",
+          "s256"
+        ],
+        [
+          "s256",
+          "off"
+        ],
+        [
+          "off",
+          "s256"
+        ],
+        [
+          "s256",
+          "off"
+        ]
+      ],
+      "samples_per_round": {
+        "measured": 128,
+        "active": 127
+      },
+      "candidates": {
+        "s256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 421721,
+              "candidate_ns": 453070,
+              "delta_ns": 31349,
+              "paired_ci95_ns": [
+                -78499,
+                133286
+              ]
+            },
+            "wall": {
+              "baseline_ns": 3621150,
+              "candidate_ns": 3840923,
+              "delta_ns": 219773,
+              "paired_ci95_ns": [
+                -470289,
+                617097
+              ]
+            },
+            "with_write": {
+              "baseline_ns": 4135648,
+              "candidate_ns": 4160966,
+              "delta_ns": 25318,
+              "paired_ci95_ns": [
+                -149078,
+                398420
+              ]
+            }
+          },
+          "decisions": {},
+          "active": {
+            "onload_ns": [
+              299224.8041,
+              305474.313,
+              6249.5089
+            ],
+            "wall_ns": [
+              3200268.9134,
+              3211451.8002,
+              11182.8868
+            ],
+            "thread_cpu_ns": [
+              3201324.2894,
+              3212259.1663,
+              10934.877
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              23153.5256,
+              23153.5256
+            ],
+            "read_direct_visible_ns": [
+              53591.9537,
+              12031.2116,
+              -41560.7421
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              2563.6024,
+              2563.6024
+            ],
+            "gather_submit_ns": [
+              22231.7598,
+              29615.7825,
+              7384.0226
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              21246.8937,
+              36398.4094,
+              15151.5157
+            ],
+            "onload_except_visible_ns": [
+              245632.8504,
+              293443.1014,
+              47810.251
+            ],
+            "direct_bytes": [
+              7955248.0,
+              102200.0,
+              -7853048.0
+            ],
+            "direct_local_copy_bytes": [
+              7955248.0,
+              102200.0,
+              -7853048.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              13447.0,
+              13447.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              175.0,
+              175.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_hit_fraction": [
+              null,
+              0.9872,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.9872,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              304396.0039,
+              312200.4414,
+              7804.4375
+            ],
+            "wall_ns": [
+              3209574.2637,
+              3222267.8662,
+              12693.6025
+            ],
+            "thread_cpu_ns": [
+              3210647.625,
+              3223096.8115,
+              12449.1865
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              23800.0303,
+              23800.0303
+            ],
+            "read_direct_visible_ns": [
+              54615.125,
+              13292.7607,
+              -41322.3643
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              3227.125,
+              3227.125
+            ],
+            "gather_submit_ns": [
+              22771.2871,
+              29995.6562,
+              7224.3691
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              21594.5928,
+              36841.1836,
+              15246.5908
+            ],
+            "onload_except_visible_ns": [
+              249780.8789,
+              298907.6807,
+              49126.8018
+            ],
+            "direct_bytes": [
+              8254256.0,
+              401208.0,
+              -7853048.0
+            ],
+            "direct_local_copy_bytes": [
+              8254256.0,
+              401208.0,
+              -7853048.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              13447.0,
+              13447.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              687.0,
+              687.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_hit_fraction": [
+              null,
+              0.9514,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.9514,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            230.52755905507365,
+            6685.692913385865,
+            -7050.637795275601,
+            11380.866141732316,
+            24662.24409448821,
+            3890.5511811024044,
+            -5490.409448818944,
+            15687.236220472434
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": 11976.123046875,
+            "improved_pairs": 3,
+            "paired_ci95_ns": [
+              -15649.140625,
+              43058.2548828125
+            ]
+          }
+        }
+      }
+    },
+    "probing": {
+      "workload": "a7062c4ecbeba0c9b09013f4bba950b49e8f40d43fabd7b7eee43bc380d60450",
+      "paired_sha256": "058d330f6151295ba92c30040f6213fac77b54261668548c1ae710134152ca3a",
+      "worker_processes": 16,
+      "args": {
+        "case": "local",
+        "variants": [
+          "off",
+          "a256"
+        ],
+        "row_routes": "compact",
+        "row_epoch": 16,
+        "compare_defaults": false,
+        "sequence": "decode",
+        "pipeline": "sync",
+        "tail": "commit",
+        "rounds": 8,
+        "steps": 128,
+        "warmup": 32,
+        "iterations": 1024,
+        "tile_pages": 8,
+        "seal_every": 0,
+        "diagnose": false,
+        "fence": false,
+        "fixture": true,
+        "run": true,
+        "policy": "exact"
+      },
+      "order": [
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ]
+      ],
+      "samples_per_round": {
+        "measured": 128,
+        "active": 127
+      },
+      "candidates": {
+        "a256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 416881,
+              "candidate_ns": 465060,
+              "delta_ns": 48179,
+              "paired_ci95_ns": [
+                -11159,
+                59028
+              ]
+            },
+            "wall": {
+              "baseline_ns": 3722165,
+              "candidate_ns": 3423213,
+              "delta_ns": -298952,
+              "paired_ci95_ns": [
+                -421190,
+                -119566
+              ]
+            },
+            "with_write": {
+              "baseline_ns": 4220164,
+              "candidate_ns": 4101896,
+              "delta_ns": -118268,
+              "paired_ci95_ns": [
+                -168678,
+                -68419
+              ]
+            }
+          },
+          "decisions": {
+            "probe->compact": 14,
+            "no_gain->off": 12,
+            "hold->off": 24,
+            "refresh->off": 6,
+            "gain->compact": 2,
+            "hold->compact": 12
+          },
+          "active": {
+            "onload_ns": [
+              298736.5925,
+              304440.0709,
+              5703.4783
+            ],
+            "wall_ns": [
+              3198974.8622,
+              3204031.1673,
+              5056.3051
+            ],
+            "thread_cpu_ns": [
+              3200170.2165,
+              3205349.2087,
+              5178.9921
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              10198.4094,
+              10198.4094
+            ],
+            "read_direct_visible_ns": [
+              53246.9833,
+              35891.1496,
+              -17355.8337
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              1636.9094,
+              1636.9094
+            ],
+            "gather_submit_ns": [
+              22067.8878,
+              24990.688,
+              2922.8002
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              4321.4193,
+              4321.4193
+            ],
+            "read_other_ns": [
+              21201.0049,
+              32046.5482,
+              10845.5433
+            ],
+            "onload_except_visible_ns": [
+              245489.6093,
+              268548.9213,
+              23059.312
+            ],
+            "direct_bytes": [
+              7955248.0,
+              4674628.0,
+              -3280620.0
+            ],
+            "direct_local_copy_bytes": [
+              7955248.0,
+              4674628.0,
+              -3280620.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              5617.5,
+              5617.5
+            ],
+            "row_cache_misses": [
+              0.0,
+              227.75,
+              227.75
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              7776.75,
+              7776.75
+            ],
+            "row_hit_fraction": [
+              null,
+              0.9468,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.4124,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              303685.6826,
+              309503.252,
+              5817.5693
+            ],
+            "wall_ns": [
+              3207718.4629,
+              3212377.1045,
+              4658.6416
+            ],
+            "thread_cpu_ns": [
+              3208698.9639,
+              3213698.1006,
+              4999.1367
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              10118.7344,
+              10118.7344
+            ],
+            "read_direct_visible_ns": [
+              54232.627,
+              36987.7568,
+              -17244.8701
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              1624.1211,
+              1624.1211
+            ],
+            "gather_submit_ns": [
+              22558.8359,
+              25449.2715,
+              2890.4355
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              4348.4854,
+              4348.4854
+            ],
+            "read_other_ns": [
+              21507.1309,
+              32400.8428,
+              10893.7119
+            ],
+            "onload_except_visible_ns": [
+              249453.0557,
+              272515.4951,
+              23062.4395
+            ],
+            "direct_bytes": [
+              8254256.0,
+              4973636.0,
+              -3280620.0
+            ],
+            "direct_local_copy_bytes": [
+              8254256.0,
+              4973636.0,
+              -3280620.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              5617.5,
+              5617.5
+            ],
+            "row_cache_misses": [
+              0.0,
+              227.75,
+              227.75
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              8288.75,
+              8288.75
+            ],
+            "row_hit_fraction": [
+              null,
+              0.9468,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.3974,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            7330.6220472441055,
+            7773.582677165396,
+            3936.2992125984165,
+            3991.448818897654,
+            9040.614173228329,
+            6837.362204724399,
+            2706.60629921261,
+            4011.291338582698
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": 3034.0732421875,
+            "improved_pairs": 2,
+            "paired_ci95_ns": [
+              -1223.7578125,
+              7928.2724609375
+            ]
+          }
+        }
+      }
+    },
+    "bypass": {
+      "workload": "a7062c4ecbeba0c9b09013f4bba950b49e8f40d43fabd7b7eee43bc380d60450",
+      "paired_sha256": "66a521482a16c4c96095e8fec28cca1faa8a5effebfe27d0a343b48d9967df2b",
+      "worker_processes": 24,
+      "args": {
+        "case": "local",
+        "variants": [
+          "off",
+          "a256"
+        ],
+        "row_epoch": 16,
+        "compare_defaults": false,
+        "sequence": "decode",
+        "pipeline": "sync",
+        "tail": "commit",
+        "rounds": 12,
+        "steps": 128,
+        "warmup": 32,
+        "iterations": 1024,
+        "tile_pages": 8,
+        "seal_every": 0,
+        "diagnose": false,
+        "fence": false,
+        "fixture": true,
+        "run": true,
+        "policy": "exact"
+      },
+      "order": [
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ],
+        [
+          "off",
+          "a256"
+        ],
+        [
+          "a256",
+          "off"
+        ]
+      ],
+      "samples_per_round": {
+        "measured": 128,
+        "active": 127
+      },
+      "candidates": {
+        "a256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 414820,
+              "candidate_ns": 399302,
+              "delta_ns": -15518,
+              "paired_ci95_ns": [
+                -68688,
+                38780
+              ]
+            },
+            "wall": {
+              "baseline_ns": 3619012,
+              "candidate_ns": 3488307,
+              "delta_ns": -130705,
+              "paired_ci95_ns": [
+                -548217,
+                263714
+              ]
+            },
+            "with_write": {
+              "baseline_ns": 4176979,
+              "candidate_ns": 4051242,
+              "delta_ns": -125737,
+              "paired_ci95_ns": [
+                -225334,
+                78538
+              ]
+            }
+          },
+          "decisions": {},
+          "active": {
+            "onload_ns": [
+              301551.5702,
+              297334.6673,
+              -4216.9029
+            ],
+            "wall_ns": [
+              3209050.7644,
+              3194697.7218,
+              -14353.0427
+            ],
+            "thread_cpu_ns": [
+              3209765.1234,
+              3196036.8681,
+              -13728.2552
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_direct_visible_ns": [
+              54091.8314,
+              52972.4659,
+              -1119.3655
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "gather_submit_ns": [
+              22341.4856,
+              22183.9278,
+              -157.5577
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              21422.128,
+              21281.1824,
+              -140.9455
+            ],
+            "onload_except_visible_ns": [
+              247459.7388,
+              244362.2014,
+              -3097.5374
+            ],
+            "direct_bytes": [
+              7955248.0,
+              7955248.0,
+              0.0
+            ],
+            "direct_local_copy_bytes": [
+              7955248.0,
+              7955248.0,
+              0.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              13622.0,
+              13622.0
+            ],
+            "row_hit_fraction": [
+              null,
+              null,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.0,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              306552.0794,
+              302320.1243,
+              -4231.9551
+            ],
+            "wall_ns": [
+              3217879.3171,
+              3203494.1927,
+              -14385.1243
+            ],
+            "thread_cpu_ns": [
+              3218583.5911,
+              3204836.4701,
+              -13747.1211
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_direct_visible_ns": [
+              55108.862,
+              53950.5332,
+              -1158.3288
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "gather_submit_ns": [
+              22842.8574,
+              22673.2402,
+              -169.6172
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              21735.0729,
+              21600.1673,
+              -134.9056
+            ],
+            "onload_except_visible_ns": [
+              251443.2174,
+              248369.5911,
+              -3073.6263
+            ],
+            "direct_bytes": [
+              8254256.0,
+              8254256.0,
+              0.0
+            ],
+            "direct_local_copy_bytes": [
+              8254256.0,
+              8254256.0,
+              0.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              14134.0,
+              14134.0
+            ],
+            "row_hit_fraction": [
+              null,
+              null,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.0,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            3929.60629921261,
+            -7578.740157480293,
+            1724.0629921259824,
+            -433.18110236217035,
+            6151.196850393666,
+            -20308.07086614176,
+            1742.6535433070967,
+            -22608.74803149607,
+            1908.5511811024044,
+            -6578.803149606276,
+            -3205.2913385826396,
+            -5346.070866141701
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": -15276.145833333334,
+            "improved_pairs": 5,
+            "paired_ci95_ns": [
+              -39776.052734375,
+              5770.387369791667
+            ]
+          }
+        }
+      }
+    },
+    "second": {
+      "workload": "28791aaafdf0867555e0c8960fa3d99e331d6f43bd0b0f610b8e0877d7663ea5",
+      "paired_sha256": "b1d713e667ec788389c908da0fa4e99f595e325cca9069294fba242efdf03790",
+      "worker_processes": 2,
+      "args": {
+        "case": "local",
+        "variants": [
+          "off",
+          "a256"
+        ],
+        "row_routes": "compact",
+        "row_epoch": 8,
+        "compare_defaults": false,
+        "sequence": "second",
+        "pipeline": "sync",
+        "tail": "commit",
+        "rounds": 1,
+        "steps": 128,
+        "warmup": 16,
+        "iterations": 64,
+        "tile_pages": 8,
+        "seal_every": 0,
+        "diagnose": false,
+        "fence": false,
+        "fixture": true,
+        "run": true,
+        "policy": "exact"
+      },
+      "order": [
+        [
+          "off",
+          "a256"
+        ]
+      ],
+      "samples_per_round": {
+        "measured": 64,
+        "active": 64
+      },
+      "candidates": {
+        "a256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 349022,
+              "candidate_ns": 410171,
+              "delta_ns": 61149,
+              "paired_ci95_ns": null
+            },
+            "wall": {
+              "baseline_ns": 3270317,
+              "candidate_ns": 4012400,
+              "delta_ns": 742083,
+              "paired_ci95_ns": null
+            },
+            "with_write": {
+              "baseline_ns": 3270317,
+              "candidate_ns": 4012400,
+              "delta_ns": 742083,
+              "paired_ci95_ns": null
+            }
+          },
+          "decisions": {
+            "probe->compact": 2,
+            "no_gain->off": 1,
+            "hold->off": 3,
+            "refresh->off": 1,
+            "gain->compact": 1,
+            "hold->compact": 2
+          },
+          "active": {
+            "onload_ns": [
+              275294.9531,
+              289630.2344,
+              14335.2812
+            ],
+            "wall_ns": [
+              3159524.1562,
+              3212425.9219,
+              52901.7656
+            ],
+            "thread_cpu_ns": [
+              3160957.125,
+              3213608.5,
+              52651.375
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              8295.7344,
+              8295.7344
+            ],
+            "read_direct_visible_ns": [
+              47178.9531,
+              30273.4219,
+              -16905.5312
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              954.7344,
+              954.7344
+            ],
+            "gather_submit_ns": [
+              18722.1094,
+              23836.7812,
+              5114.6719
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              5444.7969,
+              5444.7969
+            ],
+            "read_other_ns": [
+              16998.0625,
+              27550.2969,
+              10552.2344
+            ],
+            "onload_except_visible_ns": [
+              228116.0,
+              259356.8125,
+              31240.8125
+            ],
+            "direct_bytes": [
+              4036608.0,
+              2270592.0,
+              -1766016.0
+            ],
+            "direct_local_copy_bytes": [
+              4036608.0,
+              2270592.0,
+              -1766016.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              3024.0,
+              3024.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              3888.0,
+              3888.0
+            ],
+            "row_hit_fraction": [
+              null,
+              1.0,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.4375,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              275294.9531,
+              289630.2344,
+              14335.2812
+            ],
+            "wall_ns": [
+              3159524.1562,
+              3212425.9219,
+              52901.7656
+            ],
+            "thread_cpu_ns": [
+              3160957.125,
+              3213608.5,
+              52651.375
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              8295.7344,
+              8295.7344
+            ],
+            "read_direct_visible_ns": [
+              47178.9531,
+              30273.4219,
+              -16905.5312
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              954.7344,
+              954.7344
+            ],
+            "gather_submit_ns": [
+              18722.1094,
+              23836.7812,
+              5114.6719
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              5444.7969,
+              5444.7969
+            ],
+            "read_other_ns": [
+              16998.0625,
+              27550.2969,
+              10552.2344
+            ],
+            "onload_except_visible_ns": [
+              228116.0,
+              259356.8125,
+              31240.8125
+            ],
+            "direct_bytes": [
+              4036608.0,
+              2270592.0,
+              -1766016.0
+            ],
+            "direct_local_copy_bytes": [
+              4036608.0,
+              2270592.0,
+              -1766016.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              3024.0,
+              3024.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              3888.0,
+              3888.0
+            ],
+            "row_hit_fraction": [
+              null,
+              1.0,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.4375,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            14335.28125
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": 52901.765625,
+            "improved_pairs": 0
+          }
+        }
+      }
+    },
+    "finalsmoke": {
+      "workload": "135f466fb629bb2841f09e188ab56e70438d286a7fd6d4afc1be6cebbf188a1b",
+      "paired_sha256": "9448ef80b470b0ff69dc26de351009805e8fc399151e8c61d27cb99b92b4b3bb",
+      "worker_processes": 3,
+      "args": {
+        "case": "local",
+        "variants": [
+          "off",
+          "s256",
+          "a256"
+        ],
+        "row_epoch": 16,
+        "compare_defaults": false,
+        "sequence": "decode",
+        "pipeline": "sync",
+        "tail": "commit",
+        "rounds": 1,
+        "steps": 12,
+        "warmup": 32,
+        "iterations": 1024,
+        "tile_pages": 8,
+        "seal_every": 0,
+        "diagnose": false,
+        "fence": false,
+        "fixture": true,
+        "run": true,
+        "policy": "exact"
+      },
+      "order": [
+        [
+          "off",
+          "s256",
+          "a256"
+        ]
+      ],
+      "samples_per_round": {
+        "measured": 12,
+        "active": 11
+      },
+      "candidates": {
+        "s256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 416101,
+              "candidate_ns": 415941,
+              "delta_ns": -160,
+              "paired_ci95_ns": null
+            },
+            "wall": {
+              "baseline_ns": 3609879,
+              "candidate_ns": 3420764,
+              "delta_ns": -189115,
+              "paired_ci95_ns": null
+            },
+            "with_write": {
+              "baseline_ns": 4074800,
+              "candidate_ns": 4100989,
+              "delta_ns": 26189,
+              "paired_ci95_ns": null
+            }
+          },
+          "decisions": {},
+          "active": {
+            "onload_ns": [
+              328382.5455,
+              332905.2727,
+              4522.7273
+            ],
+            "wall_ns": [
+              3302588.9091,
+              3266175.9091,
+              -36413.0
+            ],
+            "thread_cpu_ns": [
+              3305065.6364,
+              3268398.5455,
+              -36667.0909
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              26718.4545,
+              26718.4545
+            ],
+            "read_direct_visible_ns": [
+              61060.5455,
+              21757.5455,
+              -39303.0
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              5286.2727,
+              5286.2727
+            ],
+            "gather_submit_ns": [
+              24506.6364,
+              31191.2727,
+              6684.6364
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              22667.4545,
+              38159.5455,
+              15492.0909
+            ],
+            "onload_except_visible_ns": [
+              267322.0,
+              311147.7273,
+              43825.7273
+            ],
+            "direct_bytes": [
+              689704.0,
+              85264.0,
+              -604440.0
+            ],
+            "direct_local_copy_bytes": [
+              689704.0,
+              85264.0,
+              -604440.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              1035.0,
+              1035.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              146.0,
+              146.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_hit_fraction": [
+              null,
+              0.8764,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.8764,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              400221.75,
+              402381.8333,
+              2160.0833
+            ],
+            "wall_ns": [
+              3484281.3333,
+              3392158.1667,
+              -92123.1667
+            ],
+            "thread_cpu_ns": [
+              3486894.75,
+              3394440.9167,
+              -92453.8333
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              33036.5833,
+              33036.5833
+            ],
+            "read_direct_visible_ns": [
+              74145.0,
+              34357.5,
+              -39787.5
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              12554.6667,
+              12554.6667
+            ],
+            "gather_submit_ns": [
+              31477.5,
+              36950.1667,
+              5472.6667
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              29003.5833,
+              42752.0833,
+              13748.5
+            ],
+            "onload_except_visible_ns": [
+              326076.75,
+              368024.3333,
+              41947.5833
+            ],
+            "direct_bytes": [
+              988712.0,
+              384272.0,
+              -604440.0
+            ],
+            "direct_local_copy_bytes": [
+              988712.0,
+              384272.0,
+              -604440.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              1035.0,
+              1035.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              658.0,
+              658.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_hit_fraction": [
+              null,
+              0.6113,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.6113,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            4522.727272727236
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": -93775.66666666651,
+            "improved_pairs": 1
+          }
+        },
+        "a256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 416101,
+              "candidate_ns": 358001,
+              "delta_ns": -58100,
+              "paired_ci95_ns": null
+            },
+            "wall": {
+              "baseline_ns": 3609879,
+              "candidate_ns": 3282906,
+              "delta_ns": -326973,
+              "paired_ci95_ns": null
+            },
+            "with_write": {
+              "baseline_ns": 4074800,
+              "candidate_ns": 4023688,
+              "delta_ns": -51112,
+              "paired_ci95_ns": null
+            }
+          },
+          "decisions": {},
+          "active": {
+            "onload_ns": [
+              328382.5455,
+              302003.8182,
+              -26378.7273
+            ],
+            "wall_ns": [
+              3302588.9091,
+              3186021.2727,
+              -116567.6364
+            ],
+            "thread_cpu_ns": [
+              3305065.6364,
+              3188210.1818,
+              -116855.4545
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_direct_visible_ns": [
+              61060.5455,
+              52970.3636,
+              -8090.1818
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "gather_submit_ns": [
+              24506.6364,
+              22065.1818,
+              -2441.4545
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              22667.4545,
+              21827.0,
+              -840.4545
+            ],
+            "onload_except_visible_ns": [
+              267322.0,
+              249033.4545,
+              -18288.5455
+            ],
+            "direct_bytes": [
+              689704.0,
+              689704.0,
+              0.0
+            ],
+            "direct_local_copy_bytes": [
+              689704.0,
+              689704.0,
+              0.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              1181.0,
+              1181.0
+            ],
+            "row_hit_fraction": [
+              null,
+              null,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.0,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              400221.75,
+              355602.5,
+              -44619.25
+            ],
+            "wall_ns": [
+              3484281.3333,
+              3267233.4167,
+              -217047.9167
+            ],
+            "thread_cpu_ns": [
+              3486894.75,
+              3269472.5,
+              -217422.25
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_direct_visible_ns": [
+              74145.0,
+              63077.5833,
+              -11067.4167
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "gather_submit_ns": [
+              31477.5,
+              27428.6667,
+              -4048.8333
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "read_other_ns": [
+              29003.5833,
+              26382.0833,
+              -2621.5
+            ],
+            "onload_except_visible_ns": [
+              326076.75,
+              292524.9167,
+              -33551.8333
+            ],
+            "direct_bytes": [
+              988712.0,
+              988712.0,
+              0.0
+            ],
+            "direct_local_copy_bytes": [
+              988712.0,
+              988712.0,
+              0.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              1693.0,
+              1693.0
+            ],
+            "row_hit_fraction": [
+              null,
+              null,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.0,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            -26378.727272727294
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": -221012.3333333335,
+            "improved_pairs": 1
+          }
+        }
+      }
+    },
+    "finalprobe": {
+      "workload": "135f466fb629bb2841f09e188ab56e70438d286a7fd6d4afc1be6cebbf188a1b",
+      "paired_sha256": "8338ffa6186cb4ca07ba2383a5b8cf1ce8348c94f8e81e07313a16f6af640a91",
+      "worker_processes": 2,
+      "args": {
+        "case": "local",
+        "variants": [
+          "off",
+          "a256"
+        ],
+        "row_routes": "compact",
+        "row_epoch": 4,
+        "compare_defaults": false,
+        "sequence": "decode",
+        "pipeline": "sync",
+        "tail": "commit",
+        "rounds": 1,
+        "steps": 12,
+        "warmup": 32,
+        "iterations": 1024,
+        "tile_pages": 8,
+        "seal_every": 0,
+        "diagnose": false,
+        "fence": false,
+        "fixture": true,
+        "run": true,
+        "policy": "exact"
+      },
+      "order": [
+        [
+          "off",
+          "a256"
+        ]
+      ],
+      "samples_per_round": {
+        "measured": 12,
+        "active": 11
+      },
+      "candidates": {
+        "a256": {
+          "pooled_p99": {
+            "onload": {
+              "baseline_ns": 359251,
+              "candidate_ns": 399351,
+              "delta_ns": 40100,
+              "paired_ci95_ns": null
+            },
+            "wall": {
+              "baseline_ns": 3305156,
+              "candidate_ns": 3365625,
+              "delta_ns": 60469,
+              "paired_ci95_ns": null
+            },
+            "with_write": {
+              "baseline_ns": 3974900,
+              "candidate_ns": 4073888,
+              "delta_ns": 98988,
+              "paired_ci95_ns": null
+            }
+          },
+          "decisions": {
+            "probe->compact": 1,
+            "no_gain->off": 1,
+            "hold->off": 1
+          },
+          "active": {
+            "onload_ns": [
+              299888.1818,
+              325079.9091,
+              25191.7273
+            ],
+            "wall_ns": [
+              3204972.5455,
+              3243948.8182,
+              38976.2727
+            ],
+            "thread_cpu_ns": [
+              3207117.0909,
+              3245155.4545,
+              38038.3636
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              12969.7273,
+              12969.7273
+            ],
+            "read_direct_visible_ns": [
+              53372.5455,
+              47075.3636,
+              -6297.1818
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              6475.2727,
+              6475.2727
+            ],
+            "gather_submit_ns": [
+              21866.8182,
+              23191.1818,
+              1324.3636
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              10331.5455,
+              10331.5455
+            ],
+            "read_other_ns": [
+              21475.4545,
+              32330.1818,
+              10854.7273
+            ],
+            "onload_except_visible_ns": [
+              246515.6364,
+              278004.5455,
+              31488.9091
+            ],
+            "direct_bytes": [
+              689704.0,
+              564728.0,
+              -124976.0
+            ],
+            "direct_local_copy_bytes": [
+              689704.0,
+              564728.0,
+              -124976.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              214.0,
+              214.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              215.0,
+              215.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              752.0,
+              752.0
+            ],
+            "row_hit_fraction": [
+              null,
+              0.4988,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.1812,
+              null
+            ]
+          },
+          "measured": {
+            "onload_ns": [
+              351655.75,
+              376423.1667,
+              24767.4167
+            ],
+            "wall_ns": [
+              3289112.75,
+              3309745.5,
+              20632.75
+            ],
+            "thread_cpu_ns": [
+              3291311.25,
+              3311050.0,
+              19738.75
+            ],
+            "row_cache_plan_ns": [
+              0.0,
+              11888.9167,
+              11888.9167
+            ],
+            "read_direct_visible_ns": [
+              63508.75,
+              57673.0,
+              -5835.75
+            ],
+            "row_cache_assemble_ns": [
+              0.0,
+              5935.6667,
+              5935.6667
+            ],
+            "gather_submit_ns": [
+              27332.6667,
+              27917.5,
+              584.8333
+            ],
+            "row_auto_decision_ns": [
+              0.0,
+              10102.1667,
+              10102.1667
+            ],
+            "read_other_ns": [
+              24520.6667,
+              36057.5,
+              11536.8333
+            ],
+            "onload_except_visible_ns": [
+              288147.0,
+              318750.1667,
+              30603.1667
+            ],
+            "direct_bytes": [
+              988712.0,
+              863736.0,
+              -124976.0
+            ],
+            "direct_local_copy_bytes": [
+              988712.0,
+              863736.0,
+              -124976.0
+            ],
+            "row_cache_hits": [
+              0.0,
+              214.0,
+              214.0
+            ],
+            "row_cache_misses": [
+              0.0,
+              215.0,
+              215.0
+            ],
+            "row_auto_bypass_rows": [
+              0.0,
+              1264.0,
+              1264.0
+            ],
+            "row_hit_fraction": [
+              null,
+              0.4988,
+              null
+            ],
+            "served_by_cache_fraction": [
+              null,
+              0.1264,
+              null
+            ]
+          },
+          "per_pair_active_onload_mean_delta_ns": [
+            25191.727272727294
+          ],
+          "sequence_per_step_including_drain": {
+            "mean_delta_ns": 22465.166666666977,
+            "improved_pairs": 0
+          }
+        }
+      }
+    }
+  },
+  "loopback": {
+    "v7accepted": {
+      "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "raw_sha256": "5ccea7869e7d858607c32e7e60faa41edf14980c2a901b499b2a7914e9e7a7b6",
+      "protocol": "128 steps on real dual B089 local Worker/SHM, CPU scatter, mock UMDK, site shape. Local owner is looped-back pool READ, separate from the local lease fixture. Route evaluation during shared VM use is functional only.",
+      "cases": [
+        {
+          "direct_bytes": 8254256,
+          "direct_transfers": 161,
+          "direct_wr_count": 23975,
+          "direct_cqe_count": 23975,
+          "direct_control_calls": 0,
+          "row_cache_hits": 0,
+          "row_cache_misses": 0,
+          "row_auto_bypass_rows": 0,
+          "row_auto_compact_tiles": 0,
+          "row_auto_off_tiles": 0,
+          "name": "off",
+          "remaining": 0
+        },
+        {
+          "direct_bytes": 401208,
+          "direct_transfers": 36,
+          "direct_wr_count": 723,
+          "direct_cqe_count": 723,
+          "direct_control_calls": 0,
+          "row_cache_hits": 13447,
+          "row_cache_misses": 687,
+          "row_auto_bypass_rows": 0,
+          "row_auto_compact_tiles": 0,
+          "row_auto_off_tiles": 0,
+          "name": "s256",
+          "remaining": 0
+        },
+        {
+          "direct_bytes": 5129856,
+          "direct_transfers": 111,
+          "direct_wr_count": 14725,
+          "direct_cqe_count": 14725,
+          "direct_control_calls": 0,
+          "row_cache_hits": 5350,
+          "row_cache_misses": 227,
+          "row_auto_bypass_rows": 8557,
+          "row_auto_compact_tiles": 65,
+          "row_auto_off_tiles": 96,
+          "name": "a256",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              22,
+              "compact",
+              "off",
+              "no_gain"
+            ],
+            [
+              38,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              54,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              70,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              86,
+              "off",
+              "off",
+              "refresh"
+            ],
+            [
+              92,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              108,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              124,
+              "compact",
+              "compact",
+              "hold"
+            ]
+          ]
+        },
+        {
+          "direct_bytes": 4361312,
+          "direct_transfers": 67,
+          "direct_wr_count": 12441,
+          "direct_cqe_count": 12441,
+          "direct_control_calls": 0,
+          "row_cache_hits": 6634,
+          "row_cache_misses": 214,
+          "row_auto_bypass_rows": 7254,
+          "row_auto_compact_tiles": 64,
+          "row_auto_off_tiles": 65,
+          "name": "a256-event-private4",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              22,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              38,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              54,
+              "compact",
+              "off",
+              "drift"
+            ],
+            [
+              60,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              76,
+              "compact",
+              "off",
+              "no_gain"
+            ],
+            [
+              92,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              108,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              124,
+              "off",
+              "off",
+              "hold"
+            ]
+          ]
+        },
+        {
+          "direct_bytes": 3380192,
+          "direct_transfers": 384,
+          "direct_wr_count": 9545,
+          "direct_cqe_count": 9545,
+          "direct_control_calls": 0,
+          "row_cache_hits": 8346,
+          "row_cache_misses": 234,
+          "row_auto_bypass_rows": 5554,
+          "row_auto_compact_tiles": 580,
+          "row_auto_off_tiles": 350,
+          "name": "a256-tiled4-epoch8",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              14,
+              "compact",
+              "off",
+              "no_gain"
+            ],
+            [
+              22,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              30,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              38,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              46,
+              "off",
+              "off",
+              "refresh"
+            ],
+            [
+              52,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              60,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              68,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              76,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              84,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              92,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              100,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              108,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              116,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              124,
+              "compact",
+              "off",
+              "refresh"
+            ]
+          ]
+        },
+        {
+          "direct_bytes": 8254256,
+          "direct_transfers": 161,
+          "direct_wr_count": 23975,
+          "direct_cqe_count": 23975,
+          "direct_control_calls": 0,
+          "row_cache_hits": 0,
+          "row_cache_misses": 0,
+          "row_auto_bypass_rows": 14134,
+          "row_auto_compact_tiles": 0,
+          "row_auto_off_tiles": 161,
+          "name": "a256-local-owner",
+          "remaining": 0,
+          "decisions": []
+        },
+        {
+          "direct_bytes": 755696,
+          "direct_transfers": 41,
+          "direct_wr_count": 1775,
+          "direct_cqe_count": 1775,
+          "direct_control_calls": 0,
+          "row_cache_hits": 12840,
+          "row_cache_misses": 245,
+          "row_auto_bypass_rows": 1049,
+          "row_auto_compact_tiles": 153,
+          "row_auto_off_tiles": 8,
+          "name": "a256-arena-read",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              22,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              38,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              54,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              70,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              86,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              102,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              118,
+              "compact",
+              "compact",
+              "hold"
+            ]
+          ]
+        },
+        {
+          "direct_bytes": 755696,
+          "direct_transfers": 41,
+          "direct_wr_count": 323,
+          "direct_cqe_count": 323,
+          "direct_control_calls": 41,
+          "row_cache_hits": 12840,
+          "row_cache_misses": 245,
+          "row_auto_bypass_rows": 1049,
+          "row_auto_compact_tiles": 153,
+          "row_auto_off_tiles": 8,
+          "name": "a256-arena-write",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              22,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              38,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              54,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              70,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              86,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              102,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              118,
+              "compact",
+              "compact",
+              "hold"
+            ]
+          ]
+        }
+      ]
+    },
+    "v7release": {
+      "digest": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "raw_sha256": "225a48e4e90ce22cacb36dd675d7d244340973cff91d8fbaf07962fb47387a24",
+      "protocol": "128 steps on real dual B089 local Worker/SHM, CPU scatter, mock UMDK, site shape. Local owner is looped-back pool READ, separate from the local lease fixture. Route evaluation during shared VM use is functional only.",
+      "cases": [
+        {
+          "direct_bytes": 8254256,
+          "direct_transfers": 161,
+          "direct_wr_count": 23975,
+          "direct_cqe_count": 23975,
+          "direct_control_calls": 0,
+          "row_cache_hits": 0,
+          "row_cache_misses": 0,
+          "row_auto_bypass_rows": 0,
+          "row_auto_compact_tiles": 0,
+          "row_auto_off_tiles": 0,
+          "name": "off",
+          "remaining": 0
+        },
+        {
+          "direct_bytes": 401208,
+          "direct_transfers": 36,
+          "direct_wr_count": 723,
+          "direct_cqe_count": 723,
+          "direct_control_calls": 0,
+          "row_cache_hits": 13447,
+          "row_cache_misses": 687,
+          "row_auto_bypass_rows": 0,
+          "row_auto_compact_tiles": 0,
+          "row_auto_off_tiles": 0,
+          "name": "s256",
+          "remaining": 0
+        },
+        {
+          "direct_bytes": 5129856,
+          "direct_transfers": 111,
+          "direct_wr_count": 14725,
+          "direct_cqe_count": 14725,
+          "direct_control_calls": 0,
+          "row_cache_hits": 5350,
+          "row_cache_misses": 227,
+          "row_auto_bypass_rows": 8557,
+          "row_auto_compact_tiles": 65,
+          "row_auto_off_tiles": 96,
+          "name": "a256",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              22,
+              "compact",
+              "off",
+              "no_gain"
+            ],
+            [
+              38,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              54,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              70,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              86,
+              "off",
+              "off",
+              "refresh"
+            ],
+            [
+              92,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              108,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              124,
+              "compact",
+              "compact",
+              "hold"
+            ]
+          ]
+        },
+        {
+          "direct_bytes": 6360928,
+          "direct_transfers": 99,
+          "direct_wr_count": 18361,
+          "direct_cqe_count": 18361,
+          "direct_control_calls": 0,
+          "row_cache_hits": 3210,
+          "row_cache_misses": 214,
+          "row_auto_bypass_rows": 10678,
+          "row_auto_compact_tiles": 32,
+          "row_auto_off_tiles": 97,
+          "name": "a256-event-private4",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              22,
+              "compact",
+              "off",
+              "no_gain"
+            ],
+            [
+              38,
+              "off",
+              "off",
+              "drift"
+            ],
+            [
+              44,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              60,
+              "compact",
+              "off",
+              "no_gain"
+            ],
+            [
+              76,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              92,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              108,
+              "off",
+              "off",
+              "hold"
+            ],
+            [
+              124,
+              "off",
+              "off",
+              "refresh"
+            ]
+          ]
+        },
+        {
+          "direct_bytes": 1130624,
+          "direct_transfers": 132,
+          "direct_wr_count": 2885,
+          "direct_cqe_count": 2885,
+          "direct_control_calls": 0,
+          "row_cache_hits": 12198,
+          "row_cache_misses": 243,
+          "row_auto_bypass_rows": 1693,
+          "row_auto_compact_tiles": 841,
+          "row_auto_off_tiles": 89,
+          "name": "a256-tiled4-epoch8",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              14,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              22,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              30,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              38,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              46,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              54,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              62,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              70,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              78,
+              "compact",
+              "off",
+              "refresh"
+            ],
+            [
+              84,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              92,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              100,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              108,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              116,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              124,
+              "compact",
+              "compact",
+              "hold"
+            ]
+          ]
+        },
+        {
+          "direct_bytes": 8254256,
+          "direct_transfers": 161,
+          "direct_wr_count": 23975,
+          "direct_cqe_count": 23975,
+          "direct_control_calls": 0,
+          "row_cache_hits": 0,
+          "row_cache_misses": 0,
+          "row_auto_bypass_rows": 14134,
+          "row_auto_compact_tiles": 0,
+          "row_auto_off_tiles": 161,
+          "name": "a256-local-owner",
+          "remaining": 0,
+          "decisions": []
+        },
+        {
+          "direct_bytes": 755696,
+          "direct_transfers": 41,
+          "direct_wr_count": 1775,
+          "direct_cqe_count": 1775,
+          "direct_control_calls": 0,
+          "row_cache_hits": 12840,
+          "row_cache_misses": 245,
+          "row_auto_bypass_rows": 1049,
+          "row_auto_compact_tiles": 153,
+          "row_auto_off_tiles": 8,
+          "name": "a256-arena-read",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              22,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              38,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              54,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              70,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              86,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              102,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              118,
+              "compact",
+              "compact",
+              "hold"
+            ]
+          ]
+        },
+        {
+          "direct_bytes": 755696,
+          "direct_transfers": 41,
+          "direct_wr_count": 323,
+          "direct_cqe_count": 323,
+          "direct_control_calls": 41,
+          "row_cache_hits": 12840,
+          "row_cache_misses": 245,
+          "row_auto_bypass_rows": 1049,
+          "row_auto_compact_tiles": 153,
+          "row_auto_off_tiles": 8,
+          "name": "a256-arena-write",
+          "remaining": 0,
+          "decisions": [
+            [
+              6,
+              "off",
+              "compact",
+              "probe"
+            ],
+            [
+              22,
+              "compact",
+              "compact",
+              "gain"
+            ],
+            [
+              38,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              54,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              70,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              86,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              102,
+              "compact",
+              "compact",
+              "hold"
+            ],
+            [
+              118,
+              "compact",
+              "compact",
+              "hold"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "pair_protocol": "lab_row_pair --case local --fixture, AB/BA, independent Worker processes. Timings ns. Active decode excludes first step. Whole-sequence resampling for pooled nearest-rank p99. Counter amounts per sequence. Trials with different labels must not be subtracted. automatic is an intermediate build. bypass is the final off-only fast path. Final summary explicitly marks the unused native engine disabled.",
+  "tuple_order": [
+    "baseline",
+    "candidate",
+    "candidate_minus_baseline"
+  ]
+}

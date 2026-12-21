@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+**hisparse-lab 动态行缓存 v7**　[本机成本与动态选择](compat/lab-row-auto-v7.md) · [配对与双 Worker 验证](compat/lab-row-v7-validation.json) · [现场任务与多轮优化，HTTPS](compat/lab-row-cache-field-v7.md)
+
 **hisparse-lab 行缓存 v6**　[设计与性能边界](compat/lab-row-cache-v6.md) · [CPU 和双 Worker 验证](compat/lab-row-v6-validation.json) · [现场验收与多轮优化](compat/lab-row-cache-field-v6.md)
 
 **hisparse-lab 本地 DRAM 行缓存**　[设计、代码及实测边界](compat/lab-row-cache.md) · [7 组同轨迹 CPU 结果](compat/lab-row-cache-cpu.jsonl)
