@@ -1,8 +1,10 @@
 # HiSparse on DataSystem
 
-**hisparse-lab · V7.1 后续任务**　[现场 Agent 提示与 HTTPS 固定版本](docs/compat/lab-v3-next-field.md) · [V3 瓶颈与优化设计](docs/compat/lab-v3-next.md) · [Lab 与 R9 源码对照](docs/compat/lab-r9-read-parity.md) · [双 Worker 与 CPU 验证](docs/compat/lab-after-v3-validation.json)
+**hisparse-lab · V8 封存后执行**　[阶段总结与 GPU 驻留设计](docs/compat/lab-v71-review.md) · [V7.1 复核数据](docs/compat/lab-archive-v71-stats.json) · [同轮计时与汇总](docs/compat/lab-fair-timing.md) · [原池跨段读取](docs/compat/lab-pool-v71.md) · [开发机验证](docs/compat/lab-v71-validation.json) · [现场 Agent 完整任务](docs/compat/lab-v71-field.md)
 
-V7.1 正在执行时继续使用该轮的固定提交和独立目录。后续任务先复核原始 p99，再验证原池 READ 和行缓存。
+**hisparse-lab · V8 在执行的固定任务**　[现场 Agent 提示与 HTTPS 固定版本](docs/compat/lab-v3-next-field.md) · [V3 瓶颈与优化设计](docs/compat/lab-v3-next.md) · [Lab 与 R9 源码对照](docs/compat/lab-r9-read-parity.md) · [双 Worker 与 CPU 验证](docs/compat/lab-after-v3-validation.json)
+
+V8 保持 `d39c99e` 和原工作目录。新候选 `52b0d26` 另建工作树，默认关闭 GPU 驻留路径。
 
 **hisparse-lab 行缓存 v8**　[慢步归因、合并换入与冷热重叠](docs/compat/lab-row-tail-v8.md) · [配对回放与慢步证据](docs/compat/lab-row-v8-validation.json)
 

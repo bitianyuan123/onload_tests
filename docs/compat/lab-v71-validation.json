@@ -1,0 +1,473 @@
+{
+  "code": "52b0d2608f3136e8e37b977f4ec5be72479c83c0",
+  "v71_index_sha256": "e2e23287778002f55db6a60d4cc1efa2b56615c0b14415777594068ca28fae49",
+  "scope": "x86_64, CPU oracle, native C++ refill, Lab Worker bridge, Torch CPU reference attention. Two real loopback DataSystem workers, mTLS, C mock URMA provider. Payload accounting only. No GPU or physical network speed measured.",
+  "limits": "Each 128-step row is one deterministic, single-layer replay. Counts include step 1 and 32 commits. Joined newest enabled. Zero ordinary notifications does not imply zero status checks. The R9 SDK used for live adapters differs from the current R9 unit-test checkouts.",
+  "physical_urma_verified": false,
+  "cuda_execution_verified": false,
+  "device_p99_claimed": false,
+  "code_checks": [
+    "CMake host + native planners and UMDK ABI stub, CTest host_copy passed",
+    "CUDA 13.0.88 SM89 Release offline build linked, CTest host_copy passed",
+    "AArch64 Armv9 compile only: lab_batch, lab_refill, lab_c4_plan, lab_c4_rows",
+    "lab_urma_check.sh: READ, WRITE, 300 paired plans, OOO, CQE and endpoint error paths passed",
+    "Six fixture campaign reports and timing boundary checks regenerated"
+  ],
+  "tests_per_python_sdk": {
+    "b089": {
+      "sdk_tree": "a6a85130efbbafa4f3455691986e394bf471041f",
+      "sdk_file_sha256": "23ae901ecddfdb764feec0ee164d92f36958a5f1fb707aa9c1a85c96e515cb62",
+      "summary": "313 passed, 9 skipped, 222 subtests passed in 20.86s"
+    },
+    "mainline": {
+      "sdk_tree": "a752d93c62b68345120607ee5621987c4ad1583e",
+      "sdk_file_sha256": "4cfb3fb3cd5e4c17501098f350d86161c27a3921ac08143af60d93d4a96f327f",
+      "summary": "313 passed, 9 skipped, 222 subtests passed in 20.83s"
+    },
+    "r9-b089": {
+      "sdk_tree": "e4abc8c60d0808ece9b27cb0b581005e8e406cff",
+      "sdk_file_sha256": "572b30eafa09572ffdd537bc03ef5969bce4aed3acb4cd0d52c13f7d655c03e6",
+      "summary": "314 passed, 8 skipped, 222 subtests passed in 20.78s"
+    },
+    "r9-mainline": {
+      "sdk_tree": "3cc528f1c426a578e22ccb9f16acde42eea6710b",
+      "sdk_file_sha256": "cd3dee363978f876ed8658c3b14de25b7fad3985396caa94cf71a7301e1e01bb",
+      "summary": "314 passed, 8 skipped, 222 subtests passed in 20.86s"
+    }
+  },
+  "lab_b089_live": [
+    {
+      "case": "local",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "versions": 96,
+        "keys": 288,
+        "clients": 2,
+        "live_sample": 6,
+        "remaining": 0
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 128
+      },
+      "active_and_first": {
+        "direct_transfers": 128,
+        "direct_bytes": 8254256,
+        "direct_local_copy_bytes": 8254256,
+        "direct_wr_count": 0,
+        "direct_cqe_count": 0,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 3555,
+        "direct_pool_native_plans": 0,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 0,
+        "gpu_miss_rows": 0,
+        "gpu_refill_rows": 0,
+        "gpu_notice_calls": 0,
+        "gpu_status_calls": 0,
+        "gpu_plan_bytes": 0,
+        "gpu_kept_newest": 0
+      },
+      "pool": {}
+    },
+    {
+      "case": "local-gpu",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "versions": 96,
+        "keys": 288,
+        "clients": 2,
+        "live_sample": 6,
+        "remaining": 0
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 37
+      },
+      "active_and_first": {
+        "direct_transfers": 37,
+        "direct_bytes": 421064,
+        "direct_local_copy_bytes": 421064,
+        "direct_wr_count": 0,
+        "direct_cqe_count": 0,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 109,
+        "direct_pool_native_plans": 0,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 0
+      },
+      "pool": {}
+    },
+    {
+      "case": "local-gpu-keep",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "versions": 96,
+        "keys": 288,
+        "clients": 2,
+        "live_sample": 6,
+        "remaining": 0
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 5
+      },
+      "active_and_first": {
+        "direct_transfers": 5,
+        "direct_bytes": 402376,
+        "direct_local_copy_bytes": 402376,
+        "direct_wr_count": 0,
+        "direct_cqe_count": 0,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 77,
+        "direct_pool_native_plans": 0,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 32
+      },
+      "pool": {}
+    },
+    {
+      "case": "pool-read",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 128
+      },
+      "active_and_first": {
+        "direct_transfers": 128,
+        "direct_bytes": 8254256,
+        "direct_local_copy_bytes": 0,
+        "direct_wr_count": 23972,
+        "direct_cqe_count": 23972,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 3555,
+        "direct_pool_native_plans": 2,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 0,
+        "gpu_miss_rows": 0,
+        "gpu_refill_rows": 0,
+        "gpu_notice_calls": 0,
+        "gpu_status_calls": 0,
+        "gpu_plan_bytes": 0,
+        "gpu_kept_newest": 0
+      },
+      "pool": {
+        "pool_chunk_bytes": 262144,
+        "pool_registered_bytes": 4456448,
+        "pool_split_pages": 2,
+        "prepared_pages": 96,
+        "cumulative_copy_bytes": 0,
+        "final_live_bytes": 0
+      }
+    },
+    {
+      "case": "pool-read-gpu",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 37
+      },
+      "active_and_first": {
+        "direct_transfers": 37,
+        "direct_bytes": 421064,
+        "direct_local_copy_bytes": 0,
+        "direct_wr_count": 784,
+        "direct_cqe_count": 784,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 109,
+        "direct_pool_native_plans": 2,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 0
+      },
+      "pool": {
+        "pool_chunk_bytes": 262144,
+        "pool_registered_bytes": 4456448,
+        "pool_split_pages": 2,
+        "prepared_pages": 96,
+        "cumulative_copy_bytes": 0,
+        "final_live_bytes": 0
+      }
+    },
+    {
+      "case": "pool-read-gpu-keep",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 5
+      },
+      "active_and_first": {
+        "direct_transfers": 5,
+        "direct_bytes": 402376,
+        "direct_local_copy_bytes": 0,
+        "direct_wr_count": 720,
+        "direct_cqe_count": 720,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 77,
+        "direct_pool_native_plans": 0,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 32
+      },
+      "pool": {
+        "pool_chunk_bytes": 262144,
+        "pool_registered_bytes": 4194304,
+        "pool_split_pages": 0,
+        "prepared_pages": 64,
+        "cumulative_copy_bytes": 0,
+        "final_live_bytes": 0
+      }
+    },
+    {
+      "case": "read-gpu-keep",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 5
+      },
+      "active_and_first": {
+        "direct_transfers": 5,
+        "direct_bytes": 402376,
+        "direct_local_copy_bytes": 0,
+        "direct_wr_count": 720,
+        "direct_cqe_count": 720,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 77,
+        "direct_pool_native_plans": 0,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 32
+      },
+      "pool": {
+        "pool_chunk_bytes": 0,
+        "pool_registered_bytes": null,
+        "pool_split_pages": 0,
+        "prepared_pages": 64,
+        "cumulative_copy_bytes": 2396160,
+        "final_live_bytes": 0
+      }
+    }
+  ],
+  "r9_b089_live_sdk_sha256": "c2c01f4146b1ddff386c9185059d81b08039a0e96d57fe640c70b8fe855df9f0",
+  "r9_b089_live": [
+    {
+      "case": "pool-read-gpu-256K",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 37
+      },
+      "active_and_first": {
+        "direct_transfers": 37,
+        "direct_bytes": 421064,
+        "direct_local_copy_bytes": 0,
+        "direct_wr_count": 784,
+        "direct_cqe_count": 784,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 109,
+        "direct_pool_native_plans": 2,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 0
+      },
+      "pool": {
+        "pool_chunk_bytes": 262144,
+        "pool_registered_bytes": 4456448,
+        "pool_split_pages": 2,
+        "prepared_pages": 96,
+        "cumulative_copy_bytes": 0,
+        "final_live_bytes": 0
+      }
+    },
+    {
+      "case": "pool-read-gpu-1M",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 37
+      },
+      "active_and_first": {
+        "direct_transfers": 37,
+        "direct_bytes": 421064,
+        "direct_local_copy_bytes": 0,
+        "direct_wr_count": 784,
+        "direct_cqe_count": 784,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 109,
+        "direct_pool_native_plans": 0,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 0
+      },
+      "pool": {
+        "pool_chunk_bytes": 1048576,
+        "pool_registered_bytes": 16777216,
+        "pool_split_pages": 0,
+        "prepared_pages": 96,
+        "cumulative_copy_bytes": 0,
+        "final_live_bytes": 0
+      }
+    },
+    {
+      "case": "pool-read-gpu-keep-256K",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 5
+      },
+      "active_and_first": {
+        "direct_transfers": 5,
+        "direct_bytes": 402376,
+        "direct_local_copy_bytes": 0,
+        "direct_wr_count": 720,
+        "direct_cqe_count": 720,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 77,
+        "direct_pool_native_plans": 0,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 32
+      },
+      "pool": {
+        "pool_chunk_bytes": 262144,
+        "pool_registered_bytes": 4194304,
+        "pool_split_pages": 0,
+        "prepared_pages": 64,
+        "cumulative_copy_bytes": 0,
+        "final_live_bytes": 0
+      }
+    },
+    {
+      "case": "pool-read-gpu-keep-64K",
+      "output_sha256": "9556d522fb9d29a020087fc72f6aafebbebaac440d8aa6844d50bf91c0b8bf37",
+      "reclaim": {
+        "clients": 2,
+        "keys": 288,
+        "live_sample": 6,
+        "remaining": 0,
+        "versions": 96
+      },
+      "worker_calls": {
+        "mirror_calls": 40,
+        "swap_calls": 5
+      },
+      "active_and_first": {
+        "direct_transfers": 5,
+        "direct_bytes": 402376,
+        "direct_local_copy_bytes": 0,
+        "direct_wr_count": 720,
+        "direct_cqe_count": 720,
+        "direct_control_calls": 0,
+        "direct_metadata_hits": 77,
+        "direct_pool_native_plans": 0,
+        "direct_pool_split_ranges": 0,
+        "gpu_hit_rows": 13413,
+        "gpu_miss_rows": 688,
+        "gpu_refill_rows": 625,
+        "gpu_notice_calls": 5,
+        "gpu_status_calls": 128,
+        "gpu_plan_bytes": 6016,
+        "gpu_kept_newest": 32
+      },
+      "pool": {
+        "pool_chunk_bytes": 65536,
+        "pool_registered_bytes": 3145728,
+        "pool_split_pages": 0,
+        "prepared_pages": 64,
+        "cumulative_copy_bytes": 0,
+        "final_live_bytes": 0
+      }
+    }
+  ]
+}
