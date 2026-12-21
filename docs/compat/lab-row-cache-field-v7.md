@@ -1,19 +1,45 @@
-# 现场 Agent v7 · HiSparse 行缓存动态选择、性能归因与多轮实机优化
+# 现场 Agent v7.1 · 接续 v3 的历史优化复验、原池 READ 和动态行缓存
 
-请在 hisparse-lab 双机实验环境独立完成本任务，包含环境核验、正确性、独立进程配对、问题定位、工程修改、复测、保留集验证和本地归档。可用新会话执行。旧任务仍占用 GPU、Worker 或端口时先做构建和 CPU 检查，等资源释放后再测。只用下文固定提交，不重复应用 v5 的补丁，不运行旧的临时脚本。仅通过 HTTPS 拉取公开代码，禁止从现场传出任何文件、日志、补丁和数据。
+请在 hisparse-lab 双机实验环境独立完成本任务，包含环境核验、正确性、独立进程配对、问题定位、工程修改、复测、保留集验证和本地归档。优先复用正在汇总 lab-direct-field-v3.md 的会话。旧任务仍占用 GPU、Worker 或端口时先做构建和 CPU 检查，等资源释放后再测。只用下文固定提交，不重复应用 v5 的补丁，不运行旧的临时脚本。仅通过 HTTPS 拉取公开代码，禁止从现场传出任何文件、日志、补丁和数据。
 
-**本轮决策**　查清本机 DataSystem 已持有租约时，为什么 95% 以上的行命中仍可能退化。对本机和远端分别比较无缓存、最佳固定策略与 v7 自动策略。目标是降低真实 128 步回放的 onload 和含写回整步 p99，控制 CPU、网络与总内存。先复现，再按现场证据修改代码、验证故障语义、独立复测并保留或回退。未经留出集确认，维持自动功能显式开启。
+**本轮决策**　先用 v3 的原始对照和本轮单因素实验确认哪些历史优化能复现，验证原生 SHM 读租约、B 源零复制和 A 单边 READ。随后查清本机 DataSystem 已持有租约时，为什么 95% 以上的行命中仍可能退化。对本机和远端分别比较无缓存、最佳固定策略与 v7 自动策略。目标是降低真实 128 步回放的 onload 和含写回整步 p99，控制 CPU、网络与总内存。先复现，再按现场证据修改代码、验证故障语义、独立复测并保留或回退。未经留出集确认，维持自动功能显式开启。
 
 **必要背景**　A 挂 GPU，B 保存不可变页。准入借用每个对象的物理租约，A 缓存 READ 段和偏移。B 的 pool 模式原地注册 SHM，arena 每版本额外复制一次。行池独立作用在 A。只有 HBM miss 才进入行池，键为已授权的 ObjectRef 版本和页内行号，64 行每页，value 576 B、scale 8 B。compact 把热行重排到中转区，mapped 让 GPU 经 PCIe 读取注册主存，direct-fill 尝试把冷行直接写入连续行槽。保留 staged 范围，不将 mapped 等同 RH2D。B 的读租约和元数据驻留仍存在。
 
-先读 [v7 设计和成本表](lab-row-auto-v7.md)、[本地验证](lab-row-v7-validation.json)、[v6 原生实现](lab-row-cache-v6.md)、[原始设计](lab-row-cache.md)、[原池 READ](lab-pool-read.md)、[历史证据](lab-archive02.md)。开发机 CPU 后 127 步固定 s256 平均少等 41.56 µs，其他动作多花 47.81 µs，净增 6.25 µs。双 Worker 模拟有一轮动态策略读了 5,129,856 B，固定 s256 仅 401,208 B。两条都是待反证的线索，不能当作实机结论。不要只选命中高的窗口或只和 off 对比。第 5.2 节是新增的核心任务，第 5.3 节固定模式提供因果对照。
+先读 [v7 设计和成本表](lab-row-auto-v7.md)、[本地验证](lab-row-v7-validation.json)、[v6 原生实现](lab-row-cache-v6.md)、[原始设计](lab-row-cache.md)、[原池 READ](lab-pool-read.md)、[历史证据](lab-archive02.md)。开发机 CPU 后 127 步固定 s256 平均少等 41.56 µs，其他动作多花 47.81 µs，净增 6.25 µs。双 Worker 模拟有一轮动态策略读了 5,129,856 B，固定 s256 仅 401,208 B。两条都是待反证的线索，不能当作实机结论。不要只选命中高的窗口或只和 off 对比。第 0 节用于当前汇总，第 4 节是历史优化与原池验证，第 5 节是缓存实验和 R9 独立验证。
+
+## 0　接续刚完成的 v3，先保留现场证据
+
+**当前正在汇总 v3 时先执行本节。** 复用原现场会话。完成 v3 汇总、排空和归档后再进入下一轮。现在不要切换工作树、替换库、清理结果、终止保护在途数据的进程或向运行中环境加探针。已经完成且可追溯的项目直接复用，缺失数据标为未采集，安排新目录补测。所有工作仅在授权现场内进行，不传出文件、代码、补丁、日志或数据。新会话先找 v3 归档和最后一个可重放的基线，缺失时仍可执行下文的独立对照。
+
+### 现在就做的交接
+
+1. 冻结 v3 干净版本和现场最终保留版本。以实际 HEAD、工作树差异、新增文件、编译选项、动态库摘要和 SDK 加载路径为准。预期 Lab v3 分支 `codex/hisparse-lab-archive02`，核心代码 `66a6b874cbc89f159358dae812300a71f9958643`，文档 `a06aa93c4f9043245d4ddb65d1d0a89d2b39191d`，B089 `0d7f0353c8870fad21423f55273389f60b22f1d4` 或主线 `adc5e55691079823cca0fc8b9b4f92bd64ba5ce4`。偏离时写明实值，不要回填版本。每项现场优化分别记录假设、改动、测试、失效和保留原因。在独立副本检查补丁可应用，包括未跟踪的必要源码，排除私有配置。
+2. 按每轮、每个 case 保留 `schedule.json`、`paired.json`、`comparison.json`、`summary.json`、`steps.jsonl`、诊断和两端日志的现场索引与哈希。有预算才保留原始采样，脱敏交付遵守第 7 节总限额。记录冷启动、首步、持续 decode、追加步、退役与关闭，不混合固定第二步和完整 128 步。保留所有失败记录，对非预热慢步标出对应的进程、线程、时间、页数、缺行数、WR 和写回。
+3. 核对 `direct_options.source` 和实际加载路径。v3 的 `read` 通常是 arena，B 在 prepare 时为每个版本复制一次。`borrow` 仅在逐对象注册并通过可见性验证后单列。保留首次失败的注册环节、错误码、VMA 权限和对齐类型，禁止放宽保护来取得通过。v3 可验证已授权后的 A 单边 READ。**v3 不能据此确认 B 原池直接注册、R9 的授权服务、A 行缓存或 GPU 直写已经验收。**
+4. 对 `direct_initial`、`direct_final`、`direct_after_close` 三份快照摘取 `direct_source_copy_bytes`、`direct_owner_lease_used_bytes`、`direct_arena_capacity_bytes`、`direct_prepare_calls`、`direct_retire_calls`、`direct_control_calls`、`direct_entries`。区分累计值、增量与瞬时值。逐步核对 `metrics` 和追加时的 `direct_update`，登记 prepare、写入和关闭的控制调用。**仅读取热区间的零复制计数无法证明 B 端全生命周期零复制。**
+5. 先在现场给出一张交接表。每项写出 `已验证 / 未生效 / 未测 / 受阻 / 已回退`、工作负载摘要、基线、候选、配对轮数、时延和字节差、证据索引及待补实验。保留 v3 最佳配置和回滚说明。下一轮每个旧补丁须映射为已合入、等价替代、尚缺、冲突或回退，禁止整包覆盖 v7。
+
+在 v3 交接表中特别标出 `runtime.flags`、`direct_options.planner`、`direct_setup_profile`、`binding_cache_entries`、`read_direct_native_tiles`、`read_direct_h2d_calls`、`read_direct_h2d_bytes` 和实际线程数。按 `shape / planner / tiles / local-bindings / h2d` 五项对照和 `compact_io`、远端绑定表、异步流水、封页、同机 owner 分列，不把计划已生成当成执行成功。v3 的现场汇总以 `lab-direct-field-v3.md` 中的 fixed、decode、sdk、policies、pipe、tails、gpu、final 和归档 02 追加验证为核对清单，逐项登记实际执行范围。v2 `02c7784` 只作历史参照。**现场任务版本 v3 与传输协议版本无关**，v3 的 arena 和 borrow 使用协议 2，后来的 pool 才使用协议 3。
+
+### 本轮验收顺序
+
+|顺序|需要回答的问题|执行位置|
+|---|---|---|
+|1|在新构建下能否复现 v3 工作量、结果及现场优化方向|第 1 至 4 节及 4.1|
+|2|SDK 取数、物理租约、单边 READ、B 原池、传输聚合、异步和封页各自省了什么|第 4.1 至 4.3 节，先关闭行池|
+|3|在上述最强可复现路径上，加行缓存是否仍值得|第 5.1 节、5.3 节固定对照、5.2 节动态选择、5.4 至 5.5 节泛化和计数|
+|4|R9 独立实现能否在相同硬件上重现原生 SHM 租约与主动 READ|第 5.6 节，独立环境，不与 Lab 争用设备|
+|5|当前瓶颈是什么，修改后是否改善整条路径|第 6 至 7 节，留出复验和归档|
+
+先跑每组最小正确性和筛选，再把有争议的机制、关键正负结果及最终组合独立配对。不要顺次重跑 v2、v3、v4、v5、v6 整套任务。固定 v7 实现做单因素复验，旧版本仅用于无法等价重现的差异。若时间或能力受限，优先完成同机 SDK 与持租、arena WRITE 与 READ、arena READ 与 pool READ、固定缓存与自动策略这四类对照。R9 缺失的现场适配须单列，不能据此跳过 Lab。
 
 ## 1　范围与准备
 
 - 仅用授权的隔离测试资源。仅通过 HTTPS 拉取公开源码，禁止向外发送任何文件、日志、补丁或数据，禁止 push、提 PR、上传、外部符号查询。不要覆盖他人的未提交修改，不要修改共享驱动、固件、全局网络或生产服务。测试数据、凭据、设备地址和完整跟踪留在现场受控目录。
 - 新目录用 `GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git clone --single-branch -b "$branch" "$https_url" "$dir"`。复用已有检出时，按下列仓库和分支设置变量，用 `GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -C "$dir" fetch --no-recurse-submodules "$https_url" "$branch"`，无需改写原有远端。用 `git -C "$dir" cat-file -e "$sha^{commit}"` 和 `git -C "$dir" worktree add --detach "$fresh_dir" "$sha"` 核对并另建干净工作树。分支头可能前移，不要只取最新单个提交。核心仓库保留附带此提示的文档版本，若实现目录变化则另建固定实现工作树。不要在 URL 中嵌入凭据。
 - 先读 [Worker 与流水设计](lab-worker-pipeline.md)、[上轮证据复算](lab-archive-01.md)、[原环境](lab-environment.md)、[SDK 与系统分析](lab-staged-field.md)以及[剖析方法](lab-profile.md)。使用 Lab 原记录定位环境，逐项核实两端实际版本。原环境曾使用 aarch64、4090 D、SM89、Torch 2.7.1/CUDA 12.6。IP、NUMA、设备、EID、网络模式、DataSystem Worker ID 全部重新探测，只在现场使用。
-- 核心仓库 `https://github.com/bitianyuan123/onload_tests.git`，拉取 `codex/hisparse-lab-pool-read` 到两端独立目录，保留随附文档。固定实现 `6e87ec43562adf3a8a50b80c949970c5c41942c3`，A、B 实现须一致。旧 v3 的 `66a6b87` 只作历史对照，禁止再叠加现场旧补丁。
+- 核心仓库 `https://github.com/bitianyuan123/onload_tests.git`，拉取 `codex/hisparse-lab-pool-read` 到两端独立目录，保留随附文档。固定实现 `6e87ec43562adf3a8a50b80c949970c5c41942c3`，A、B 实现须一致。v3 的 `66a6b87` 是本轮交接基线，现场改动按第 0 节逐项复核。
 - 参考源码为 `https://gitcode.com/weixin_43325008/hisparse-lab.git` 的 `feat/hisparse-ds-4090d`，固定 `45fe4a1ccdae192987f0ef3e867b910e5b80cce5`。vLLM 为 `https://github.com/bitianyuan123/vllm.git` 的 `codex/hisparse-r9-compat`，固定 `31c9d6cc8950172e767c019109c39cbb39944166`。大仓库可复用符合提交的干净检出。
 - 从 `https://github.com/bitianyuan123/yuanrong-datasystem.git` 拉取 `codex/hisparse-pool-read-b089` 固定 `a6a85130efbbafa4f3455691986e394bf471041f`。可另建 `codex/hisparse-pool-read-mainline` 固定 `a752d93c62b68345120607ee5621987c4ad1583e` 复验。每版独立使用配套的 Worker、客户端、Python SDK 和原生扩展，在两端按该分支的构建说明构建安装。核实 `yr.datasystem.hisparse.__file__`、`ReadLease.shm_region` 和实际加载的原生库及摘要，多版本不能混用。旧 wheel 缺 `_ShmRegion`。先执行分支的 `tests/python/test_hisparse.py` 及隔离实例的 `TestKVClientMethods.test_hisparse_shm_region`，实物验收依赖后面的 probe。
 - 建立独立的两 Worker 集群，A、B 都用过往验证过的隔离端口、鉴权和容量预算。`DS_BASE` 指向本机 0600 私有 JSON，含 `local.host/port`、`owner.host/port`、可选 `client_options_file`。A 配 local=A、owner=B。B 的授权进程按 owner=B 打开本机 SDK。去掉 host_cache、RH2D、其他插件配置。先用原环境指南核实 A_ID、B_ID、B 独占放置、A 读写、删除及常规 URMA 状态。
@@ -192,7 +218,104 @@ schedule smoke "${smoke[@]}"
 6. 对 `pool-read` 同时核验远端放置、无 A 副本、无静默降级、`direct_options.version=3`，三次快照的段、对象、槽和计费字节。已授权读期间，应用无新 metadata RPC、SDK acquire、prepare、retire 或注册。用 A 与 B 请求计数、SDK trace、控制通道字节和调用栈复核。热读的零控制调用不含新版本、写回和结束释放。逐行同步提交的 128 步应看到 64 个初始页及 32 个追加版本，含准入共 33 次 prepare，31 次显式 retire，最后关闭释放余下内容。私有尾页时间表不同，分开核算。
 7. 叠加证据确认实际数据流。固定路径、相同时钟窗，采集 A、B 空闲、纯控制和工作负载时的设备统计、错误计数和方向。READ 请求从 A 到 B，主载荷从 B 到 A，A 应观测到收包和主存写入，B 应观测到发包及内存读取。bond 只能归因到可见层级。`physical_urma_verified=null` 原样保留。另表写出物理证据和置信度。不得将模拟库、TCP 数据回包、A 暖副本或同机 loopback 算作跨机成功。
 
-### 在 A 使用仓库中的配对模块
+### 4.1　复核 v3 已验收的机制，补齐缺失的对照
+
+先读[历史版本和职责](lab-archive02-versions.md)、[历史实验复算](lab-archive02.md)和[原池设计](lab-pool-read.md)。这些文档用于解释实现，发生冲突时以本任务固定提交和现场实值为准。v3 现场刚完成的验收与更早的 archive-02 分开编号。历史 795.61 µs 是固定第二步同机 owner 的 wall p99，不能作为跨机持续 decode 的门槛。
+
+**先复现，再解释版本差。** 从 v3 的保留结果中选一个正确的 128 步 arena READ、一个本机持租和一个基线。按原硬件、放置、线程、热区、C4 轨迹、传输参数、完整性和尾页语义，在 v7 关闭行缓存复验。确认 `lab_review` 指纹、设备库、选中行、WR、输出和回收。脚本指纹未覆盖的 DS SDK、Worker、原生计划和 URMA 库另存摘要。旧补丁的必要机制若在 v7 缺失，先测干净 v7，逐项移植、补测试并配对，禁止叠加整个旧补丁。独立保留未修改的 v7 结果。
+
+若同一 case 跨版本退化，分别控制代码与 DS 版本。保留 v3 原配套。仅在兼容测试通过时用同一新版 DS 跑 v3 arena 与 v7 arena。两端使用同版控制和数据协议，分开目录、进程与端口。无法控制配套差异时只报告组合差异。**每个优化的收益用相同实现下的单因素对照确定**，不能由 v3 与 v7 两张表直接相减。
+
+下列数组供 A 端使用，先完成新构建下的短测。`schedule` 只打印计划，不会检查真实配置、访问硬件或生成验收证据。正式执行用 `campaign`，没有 `--run`。每个标签使用新目录。各组按 `owner_sessions_by_config` 分别启动，`DIRECT_A` 对应 B 的 `DIRECT_B`，`DIRECT_POOL_A` 对应 `DIRECT_POOL_B`。SDK 和 local 不用专用 owner，仍需真实 Worker。只有第一项是共同基线，正式结论按目标两项配对。若整个筛选组中的某一项受阻，分组继续。pool 若受阻，在其余单因素实验中把 pool-read 及其后缀换成 read 及对应后缀，保存为独立的 arena 实验。跳过依赖真实 pool 的 source 和 pool-chunk 对照。行缓存矩阵也可在 `--case read` 下继续，不得将其报告为 pool 结果。
+
+```bash
+# A，同一构建的筛选。保持默认行缓存关闭
+history_screen=(--steps 128 --rounds 2 --cases hbm native pinned local local-page-2 local-page-28 local-exact-2 local-exact-28 remote-page-2 remote-page-28 remote-exact-2 remote-exact-28 write read pool-read)
+sdk_local_width=(--steps 128 --rounds 8 --cases local-page-2 local-page-28)
+sdk_remote_width=(--steps 128 --rounds 8 --cases remote-exact-2 remote-exact-28)
+sdk_granularity=(--steps 128 --rounds 8 --cases remote-page-28 remote-exact-28)
+lease_local=(--steps 128 --rounds 8 --cases local-exact-28 local)
+sdk_owner=(--steps 128 --rounds 8 --cases remote-exact-28 read)
+owner_notify=(--steps 128 --rounds 8 --cases write read)
+source_fixed=(--sequence second --iterations 1024 --warmup 32 --rounds 8 --cases read --ablate source)
+source_decode=(--steps 128 --rounds 8 --cases read --ablate source)
+source_event=(--steps 128 --rounds 8 --cases read-event --ablate source)
+# 本机示例
+schedule lease_local "${lease_local[@]}"
+campaign lease_local "${lease_local[@]}"
+# 跨机示例。两端确认本轮使用各自对应的配置，先检查 A 的输出
+schedule source_decode "${source_decode[@]}"
+# B 两个独立终端，各自等待 LISTENING
+owner_one source_decode_arena "$DIRECT_B" 8
+owner_one source_decode_pool "$DIRECT_POOL_B" 8
+# A
+campaign source_decode "${source_decode[@]}"
+```
+
+`history_screen` 计划 30 个进程，B 端 arena 4 次、pool 2 次。`owner_notify` 的两个组共用同一 arena 配置，8 轮共 16 次。`source_decode` 使用两个独立端口，两个 owner 各 8 次。若确实需拆开跑，用新标签保存原计划和原因。`source_event` 用于检查同步模式结果能否推广到事件流水。固定第二步只用来定位重复热读开销。
+
+|历史方案|必须区分的成本|判定与反证|
+|---|---|---|
+|SDK 整页、区间和批量|目录 QueryMeta、owner 提示、服务端锁与 SHM guard、Get、校验、物化、数据传输|`page/exact` 与宽度 2/28 做交叉对照。宽度同时改变 acquire 和 submit，需归因时用 `lab_staged` 固定一个参数且 `submit ≤ acquire`。记录 `read_native_calls`、键数、fallback、有效及传输字节，区分首次取回和 A 端暖副本|
+|本机 SDK 与本机长持租约|准入成本、重复 RPC、futex、查表、CPU pack、受限窗口和释放|`local` 是预借持租。`local-exact-28` 为逐批 SDK。前者应有 `direct_local_copy_bytes=direct_bytes`、零 WR。核对准入固定的真实字节数。对大于 3 ms 的调用保留线程栈、等待对象、唤醒方和 runnable 延迟。不能只凭 futex 推断在等网络|
+|B 端授权与 A 端元数据|准入 `acquire_scoped_reads`、物理固定、段导出和导入、A 本地版本表、更新与退役|已授权且版本未变的读批不应重新 prepare/注册/获取 SDK 数据。用 A/B 两端控制和 SDK 计数验证。`direct_metadata_hits` 是本地绑定解析次数，不能代替目录查询证据。验证过期票据、旧版本、共享对象退役和关闭|
+|聚合 WRITE 与单边 READ|控制请求、编码、远端执行、队列深度、WR 数和完成|同 arena、同精确行、同数据方向。WRITE 每个真实冷传输批一次控制请求，READ 在已授权热读区间应为零。报告 `direct_write_rpc_ns`，B 执行在其内部。READ 的 WR 可能更多，比较 post、poll 和整步时延|
+|arena 与 pool|B 源复制、段数、设备注册、持租、映射范围与回收|只改源注册方式，用 `--ablate source`。两者经过 A DRAM。分别比较准入、稳定读、追加、退役和释放，按第 4.2 节判定|
+|GPU 消费|原 vLLM 路径、受控 pinned、compact 或 mapped|`native` 与 `pinned` 分列。固定同一 C4 选行和目标，比较连续描述符、H2D 次数和字节、CUDA Event、scatter、attention 消费等待。另用第 4.3 节的独立复制探针排除 SDK 开销|
+
+### 4.2　证明 B 源零复制、A 双注册和稳态单边读
+
+**把三件事分别验收。** B 端是否额外复制了源 KV，A 是否让 URMA 和 CUDA 共用同一块主存，稳态是否完全通过本地元数据发起单边 READ。某一项通过不能替代其他两项。最终报告分别列出 B 源复制字节、A 接收后 CPU 复制字节、显式 H2D 和 mapped 读取，禁止用笼统的“端到端零拷贝”概括。
+
+- **B 源**。`read` 须确认 `source=arena`。对 64 个初始页、32 次逐行同步快照、每页 37,440 B 的标准 128 步轨迹，arena 准入源复制应为 2,396,160 B，后续增加 1,198,080 B，累计 3,594,240 B。用 `direct_final − direct_initial` 计算增量，并用关闭快照核实。其他尾页策略按实际安装的版本数计算。关注总量和峰值的区别。
+- **B 原池**。`pool-read` 必须具备原生 `ReadLease.shm_region`、保留物理租约、段索引与页内偏移，并使用协议 3。检查各阶段 `direct_source_copy_bytes=0`、`direct_arena_capacity_bytes=0`，有效期内租约与注册字节非零，导入与注册相符，重复读取不新增导入。用 B 端注册和拷贝调用栈验证同一映射。关闭后 `direct_entries=0`、`direct_pool_live_bytes=0` 且对象可回收。授权进程以自己的 URMA context 注册 SDK 映射。没有取得 DS Worker 现有的 MR 或队列。单独记录重复登记、长租约阻碍淘汰以及峰值内存。
+- **A 端**。核实 `pinned_slab` 的 CUDA 锁页范围与 URMA 目的登记来自同一次分配、同一偏移和容量。用进程内断言和仅输出布尔值的追踪验证，必要时在专用诊断构建增加注册次数、额外中转、回填和热行重排计数。核对 CQE 后才消费、CUDA 完成后才复用。开启行池后的 `row_cache_fill_copy_bytes` 和 `row_cache_hit_copy_bytes` 另计。mapped 仍有 PCIe 流量。没有直写 GPU。
+- **控制面**。仅对已授权且未换代的稳定期断言零读 RPC。准备、页变更、申请与撤销、写回、释放分别计时。对长稳态和频繁替换分别算每次 READ 的摊销，源端少一次复制可能主要改善生命周期。比较 1、8、32、128 步或按已测序列前缀分段，截断数据不能当作独立关闭时延。
+- **窗口**。在隔离和预算通过时，比较 512 KiB、2 MiB 及允许的较大窗口，保持总预算一致。只有能安全登记整段时才执行下方 `history_window`。A 的 `DIRECT_POOL_A` 和 B 的 `DIRECT_POOL_B` 临时指向整段配置，`pool_chunk_bytes=0`。另备同预算、不同监听端口且窗口为正的 `DIRECT_CHUNK_A/B`。A 导出 `DIRECT_CHUNK_A`。B 两实例按计划分别运行，随后恢复常用窗口。整段受阻不影响下游窗口组。
+
+```bash
+history_window=(--steps 128 --rounds 8 --cases pool-read --ablate pool-chunk)
+schedule history_window "${history_window[@]}"
+# B 两个独立终端
+owner_one history_whole "$DIRECT_POOL_B" 8
+owner_one history_chunk "$DIRECT_CHUNK_B" 8
+# A
+campaign history_window "${history_window[@]}"
+```
+
+### 4.3　补齐历史优化归因，选择行池实验的基线
+
+v3 已有正确、同口径且可追溯的结果，先读出原结论，再在 v7 的获胜路径上抽查是否保持。缺乏生效证据、结果与预期矛盾、配置改变或将作为正式基线的项目独立补测。以下每行是独立数组。仿照 `source_decode` 逐个执行 `schedule`、启动所需 owner、`campaign`。前五项与 v3 一一对应，跨机再复验对原池的影响。筛选阶段可减至两轮。正式性能比较至少 8 个独立序列对。
+
+```bash
+history_bind=(--steps 128 --rounds 8 --cases local --ablate local-bindings)
+history_shape=(--steps 128 --rounds 8 --cases local --ablate shape)
+history_plan=(--steps 128 --rounds 8 --cases read --ablate planner)
+history_tiles=(--steps 128 --rounds 8 --tile-pages 8 --cases read-tiles --ablate tiles)
+history_h2d=(--steps 128 --rounds 8 --cases write-event --ablate h2d)
+pool_plan=(--steps 128 --rounds 8 --cases pool-read --ablate planner)
+pool_h2d=(--steps 128 --rounds 8 --cases pool-read-event --ablate h2d)
+pool_tiles=(--steps 128 --rounds 8 --tile-pages 8 --cases pool-read-tiles --ablate tiles)
+history_intervals=(--steps 128 --rounds 2 --cases pool-read pool-read-adaptive pool-read-scale-span)
+history_overlap=(--steps 128 --rounds 2 --tile-pages 8 --cases pool-read pool-read-event pool-read-tiles)
+history_tail=(--steps 128 --rounds 2 --cases pool-read pool-read-async pool-read-checkpoints pool-read-private)
+history_device=(--steps 128 --rounds 2 --cases native pinned mapped local local-mapped pool-read pool-read-mapped)
+"$PY" -B -m onload_tests.lab_c4_copy --device cuda --lab-root "$LAB" --vllm-root "$VLLM" \
+  --resolver-lib "$RESOLVER_LIB" --warmup 32 --iterations 1024 --output "$PRIVATE/history-copy.json"
+```
+
+- **元数据、计划、绑定表**。本地绑定 0/8，shape 外提关/开，Python/native planner，普通切片/原生融合切片。检查实际 `runtime.flags`、`direct_options.planner`、`direct_binding_cache_hits/misses`、`read_direct_native_tiles` 和临时分配。`--ablate planner` 比当前 Python 与 native，不能独立归因原生实现两个版本的差距。对排序跳过、线程临时区等无开关的改动，使用同配置独立构建或单项反向补丁。旧 `direct_lookup_ns` 计时口径需核对，新版另有 `direct_validate_ns`，`direct_native_validate_ns` 已包含在原生调用内。
+- **远端绑定复用**。`compact_io=true` 下令两端 JSON 的 `binding_cache_entries` 分别为 0 和 8，先后重启独立会话，按 AB/BA 交替。READ 看 A，WRITE 看两端和 `direct_after_close.direct_owner_*`。另关/开 `compact_io`，清零绑定缓存，比较编码、验证和控制字节。固定第二步、持续 128 步及变更页序分别报告。另有条件才在 A 启动 `lab_direct_owner --local-owner` 做 `loop-read`，不能把同机端点当本机 SHM 或跨机带宽。不要虚构 `--ablate binding-cache` 参数。
+- **精准读与 URMA 聚合**。比较 exact、adaptive、scale-span 的有效行字节、唯一字节、实际载荷、额外读取和空洞分布。按相同缺行和相同发送方向，逐一改变 `chain/depth/cq_batch/max_sge`，先测合法最小值、当前配置及设备允许的更高档，重新建连接。记录每 WR 的源/目的 SGE、每次 post 的 WR、每次 poll 的 CQE、空轮询和队列满等待。通过实际 provider 和硬件证据解释 READ 与 WRITE 的限制。批量 post 不等于一次硬件 doorbell，批量 poll 不等于减少 CQE。当前成功证据要求 WR=CQE。未实现选择性通知时不能宣称已验收。
+- **GPU 与异步**。非 mapped 核验融合 H2D 的调用次数从两次降为一次、有效载荷与描述符一致。诊断轮以 CPU/GPU 时间线证明上一 tile 的消费与下一 tile 的取数重叠。再扫 2/4/8/16/28 页。同样的方法扩展到 local、read、write。记录未完成窗口回收、前台等待、WR 增量、GPU 等待和终态排空。对照 `-async` 同提交次数，`-checkpoints` 或 `-private` 改变持久化频率，分开报告恢复点与故障代价。
+- **锁定结果**。先确定本机、跨机各自最强无行池配置，再测试行池增量。`lab_row_pair` 仅用于单一 case 下的 exact 策略，`lab_row_cost` 仅复算同一 arm、放置、源和流水的配对目录。若最优无池为 adaptive，额外保留 exact 对 exact 的因果对照，再让最佳组合交替运行。用 `lab_review` 检查指纹并对原始序列整对重采样。禁止把跨脚本独立均值当作配对。`paired.json` 的 `sequence_per_step` 包含最后排空，未包含历史发布、准入和释放。分别报告从请求开始到资源可回收的总时间、冷启动、持续 decode 和每次追加。
+
+```bash
+"$PY" -B -m onload_tests.lab_review "$PRIVATE/source_decode/r000/control" \
+  "$PRIVATE/source_decode/r000/candidate" --out "$PRIVATE/history-source-first-pair.json"
+```
+
+### 4.4　在 A 使用行缓存配对模块
 
 沿用第 2 节的 PYTHONPATH 和本节的环境变量。以下代码只向指定新目录写入结果，无网络控制功能。没有 `--run` 时打印顺序和各配置的 owner 会话数，检查参数后退出。B 按清单单独启动 owner。脚本的 `--fixture` 仅允许 CPU 自检，不用于计分。
 
@@ -239,7 +362,7 @@ pair_run map8 --case pool-read --steps 8 --diagnose --variants m0 m256 d256
 
 ### 5.2　动态策略的验收与反证
 
-这是本轮主任务。第 5.1 节完成后，先核验 native 固定 compact。本地组、远端 off 与 compact 不依赖 mapped。按第 5.3 节先做固定 m0、m256、d256 和 hybrid 的正确性检查，再允许对应候选参加自动选择。不能运行的候选标 BLOCKED，另开目录显式缩小列表。严禁静默回退。
+历史验证完成后，用各放置的最优已验证配置运行。本节与第 5.3 节互为对照。第 5.1 节完成后，先核验 native 固定 compact。本地组、远端 off 与 compact 不依赖 mapped。按第 5.3 节先做固定 m0、m256、d256 和 hybrid 的正确性检查，再允许对应候选参加自动选择。不能运行的候选标 BLOCKED，另开目录显式缩小列表。严禁静默回退。
 
 `a256` 表示上限 256 KiB。off 始终允许。默认本机只用 off，在准入决定。远端只试 off 与 compact。显式 `--row-routes` 按给定顺序扩展，包括允许本机探测。仅限精确读取、原生行池、segmented、首次准入。`aK` 组不加 `--ablate` 或 `--compare-defaults`，不通过环境强行启用 hybrid。E 即 `--row-epoch` 的默认值为 16，合法范围 4 至 256。四个候选在 E=16 时第一轮至少需要 6+4×16=70 个有效步，8 步只用于准入。
 
@@ -360,6 +483,47 @@ HS-023 存在重复和交替选择。旧 Python 引擎的 125 个全命中批里
 - 逐步记录 HBM 判定 → C4 plan → `_rows/_select/_reserve` → 缺行范围 → B 到 A 可见 → `_publish` 和重排 → 描述符及 H2D 或 mapped → scatter → attention → 新增写回。`direct_visible` 跟踪区间在开行池时包含规划和拼接。`read_direct_visible_ns` 仅含传输或本地预留，模板复用可能根本没有此字段。`row_cache_plan_ns` 与 `row_cache_assemble_ns` 是子阶段，勿与父区间重复相加。`summary.row_cache` 按所有非预热步计，`direct_active` 对 decode 去首步。报告相同分母。
 - 对齐慢步和普通步的 CPU 提交、GPU 事件、等待、SDK、URMA 和调度。Python 看 `_reserve` 重复扫描、字典与数组转换。原生看 `Cache::decode/select/chooseBank/plan/remap/commit`、LRU 指针访问、页号表、重排 memcpy、跨窗口占用、描述符打包和 event 等待。Release 内联时另用同优化级别带调试符号的构建采样，按 build-id 和指令地址对齐。`native_metadata_bytes` 只含原生分配估算，另报 Python、锁页和 GPU 峰值。若需细分打点，使用默认关闭的诊断开关并测探针扰动。
 
+### 5.6　独立验证 R9 的 DataSystem 租约与单边 READ
+
+此前“DataSystem 原生远端读租约 + 单边 READ”需要给出两层证据。B 端由 SDK 原生 `acquire_scoped_reads` 和 `ReadLease.shm_region` 固定不可变 SHM。跨机的授权、段导出、A 端预导入与单边 READ 由扩展协议和 provider 实现。**当前没有可直接复用的 DataSystem Worker 内置远端 MR 导出服务。** Lab 的 `pool-read` 与 R9 的 `pull-host` 各自验证这套思路，互不替代。此处只做 staged 主存目的端，禁止把它写成 RH2D。
+
+先查现场是否已有人在跑 R9。能复用同提交、同条件的可信证据就引用现场索引，核对缺口后只补缺。否则在 Lab 结束并排空后，开独立环境做这一组。保留 Lab 工作树和补丁。R9 使用不同的 SDK、配置、命名空间和传输模块。现场允许的专用双机若无法换栈，先完成构建、协议和软件验证，将硬件组明确列为受阻。禁止复用另一任务占用的端口、凭据和设备队列。
+
+按第 1 节 HTTPS 方法分别获取以下提交。每个仓库执行 `git cat-file -e "$sha^{commit}"`，不要把分支最新文档和固定实现混用。
+
+|仓库|分支|固定提交|
+|---|---|---|
+|`https://github.com/bitianyuan123/onload_tests.git`|`codex/hisparse-r9-compat`|`b0c0149c497f39626eee6858ddafe5edf4f3c288`，代码同 `ec49accf90fc3afd242fed25fa9418e6fc0fc4c5`|
+|`https://github.com/bitianyuan123/yuanrong-datasystem.git`|`codex/hisparse-r9-compat-b089`|`5c50cdd14138aab4a429ae292067805af2327e1b`|
+|同上，独立的主线兼容组|`codex/hisparse-r9-compat-mainline`|`b308c674a2b5cb76638d71e210535fcbfdf1f168`|
+|`https://github.com/bitianyuan123/vllm.git`|`codex/hisparse-r9-compat`|`bc0c5ce6da5296238aff340b3981d209461cc10c`，仅需真实框架复验时使用|
+
+在 **R9 工作树** 读取 [r9-pull-field.md](https://github.com/bitianyuan123/onload_tests/blob/b0c0149c497f39626eee6858ddafe5edf4f3c288/docs/compat/r9-pull-field.md) 第 1 节构建与软件检查、第 2 节 host 方向、第 3 节 provider 装配和第 4 节 staged 环境变量。只引用这些技术步骤。获取源码、权限、范围和交付按本任务执行。跳过旧文档的仓库获取命令。固定工作树内另读 `docs/compat/r9-pull-control.md`、`r9-pull-native.md` 和 `r9-pull-shm.md`。两端重新激活 R9 的 Python 和动态库，清除 Lab 专用变量并核查导入来源。`RUN_ROOT/core` 指向 R9 工作树，`OUT` 为本机本轮新目录。
+
+1. B 使用真实 DS 独占放置，先做 SDK SHM 探针。它验证真实 SHM 地址、驻留和守护，传输部分为软件模拟。检查准入和退役流程。A 端的 `site_read:make_probe` 和 `site_pull:make_pull` 是现场适配点。按原生示例复用合法的 Jetty/CQ、鉴权及完成可见性实现，核实 `hisparse_onload.pull_transports` 中已注册 `site_pull`。缺少工厂时可在本轮隔离工作树补接、测试和留存补丁。无法建立真实链路时明确阻塞接口，禁止改用 mock 冒充通过。
+2. B 端 `OwnerMetadata / OwnerReadPool` 核实授权来源、命名空间、角色、代次和 owner。`OwnerReadControl / ReadControl` 只负责准入、更新、退役和断开。A 由 `NativePullBinder / PullTransport` 使用预导入段与同一块 CUDA 锁页、URMA 本地注册的主存。`demand_prepare=False` 属于传输实例构造选项。本机 `check_live` 不得恒真或每批重新访问 B。验证错误版本、会话重用、撤权、断联、迟到完成和回收。
+3. `DS_STAGED` 为 staged 原生 packed intervals。`DS_PULL_HOST` 为 staged，配置 `"read_transport":{"provider":"site_pull","foreground":"read"}`。两者都关闭主存缓存和后台回填，去掉 GPU WRITE 与 RH2D 配置。先验单口真实 host READ。配置、依赖和设备证据满足后再跑双口。下列命令分机执行，不能因某项受阻跳过其余独立对照。
+
+```bash
+# B，真实 SDK 与 SHM，模拟传输
+python3 -B -m onload_tests.r9_shm_owner_check --config "$DS_B_LOCAL" --owner-id "$B_ID" \
+  --steps 128 --chunk-bytes 65536 --max-registered-bytes 8388608 --output "$OUT/shm.json"
+# A，需要现场工厂。返回 77 时保存原因并补接，不能计为通过
+python3 -B -m onload_tests.r9_read_probe --factory site_read:make_probe --route read \
+  --target host --pattern clustered --layout guarded --iterations 32 --warmup 0
+# A，确认 host READ、GPU 消费与两端控制协议均可用后
+r9_pair=(--arm packed "$DS_STAGED" --arm pull-host "$DS_PULL_HOST")
+python3 -B -m onload_tests.r9_pull_compare "${r9_pair[@]}" --out "$OUT/smoke" --steps 16 --budget-seconds 180
+python3 -B -m onload_tests.r9_pull_compare "${r9_pair[@]}" --out "$OUT/verify" \
+  --steps 128 --diagnostic --reverse --budget-seconds 420
+python3 -B -m onload_tests.r9_decode_read_audit --reports "$OUT/verify/packed.json" \
+  "$OUT/verify/pull-host.json" > "$OUT/reader-audit.jsonl"
+```
+
+正式计分去掉 `--diagnostic`，8 对或更多，按轮交替 `--reverse`，每次独立目录。若预算到达安全边界，单独记录返回码 75，保留未完成原因。固定授权的稳定读取区间应无新增 `pull_prepare_calls / pull_demand_prepare_calls / pull_retire_calls`。交叉核对 A/B 的 Worker Get、QueryMeta、控制消息、端口流量、WR/CQE、源复制、准入和退役。`measured_source_bytes=null` 表示缺少实测。禁止将 `SOFTWARE_CHECK_ONLY` 或未证实的物理传输改写成硬件通过。
+
+R9 默认线性布局与 Lab 的 C4 双平面不同。各自在同轨迹内作差，不拼接两条路线的 p99。若需跨项目比较，先对齐同一批 HBM miss、value/scale、目标、完整性、写回及可见性，逐字节核验。其余能力通过后可按 R9 手册第 4.1 节追加同预算 `packed / packed-rows / pull-host / pull-host-rows`，要求整块双注册 slab 足够。R9 的 staged READ 结果不外推至 SGLang、GPU 直写或完整模型。
+
 ## 6　瓶颈归因与独立优化
 
 每组先读 `schedule.json`、`rNNN/comparison.json`、`paired.json` 和每步 `steps.jsonl`。固定采样时钟与单位。以每步分布和同批时间线解释结果，禁止相加分段 p99。四种驻留条件均输出 onload、wall、含写整步、含结束排空的摊销、前台与全进程 CPU、首步和生命周期。给 p50/p95/p99、均值、样本量及配对差。`pooled_p99` 以完整序列为重采样单位，`per_run` 为每轮统计量之差。负值表示候选更快。记录每轮输赢、95% 区间、计时和监控扰动。若同一轨迹的独立轮数不足，标探索性。
@@ -416,7 +580,7 @@ DEBUGINFOD_URLS= perf script --ns -G --show-lost-events \
 
 ### 6.1　独立工程优化与多轮复验
 
-按观察到的主要瓶颈排序，逐轮推进，直至两个连续迭代无可靠收益、能力受阻或明确硬件上限。不得为满足轮数保留有害改动。
+先用 v3 最佳、干净 v7、只移植有效历史优化的 v7、再加行缓存的 v7 建立四个对照。记录每项增量及组合后的反向消融，禁止把独立收益相加。若 v3 补丁已全部合入，合并相同组并注明。按观察到的主要瓶颈排序，逐轮推进，直至两个连续迭代无可靠收益、能力受阻或明确硬件上限。不得为满足轮数保留有害改动。
 
 - 规划与元数据主导时，用上面的 engine 和 templates 配对定位剩余成本。区分每批一次的 Python 调用、逐页 ObjectRef 查表和原生逐行处理。尝试合并两段原生计划或把已验证绑定随计划传递，保留版本、作用域和目标冲突检查。
 - 重排主导时，从同轨迹的 compact 复用、mapped、packed 和 hybrid 选基线。按变化工作集、退役频率和前台 stall 判断是否还需调整窗口划分、布局和访问密度策略。只在两平面全部可见后发布。
@@ -428,8 +592,8 @@ DEBUGINFOD_URLS= perf script --ns -G --show-lost-events \
 
 全量原件只留在获授权的现场临时区，绝不上传或传出。脱敏交付目录最多 50 个 UTF-8 纯文本文件，每文件不超过 5,000 行、每行不超过 16 KiB。禁止二进制、base64、压缩包、perf.data、原始内存、机器名、地址、内部路径、证书和凭据。按 [现场检查脚本](lab-staged-field.md)第 6 节检查数量、行数、编码和链接，再逐项复核敏感信息。合并按轮表格，长 JSON 转字段受控的 CSV 或多行 JSON，不直接复制大型单行 comparison。
 
-需另附各放置下 off、固定最优与动态的独立配对表、动态候选生效与未入选原因、探测开销与额外流量、决定切换的原始窗口样本、相变恢复和留出集结论。至少包含环境及构建指纹、脱敏命令、版本清单、覆盖矩阵、独立轮次及样本量、异常与跳过原因、四场景分段对比、SDK 逐次样本、CPU/调度/缓存/函数和指令热点、WR/CQE 与链路证据、假设和反证、每轮保留或回退决定、正确性和回收证明。保留全部异常的分类计数，按轮分层抽取慢调用和固定随机种子的普通对照，注明抽样率和时钟、单位、分母、丢样、结果校验摘要及现场原件哈希。每个仓库和基线分别输出可应用的文本补丁及测试，包含新增文件，复验 `git apply --check` 和完整重放。不要包含二进制 diff 和现场配置。结束时恢复本轮改动的临时服务、亲和性和测试对象。
+优先合并为一张历史优化总表，覆盖 v3 每个优化及现场补丁、原池、行池、R9。各行报告起点与提交、实际生效证据、对照与控制变量、测量范围、p50/p95/p99 与配对区间、CPU、内存和链路字节、退化或受阻原因、保留或回退及证据索引。给出 v3→当前版本的缺口清单和已验证组合。另附各放置下 off、固定最优与动态的独立配对表、动态候选生效与未入选原因、探测开销与额外流量、决定切换的原始窗口样本、相变恢复和留出集结论。至少包含环境及构建指纹、脱敏命令、版本清单、覆盖矩阵、独立轮次及样本量、异常与跳过原因、四场景分段对比、SDK 逐次样本、CPU/调度/缓存/函数和指令热点、WR/CQE 与链路证据、假设和反证、每轮保留或回退决定、正确性和回收证明。保留全部异常的分类计数，按轮分层抽取慢调用和固定随机种子的普通对照，注明抽样率和时钟、单位、分母、丢样、结果校验摘要及现场原件哈希。每个仓库和基线分别输出可应用的文本补丁及测试，包含新增文件，复验 `git apply --check` 和完整重放。不要包含二进制 diff 和现场配置。结束时恢复本轮改动的临时服务、亲和性和测试对象。
 
 最终只在现场会话中总结成果与本地归档索引。明确能证实哪些真实 Worker、CUDA、FlashInfer、URMA 行为，哪项优化实际改善多少，哪些仅转移时间或改变恢复语义，下一步还缺什么证据。
 
-最终在现场会话输出一页结论、一张分场景对照表、一个归因到具体线程或函数的慢步案例、真实链路证据、至少一组独立优化复测记录及现场归档索引。区分已验证、仅模拟、暂不支持和受阻。明确建议是否采用自动策略、本地是否开启、远端是否开启、采用的行池大小、策略、映射和流水、适用条件与回退条件。
+最终在现场会话先回答 v3 哪些优化被证实或否定、哪一段实现了零复制、跨机控制往返是否消除、行缓存还有多少增量收益。随后输出一页结论、一张分场景对照表、一个归因到具体线程或函数的慢步案例、真实链路证据、至少一组独立优化复测记录及现场归档索引。区分已验证、仅模拟、暂不支持和受阻。明确建议是否采用自动策略、本地是否开启、远端是否开启、采用的行池大小、策略、映射和流水、适用条件与回退条件。
