@@ -91,6 +91,12 @@ urma_jetty_t *urma_create_jetty(urma_context_t *c, urma_jetty_cfg_t *cfg)
 urma_target_jetty_t *urma_import_jetty(urma_context_t *c, urma_rjetty_t *cfg, urma_token_t *token)
 {
     assert((cfg->tp_type == URMA_RTP || cfg->tp_type == URMA_CTP) && cfg->type == URMA_JETTY && token && !token->token);
+#ifdef HISPARSE_WITH_LAB_BONDING
+    if (cfg->flag.bs.has_user_info) {
+        assert(cfg->tp_type == URMA_CTP);
+        assert(!memcmp((const char *)(cfg + 1) + 4, "jetty", 5));
+    }
+#endif
     ctp_imports += cfg->tp_type == URMA_CTP;
     ++live;
     urma_target_jetty_t *o = &peer[c->eid_index];
@@ -147,6 +153,13 @@ urma_target_seg_t *urma_import_seg(urma_context_t *c, urma_seg_t *seg, urma_toke
     assert(remote);
     remote->urma_ctx = c;
     remote->seg = *seg;
+#ifdef HISPARSE_WITH_LAB_BONDING
+    if (seg->attr.bs.has_user_info) {
+        assert(flags.bs.access == URMA_ACCESS_READ);
+        assert(!memcmp((const char *)(seg + 1) + 4, "segmt", 5));
+        remote->seg.attr.bs.has_user_info = 0;
+    }
+#endif
     return remote;
 }
 urma_status_t urma_unimport_seg(urma_target_seg_t *p)

@@ -12,7 +12,7 @@ typedef struct {
     urma_jfr_t *recv;
     hso_urma_lane lane;
     size_t segments;
-    bool closing;
+    bool closing, bonding;
 } endpoint;
 
 typedef struct registration {
@@ -46,7 +46,8 @@ static int start_driver(void)
     return rc;
 }
 
-static int create_queue(endpoint *e, const char *name, uint32_t index, uint32_t depth, uint32_t sge)
+static int create_queue(endpoint *e, const char *name, uint32_t index, uint32_t depth, uint32_t sge,
+                        uint32_t priority)
 {
     urma_device_t *dev = urma_get_device_by_name((char *)name);
     urma_device_attr_t attr = {0};
@@ -81,7 +82,7 @@ static int create_queue(endpoint *e, const char *name, uint32_t index, uint32_t 
     urma_jetty_cfg_t cfg = {
         .flag.bs.share_jfr = 1, .shared.jfr = e->recv,
         .jfs_cfg = {.depth = depth, .trans_mode = URMA_TM_RM, .max_sge = (uint8_t)sge,
-                    .priority = URMA_MAX_PRIORITY, .flag.bs.lock_free = 1,
+                    .priority = priority, .flag.bs.lock_free = 1,
                     .err_timeout = URMA_TYPICAL_ERR_TIMEOUT, .rnr_retry = URMA_TYPICAL_RNR_RETRY,
                     .jfc = e->lane.cq},
     };
@@ -94,14 +95,15 @@ static int create_queue(endpoint *e, const char *name, uint32_t index, uint32_t 
     return 0;
 }
 
-int hso_lab_open(const char *device, uint32_t eid_index, uint32_t depth, uint32_t max_sge,
-                 void **handle, uint8_t *local_info)
+static int open_endpoint(const char *device, uint32_t eid_index, uint32_t depth, uint32_t max_sge,
+                         uint32_t priority, bool bonding, void **handle, uint8_t *local_info)
 {
     if (!handle || !local_info)
         return -EINVAL;
     *handle = NULL;
     memset(local_info, 0, HSO_LAB_HELLO_BYTES);
-    if (!device || !*device || strlen(device) >= URMA_MAX_DEV_NAME || !depth || !max_sge || max_sge > 13)
+    if (!device || !*device || strlen(device) >= URMA_MAX_DEV_NAME || !depth || !max_sge ||
+        max_sge > 13 || priority > URMA_MAX_PRIORITY)
         return -EINVAL;
     endpoint *e = calloc(1, sizeof(*e));
     if (!e)
@@ -111,7 +113,8 @@ int hso_lab_open(const char *device, uint32_t eid_index, uint32_t depth, uint32_
         free(e);
         return rc;
     }
-    rc = create_queue(e, device, eid_index, depth, max_sge);
+    e->bonding = bonding;
+    rc = create_queue(e, device, eid_index, depth, max_sge, priority);
     if (rc) {
         if (hso_lab_close(e))
             *handle = e;
@@ -126,42 +129,58 @@ int hso_lab_open(const char *device, uint32_t eid_index, uint32_t depth, uint32_
     return 0;
 }
 
+int hso_lab_open(const char *device, uint32_t eid_index, uint32_t depth, uint32_t max_sge,
+                 void **handle, uint8_t *local_info)
+{
+    return open_endpoint(device, eid_index, depth, max_sge, URMA_MAX_PRIORITY, false, handle, local_info);
+}
+
 int hso_lab_connect(void *handle, const uint8_t *peer_info)
 {
     return hso_lab_connect_tp(handle, peer_info, 0);
 }
 
-int hso_lab_connect_tp(void *handle, const uint8_t *peer_info, uint32_t use_ctp)
+static bool same_jetty(const urma_jetty_id_t *a, const urma_jetty_id_t *b)
 {
-    endpoint *e = handle;
-    if (!e || !peer_info || e->closing || e->lane.peer || use_ctp > 1)
+    return a->uasid == b->uasid && a->id == b->id && !memcmp(a->eid.raw, b->eid.raw, URMA_EID_SIZE);
+}
+
+static int connect_peer(endpoint *e, const uint8_t *hello, urma_rjetty_t *peer, bool bonding)
+{
+    if (!e || !hello || e->closing || e->lane.peer || e->bonding != bonding)
         return -EINVAL;
-    if (memcmp(peer_info, version, sizeof(version)))
+    if (memcmp(hello, version, sizeof(version)))
         return -EPROTO;
-    urma_rjetty_t peer = {.trans_mode = URMA_TM_RM, .type = URMA_JETTY,
-                           .tp_type = use_ctp ? URMA_CTP : URMA_RTP};
     uint32_t fields[3];
-    memcpy(peer.jetty_id.eid.raw, peer_info + 8, URMA_EID_SIZE);
-    memcpy(fields, peer_info + 24, sizeof(fields));
-    peer.jetty_id.uasid = ntohl(fields[0]);
-    peer.jetty_id.id = ntohl(fields[1]);
-    uint32_t peer_limit = ntohl(fields[2]);
-    if (!peer_limit)
+    memcpy(fields, hello + 24, sizeof(fields));
+    urma_jetty_id_t expected = {.uasid = ntohl(fields[0]), .id = ntohl(fields[1])};
+    memcpy(expected.eid.raw, hello + 8, URMA_EID_SIZE);
+    uint32_t limit = ntohl(fields[2]);
+    if (!limit || (bonding && !same_jetty(&expected, &peer->jetty_id)))
         return -EPROTO;
-    if (!memcmp(peer.jetty_id.eid.raw, e->ctx->eid.raw, URMA_EID_SIZE))
+    if (!memcmp(expected.eid.raw, e->ctx->eid.raw, URMA_EID_SIZE))
         return -ELOOP;
-    e->lane.peer = urma_import_jetty(e->ctx, &peer, &(urma_token_t){0});
+    if (!bonding)
+        peer->jetty_id = expected;
+    e->lane.peer = urma_import_jetty(e->ctx, peer, &(urma_token_t){0});
     if (!e->lane.peer)
         return -ENOTCONN;
-    const urma_jetty_id_t *id = &e->lane.peer->id;
-    if (e->lane.peer->urma_ctx != e->ctx || id->uasid != peer.jetty_id.uasid || id->id != peer.jetty_id.id ||
-        memcmp(id->eid.raw, peer.jetty_id.eid.raw, URMA_EID_SIZE)) {
+    if (e->lane.peer->urma_ctx != e->ctx || !same_jetty(&expected, &e->lane.peer->id)) {
         e->closing = true;
         return -EXDEV;
     }
-    if (peer_limit < e->lane.max_write_bytes)
-        e->lane.max_write_bytes = peer_limit;
+    if (limit < e->lane.max_write_bytes)
+        e->lane.max_write_bytes = limit;
     return 0;
+}
+
+int hso_lab_connect_tp(void *handle, const uint8_t *peer_info, uint32_t use_ctp)
+{
+    if (use_ctp > 1)
+        return -EINVAL;
+    urma_rjetty_t peer = {.trans_mode = URMA_TM_RM, .type = URMA_JETTY,
+                           .tp_type = use_ctp ? URMA_CTP : URMA_RTP};
+    return connect_peer(handle, peer_info, &peer, false);
 }
 
 const hso_urma_lane *hso_lab_lane(void *handle)
@@ -209,7 +228,7 @@ int hso_lab_register(void *handle, uint64_t address, uint64_t size, uint32_t tok
     *seg = NULL;
     memset(wire, 0, sizeof(*wire));
     if (!e || e->closing || !address || !size || size > UINT64_MAX - address ||
-        kind > HSO_LAB_WRITE || (kind && !token))
+        kind > HSO_LAB_WRITE || (kind && !token) || (e->bonding && kind == HSO_LAB_WRITE))
         return -EINVAL;
     registration *r = malloc(sizeof(*r));
     if (!r)
@@ -246,7 +265,7 @@ int hso_lab_import(void *handle, const hso_urma_host_segment *wire, uint32_t kin
     if (!seg)
         return -EINVAL;
     *seg = NULL;
-    if (!hso_lab_lane(e) || !wire || !wire->token || !wire->va || !wire->length ||
+    if (!hso_lab_lane(e) || e->bonding || !wire || !wire->token || !wire->va || !wire->length ||
         wire->length > UINT64_MAX - wire->va || (kind != HSO_LAB_READ && kind != HSO_LAB_WRITE))
         return -EINVAL;
     const urma_jetty_id_t *id = &e->lane.peer->id;
@@ -328,3 +347,7 @@ int hso_lab_close(void *handle)
         free(e);
     return rc;
 }
+
+#ifdef HISPARSE_WITH_LAB_BONDING
+#include "bonding_context.inc"
+#endif

@@ -6,6 +6,8 @@ from errno import EIO
 from mmap import PAGESIZE
 from os import environ
 import secrets
+import struct
+import sys
 from time import perf_counter_ns
 
 import numpy as np
@@ -20,6 +22,28 @@ COUNTERS = NATIVE_COUNTERS + ("marshal_ns", "native_ns", "write_unpack_ns")
 LIMITS = dict(depth=(64, 4096), chain=(16, 32), cq_batch=(16, 64), max_sge=(6, 13),
               timeout_ms=(5000, 120000))
 LOCAL, READ, WRITE = 0, 1, 2
+_HELLO = 128
+_BOND_HEADER = struct.Struct("!4sBBBI")
+_JETTY_LIMIT = 64 << 10
+# Leave room in the 4 MiB control frame for 4096 hex-encoded grants and their bindings.
+_SEGMENT_LIMIT = 384
+
+
+def unpack_grant(wire, bonding):
+    if not isinstance(wire, str) or len(wire) > 2 * (_WIRE.size + _SEGMENT_LIMIT):
+        raise ValueError("invalid segment description")
+    raw = bytes.fromhex(wire)
+    if len(raw) < _WIRE.size or (len(raw) > _WIRE.size) != bonding:
+        raise ValueError("invalid segment description")
+    return _WIRE.unpack_from(raw), raw[_WIRE.size:]
+
+
+def _export_context(fn, capacity, *args):
+    buf, size = C.create_string_buffer(capacity), C.c_uint32()
+    rc = fn(*args, buf, capacity, C.byref(size))
+    if rc or not 0 < size.value <= capacity:
+        raise OSError(-rc if rc < 0 else EIO, "invalid UMDK bonding context export")
+    return buf[:size.value]
 
 
 def options(config):
@@ -69,6 +93,14 @@ def _load(path):
     ptr, u32, u64 = C.c_void_p, C.c_uint32, C.c_uint64
     lib.hso_lab_open.argtypes = [C.c_char_p, u32, u32, u32, C.POINTER(ptr), ptr]
     lib.hso_lab_connect_tp.argtypes = [ptr, ptr, u32]
+    if hasattr(lib, "hso_lab_open_bonding"):
+        lib.hso_lab_bonding_abi.argtypes = []
+        lib.hso_lab_bonding_abi.restype = u32
+        lib.hso_lab_open_bonding.argtypes = [C.c_char_p, u32, u32, u32, u32, C.POINTER(ptr), ptr]
+        lib.hso_lab_export_jetty.argtypes = [ptr, ptr, u32, C.POINTER(u32)]
+        lib.hso_lab_import_jetty.argtypes = [ptr, ptr, ptr, u32]
+        lib.hso_lab_export_read.argtypes = [ptr, C.POINTER(_Segment), ptr, u32, C.POINTER(u32)]
+        lib.hso_lab_import_read.argtypes = [ptr, C.POINTER(_Segment), ptr, u32, C.POINTER(ptr)]
     lib.hso_lab_lane.argtypes = [ptr]
     lib.hso_lab_lane.restype = ptr
     lib.hso_lab_close.argtypes = [ptr]
@@ -141,6 +173,19 @@ class Endpoint:
         self.compact = config.get("compact_io", True)
         if self.tp_type not in ("rtp", "ctp") or type(self.compact) is not bool:
             raise ValueError("invalid endpoint transport or compact_io")
+        self.bonding_context = config.get("bonding_context", False)
+        if type(self.bonding_context) is not bool or ("priority" in config and not self.bonding_context):
+            raise ValueError("priority requires explicit bonding_context=true")
+        self._bond_header = b""
+        self.bonding_stats = {}
+        if self.bonding_context:
+            priority = config.get("priority", 0)
+            if self.tp_type != "ctp" or type(priority) is not int or not 0 <= priority <= 15:
+                raise ValueError("bonding requires CTP and a priority from 0 to 15")
+            if not hasattr(self.lib, "hso_lab_open_bonding"):
+                raise RuntimeError("build the URMA transport with HISPARSE_WITH_LAB_BONDING=ON")
+            self._bond_header = _BOND_HEADER.pack(b"BND1", priority, C.sizeof(C.c_void_p),
+                                                   int(sys.byteorder == "big"), self.lib.hso_lab_bonding_abi())
         fast = environ.get("HISPARSE_LAB_FAST_BINDINGS", "0")
         if fast not in ("0", "1"):
             raise ValueError("HISPARSE_LAB_FAST_BINDINGS requires 0 or 1")
@@ -160,30 +205,55 @@ class Endpoint:
                 if config.get("pool_split_bindings") and hasattr(self.lib, "hso_lab_transfer_compact_split_timed"):
                     self.split = _Split()
         self.ctx, self._regions, self.lane = C.c_void_p(), {}, None
-        info = C.create_string_buffer(128)
+        info = C.create_string_buffer(_HELLO)
         eid = config["eid_index"]
         if type(eid) is not int or not 0 <= eid < 2**32:
             raise ValueError("expected a local EID index")
-        rc = self.lib.hso_lab_open(config["device"].encode(), eid, self.options["depth"],
-                                   self.options["max_sge"], C.byref(self.ctx), info)
+        args = (config["device"].encode(), eid, self.options["depth"], self.options["max_sge"])
+        if self.bonding_context:
+            rc = self.lib.hso_lab_open_bonding(*args, priority, C.byref(self.ctx), info)
+        else:
+            rc = self.lib.hso_lab_open(*args, C.byref(self.ctx), info)
         if rc:
             if self.ctx:
                 self.close()
             raise OSError(f"cannot create URMA connection ({rc})")
-        self.info = info.raw.hex()
+        try:
+            desc = (_export_context(self.lib.hso_lab_export_jetty, _JETTY_LIMIT, self.ctx)
+                    if self.bonding_context else b"")
+            self.info = (info.raw + self._bond_header + desc).hex()
+            if self.bonding_context:
+                self.bonding_stats.update(direct_bonding_context=1, direct_bonding_priority=priority,
+                                          direct_bonding_jetty_bytes=len(desc), direct_bonding_peer_jetty_bytes=0,
+                                          direct_bonding_segments=0, direct_bonding_segment_bytes=0,
+                                          direct_bonding_segment_max_bytes=0)
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def live(self):
         return len(self._regions)
 
     def connect(self, peer):
-        data = bytes.fromhex(peer)
-        if len(data) != 128 or self.lane:
+        if self.lane or not isinstance(peer, str) or len(peer) > 2 * (_HELLO + _BOND_HEADER.size + _JETTY_LIMIT):
             raise ValueError("invalid peer connection")
-        rc = self.lib.hso_lab_connect_tp(self.ctx, C.create_string_buffer(data), int(self.tp_type == "ctp"))
+        data = bytes.fromhex(peer)
+        if self.bonding_context:
+            offset = _HELLO + _BOND_HEADER.size
+            if len(data) <= offset or data[_HELLO:offset] != self._bond_header:
+                raise ValueError("incompatible bonding context, ABI or priority")
+            rc = self.lib.hso_lab_import_jetty(self.ctx, C.create_string_buffer(data[:_HELLO]),
+                                               C.create_string_buffer(data[offset:]), len(data) - offset)
+        else:
+            if len(data) != _HELLO:
+                raise ValueError("invalid peer connection")
+            rc = self.lib.hso_lab_connect_tp(self.ctx, C.create_string_buffer(data), int(self.tp_type == "ctp"))
         self.lane = self.lib.hso_lab_lane(self.ctx) if not rc else None
         if not self.lane:
             raise OSError(f"URMA peer import failed ({rc})")
+        if self.bonding_context:
+            self.bonding_stats["direct_bonding_peer_jetty_bytes"] = len(data) - offset
 
     def register(self, data, kind):
         if hasattr(data, "data_ptr"):
@@ -211,23 +281,37 @@ class Endpoint:
         return self._register(base, size, READ, guard)
 
     def _register(self, address, size, kind, backing):
+        if self.bonding_context and kind not in (LOCAL, READ):
+            raise ValueError("bonding supports only READ")
         seg = _Segment()
         token = secrets.randbelow(2**32 - 1) + 1 if kind else 0
         region = self._region(size, False, backing, self.lib.hso_lab_register, address, size, token, kind, C.byref(seg))
         try:
             if kind:
-                region.wire = _WIRE.pack(bytes(seg.eid), seg.uasid, seg.token_id, seg.va,
-                                         seg.length, seg.attr, seg.token).hex()
+                grant = _WIRE.pack(bytes(seg.eid), seg.uasid, seg.token_id, seg.va, seg.length, seg.attr, seg.token)
+                if self.bonding_context:
+                    grant += _export_context(self.lib.hso_lab_export_read, _SEGMENT_LIMIT, region.handle, C.byref(seg))
+                region.wire = grant.hex()
             return region
         except BaseException:
             region.close()
             raise
 
     def imported(self, wire, size, kind):
-        eid, *fields = _WIRE.unpack(bytes.fromhex(wire))
+        (eid, *fields), desc = unpack_grant(wire, self.bonding_context)
         seg = _Segment((C.c_uint8 * 16)(*eid), *fields)
         if seg.length != size or not seg.token or not size:
             raise ValueError("incorrect URMA segment length or authorization")
+        if self.bonding_context:
+            if kind != READ:
+                raise ValueError("bonding supports only READ")
+            region = self._region(size, True, None, self.lib.hso_lab_import_read, C.byref(seg),
+                                  C.create_string_buffer(desc), len(desc))
+            stats = self.bonding_stats
+            stats["direct_bonding_segments"] += 1
+            stats["direct_bonding_segment_bytes"] += len(desc)
+            stats["direct_bonding_segment_max_bytes"] = max(stats["direct_bonding_segment_max_bytes"], len(desc))
+            return region
         return self._region(size, True, None, self.lib.hso_lab_import, C.byref(seg), kind)
 
     def _region(self, size, imported, backing, operation, *args):

@@ -7,9 +7,8 @@ from time import perf_counter_ns
 
 import numpy as np
 
-from .lab_fabric import READ
+from .lab_fabric import READ, unpack_grant
 from .ops import DrainError, _quarantined
-from .urma_host_cache import _WIRE
 
 
 def pool_settings(cfg):
@@ -205,10 +204,8 @@ class PoolImports:
             if (type(idx) is not int or idx != len(sizes) + 1
                     or type(size) is not int or size <= 0 or not isinstance(wire, str)):
                 raise ValueError("invalid new pool segment")
-            raw = bytes.fromhex(wire)
-            if len(raw) != _WIRE.size:
-                raise ValueError("invalid segment description")
-            _, _, _, base, length, _, _ = _WIRE.unpack(raw)
+            grant, _ = unpack_grant(wire, getattr(self.endpoint, "bonding_context", False) is True)
+            _, _, _, base, length, _, _ = grant
             if not base or base % PAGESIZE or length != size or base + size >= 1 << 64:
                 raise ValueError("remote SHM segment bounds")
             bases[idx], sizes[idx] = base, size

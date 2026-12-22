@@ -37,15 +37,16 @@ def mock_endpoint(cfg):
     return Endpoint(cfg, _test_provider=True)
 
 
-def setup_mock(root, include):
+def setup_mock(root, include, *, bonding=False):
     repo = Path(__file__).resolve().parents[1]
     native = repo / "hisparse_onload/native"
     tests = repo / "onload_tests"
     lib = root / "mock.so"
+    providers = ["-DHISPARSE_WITH_LAB_BONDING=1", tests / "lab_bonding_provider.c"] if bonding else []
     subprocess.run(["cc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
                     "-pthread", "-Wl,-Bsymbolic", "-DLAB_MOCK_PROVIDER", "-I" + str(include), "-I" + str(native),
                     native / "lab_endpoint.c", native / "lab_batch.c", native / "urma_host_cache.c",
-                    tests / "test_lab_endpoint.c", tests / "lab_mock_provider.c", "-o", lib], check=True)
+                    tests / "test_lab_endpoint.c", tests / "lab_mock_provider.c", *providers, "-o", lib], check=True)
     cert, key = root / "tls.pem", root / "tls.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
                     "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",

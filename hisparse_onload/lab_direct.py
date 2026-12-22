@@ -770,6 +770,7 @@ class DirectSession:
                     direct_owner_lease_used_bytes=0 if arena else len(self.table) * PITCH,
                     direct_arena_capacity_bytes=_aligned(self.config["max_pages"] * PITCH) if arena else 0,
                     direct_slab_capacity_bytes=self.config["slab_bytes"],
+                    **getattr(self.endpoint, "bonding_stats", {}),
                     **{"direct_" + name: value for name, value in counts.items()})
 
 

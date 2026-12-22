@@ -29,6 +29,7 @@ class PoolLifetime(unittest.TestCase):
     def setUp(self):
         self.endpoint = object.__new__(fabric.Endpoint)
         self.endpoint.ctx = C.c_void_p(1)
+        self.endpoint.bonding_context = False
         self.endpoint._regions = {}
         self.endpoint.lib = SimpleNamespace(hso_lab_register=Mock(return_value=-errno.EPERM),
                                             hso_lab_release_segment=Mock(return_value=-errno.EBUSY))
