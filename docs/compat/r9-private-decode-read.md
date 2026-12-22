@@ -1,5 +1,7 @@
 # R9 持续 decode 中由 A 发起的 GPU READ
 
+> 本文保留原版本的验证范围。新一轮请使用 [v10 现场任务](r9-v10-field.md)和[多请求 READ 设计](r9-read-fusion.md)。
+
 [本轮现场任务](r9-v9-field.md) · [逐步增量与退役](r9-step-write.md) · [封页归档复核](r9-postseal.md) · [BAR1 注册](r9-bar1-read.md) · [V8 记录与系统剖析](r9-v8-observe.md)
 
 ## 区分四组实验

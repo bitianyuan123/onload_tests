@@ -1,5 +1,7 @@
 # hisparse-lab 的 staged 路径与 R9 对照
 
+> 本文保留原版本的验证范围。新一轮请使用 [v10 现场任务](r9-v10-field.md)和[多请求 READ 设计](r9-read-fusion.md)。
+
 [R9 落地设计与本地验证](r9-staged-design.md) · [现场验收](r9-staged-field.md)
 
 审阅对象为 GitCode [hisparse-lab · feat/hisparse-ds-4090d](https://gitcode.com/weixin_43325008/hisparse-lab/tree/45fe4a1ccdae192987f0ef3e867b910e5b80cce5) 的 [45fe4a1](https://gitcode.com/weixin_43325008/hisparse-lab/commit/45fe4a1ccdae192987f0ef3e867b910e5b80cce5)，截至 2026-12-19 可达历史共 229 个提交。本文依据固定版源码、提交、实验报告与仓内留存的结果摘要复核，未在本地重跑其双机或 GPU 实验。文中的 HS 编号沿用该仓的实验编号，R9 对照以 [onload_tests `d4c4ac5`](https://github.com/bitianyuan123/onload_tests/tree/d4c4ac5036ebb8ab641ad83228f98d7caaa4ebc9) 为准。下文只讨论数据经过本机 DRAM 的路径。

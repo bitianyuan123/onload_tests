@@ -1,12 +1,14 @@
 # HiSparse on DataSystem 设计文档
 
-**R9 v8 之后**　[本轮现场任务](compat/r9-v9-field.md) · [逐步写入和退役](compat/r9-step-write.md) · [直通实测与长尾分析](compat/r9-v8-return.md) · [Lab V9 数据复核](compat/r9-lab-v9-evidence.md)
+**R9 v10 多请求 READ**　[当前现场任务](compat/r9-v10-field.md) · [两条 Lab 路线的融合设计、接口和验证](compat/r9-read-fusion.md) · [CPU 逐组记录](compat/r9-read-fusion-cpu.jsonl)
+
+**R9 v9 写回**　[上一轮现场任务](compat/r9-v9-field.md) · [逐步写入和退役](compat/r9-step-write.md) · [直通实测与长尾分析](compat/r9-v8-return.md) · [Lab V9 数据复核](compat/r9-lab-v9-evidence.md)
 
 **R9 持续 decode**　[A 主动 READ 接入](compat/r9-private-decode-read.md) · [V8 与系统观测](compat/r9-v8-observe.md) · [实测结果和优化取舍](compat/r9-postseal.md) · [现场穿刺结论、注册和性能对照](compat/r9-bar1-read.md) · [接续 r9-seal 的现场任务](compat/r9-bar1-field.md)
 
 **R9 写回专项**　[现场约 295 ms 的来源](compat/r9-seal-evidence.md) · [批量封页、尾页池和开发机实测](compat/r9-private-seals.md) · [现场 Agent 完整任务](compat/r9-pull-field.md)
 
-**R9 最新复核**　[现场归档 a529585](compat/r9-a529585-evidence.md) · [现场补丁](compat/r9-field-fixes.md) · [动态行调度、READ 计划和封页](compat/r9-adaptive.md) · [本地复验](compat/r9-adaptive-results.md) · [现场 Agent 任务](compat/r9-pull-field.md)
+**R9 早期现场复核**　[现场归档 a529585](compat/r9-a529585-evidence.md) · [现场补丁](compat/r9-field-fixes.md) · [动态行调度、READ 计划和封页](compat/r9-adaptive.md) · [本地复验](compat/r9-adaptive-results.md) · [现场 Agent 任务](compat/r9-pull-field.md)
 
 [行缓存 p99 与 C++ 优化](compat/r9-row-engine.md) · [CPU 配对数据](compat/r9-row-cost.md) · [现场测试与优化](compat/r9-pull-field.md)
 
