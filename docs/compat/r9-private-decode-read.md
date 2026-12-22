@@ -1,16 +1,17 @@
 # R9 持续 decode 中由 A 发起的 GPU READ
 
-[现场任务](r9-bar1-field.md) · [封页归档复核](r9-postseal.md) · [BAR1 注册](r9-bar1-read.md) · [V8 记录与系统剖析](r9-v8-observe.md)
+[本轮现场任务](r9-v9-field.md) · [逐步增量与退役](r9-step-write.md) · [封页归档复核](r9-postseal.md) · [BAR1 注册](r9-bar1-read.md) · [V8 记录与系统剖析](r9-v8-observe.md)
 
-## 先区分三个实验
+## 区分四组实验
 
 | 来源 | 已有证据 | 能回答的问题 |
 |---|---|---|
 | p2r23 单口硬件穿刺 | A 的 Jetty 发起 READ，B 源在 DRAM，A 本地 non-pin 目的映射至 GPU。大页源 4 KiB 单在途，投递到 CQE 的 p50/p99 为 2.59/3.16 µs | 说明该硬件路径可用。未覆盖 DS 私有对象授权、GPU 消费屏障、双口和持续回放 |
 | r9-seal 实机 | 同一回放 g4d1 的 staged 与 B WRITE 整体吞吐分别为 19.638、27.649 tok/s，活跃批 p99 分别为 168.772、95.730 ms，三轮汇总 | 说明封页挪出前台后长尾明显变短。旧 staged 未开 packed，无法从差额推导 A READ 的收益 |
+| [R9 v8 现场](r9-v8-return.md) | 表 09 同轨迹下 A READ 到 GPU 与到主存稳态分别为 357.90 与 267.77 token/s | 单口持续 decode 已打通，仍需复测批 p95、双口及本次改造 |
 | Lab V8 实机 | 注册池源、复用槽、同一步聚合有收益。加大深度的候选 p99 从约 349.10 增至 379.73 µs。5 个 pool-read 慢调用与 GC 重叠，3 个 gen1，2 个 gen2 | 用于选择假设。负载与软件栈不同，不能与 R9 跨表排名 |
 
-[复算入口](../../onload_tests/r9_seal_archive.py)能从各轮记录重算吞吐。原归档缺逐轮活跃批与 onload 的完整分布。新回放保存独立进程、阶段、路径、字节和分位数。CPU 验证见文末。所有 GPU READ 的端到端性能仍待实机测量。
+[复算入口](../../onload_tests/r9_seal_archive.py)能从各轮记录重算吞吐。原归档缺逐轮活跃批与 onload 的完整分布。新回放保存独立进程、阶段、路径、字节和分位数。CPU 验证见文末。下图对应原始按页封存回放。使用逐步确认时，历史映射不变，新增行采用独立的 [StepJournal](r9-step-write.md)。
 
 ## 数据与控制如何走
 
@@ -66,10 +67,12 @@ sequenceDiagram
 
 ## 接口、地址与生命周期
 
+现场兼容模式由两端显式选择。成功 READ 可在特定 provider 上按 WR 推断零长度 CQE 的字节，重叠页注册仍需检查实际对象范围。见[新版边界](r9-step-write.md)。
+
 | 输入 | 组件内处理 | 输出与下一使用者 |
 |---|---|---|
 | 请求范围、历史 ObjectRef | [ReplayKV](../../onload_tests/replay_kv.py) 在整个请求历史就绪后 prepare。A 本地 guard 从准入持有到 B 的 retire 回执 | [私有控制](../../hisparse_onload/private_read.py) 只传 key、size、digest、source_scope、op_id。会话另校验 session、generation、seq |
-| B 的已认证对端、独立 SDK 根对象、授权范围 | 按 scope 分组，最多 1000 条记录一次 Get。两键写读 intent，三键写读 receipt。重建引用并核对身份，B 按至多 64 个对象一组检查唯一位置，获取 scoped read leases | [OwnerReadPool](../../hisparse_onload/read_segments.py) 持有源许可和租约。返回新增注册段、段号、偏移、大小及票据。源注册必须限定单一信任域 |
+| B 的已认证对端、独立 SDK 根对象、授权范围 | 按 scope 分组，最多 1000 条记录一次 Get。两键写读 intent，三键写读 receipt。新绑定 D1 由操作 ID 重建期望身份，仍需验证物理数据。重建引用并核对身份，B 按至多 64 个对象一组检查唯一位置，获取 scoped read leases | [OwnerReadPool](../../hisparse_onload/read_segments.py) 持有源许可和租约。返回新增注册段、段号、偏移、大小及票据。源注册必须限定单一信任域 |
 | 缺失逻辑行 p、热槽 j、层 l | page, off = divmod(p, page_rows)。state.pages[l,page,shard] → ref。每个布局片段的源偏移为 object_offset + src.offset + off × src.stride | [PullTransport](../../hisparse_onload/pull_transport.py) 校验本地作用域和版本，将行对编译成若干 (segment, src, dst, n)。每个窗口最多 64 个源段，每次规划最多 4096 段数据 |
 | 槽 s、层 l、连续目标 slab | [GpuTargetPool](../../onload_tests/replay_targets.py) 复用各层视图。目的相对偏移为 (s × layers + l) × layer_bytes + dst.offset + j × dst.stride。检查设备、边界和重叠 | 同层合批以 slab 为唯一目的。按 rail 额度发 WR list，一个远端连续源可对应多个本地 SGE。投递次数、WR 数、CQE 数和轮询次数分别统计 |
 | CUDA 流、完成状态 | [RegisteredReadSession](../../hisparse_onload/urma_pull.py) 等待上次消费结束，逐一校验乱序 CQE 的标识、归属、状态与长度，确认设备可见 | 按层视图以 s × layers × hot_rows + j 选择行，送入 attention。启用 batch index 时同一层只做一次批量选择 |

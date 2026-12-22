@@ -1,5 +1,7 @@
 # R9 在 GPU 节点主动发起 RH2D READ
 
+> [R9 v8 已返回](r9-v8-return.md)。后续验收请使用[逐步确认与 READ 长尾任务](r9-v9-field.md)。以下保留上轮技术细节与复现命令。
+
 接续版本见[私有页授权和持续 GPU READ](r9-private-decode-read.md)与[现场测试任务](r9-bar1-field.md)。
 
 [封页现场复核](r9-postseal.md) · [接续任务](r9-bar1-field.md) · [原生注册和队列](r9-pull-native.md) · [授权与退役](r9-pull-control.md) · [CPU 对照记录](r9-bar1-cpu.jsonl)
