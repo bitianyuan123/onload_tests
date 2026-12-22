@@ -109,3 +109,12 @@ PYTHONPATH="$PWD:${PYTHONPATH:-}" python3 -m unittest discover \
 本地验证使用 NativeKVFixture 作为存储传输，覆盖逻辑批写、原生批写调用形状、双键与三键确认、部分提交、丢失回执、跨请求同组可见性、在用 lease、删除失败重试、队列背压及设备状态不明确时的资源保留。CPU 用例不能证明真实 SDK 发出的网络请求数量、物理端口利用率和硬件性能。
 
 现场先固定同一批、同一策略和相同设备路径，对比同步删除与异步删除。核对输出和尾页完整字节、发布和删除计数、`pending_bytes == pending_batches == 0`。收集步骤写入的 p50/p99、最终确认、整批服务、含排空的总时间和 CPU 时间。分别读取 `write_ns`、`retire_queue_ns`、`retire_wait_ns`、`retire_ns`、`backpressure_ns` 及三个 `max_*` 指标，检查是否仅把等待转移到结尾。后台服务可与前台重叠，不能直接相加。原单流诊断按 TID 将 `async_write`、`async_retire` 与前台 `read` 分开。短测样本不足时报告最大值和样本数，p99 只作探索性参考。
+
+### 本地结果
+
+| 检查 | 结果 |
+|---|---|
+| 真实 SDK Python 源码搭配内存 KV 替身 | B089 `5c50cdd14` 以及兼容工作树 `a6a85130e`、`a752d93c6` 各通过上面 23 项测试。兼容性验证不改变现场指定的配套版本 |
+| 扩展回归 | B089 `5c50cdd14`、历史 Lab `45fe4a1`、vLLM `31c9d6cc89`，CPU 单核 55 项通过，包括源代码回放和历史耗时分析校验 |
+| 单流异步回收 | CPU `local-direct`，16 步，`--tail private --seal-every 1 --window-bytes 2471040 --verify-reclaim --diagnose`，两种收据格式各确认 4 次，关闭前已退役 3 批。含历史在内各 68 个版本，三键 204 项、双键 136 项，关闭后两个客户端的剩余键均为 0 |
+| 旧版配套负例 | 旧 RH2D 工作树 `17619dc46` 缺少 `integrity_mode` 构造参数。应检查 SDK 来源，禁止因导入错误而静默切换实现 |
