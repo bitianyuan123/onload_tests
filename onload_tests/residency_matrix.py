@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from . import residency_counters as counters
 from .field_budget import Budget, Deferred, budget_args
-from . import read_replay, step_policy
+from . import fusion_policy, read_replay, step_policy
 from .replay_workload import ReplaySpec, _quantiles, request_latency_samples
 
 ARMS = ("hbm", "pinned", "ds-local", "staged", "required")
@@ -30,7 +30,7 @@ CASES = dict(origin={}, split=dict(layout="split-kv"),
                         cache_warmup_steps=1),
              capacity=dict(requests=8, steps=12, layers=40, context_rows=65536, page_rows=256, heads=8,
                            head_dim=128, hot_rows=64, topk=16, cache_warmup_steps=2))
-TUNABLE = step_policy.OPTIONS + counters.TUNING + read_replay.OPTIONS + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
+TUNABLE = fusion_policy.OPTIONS + step_policy.OPTIONS + counters.TUNING + read_replay.OPTIONS + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
            "HISPARSE_SCOPED_READS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
            "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_BATCH_ACQUIRE",
            "HISPARSE_DIRECT_DEPTH", "HISPARSE_DIRECT_CONCURRENT",
@@ -94,6 +94,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(isinstance(env, dict) and env.keys() <= set(TUNABLE) and
                 all(type(v) is int and v >= 0 for v in env.values()), "invalid tuning environment")
         read_replay.validate_policy(arm, opts, growing)
+        fusion_policy.validate(arm, opts, args)
         if case == "screen" and growing and rows > 1 and not env.get("HISPARSE_DELTA_LAYERS"):
             opts["env"] = env = {"HISPARSE_PRIVATE_TAIL_BYTES": active * work.layers * page, **env}
         step_policy.validate(opts, args, width)
@@ -213,7 +214,7 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
             require(arm == "required" and not opts["host_cache_bytes"] and env.get("HISPARSE_DIRECT_CONCURRENT") == 1,
                     "concurrent RH2D requires confirmed CQ isolation and no host cache")
         require(all(env.get(k, 0) in (0, 1) for k in TUNABLE if k not in (
-            "HISPARSE_PULL_JOIN_REQUESTS", *step_policy.OPTIONS, *counters.SPARSE_TUNING, *counters.STAGED_TUNING,
+            "HISPARSE_PULL_JOIN_REQUESTS", *fusion_policy.OPTIONS, *step_policy.OPTIONS, *counters.SPARSE_TUNING, *counters.STAGED_TUNING,
             "HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
             "HISPARSE_SEAL_TRACE_LIMIT", "HISPARSE_SEAL_BATCH_PAGES", "HISPARSE_SEAL_BATCH_POLLS", "HISPARSE_SEAL_NX_WORKERS", "HISPARSE_TAIL_ARENA",
             "HISPARSE_ASYNC_SEAL_WORKERS", "HISPARSE_ASYNC_SEAL_DEPTH", "HISPARSE_PACK_MAX_COPIES", "HISPARSE_PACK_REUSE_BYTES",
@@ -420,7 +421,8 @@ def validate(run, p, phase, arm):
             expected = {"staged": "rounds", "required": "owner", "packed": "packed"}.get(arm, "pull")
             require(cap.get("route") == run["mode"] and cap.get("intervals") == expected
                     and cap.get("device") == "cuda" and cap.get("backend") == "datasystem"
-                    and cap.get("host_fill") == "none" and not cap.get("durable"), "unexpected decode read protocol")
+                    and cap.get("host_fill") == ("rows" if opts["env"].get("HISPARSE_JOIN_ROW_BYTES") else "none")
+                    and not cap.get("durable"), "unexpected decode read protocol")
             if arm not in read_replay.PULL:
                 require(not any(k.startswith("pull_") and v for k, v in transfer.items()), "unexpected READ control activity")
         if arm in read_replay.DIRECT:
@@ -459,6 +461,7 @@ def validate(run, p, phase, arm):
     if arm in DS_ARMS:
         result.update(counters.metrics(data, opts["env"]))
         result.update(read_replay.target_evidence(run, arm, opts["env"]))
+        result.update(fusion_policy.audit(data, opts["env"]))
         if arm in read_replay.PULL:
             require(run.get("read_capacity") == p["read_capacity"], "READ capacity plan drift")
             result.update(read_replay.pull_metrics(data, arm, opts["env"]))
@@ -571,7 +574,13 @@ def compare(directory):
                 system_rows(directory / (name + ".system.jsonl"), job, run, lambda *_: None)
         if phase != "check":
             rows[arm].append(metrics)
-    medians = {arm: {k: median(r[k] for r in trials) for k in trials[0]} for arm, trials in rows.items()}
+    medians = {}
+    for arm, trials in rows.items():
+        optional = {k for r in trials for k in r if k.startswith(("row_", "pull_fill_", "pull_joined_"))}
+        for r in trials:
+            for k in optional:
+                r.setdefault(k, 0)
+        medians[arm] = {k: median(r[k] for r in trials) for k in trials[0]}
     deltas = {}
     for i, a in enumerate(ALL_ARMS):
         for b in ALL_ARMS[i+1:]:

@@ -204,7 +204,8 @@ def execute(a):
             raise ValueError("DataSystem replay requires a config and topology-matched owner/consumer IDs")
         config = resolve_client_options(json.loads(a.config.read_text()))
         if arm:
-            config = read_replay.configure(config, arm, a.read_config)
+            from . import fusion_policy
+            config = fusion_policy.configure(arm, shape, read_replay.configure(config, arm, a.read_config))
         if config.get("host_cache"):
             raise ValueError("configure the replay cache via --host-cache-bytes using the same base SDK config for all arms")
         if arm == "ds-local":

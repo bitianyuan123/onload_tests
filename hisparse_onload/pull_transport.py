@@ -6,6 +6,7 @@ from threading import Lock, RLock
 from time import perf_counter_ns
 
 from . import ops
+from .joined_staging import StagedScatter
 from .layout import CompactSource, compile_spans
 from .routing import request_scope
 from .sparse_reads import RangeMap, cold_union
@@ -194,6 +195,7 @@ class PullTransport:
                 raise ValueError("empty staging slab")
         self.control, self.imports, self.bind = control, imports, bind
         self.staging = staging
+        self._scatter = StagedScatter() if staging is not None else None
         self._row_slab = None
         self.capacity = session_capacity
         self.demand_prepare = demand_prepare
@@ -214,7 +216,8 @@ class PullTransport:
         fields = dict(bytes=result.nbytes, wrs=result.wrs, sges=result.sges, posts=result.posts,
                       completions=result.completions, transfer_ns=ns, batches=1,
                       wr_plan_ns=getattr(result, "plan_ns", 0),
-                      native_plans=int(getattr(result, "native_plan", False)))
+                      native_plans=int(getattr(result, "native_plan", False)),
+                      native_issues=int(getattr(result, "native_issue", False)))
         if getattr(result, "inferred_cqes", 0):
             fields.update(inferred_cqes=result.inferred_cqes, inferred_bytes=result.inferred_bytes)
         if getattr(result, "timing", None):
@@ -475,7 +478,7 @@ class PullTransport:
                         self.bind.close()
                     self.imports.close()
                     self.control.close()
-                    self._row_slab = self.staging = None
+                    self._row_slab = self.staging = self._scatter = None
                 except BaseException as exc:
                     self._poison()
                     raise ops.DrainError("READ teardown unconfirmed") from exc
@@ -515,21 +518,28 @@ class PullTransport:
                                  path, extra, pages=len(segments))
 
     def gather_scoped(self, transfer, reads, slab, stream):
-        """Submit one layer into slices of the same slab, retaining separate per-scope grants."""
-        if (self.staging is not None or self.demand_prepare or slab is None or transfer.pull is not self
-                or not transfer.pull_foreground or transfer.rh2d_mode != "required"):
-            raise ValueError("batched READ requires prepared direct sources and a common target")
+        """Join one layer while retaining separate per-scope grants and completion checks."""
+        direct = self.staging is None
+        mode = "required" if direct else "staged"
+        if (self.demand_prepare or (direct and slab is None) or transfer.pull is not self
+                or not transfer.pull_foreground or transfer.rh2d_mode != mode):
+            raise ValueError("batched READ requires prepared sources and a matching target")
         started = perf_counter_ns()
         items, owners = [], {}
         for scoped, _, item in reads:
             if (scoped.pull is not self or scoped._lock is not transfer._lock or not scoped.pull_foreground
-                    or scoped.rh2d_mode != "required" or owners.setdefault(item[0], scoped.store) is not scoped.store):
+                    or scoped.rh2d_mode != mode or owners.setdefault(item[0], scoped.store) is not scoped.store):
                 raise PermissionError("mixed READ session or foreign scope")
             items.append(item)
-        segments, union, selected = _compile(items, direct=True, slab=slab)
-        if not segments:
-            return
-        unique = sum(n for ranges in union.values() for _, n in ranges)
+        native = self._scatter.prepare(items, slab, len(self.staging), _location) if not direct else None
+        if native is None:
+            segments, union, selected = _compile(items, direct=True, slab=slab)
+            if not segments:
+                return
+            unique = sum(n for ranges in union.values() for _, n in ranges)
+            packed = None
+        else:
+            segments, union, selected, unique, packed = native
         planned = perf_counter_ns()
         with self.foreground.lock, self._safe(), ExitStack() as guards:
             scopes = {}
@@ -541,16 +551,27 @@ class PullTransport:
                     raise PermissionError("READ source was not prepared at admission")
                 self._check_versions(refs, scope)
             checked = perf_counter_ns()
-            count, _ = self._direct(segments, stream)
-            if count != selected:
-                raise ops.DrainError("short batched GPU READ")
+            if direct:
+                count, extra = self._direct(segments, stream)
+                if count != selected:
+                    raise ops.DrainError("short batched GPU READ")
+                path = "rh2d"
+            else:
+                if self._row_slab is not None:
+                    raise BufferError("row slots cannot also be used as transient staging")
+                stats = self._scatter.run(self.foreground, self.staging, segments, union, stream, packed)
+                if stats["joined_staged_bytes"] != unique:
+                    raise ops.DrainError("incomplete staged batch")
+                self._add(**stats)
+                path, extra = "pull_staged", dict(pull_copy_ns=stats["joined_copy_ns"])
             for scope, refs in scopes.items():
                 self._check_versions(refs, scope)
             self._add(selected_bytes=selected, unique_bytes=unique, plan_ns=planned - started,
                       lookup_and_queue_ns=checked - planned, calls=1, joined_calls=1, joined_scopes=len(scopes))
             if transfer.profile:
-                transfer._record("read", started, sum(row[0].size for row in segments), selected, "rh2d",
-                                 dict(read_rh2d_selected_bytes=selected), pages=len(segments))
+                extra[f"read_{path}_selected_bytes"] = selected
+                transfer._record("read", started, sum(row[0].size for row in segments), selected,
+                                 path, extra, pages=len(segments))
 
     def _direct(self, segments, stream):
         from .bridge import _rh2d_destination

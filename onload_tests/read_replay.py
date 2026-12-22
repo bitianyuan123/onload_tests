@@ -7,7 +7,7 @@ from pathlib import Path
 PULL = ("pull-host", "pull-gpu")
 DIRECT = ("required", "pull-gpu")
 OPTIONS = ("HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS")
-MATRICES = {"direct": ("staged", "required", "pull-gpu"),
+MATRICES = {"pull": PULL, "direct": ("staged", "required", "pull-gpu"),
             "full": ("staged", "packed", "pull-host", "required", "pull-gpu")}
 
 
@@ -60,9 +60,10 @@ def validate_policy(arm, opts, growing):
     if arm == "packed":
         check(env.get("HISPARSE_PACKED_INTERVALS") == 1, "packed comparison requires packed intervals")
     limit = env.get("HISPARSE_PULL_JOIN_REQUESTS", 0)
-    check(type(limit) is int and 0 <= limit < 1 << 31 and (not limit or (arm == "pull-gpu" and env.get("HISPARSE_PULL_JOIN"))),
-          "bounded READ groups require joined GPU READ")
-    check(arm == "pull-gpu" or not any(env.get(k) for k in OPTIONS[1:]), "GPU READ controls on another arm")
+    check(type(limit) is int and 0 <= limit < 1 << 31 and (not limit or (arm in PULL and env.get("HISPARSE_PULL_JOIN"))),
+          "bounded READ groups require joined READ")
+    check(arm == "pull-gpu" or not env.get("HISPARSE_PREPARE_BAR1"), "GPU READ controls on another arm")
+    check(arm in PULL or not env.get("HISPARSE_PULL_JOIN"), "joined READ on another arm")
 
 
 def capacity(workload, page_bytes, row_bytes, delta_layers=0):
@@ -126,14 +127,19 @@ def pull_metrics(data, arm, env):
     tx, sdk = data["transfer"], data["sdk"]
     lane = "pull_gpu" if gpu else "pull_staged"
     other = "pull_staged" if gpu else "pull_gpu"
-    path = "read_rh2d" if gpu else "read_pull_staged"
+    rows = int(env.get("HISPARSE_JOIN_ROW_BYTES", 0))
+    joined = env.get("HISPARSE_PULL_JOIN") in (1, "1")
+    path = "read_rh2d" if gpu else "read_row_staged" if rows else "read_pull_staged"
+    check(bool(data.get("row_cache")) == bool(rows), "row cache activation drift")
     check(not data.get("rail_profile") and not data.get("device_gather_limit") and not data.get("configured_rail_count")
-          and not data.get("consumer_replica_pages_after_read") and not data.get("host_cache") and not data.get("row_cache")
+          and not data.get("consumer_replica_pages_after_read") and not data.get("host_cache")
+          and (rows or not tx.get("read_host_cache_pages"))
           and not any(sdk.get(k) for k in ("read_native_calls", "materializations", "materialized_bytes", "resolve_calls"))
           and not any(tx.get(k) for k in ("pull_demand_prepare_calls", "read_owner_batches", "read_owner_batch_pages",
-                     "read_rh2d_fallback_pages", "read_host_cache_pages", "read_sparse_fallback_pages",
+                     "read_rh2d_fallback_pages", "read_sparse_fallback_pages",
                      "read_pull_staged_pages" if gpu else "read_rh2d_pages"))
-          and not any(v for k, v in tx.items() if k.startswith((other + "_", "pull_fill_"))),
+          and not any(v for k, v in tx.items() if k.startswith(other + "_"))
+          and (gpu and rows or not any(v for k, v in tx.items() if k.startswith("pull_fill_"))),
           "READ mixed with WRITE, SDK materialization, fallback or demand prepare")
     history, committed = data["created_objects"], data.get("decode_commits", 0)
     check(_number(tx, "pull_history_prepared_objects") == history
@@ -145,39 +151,73 @@ def pull_metrics(data, arm, env):
     selected = _number(tx, "pull_selected_bytes")
     unique = _number(tx, "pull_unique_bytes")
     tail = _number(tx, "read_tail_selected_bytes")
-    check(0 < unique <= selected == _number(tx, path + "_selected_bytes")
-          and selected + tail == data["selected_onload_bytes"]
-          and _number(tx, path + "_pages") + _number(tx, "read_tail_pages") == data["issued_shards"]
+    hits = _number(tx, "row_hit_bytes")
+    fill = _number(tx, "pull_fill_bytes")
+    if rows:
+        check(joined and tx.get("row_capacity_bytes") == rows and _number(tx, "row_slab_bytes") >= rows
+              and not any(tx.get(k) for k in ("row_pending_bytes", "row_inflight", "row_resident", "row_fill_errors"))
+              and selected + hits == _number(tx, "row_selected_bytes")
+              and hits == _number(tx, "read_host_cache_selected_bytes")
+              and _number(tx, "row_join_groups") == _number(data, "pull_join_groups")
+              and _number(tx, "row_join_scopes") == _number(data, "pull_join_requests"),
+              "undrained, incomplete or unjoined row cache")
+        if gpu:
+            check(fill == _number(tx, "row_fill_bytes"), "background fill mismatch")
+            if fill:
+                _lane(tx, "pull_fill", fill)
+                check(sum(n for k, n in tx.items() if re.fullmatch(r"pull_fill_rail_[0-9]+_bytes", k)) == fill,
+                      "background rail mismatch")
+        else:
+            check(unique == _number(tx, "row_direct_slot_bytes"), "staged slot accounting mismatch")
+    else:
+        check(not hits and not tx.get("row_batches"), "unexpected row activity")
+    hot_pages = _number(tx, "read_host_cache_pages") if gpu and rows else 0
+    check(0 < unique <= selected and (rows and not gpu or selected == _number(tx, path + "_selected_bytes"))
+          and selected + hits + tail == data["selected_onload_bytes"]
+          and _number(tx, path + "_pages") + _number(tx, "read_tail_pages") + hot_pages == data["issued_shards"]
           and _number(tx, "read_sealing_bytes") <= tail, "unaccounted direct or private-tail demand")
     sealed_rows = _number(data, "sealed_read_rows")
     misses = _number(data, "miss_rows")
     check(misses > 0 and not data["selected_onload_bytes"] % misses, "invalid READ row width")
     sealed_bytes = sealed_rows * data["selected_onload_bytes"] // misses
-    check(sealed_bytes <= selected and (not sealed_bytes or committed > 0), "invalid sealed READ payload")
+    check(sealed_bytes <= selected + hits and (not sealed_bytes or committed > 0), "invalid sealed READ payload")
     total = selected if gpu else unique
     _lane(tx, lane, total)
     rail_key = re.compile(lane + r"_rail_[0-9]+_bytes").fullmatch
     rails = {k: _number(tx, k) for k in tx if rail_key(k)}
     check(sum(rails.values()) == total, "READ rail byte mismatch")
-    if gpu:
-        check(not tx.get("pull_copy_ns") and
-              _number(tx, "pull_joined_calls") == (_number(tx, "pull_calls") if env.get("HISPARSE_PULL_JOIN") in (1, "1") else 0),
-              "GPU READ was staged or join policy inactive")
+    check(_number(tx, "pull_joined_calls") == (_number(tx, "pull_calls") if joined else 0)
+          and (not gpu or not tx.get("pull_copy_ns")), "READ join policy drift or unexpected staging")
+    if joined and not rows:
+        check(_number(data, "pull_join_groups") == tx.get("pull_joined_calls")
+              and _number(data, "pull_join_requests") == tx.get("pull_joined_scopes"), "joined scope mismatch")
+        if not gpu:
+            check(unique == _number(tx, "pull_joined_staged_bytes") and _number(tx, "pull_joined_tiles") > 0,
+                  "joined staging did not use the registered slab")
+    if "HISPARSE_NATIVE_READ" in env and not int(env["HISPARSE_NATIVE_READ"]):
+        check(not tx.get(lane + "_native_issues") and not tx.get("pull_fill_native_issues"),
+              "unexpected native READ issuer")
+    if int(env.get("HISPARSE_NATIVE_READ", 0)):
+        for channel in ([lane, "pull_fill"] if fill else [lane]):
+            check(_number(tx, channel + "_native_issues") == _number(tx, channel + "_batches") > 0,
+                  "native READ issue coverage mismatch")
     inferred = _number(tx, lane + "_inferred_cqes")
     inferred_bytes = _number(tx, lane + "_inferred_bytes")
     check(inferred <= tx[lane + "_completions"] and inferred <= inferred_bytes <= total
           and bool(inferred) == bool(inferred_bytes), "inferred READ completion mismatch")
     limit = int(env.get("HISPARSE_PULL_JOIN_REQUESTS", 0))
     check(_number(data, "pull_join_request_limit") == limit, "READ join limit drift")
+    if rows:
+        check(_number(tx, "pull_joined_calls") <= _number(data, "pull_join_groups")
+              and _number(tx, "pull_joined_scopes") <= _number(data, "pull_join_requests"),
+              "more cold joins than submitted row groups")
     if limit:
-        check(0 < _number(data, "pull_join_peak_requests") <= limit
-              and _number(data, "pull_join_groups") == tx["pull_joined_calls"]
-              and _number(data, "pull_join_requests") == tx["pull_joined_scopes"], "bounded READ join mismatch")
+        check(0 < _number(data, "pull_join_peak_requests") <= limit, "bounded READ join mismatch")
     later = data["cache_phases"]["later"]
     steady = _number(later, "pull_selected_bytes")
     check(0 < steady <= selected and 0 < _number(later, "pull_unique_bytes") <= steady
           and _number(later, path + "_pages") > 0 and not later.get("pull_demand_prepare_calls")
-          and steady + _number(later, "read_tail_selected_bytes") == later["selected_bytes"],
+          and steady + _number(later, "row_hit_bytes") + _number(later, "read_tail_selected_bytes") == later["selected_bytes"],
           "no verified steady READ or incomplete steady delivery")
     _lane(later, lane, steady if gpu else later["pull_unique_bytes"])
     metrics = {k: _number(tx, k) for k in ("read_tail_pages", "read_tail_selected_bytes",
@@ -199,7 +239,13 @@ def pull_metrics(data, arm, env):
         name = lane + "_" + field
         if name in tx:
             metrics[name] = _number(tx, name)
-    metrics.update(pull_history_selected_bytes=selected - sealed_bytes, pull_sealed_selected_bytes=sealed_bytes,
+    if not rows:
+        metrics.update(pull_history_selected_bytes=selected-sealed_bytes, pull_sealed_selected_bytes=sealed_bytes)
+    metrics.update((k, v) for k, v in tx.items() if type(v) is int and
+                   (k.startswith(("row_", "pull_fill_", "pull_joined_")) or
+                    k.endswith(("_issuer_pack_ns", "_native_issues", "_native_plans"))))
+    metrics.update(pull_sealed_demand_bytes=sealed_bytes, pull_total_wire_bytes=total + fill,
+                   pull_wire_per_demand=(total + fill) / (selected + hits),
                    pull_steady_bytes=later[lane + "_bytes"], pull_rail_count=len(rails),
                    pull_nonempty_rails=sum(bool(v) for v in rails.values()),
                    pull_bytes_per_unique=total / unique, pull_wr_per_post=tx[lane + "_wrs"] / tx[lane + "_posts"],

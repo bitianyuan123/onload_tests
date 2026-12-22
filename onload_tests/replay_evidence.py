@@ -1,6 +1,7 @@
 """Identify a field replay's actual software and private configuration without publishing either."""
 
 import hashlib
+from importlib.util import find_spec
 import hmac
 import json
 import os
@@ -10,10 +11,10 @@ import re
 import sys
 
 from .residency_counters import TUNING
-from . import step_policy
+from . import fusion_policy, step_policy
 
 
-ROUTE_FIELDS = ("rh2d_mode", "rh2d_provider", "rh2d_multirail", "read_transport")
+ROUTE_FIELDS = ("rh2d_mode", "rh2d_provider", "rh2d_multirail", "read_transport", "row_cache")
 SOFTWARE_FIELDS = ("worker_a_sha256", "worker_b_sha256", "driver_version", "cuda_runtime_version",
                    "ub_version", "provider_build", "bindings_build")
 DEPLOYMENT_FIELDS = ("worker_a_common_flags_sha256", "worker_b_common_flags_sha256",
@@ -24,7 +25,7 @@ _SHARED_REPLAY_VARIABLES = ("HISPARSE_REPLAY_GC_POLICY", "HISPARSE_READ_TIMING",
                             "HISPARSE_REPLAY_OBSERVE_EVERY", "HISPARSE_REPLAY_FENCE_LAYERS",
                             "DATASYSTEM_CLIENT_URMA_EVENT_MODE")
 _TUNING_VARIABLES = (
-    *_SHARED_REPLAY_VARIABLES, *TUNING, *step_policy.OPTIONS, "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS",
+    *_SHARED_REPLAY_VARIABLES, *TUNING, *step_policy.OPTIONS, *fusion_policy.OPTIONS, "HISPARSE_READ_ISSUER", "HISPARSE_READ_PLANNER", "HISPARSE_ROW_ENGINE", "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS",
     "HISPARSE_LIVE_MANIFEST_BYTES", "HISPARSE_SCOPED_READS", "HISPARSE_PRIVATE_TAIL_BYTES",
     "HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
     "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_WRITE_PIPELINE",
@@ -99,7 +100,7 @@ def _runtime_identity(store):
     code = {name: _module_sha(name) for name in modules if store is not None or not name.startswith("yr.")}
     for name in ("replay_lifecycle", "resident_kv", "residency_matrix", "growing_replay",
                  "residency_counters", "residency_matched", "replay_observe", "system_observe",
-                 "step_policy", "read_replay", "replay_targets", "r9_gc", "portable_onload_probe"):
+                 "fusion_policy", "replay_misses", "step_policy", "read_replay", "replay_targets", "r9_gc", "portable_onload_probe"):
         code[name] = _file_sha(Path(__file__).with_name(name + ".py"))
     if store is not None:
         code["active_sdk"] = _module_sha(type(store).__module__)
@@ -112,9 +113,13 @@ def _runtime_identity(store):
             code["vllm_runtime"] = _module_sha("vllm.v1.hisparse.runtime")
     native = os.environ.get("HISPARSE_OPS_LIBRARY")
     code["copy_library"] = _file_sha(native) if native else None
+    for extension in ("_hisparse_read_plan", "_hisparse_rows"):
+        spec = find_spec(extension)
+        code[extension] = _file_sha(spec.origin) if spec and spec.origin else None
     # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
-    for name in ("pull_transport", "pull_native", "private_read", "pull_control", "read_segments", "bar1_read",
+    for name in ("joined_staging", "miss_queue", "mapped_history", "mapped_history_kernels", "native_read_issuer",
+                 "row_cache", "row_io", "row_directory", "row_policy", "pull_transport", "pull_native", "private_read", "pull_control", "read_segments", "bar1_read",
                  "urma_pull", "urma_read_queue", "urma_read_segments", "private_tail", "step_delta", "retirement", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
                  "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill", "packed_reads",
                  "direct_pipeline", "write_pipeline", "owner_gather", "prefix_snapshot", "sparse_reads", "owner_metadata"):

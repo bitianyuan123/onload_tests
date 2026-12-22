@@ -51,12 +51,13 @@ def setup(mode="required", *, bound=False):
     return channel, reader
 
 
-def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, join=False, events=None, delta=0, bound=False):
-    if join and (not pooled or mode != "required"):
-        raise ValueError("joined loopback needs direct pooled targets")
+def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, join=False, events=None, delta=0, bound=False,
+        queue=False, rows=None, spec=None):
+    if join and not pooled:
+        raise ValueError("joined loopback needs pooled targets")
     if delta:
         batch = 0
-    spec = ReplaySpec(requests=4, steps=steps, context_rows=8, layers=2, topk=4, hot_rows=4,
+    spec = spec or ReplaySpec(requests=4, steps=steps, context_rows=8, layers=2, topk=4, hot_rows=4,
                       pattern="window", locality_rows=4)
     shape = KVShape(4, 1, 2, "float16", "split-kv")
     with (patch.dict(os.environ, HISPARSE_PROFILE="1", HISPARSE_PULL_JOIN="0", HISPARSE_PRIVATE_TAIL_BYTES="0" if delta else "8192",
@@ -66,8 +67,11 @@ def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, 
                      HISPARSE_SEAL_BATCH_PAGES=str(batch or 1), HISPARSE_READ_POLICY="exact"),
           patch("onload_tests.replay_targets._destination",
                 side_effect=lambda device, n, **kw: (torch.empty(n, dtype=torch.uint8),)),
+          patch("hisparse_onload.row_cache.allocate_slab", side_effect=lambda n: np.empty(n, np.uint8)),
           patch("onload_tests.replay_kv._validate_direct_destination"), direct_mock()):
         channel, store = setup(mode, bound=bound)
+        if rows:
+            store._hisparse_row_cache = rows
         original = store.private_request
 
         def admit(*args, **kwargs):
@@ -84,6 +88,11 @@ def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, 
                 backend.transfer, slots=2, shape=(spec.layers, spec.hot_rows, 2, shape.heads, shape.head_dim),
                 dtype=torch.float16, factory=None, prepare_bar1=False)
             backend.join_gpu_read = join
+        if queue:
+            from .replay_misses import ReplayMisses
+            if not join:
+                raise ValueError("miss queue requires joined READ")
+            backend.misses = ReplayMisses(backend, spec.topk)
         try:
             result = run_replay(spec, backend, max_active=2, batch_size=2,
                                 layer_trace=events.append if events is not None else None)
@@ -98,25 +107,28 @@ def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=12)
-    parser.add_argument("--join-read", action="store_true", help="add pooled GPU READ per-request and joined controls")
+    parser.add_argument("--join-read", action="store_true", help="add pooled host and GPU READ per-request and joined controls")
+    parser.add_argument("--miss-queue", action="store_true", help="compare CPU queue producer on both joined routes")
     parser.add_argument("--delta-layers", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--bound", action="store_true")
     args = parser.parse_args()
+    if args.miss_queue and not args.join_read:
+        parser.error("--miss-queue requires --join-read")
     if args.bound and not args.delta_layers:
         parser.error("--bound requires --delta-layers")
     if not 8 <= args.steps <= 256:
         parser.error("use 8..256 steps for this bounded fixture")
     for mode in ("staged", "required"):
         for group in ((0,) if args.delta_layers else (0, 4)):
-            for joined in ((False, True) if args.join_read and mode == "required" else (False,)):
+            for joined in ((False, True) if args.join_read else (False,)):
                 stats, result, link = run(mode, batch=group, steps=args.steps, pooled=args.join_read, join=joined,
-                                          delta=args.delta_layers, bound=args.bound)
+                                          delta=args.delta_layers, bound=args.bound, queue=joined and args.miss_queue)
                 print(json.dumps(dict(mode=mode, batch=group, joined=joined, trace=result["trace_id"],
                                       rows=stats["verified_decode_rows"], attention=stats["verified_attention_outputs"],
                                       selected_bytes=stats["selected_onload_bytes"],
                                       sealed_rows=stats.get("sealed_read_rows", 0),
                                       tail_bytes=stats["transfer"].get("read_tail_selected_bytes", 0),
-                                      step_delta=stats.get("step_delta"), retirement=stats.get("retirement"),
+                                      miss_queue=stats.get("miss_queue"), step_delta=stats.get("step_delta"), retirement=stats.get("retirement"),
                                       physical_transport_verified=False, owner=link.server.stats(),
                                       **link.tx.stats()), sort_keys=True))
 

@@ -1,6 +1,7 @@
 #include "spans.h"
 #include <cuda_runtime.h>
 #include <algorithm>
+#include "miss_queue.cuh"
 
 namespace {
 template<class T>
@@ -11,6 +12,7 @@ __device__ void copy_span(const char *src, char *dst, std::uint64_t n, unsigned 
     for (std::uint64_t i = lane; i < n / sizeof(T); i += warpSize) out[i] = in[i];
 }
 
+template<bool absolute>
 __global__ void copy_kernel(const char *src, char *dst, const ByteSpan *plan, std::size_t count)
 {
     const unsigned lane = threadIdx.x % warpSize;
@@ -18,7 +20,7 @@ __global__ void copy_kernel(const char *src, char *dst, const ByteSpan *plan, st
     for (std::size_t i = warp; i < count; i += gridDim.x * blockDim.x / warpSize) {
         const ByteSpan span = plan[i];
         const char *in = src + span.source;
-        char *out = dst + span.destination;
+        char *out = absolute ? reinterpret_cast<char *>(span.destination) : dst + span.destination;
         const auto alignment = reinterpret_cast<std::uintptr_t>(in) |
                                reinterpret_cast<std::uintptr_t>(out) | span.size;
         if (!(alignment & 15)) copy_span<uint4>(in, out, span.size, lane);
@@ -33,8 +35,28 @@ extern "C" int hisparse_copy_device(const void *source, void *destination,
 {
     if (!count) return cudaSuccess;
     const int blocks = static_cast<int>(std::min<std::size_t>(1 + (count - 1) / 8, 65535));
-    copy_kernel<<<blocks, 256, 0, stream>>>(static_cast<const char *>(source),
+    copy_kernel<false><<<blocks, 256, 0, stream>>>(static_cast<const char *>(source),
             static_cast<char *>(destination), plan, count);
+    return cudaGetLastError();
+}
+
+extern "C" int hisparse_pinned_alias(const void *host, void **alias)
+{
+    cudaPointerAttributes attrs{};
+    const auto status = cudaPointerGetAttributes(&attrs, host);
+    if (status != cudaSuccess) return status;
+    if (attrs.type != cudaMemoryTypeHost || !attrs.devicePointer) return cudaErrorInvalidValue;
+    *alias = attrs.devicePointer;
+    return cudaSuccess;
+}
+
+extern "C" int hisparse_scatter_pinned(const void *alias, const ByteSpan *plan,
+                                       std::size_t count, cudaStream_t stream)
+{
+    if (!count) return cudaSuccess;
+    const int blocks = static_cast<int>(std::min<std::size_t>(1 + (count - 1) / 8, 65535));
+    copy_kernel<true><<<blocks, 256, 0, stream>>>(static_cast<const char *>(alias),
+            nullptr, plan, count);
     return cudaGetLastError();
 }
 

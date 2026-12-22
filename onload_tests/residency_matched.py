@@ -71,7 +71,8 @@ def plan(case="origin", *, five=False, group="path", workload=None, shared_polic
                         "match exact reads and standard integrity on every READ comparison")
                 flags.update(HISPARSE_REPLAY_GPU_POOL=1, HISPARSE_PACKED_INTERVALS=int(arm == "packed"))
                 if arm == "pull-gpu":
-                    flags.update(HISPARSE_PREPARE_BAR1=int(not lazy_bar1), HISPARSE_PULL_JOIN=int(join_read))
+                    flags.update(HISPARSE_PREPARE_BAR1=int(not lazy_bar1))
+                    flags.setdefault("HISPARSE_PULL_JOIN", int(join_read))
             combined[arm] = {**shared, **patch, "env": flags}
     p = matrix.plan(case, arms, work, combined, pinned_copy, diagnostic, rounds, system_interval_ms)
     _scope(p, group)
@@ -106,6 +107,8 @@ def _assess(p, result, group, cv_limit):
             env = p["policies"].get(arm, {}).get("env", {})
             if arm in read_replay.PULL:
                 require(row.get("pull_steady_bytes", 0) > 0, "missing steady READ bytes")
+            elif env.get("HISPARSE_MAPPED_HISTORY_BYTES"):
+                require(row.get("mapped_history_gather_bytes", 0) > 0, "missing local device table gather")
             elif env.get("HISPARSE_READ_POLICY"):
                 prefix = "owner_sparse_" if arm == "required" else "read_sparse_"
                 if row.get("steady_all_hot"):
@@ -159,8 +162,9 @@ def review(directory, group="path", cv_limit=5, *, result=None):
         result = matrix.compare(directory)
     require(result["plan_id"] == matrix._hash(p), "plan identity changed")
     reasons, variability = _assess(p, result, group, cv_limit)
+    pair_arms = PAIR if "staged" in p["arms"] else read_replay.PULL
     for phase in ["check", *(f"r{i+1}" for i in range(p["rounds"]))]:
-        pair = [strict_json((directory / f"{phase}-{arm}.json").read_bytes()) for arm in PAIR]
+        pair = [strict_json((directory / f"{phase}-{arm}.json").read_bytes()) for arm in pair_arms]
         left, right = [r["provenance"] for r in pair]
         if "pull-gpu" in p["arms"]:
             for arm in p["arms"]:
@@ -174,7 +178,7 @@ def review(directory, group="path", cv_limit=5, *, result=None):
                         "READ comparison changed the common client, holder or placement")
         require(left["placement_id"] == right["placement_id"], "placement changed")
         # Diagnostic direct reads enable provider-specific control timing.
-        if not p["diagnostic"]:
+        if not p["diagnostic"] and pair_arms == PAIR:
             require(left.get("client_id") and left["client_id"] == right.get("client_id"), "client config changed")
             if group == "path":
                 require(left["common_config_id"] == right["common_config_id"], "common config changed")
@@ -212,7 +216,7 @@ def trial_rows(directory, group, cv_limit):
         require(run["capture_id"] == matrix._hash([plan, name]), "foreign trial")
         metrics = result["trials"][arm][int(phase[1:]) - 1]
         keep = {k: v for k, v in metrics.items() if k in fields or k.startswith((
-            "delta_", "retire_", "decode_write_", "history_write_", "batch_index_", "pull_", "gpu_target_", "gc_", "read_tail_",
+            "miss_queue_", "mapped_history_", "row_", "delta_", "retire_", "decode_write_", "history_write_", "batch_index_", "pull_", "gpu_target_", "gc_", "read_tail_",
             "read_sealing_", "steady_itl_", "ttft_proxy_", "tpot_"))}
         row = dict(plan_id=report["plan_id"], status=report["status"], exclusions=report["exclusions"],
                    case=plan["case"], phase=phase, job=index, arm=arm, diagnostic=plan["diagnostic"],
@@ -245,7 +249,7 @@ def main(argv=None):
         cmd.add_argument("--case", choices=matrix.CASES, default="origin")
         cmd.add_argument("--five", action="store_true", help="add HBM, framework pinned and local DataSystem")
         cmd.add_argument("--read-matrix", choices=tuple(read_replay.MATRICES),
-                         help="add GPU READ, plus packed staged and host READ in full mode")
+                         help="pull compares the two READ routes, full adds staged, packed and owner WRITE")
         cmd.add_argument("--join-read", action="store_true", help="one GPU READ plan per layer across request slots")
         cmd.add_argument("--lazy-bar1", action="store_true", help="register the destination on first GPU READ")
         cmd.add_argument("--workload", type=Path)

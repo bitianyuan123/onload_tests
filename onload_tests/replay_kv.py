@@ -28,6 +28,8 @@ DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.
 LAYOUTS = ("linear", "padded", "plane-major", "head-major", "split-kv")
 _PULL_PHASE = ("pull_selected_bytes", "pull_unique_bytes", "pull_demand_prepare_calls", "read_pull_staged_pages",
                "read_pull_staged_selected_bytes", "pull_joined_calls", "pull_joined_scopes", "pull_calls",
+               "row_hit_bytes", "row_selected_bytes", "row_unique_hit_bytes", "row_partial_batches",
+               "read_row_staged_pages", "pull_joined_tiles", "row_join_groups",
                *("pull_" + lane + "_" + name for lane in ("gpu", "staged")
                  for name in ("bytes", "wrs", "completions", "batches", "sges", "posts")))
 
@@ -135,6 +137,7 @@ class _Request:
     pages: dict = field(default_factory=dict)
     sampled: dict = field(default_factory=dict)
     journal: object = None
+    mapped: object = None
     quarantined: bool = False
     packed: torch.Tensor | None = None
     packed_device: torch.Tensor | None = None
@@ -284,9 +287,24 @@ class ReplayKV:
         self.join_gpu_read = os.getenv("HISPARSE_PULL_JOIN", "0") == "1"
         self.join_request_limit = _join_request_limit(self.join_gpu_read)
         self.counts["pull_join_request_limit"] = self.join_request_limit
-        if self.join_gpu_read and (not self.direct or not self.transfer.pull_foreground or self.pool is not None
-                                   or self.gpu_targets is None or self.cache is not None or self.transfer.row_cache):
-            raise ValueError("joined GPU READ needs one submitting thread, a shared target and no cache")
+        if self.join_gpu_read and (self.transfer is None or not self.transfer.pull_foreground or self.pool is not None
+                                   or self.gpu_targets is None or self.cache is not None):
+            raise ValueError("joined READ needs one submitting thread, a shared target and no page cache")
+        self.misses = self.mapped_pool = None
+        width = int(os.getenv("HISPARSE_MISS_QUEUE_WIDTH", "0"))
+        if width:
+            if not self.join_gpu_read:
+                raise ValueError("miss queue needs joined READ and fixed request slots")
+            from .replay_misses import ReplayMisses
+            self.misses = ReplayMisses(self, width)
+        budget = int(os.getenv("HISPARSE_MAPPED_HISTORY_BYTES", "0"))
+        if budget:
+            from hisparse_onload.mapped_history import MappedHistoryPool
+            if (not local_owner or context_rows < shape.page_rows or self.pool or self.cache or self.transfer.row_cache or self.transfer.pull
+                    or self.transfer.staged_cache or self.transfer.staged_pipeline or self.hint != "none"
+                    or self.lifecycle and self.lifecycle.writer):
+                raise ValueError("mapped history requires a dedicated local session and synchronous admission")
+            self.mapped_pool = MappedHistoryPool(layouts=self.layouts, device=self.device, budget_bytes=budget)
 
     def _check_placement(self, state, refs, initial):
         if not self.owner_id:
@@ -360,6 +378,8 @@ class ReplayKV:
                                         dtype=DTYPES[self.shape.dtype], device=self.device)
             else:
                 state.hot = self.gpu_targets.acquire(request_id)
+                if self.misses:
+                    self.misses.queue.reset_slot(self.gpu_targets.slot(request_id))
             if self.local_pinned and self.local_copy == "packed":
                 state.packed = torch.empty((self.hot_rows, self.shape.row_bytes), dtype=torch.uint8, pin_memory=True)
                 state.packed_device = torch.empty_like(state.packed, device=self.device)
@@ -369,12 +389,17 @@ class ReplayKV:
                 self.lifecycle.publish(request_id, self._write_history, state)
             else:
                 self._write_history(state, request_id)
+                if self.mapped_pool is not None:
+                    complete = self.context_rows // self.shape.page_rows
+                    pages = {key: ref for key, ref in state.pages.items() if key[1] < complete}
+                    state.mapped = self.mapped_pool.bind(scope.store, pages)
         except BaseException as admission_error:
-            if self.gpu_targets is not None and state.hot is not None:
-                if isinstance(admission_error, DrainError):
+            if isinstance(admission_error, DrainError):
+                if self.gpu_targets is not None:
                     self.gpu_targets.quarantine()
-                    _quarantined.append(state)
-                    raise
+                _quarantined.append(state)
+                raise
+            if self.gpu_targets is not None and state.hot is not None:
                 self.gpu_targets.release(request_id)
             if scope is not None:
                 self._close_scope(request_id, state, admission_error)
@@ -442,7 +467,12 @@ class ReplayKV:
         dest = state.hot[layer] if self.gpu_targets is None else self.gpu_targets.target(selection.request_id, layer)
         items = []
         journal = state.journal
-        for row, slot in selection.misses:
+        if self.misses is not None and self.misses.split:
+            pages = selection.misses.pages
+            remaining = selection.misses.journal
+        else:
+            remaining = selection.misses
+        for row, slot in remaining:
             if journal is not None and row >= self.context_rows:
                 selected = journal.items(row - self.context_rows, layer, dest, slot)
                 items.extend(selected)
@@ -462,7 +492,23 @@ class ReplayKV:
             slots.copy_(state.indices[:count], non_blocking=True)
             dest.view(torch.uint8).reshape(self.hot_rows, -1).index_copy_(0, slots, packed)
             return len(pages)
+        mapped = getattr(state, "mapped", None)
+        if mapped is not None:
+            hot = {p: rows for p, rows in pages.items() if mapped.contains(layer, p)}
+            if hot:
+                start = perf_counter_ns()
+                mapped.gather(layer, hot, dest, stream)
+                selected = sum(map(len, hot.values())) * self.shape.row_bytes
+                self.transfer._record("read", start, len(hot)*self.shape.page_bytes, selected,
+                                      "mapped_history", {"read_mapped_history_selected_bytes": selected},
+                                      pages=len(hot)*len(self.layouts))
         for page, pairs in pages.items():
+            if mapped is not None and page in hot:
+                for i in range(len(self.layouts)):
+                    source = state.pages[layer, page, i]
+                    if len(state.sampled) < 16:
+                        state.sampled[source.key] = source
+                continue
             for i, (src_layout, dst_layout) in enumerate(self.layouts):
                 source = state.pages[layer, page, i]
                 if state.scope is not None:
@@ -491,7 +537,8 @@ class ReplayKV:
         return len(pages) + increments
 
     def _submit_joined(self, reads, requests, stream):
-        self.transfer.pull.gather_scoped(self.transfer, reads, self.gpu_targets.slab, stream)
+        service = getattr(self.transfer, "row_cache", None) or self.transfer.pull
+        service.gather_scoped(self.transfer, reads, self.gpu_targets.slab, stream)
         self.counts["pull_join_groups"] += 1
         self.counts["pull_join_requests"] += requests
         self.counts["pull_join_peak_requests"] = max(self.counts["pull_join_peak_requests"], requests)
@@ -650,6 +697,10 @@ class ReplayKV:
         if self.transfer is None:
             return Counter({k: v for k, v in self.counts.items() if k.startswith("native_pinned_")})
         counters = Counter(self.transfer.stats())
+        if self.misses:
+            counters.update({"miss_queue_" + k: v for k, v in self.misses.counts.items()})
+        if self.mapped_pool:
+            counters.update({k: v for k, v in self.mapped_pool.stats().items() if type(v) is int})
         stats = getattr(self.store, "device_read_stats", None)
         rails = stats() if self.direct and callable(stats) else None
         if isinstance(rails, dict):
@@ -813,7 +864,14 @@ class ReplayKV:
         start = perf_counter_ns()
         self._next_layer_hints(layer_id, selections)
         batch_fill = getattr(self, "_fill_batch", None)
-        if device_history or (self.pool is None and not any(s.misses for s in selections)):
+        if getattr(self, "misses", None) is not None:
+            try:
+                pages = self.misses.fill(self, layer_id, selections, stream)
+            except DrainError:
+                for s in selections:
+                    self.requests[s.request_id].quarantined = True
+                raise
+        elif device_history or (self.pool is None and not any(s.misses for s in selections)):
             pages = 0
         elif batch_fill is not None:
             pages = batch_fill(layer_id, selections, stream)
@@ -977,6 +1035,14 @@ class ReplayKV:
         if state.scope is None:
             del self.requests[request_id]
             return
+        if state.mapped is not None:
+            try:
+                state.mapped.close()
+            except BaseException:
+                state.quarantined = True
+                _quarantined.append(state)
+                del self.requests[request_id]
+                raise
         if (self.cache is not None or self.transfer.staged_cache is not None or self.transfer.pull is not None
                 or self.transfer.row_cache is not None):
             start = perf_counter_ns() if self.retirement else 0
@@ -1110,6 +1176,10 @@ class ReplayKV:
         per_request = self.shape.request_bytes(self.context_rows, self.layers)
         selected_bytes = c["miss_rows"] * self.shape.row_bytes
         stats = dict(c)
+        if self.misses is not None:
+            stats["miss_queue"] = dict(self.misses.counts, device=self.device.type, width=self.misses.queue.width)
+        if self.mapped_pool is not None:
+            stats.update(self.mapped_pool.stats())
         if self.retirement:
             stats["retirement"] = dict(self.retirement.stats(), cache_drain_ns=c["retire_cache_drain_ns"],
                                        placement_ns=c["retire_placement_ns"])

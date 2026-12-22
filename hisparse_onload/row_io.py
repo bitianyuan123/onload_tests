@@ -82,7 +82,13 @@ def _pairs(pairs):
     return row_pairs(pairs).tolist()
 
 
-def plan(store, items, stride, planes=None, engine=None, slab=None, bindings=None):
+def _bind_page(store, ref, src, bindings):
+    if bindings is not None:
+        return bindings.bind(store, ref, src)
+    return Page(store, ref, store.cached_read_version(ref), src)
+
+
+def plan(store, items, stride, planes=None, engine=None, slab=None, bindings=None, *, scopes=None):
     pages, consumers = {}, {}
     outputs = NativeOutputs(engine) if engine is not None else []
     buffers, intervals = {}, []
@@ -120,8 +126,8 @@ def plan(store, items, stride, planes=None, engine=None, slab=None, bindings=Non
             raise ValueError("row residency requires one volatile immutable page per object")
         page = pages.get(ref)
         if page is None:
-            page = pages[ref] = (bindings.bind(store, ref, src) if bindings is not None
-                                 else Page(store, ref, store.cached_read_version(ref), src))
+            page = pages[ref] = _bind_page(scopes[ref][0].store if scopes is not None else store,
+                                           ref, src, bindings)
         elif page.layout != src:
             raise ValueError("inconsistent source layout in one row demand")
         if src is not last_src or target is not last_target:
@@ -240,7 +246,9 @@ def _scatter_groups(slab, slots, consumers, outputs):
     return list(groups.values())
 
 
-def _submit_hot(copies, stream):
+def _submit_hot(copies, stream, outputs, counts):
+    if getattr(outputs, "scatter", None) is not None:
+        return outputs.scatter.submit_rows(copies, stream, counts)
     if len(copies[0]) == 3:
         return ops._gather_planned(copies, stream)
     return ops.gather_cached_batch(copies, stream=stream)
@@ -321,7 +329,7 @@ class HotScatter:
             return None
         copies = _scatter_groups(slab, hits, consumers, outputs)
         ready = perf_counter_ns()
-        done = _submit_hot(copies, side)
+        done = _submit_hot(copies, side, outputs, counts)
         submitted = perf_counter_ns()
         counts["row_overlap_prepare_ns"] = ready - start
         counts["host_cache_submit_ns"] = submitted - ready
@@ -353,7 +361,7 @@ def scatter(slab, slots, consumers, outputs, stream):
     started = perf_counter_ns()
     counters = Counter(row_remap_ns=started - prepare)
     if ops._tensor(copies[0][1]) and copies[0][1].is_cuda:
-        done = _submit_hot(copies, stream)
+        done = _submit_hot(copies, stream, outputs, counters)
         submitted = perf_counter_ns()
         done.wait()
         counters.update(getattr(done, "mapped_stats", {}))

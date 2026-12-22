@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <ctime>
+#include <functional>
+#include "urma_io.h"
 
 namespace {
 using Size = std::uint64_t;
@@ -42,6 +45,9 @@ Size number(PyObject *item) {
     return static_cast<Size>(n);
 }
 
+#include "read_issuer.h"
+#include "joined_plan.h"
+
 struct Span { Size src, dst, n; };
 
 void merge(std::vector<Span> &rows, bool remote) {
@@ -64,13 +70,60 @@ void merge(std::vector<Span> &rows, bool remote) {
     rows.resize(used);
 }
 
+// Match _balance: keep adjacent WRs, try largest-first placement, then split the original spans.
+bool place(WorkList &work, Size total, unsigned count, bool contiguous, unsigned home) {
+    if (count == 1) {
+        if (contiguous && home) for (auto &wr : work) wr.rail = home;
+        return true;
+    }
+    if (work.size() < count) return false;
+    Size target = (total + count - 1) / count;
+    if (contiguous) {
+        std::vector<Size> sums(work.size() + 1);
+        for (std::size_t i = 0; i < work.size(); ++i) sums[i + 1] = sums[i] + work[i].bytes;
+        std::size_t start = 0;
+        for (unsigned rail = 0; rail < count; ++rail) {
+            auto end = work.size();
+            if (rail + 1 < count) {
+                Size goal = total * (rail + 1);
+                auto last = end - (count - rail - 1);
+                end = std::lower_bound(sums.begin() + start + 1, sums.begin() + last,
+                                       (goal + count - 1) / count) - sums.begin();
+                if (end > start + 1 && (sums[end - 1] + sums[end]) * count >= 2 * goal) --end;
+            }
+            if (sums[end] - sums[start] > target + target / 8) break;
+            for (auto i = start; i < end; ++i) work[i].rail = rail;
+            start = end;
+        }
+        if (start == work.size()) return true;
+    }
+    if (std::any_of(work.begin(), work.end(), [target](const Work &w) { return w.bytes > target; }))
+        return false;
+    std::vector<std::pair<Size, unsigned>> loads;
+    for (unsigned i = 0; i < count; ++i) loads.emplace_back(0, i);
+    std::stable_sort(work.begin(), work.end(), [](const Work &a, const Work &b) { return a.bytes > b.bytes; });
+    for (auto &wr : work) {
+        std::pop_heap(loads.begin(), loads.end(), std::greater<>());
+        auto &slot = loads.back();
+        slot.first += wr.bytes;
+        if (slot.first > target) return false;
+        wr.rail = slot.second;
+        std::push_heap(loads.begin(), loads.end(), std::greater<>());
+    }
+    return true;
+}
+
 PyObject *plan(PyObject *, PyObject *args) {
     PyObject *raw, *sizes, *factory;
     long long source, destination, maxBytes;
-    int sge, fanout;
-    if (!PyArg_ParseTuple(args, "OOLLLiiO", &raw, &sizes, &source, &destination,
-                          &maxBytes, &sge, &fanout, &factory)) return nullptr;
+    int sge, fanout, rails = 1, contiguous = 0, home = 0;
+    long long threshold = 1;
+    if (!PyArg_ParseTuple(args, "OOLLLiiO|iLii", &raw, &sizes, &source, &destination,
+                          &maxBytes, &sge, &fanout, &factory, &rails, &threshold, &contiguous, &home))
+        return nullptr;
     try {
+        check(rails >= 1 && rails <= 256 && threshold > 0 && home >= 0 && home < rails,
+              "invalid READ routing");
         const auto count = length(raw);
         check(count > 0 && count <= 4096 && source > 0 && destination > 0 && maxBytes > 0 &&
               maxBytes < (1LL << 32) && sge > 0 && sge <= 6, "invalid READ limits");
@@ -114,39 +167,80 @@ PyObject *plan(PyObject *, PyObject *args) {
         } else {
             merge(spans, true);
         }
-        auto runs = own(PyTuple_New(spans.size()));
+        bool packed = factory == Py_None;
+        auto runs = own(PyTuple_New(packed ? 0 : spans.size()));
         auto requests = own(PyList_New(0));
-        auto segments = own(PyList_New(0));
-        Size start = 0, bytes = 0;
+        auto work = std::make_unique<WorkList>();
+        if (packed) work->reserve(spans.size());
+        Work wr{};
         auto flush = [&]() {
-            if (!bytes) return;
-            check(PyList_GET_SIZE(requests.get()) < 65536, "READ plan exceeds WR budget");
-            auto parts = own(PyList_AsTuple(segments.get()));
-            auto wr = own(PyObject_CallFunction(factory, "iKOK", 0, (unsigned long long)start,
-                                                parts.get(), (unsigned long long)bytes));
-            if (PyList_Append(requests.get(), wr.get()) < 0) throw Error{};
-            segments = own(PyList_New(0));
-            bytes = 0;
+            if (!wr.bytes) return;
+            if (packed) {
+                check(work->size() < 65536, "READ plan exceeds WR budget");
+                work->push_back(wr);
+            } else {
+                check(PyList_GET_SIZE(requests.get()) < 65536, "READ plan exceeds WR budget");
+                auto parts = own(PyTuple_New(wr.count));
+                for (unsigned j = 0; j < wr.count; ++j) {
+                    auto part = own(Py_BuildValue("(KK)", (unsigned long long)wr.ranges[j].offset,
+                                                   (unsigned long long)wr.ranges[j].length));
+                    PyTuple_SET_ITEM(parts.get(), j, part.release());
+                }
+                auto item = own(PyObject_CallFunction(factory, "iKOK", 0, (unsigned long long)wr.remote,
+                                                       parts.get(), (unsigned long long)wr.bytes));
+                if (PyList_Append(requests.get(), item.get()) < 0) throw Error{};
+            }
+            wr.count = wr.bytes = 0;
         };
-        std::size_t i = 0;
-        for (auto s : spans) {
-            auto entry = own(Py_BuildValue("(KKK)", (unsigned long long)s.dst, (unsigned long long)s.src,
-                                           (unsigned long long)s.n));
-            PyTuple_SET_ITEM(runs.get(), i++, entry.release());
+        auto append = [&](Span s) {
             while (s.n) {
-                if (s.src != start + bytes || bytes == Size(maxBytes) || PyList_GET_SIZE(segments.get()) == sge)
+                if (s.src != wr.remote + wr.bytes || wr.bytes == Size(maxBytes) || wr.count == unsigned(sge))
                     flush();
-                if (!bytes) start = s.src;
-                auto n = std::min(s.n, Size(maxBytes) - bytes);
-                auto segment = own(Py_BuildValue("(KK)", (unsigned long long)s.dst, (unsigned long long)n));
-                if (PyList_Append(segments.get(), segment.get()) < 0) throw Error{};
+                if (!wr.bytes) wr.remote = s.src;
+                auto n = std::min(s.n, Size(maxBytes) - wr.bytes);
+                wr.ranges[wr.count++] = {s.dst, n};
                 s.src += n;
                 s.dst += n;
                 s.n -= n;
-                bytes += n;
+                wr.bytes += n;
             }
+        };
+        std::size_t i = 0;
+        for (auto s : spans) {
+            if (!packed) {
+                auto entry = own(Py_BuildValue("(KKK)", (unsigned long long)s.dst, (unsigned long long)s.src,
+                                               (unsigned long long)s.n));
+                PyTuple_SET_ITEM(runs.get(), i++, entry.release());
+            }
+            append(s);
         }
         flush();
+        if (packed) {
+            unsigned lanes = total < Size(threshold) ? 1 : std::min(total, Size(rails));
+            if (!place(*work, total, lanes, contiguous, home)) {
+                work->clear();
+                Size room = total / lanes + (total % lanes != 0);
+                for (auto s : spans) {
+                    while (s.n) {
+                        auto n = std::min(s.n, room);
+                        append({s.src, s.dst, n});
+                        s.src += n;
+                        s.dst += n;
+                        s.n -= n;
+                        room -= n;
+                        if (!room) {
+                            flush();
+                            ++wr.rail;
+                            room = total / lanes + (wr.rail < total % lanes);
+                        }
+                    }
+                }
+            }
+            auto count = Py_ssize_t(work->size());
+            auto capsule = own(PyCapsule_New(work.get(), planName, dropPlan));
+            work.release();
+            return Py_BuildValue("(nKO)", count, (unsigned long long)total, capsule.get());
+        }
         auto result = own(PyList_AsTuple(requests.get()));
         return Py_BuildValue("(OKO)", runs.get(), (unsigned long long)total, result.get());
     } catch (const Error &) {
@@ -156,7 +250,53 @@ PyObject *plan(PyObject *, PyObject *args) {
     }
 }
 
-PyMethodDef methods[] = {{"plan", plan, METH_VARARGS, nullptr}, {nullptr, nullptr, 0, nullptr}};
+PyObject *splitMisses(PyObject *, PyObject *args) {
+    Py_buffer data{};
+    int pageRows, history;
+    if (!PyArg_ParseTuple(args, "y*ii", &data, &pageRows, &history)) return nullptr;
+    struct Release {
+        Py_buffer *buffer;
+        ~Release() { PyBuffer_Release(buffer); }
+    } release{&data};
+    try {
+        check(pageRows > 0 && history >= 0 && data.len % 8 == 0 && data.len <= 65536 * 8,
+              "invalid compact queue buffer");
+        auto pages = own(PyDict_New());
+        auto journal = own(PyList_New(0));
+        auto *bytes = static_cast<const char *>(data.buf);
+        for (Py_ssize_t i = 0; i < data.len; i += 8) {
+            int32_t row, slot;
+            memcpy(&row, bytes + i, 4);
+            memcpy(&slot, bytes + i + 4, 4);
+            check(row >= 0 && slot >= 0, "invalid compact queue pair");
+            PyObject *group = journal.get();
+            if (row < history) {
+                auto key = own(PyLong_FromLong(row / pageRows));
+                group = PyDict_GetItemWithError(pages.get(), key.get());
+                if (!group) {
+                    if (PyErr_Occurred()) throw Error{};
+                    auto list = own(PyList_New(0));
+                    if (PyDict_SetItem(pages.get(), key.get(), list.get()) < 0) throw Error{};
+                    group = list.get();
+                }
+                row %= pageRows;
+            }
+            auto pair = own(Py_BuildValue("(ii)", row, slot));
+            if (PyList_Append(group, pair.get()) < 0) throw Error{};
+        }
+        return PyTuple_Pack(2, pages.get(), journal.get());
+    } catch (const Error &) {
+        return nullptr;
+    }
+}
+
+PyMethodDef methods[] = {
+    {"split_misses", splitMisses, METH_VARARGS, nullptr},
+    {"issue", issue, METH_VARARGS, nullptr},
+    {"plan", plan, METH_VARARGS, nullptr},
+    {"joined_plan", joined_plan, METH_VARARGS, nullptr},
+    {nullptr, nullptr, 0, nullptr}
+};
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_hisparse_read_plan", nullptr, -1, methods};
 }
 

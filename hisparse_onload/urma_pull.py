@@ -36,6 +36,7 @@ class ReadResult:
     timing: dict | None = None
     inferred_cqes: int = 0
     inferred_bytes: int = 0
+    native_issue: bool = False
 
 
 def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold,
@@ -152,6 +153,13 @@ class RegisteredReadSession:
         if timing not in ("0", "1"):
             raise ValueError("expected HISPARSE_READ_TIMING=0 or 1")
         self._timing = timing == "1"
+        self._issuer = None
+        issuer = os.getenv("HISPARSE_READ_ISSUER", "python")
+        if issuer == "native":
+            from .native_read_issuer import NativeIssuer
+            self._issuer = NativeIssuer(group, self._starts, self._depth, self._chain, self._implicit_length, self._timing)
+        elif issuer != "python":
+            raise ValueError("expected python or native READ issuer")
         self._live = is_live
         self._reuse = wait_reusable
         self._group = group
@@ -161,8 +169,11 @@ class RegisteredReadSession:
         self._stop = Event()
         self._unsafe = self._closed = False
 
+    def _authorized(self):
+        return not self._stop.is_set() and self._live(self._generation) is True
+
     def _check(self):
-        if self._stop.is_set() or self._live(self._generation) is not True:
+        if not self._authorized():
             raise PermissionError("READ grant is no longer live")
 
     @staticmethod
@@ -196,15 +207,27 @@ class RegisteredReadSession:
 
     def _requests(self, spans, fanout):
         self._planned_natively = False
+        self._packed_count = 0
         if self._native_plan is not None:
+            compact = self._issuer is not None
+            routing = ()
+            if compact:
+                home = self._next_rail
+                request_id = current_request() if self._contiguous and len(self._rails) > 1 else None
+                if request_id is not None:
+                    home = affinity_rail(request_id, len(self._rails))
+                routing = len(self._rails), self._threshold, self._contiguous, home
             try:
                 runs, total, requests = self._native_plan(
                     spans, self._sizes if self._starts is not None else None, self._source, self._destination,
-                    self._max_bytes, self._max_sge, fanout, WriteRequest)
+                    self._max_bytes, self._max_sge, fanout, None if compact else WriteRequest, *routing)
             except NotImplementedError:
                 pass
             else:
                 self._planned_natively = True
+                if compact:
+                    self._packed_count = runs
+                    return requests
                 return _route(runs, total, self._rails, self._max_bytes, self._max_sge, self._threshold,
                               self._contiguous, self._next_rail, requests)
         if self._starts is not None:
@@ -228,7 +251,8 @@ class RegisteredReadSession:
             started = perf_counter_ns()
             requests = self._requests(spans, fanout)
             plan_ns = perf_counter_ns() - started
-            if self._next + len(requests) > 1 << 64:
+            count = self._packed_count or len(requests)
+            if self._next + count > 1 << 64:
                 raise OverflowError("rotate exhausted READ session")
             if timing is not None:
                 reuse_start = perf_counter_ns()
@@ -237,7 +261,10 @@ class RegisteredReadSession:
                 timing["reuse_ns"] = perf_counter_ns() - reuse_start
             self._check()
             try:
-                result = self._transfer(requests, deadline, plan_ns, timing)
+                if self._issuer is not None:
+                    result = self._native_transfer(requests, count, deadline, plan_ns, timing)
+                else:
+                    result = self._transfer(requests, deadline, plan_ns, timing)
             except BaseException as exc:
                 self._quarantine()
                 raise DrainError("READ could not be confirmed, retain both registrations and source lease") from exc
@@ -247,6 +274,32 @@ class RegisteredReadSession:
             if self._contiguous and len(result.by_rail) == 1 and current_request() is None:
                 self._next_rail = (self._next_rail + 1) % len(self._rails)
             return result
+
+    def _native_transfer(self, requests, count, deadline, plan_ns, timing):
+        first = self._next
+        self._next += count
+        (failure, status, moved, calls, completed, sges, inferred, inferred_bytes, polls, nonempty, batches,
+         waits, pack_ns, post_ns, wait_ns, process_ns) = self._issuer.run(
+            requests, first, deadline, self._authorized, ReadCompletionError)
+        if timing is not None:
+            start = perf_counter_ns()
+        if completed and self._group.wait_visible(timeout_s=self._remaining(deadline)) is not None:
+            raise DrainError("READ data visibility unknown")
+        if timing is not None:
+            timing.update(visible_ns=perf_counter_ns() - start, post_ns=post_ns, cq_wait_ns=wait_ns,
+                          cq_process_ns=process_ns, cq_wait_calls=batches, cq_polls=polls,
+                          cq_nonempty=nonempty, cq_empty=polls - nonempty, cq_activity_waits=waits,
+                          issuer_pack_ns=pack_ns)
+        self._remaining(deadline)
+        if failure == 1:
+            return PostRejected(f"native READ suffix rejected: {status}")
+        if failure == 2:
+            return PermissionError("READ grant revoked during submission")
+        if failure or completed != count:
+            raise DrainError("incomplete native READ")
+        by_rail = {name: n for name, n in zip(self._rails, moved, strict=True) if n}
+        return ReadResult(sum(moved), count, sges, calls, completed, by_rail,
+                          self._planned_natively, plan_ns, timing, inferred, inferred_bytes, native_issue=True)
 
     def _queue_snapshot(self):
         snapshot = getattr(self._group, "queue_stats", None)
@@ -383,6 +436,7 @@ class RegisteredReadSession:
             except BaseException as exc:
                 self._quarantine()
                 raise DrainError("READ revocation failed") from exc
+            self._issuer = None
             self._closed = True
 
 

@@ -22,7 +22,7 @@ class RowCache:
     def __init__(self, tx, *, capacity_bytes, slot_bytes, admission_hits=None,
                  protected_percent=75, history_entries=8192, reuse_window_bytes=None,
                  background_read=None, overlap_granule_bytes=0, engine=None, slot_segments=None,
-                 staged_overlap_granule_bytes=0, native_unpack=None, adaptive=None):
+                 staged_overlap_granule_bytes=0, native_unpack=None, adaptive=None, batched_scatter=False):
         direct = tx.rh2d_mode == "required"
         granule = overlap_granule_bytes
         if (type(granule) is not int or granule < 0 or granule & (granule - 1)
@@ -61,6 +61,12 @@ class RowCache:
             self.engine = _hisparse_rows
         elif engine != "python":
             raise ValueError("expected a python or native row engine")
+        self.batched_scatter = None
+        if type(batched_scatter) is not bool or batched_scatter and self.engine is None:
+            raise ValueError("batched CUDA scatter requires the native row planner")
+        if batched_scatter:
+            from .joined_staging import StagedScatter
+            self.batched_scatter = StagedScatter()
         if native_unpack is None:
             native_unpack = (self.engine is not None and tx.pull is None and
                              os.getenv("HISPARSE_ROW_NATIVE_UNPACK", "0") == "1")
@@ -370,6 +376,27 @@ class RowCache:
                            unique_bytes=counts["row_unique_bytes"] - counts["row_unique_hit_bytes"],
                            calls=int(len(consumers) > len(hits)))
 
+    def gather_scoped(self, tx, reads, slab, stream):
+        """One directory pass across requests, retaining the exact source scope of every row."""
+        if (not tx.pull_foreground or self.pull is None or self.pull is not tx.pull or tx.row_cache is not self
+                or self.executor is not None and slab is None):
+            raise ValueError("joined cache reads require a prepared READ session")
+        scopes, items = {}, []
+        for scoped, request, item in reads:
+            ref = item[0]
+            if (scoped._lock is not tx._lock or scoped.pull is not self.pull or not scoped.pull_foreground
+                    or scoped.row_cache is not self or scoped.rh2d_mode != tx.rh2d_mode
+                    or scopes.setdefault(ref, (scoped, request))[0].store is not scoped.store):
+                raise PermissionError("mixed READ session or foreign row grant")
+            items.append(item)
+        start = perf_counter_ns()
+        with self.front:
+            self._check()
+            pages, consumers, outputs = row_io.plan(None, items, self.stride, self.planes, self.engine,
+                                                   self.slab, self.page_bindings, scopes=scopes)
+            self._gather(tx, pages, consumers, outputs, stream, None, start, perf_counter_ns(),
+                         joined=(scopes, slab))
+
     def gather(self, tx, items, stream, request_id):
         with self._prepared(tx, items, stream, request_id) as dispatch:
             dispatch()
@@ -384,9 +411,11 @@ class RowCache:
             planned = perf_counter_ns()
             yield lambda: self._gather(tx, pages, consumers, outputs, stream, request_id, start, planned)
 
-    def _gather(self, tx, pages, consumers, outputs, stream, request_id, start, planned):
+    def _gather(self, tx, pages, consumers, outputs, stream, request_id, start, planned, joined=None):
         if not consumers:
             return
+        if self.batched_scatter is not None:
+            outputs.scatter = self.batched_scatter
         nested_ns = 0
         with self._guard(tuple(pages.values())):
             try:
@@ -428,8 +457,14 @@ class RowCache:
                 full_hits = len(outputs) - len(cold)
                 selected = counts["row_selected_bytes"]
                 logical = sum(page.ref.size for page, *_ in outputs)
+                if joined is not None:
+                    scopes, slab = joined
+                    counts["row_join_groups"] = 1
+                    counts["row_join_scopes"] = len({o.store for o, _ in scopes.values()})
                 if self.executor is None:
                     self._stage(tx, hits, admit, consumers, outputs, stream, request_id, counts, parallel)
+                    if joined is not None and cold:
+                        self.pull._add(joined_calls=1, joined_scopes=len({scopes[r][0].store for r, *_ in cold}))
                     counts["read_host_cache_pages"] = full_hits
                     path, n = "row_staged", len(outputs)
                 else:
@@ -439,7 +474,9 @@ class RowCache:
                     cold_started = perf_counter_ns()
                     try:
                         if cold:
-                            if tx.pull_foreground:
+                            if joined is not None:
+                                tx.pull.gather_scoped(tx, ((*scopes[item[0]], item) for item in cold), slab, stream)
+                            elif tx.pull_foreground:
                                 tx.pull.gather(tx, cold, stream, request_id)
                             else:
                                 tx._owner_gather(cold, stream, request_id)
