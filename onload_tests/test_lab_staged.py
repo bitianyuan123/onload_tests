@@ -81,6 +81,9 @@ class LabReplayTest(unittest.TestCase):
         calls.append(dict(start_ns=13, wall_ns=3200000, tid=47))
         self.assertEqual(lab._classify(rows, calls, writer_tid=47)["sdk_over_3ms"], 1)
         self.assertEqual(calls[-1]["stage"], "async_write")
+        calls.append(dict(start_ns=13, wall_ns=3200000, tid=48))
+        self.assertEqual(lab._classify(rows, calls, writer_tid=47, retire_tid=48)["sdk_over_3ms"], 1)
+        self.assertEqual(calls[-1]["stage"], "async_retire")
 
     def test_slow_event_must_match_thread_and_time(self):
         with tempfile.TemporaryDirectory() as folder:

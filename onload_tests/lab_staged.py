@@ -667,7 +667,7 @@ def _summarize(rows):
                 output_sha256=sha256("".join(r["output_sha256"] for r in rows).encode()).hexdigest())
 
 
-def _classify(rows, samples, writer_tid=None):
+def _classify(rows, samples, writer_tid=None, retire_tid=None):
     from bisect import bisect_right
 
     starts = [r["write_begin_ns"] for r in rows]
@@ -679,6 +679,7 @@ def _classify(rows, samples, writer_tid=None):
         begin = row["start_ns"] + row["resolve_submit_ns"] + row["plan_export_ns"]
         end = begin + row["onload_ns"]
         stage = ("async_write" if writer_tid and call.get("tid") == writer_tid else
+                 "async_retire" if retire_tid and call.get("tid") == retire_tid else
                  "write" if call["start_ns"] < row["start_ns"] else
                  "read" if begin <= call["start_ns"] < end else "other")
         call.update(ordinal=i, step=row["step"], stage=stage, warmup=row["warmup"])
@@ -860,8 +861,9 @@ def _arm(a, seq, work, resolver, pairs, pins, *, worker=None):
         summary["cache_after_close"] = reader.tx.staged_cache.stats()
     if trace:
         samples = trace.snapshot()
-        writer_tid = summary.get("tail_write", {}).get("writer_tid")
-        summary.update(_classify(rows, samples, writer_tid), trace_dropped=trace.dropped)
+        tail = summary.get("tail_write", {})
+        retire_tid = tail.get("async_retirement", {}).get("retire_tid")
+        summary.update(_classify(rows, samples, tail.get("writer_tid"), retire_tid), trace_dropped=trace.dropped)
     else:
         samples = []
     if a.row_auto and summary["row_auto"]["routes"] == ["off"]:

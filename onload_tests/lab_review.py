@@ -250,7 +250,9 @@ def inspect(path, bpf=None):
     if s["diagnostic"] and s["route"] == "staged":
         trace = path / "client.jsonl"
         all_calls = _load(trace) if trace.exists() else []
-        if any(s[k] != v for k, v in _classify(rows, all_calls, tail.get("writer_tid")).items()):
+        retire_tid = tail.get("async_retirement", {}).get("retire_tid")
+        classified = _classify(rows, all_calls, tail.get("writer_tid"), retire_tid)
+        if any(s[k] != v for k, v in classified.items()):
             raise ValueError("missing or mismatched SDK call trace")
         calls = [c for c in all_calls if not c["warmup"] and c["stage"] == "read"]
         if any(not c["ok"] for c in calls):
@@ -260,7 +262,9 @@ def inspect(path, bpf=None):
             sums[c["ordinal"]] += c["wall_ns"]
         write_reads = [c for c in all_calls if not c["warmup"] and c["stage"] == "write"]
         background = [c for c in all_calls if not c["warmup"] and c["stage"] == "async_write"]
+        retired = [c for c in all_calls if not c["warmup"] and c["stage"] == "async_retire"]
         sdk = dict(calls=len(calls), write_phase_reads=len(write_reads),
+                   async_retire_reads=len(retired), async_retire_read_ns=sum(c["wall_ns"] for c in retired),
                    async_write_reads=len(background), async_write_read_ns=sum(c["wall_ns"] for c in background),
                    write_phase_read_ns=sum(c["wall_ns"] for c in write_reads),
                    bindings=Counter(c["binding"] or "unobserved" for c in calls),
