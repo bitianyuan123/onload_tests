@@ -11,6 +11,7 @@ from hisparse_onload import DrainError, write_blocks
 from hisparse_onload.private_tail import PrivateTail
 from hisparse_onload.write_pipeline import WritePipeline
 from hisparse_onload.step_delta import DeltaOptions, StepWriter
+from .replay_lifecycle import ReplayLifecycle
 from .replay_workload import _quantiles
 from .residency_counters import WRITE
 from .resident_kv import DeviceHistory, LocalStoreHistory, NativePinnedHistory, TimedReplay
@@ -29,6 +30,8 @@ class Incremental:
             self.delta = StepWriter(self.transfer, options, layers=self.layers, parts=len(self.layouts),
                                     row_bytes=self.shape.row_bytes, hot_rows=self.hot_rows,
                                     device=self.device, verify=self.verify)
+            if self.lifecycle is None:
+                self.lifecycle = ReplayLifecycle(self.store, self.shape, self.context_rows, self.layers, 0, 0)
         self.fence_seals = os.getenv("HISPARSE_REPLAY_SEAL_FENCE") == "1"
         self.write_times = array("Q")
         self.write_groups = {"boundary": array("Q"), "partial": array("Q")}

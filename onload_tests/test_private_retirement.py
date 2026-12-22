@@ -173,8 +173,8 @@ class ReplayRetirementTests(TestCase):
     spec = ReplaySpec(requests=4, steps=9, context_rows=8, layers=2, topk=2, hot_rows=4,
                       pattern="controlled", miss_count=1)
 
-    def backend(self, window=1 << 16):
-        client = NativeKVFixture()
+    def backend(self, window=1 << 16, client=None):
+        client = client or NativeKVFixture()
         store = fixture_store(window, client=client)
         kv = GrowingHistory(KVShape(4, 1, 2, "float16"), context_rows=self.spec.context_rows,
                             decode_steps=self.spec.steps, hot_rows=self.spec.hot_rows,
@@ -268,11 +268,62 @@ class ReplayRetirementTests(TestCase):
         self.assertEqual(kv.stats()["lifecycle"]["retire_probe_failures"], 1)
         self.assertEqual(kv.stats()["retirement"]["quarantined_bytes"], 0)
 
+    @patch.dict(os.environ, HISPARSE_ASYNC_CLOSE_DEPTH="0", HISPARSE_DELTA_LAYERS="2",
+                HISPARSE_SCOPED_READS="1", HISPARSE_READ_POLICY="page")
+    def test_delta_without_background_history_checks_joint_window_before_admission(self):
+        client, kv = self.backend(159)
+        with self.assertRaisesRegex(ValueError, r"window_bytes >= 160 .*commit=32, reads=128"):
+            run_replay(self.spec, kv, max_active=2, batch_size=2)
+        self.assertNotIn("created_objects", kv.counts)
+        self.assertFalse(client.objects)
+        client, kv = self.backend(160)
+        run_replay(self.spec, kv, max_active=2, batch_size=2)
+        life = kv.stats()["lifecycle"]
+        self.assertEqual(life["delta_read_reserve_bytes"], 128)
+        self.assertEqual(life["delta_history_reserve_bytes"], 0)
+        self.assertFalse(life["history_enabled"])
+        self.assertFalse(client.objects)
+
+    @patch.dict(os.environ, HISPARSE_ASYNC_CLOSE_DEPTH="0", HISPARSE_DELTA_LAYERS="2",
+                HISPARSE_SCOPED_READS="1", HISPARSE_READ_POLICY="exact", HISPARSE_INTEGRITY_MODE="standard")
+    def test_exact_staged_reads_reserve_selected_rows_and_interval_scratch(self):
+        from .test_exact_reads import Packed
+        client, kv = self.backend(96, Packed())
+        before = dict(client.objects)
+        run_replay(self.spec, kv, max_active=2, batch_size=2)
+        life = kv.stats()["lifecycle"]
+        self.assertEqual(life["delta_read_reserve_bytes"], 64)
+        self.assertEqual(life["foreground_reserve_bytes"], 96)
+        self.assertTrue(client.requests)
+        self.assertEqual(client.objects, before)
+
+    @patch.dict(os.environ, HISPARSE_ASYNC_WRITE_BYTES="64", HISPARSE_PUBLISH_WORKERS="1",
+                HISPARSE_DELTA_LAYERS="2", HISPARSE_STAGED_LEASE_BYTES="128",
+                HISPARSE_SCOPED_READS="0", HISPARSE_READ_POLICY="page")
+    def test_retained_reads_cannot_spend_the_delta_and_history_reserve(self):
+        with patch.dict(os.environ, HISPARSE_STAGED_LEASE_RESERVE_BYTES="159"):
+            client, kv = self.backend(192)
+            with self.assertRaisesRegex(ValueError, r"HISPARSE_STAGED_LEASE_RESERVE_BYTES >= 160 .*window_bytes >= 288"):
+                run_replay(self.spec, kv, max_active=2, batch_size=2)
+            self.assertFalse(client.objects)
+        for window, reserve, expected in ((192, 160, 32), (288, 0, 128)):
+            with patch.dict(os.environ, HISPARSE_STAGED_LEASE_RESERVE_BYTES=str(reserve)):
+                client, kv = self.backend(window)
+                run_replay(self.spec, kv, max_active=2, batch_size=2)
+                life = kv.stats()["lifecycle"]
+                self.assertEqual(life["delta_retained_limit_bytes"], expected)
+                self.assertEqual(life["delta_history_reserve_bytes"], 64)
+                self.assertTrue(life["history_enabled"])
+                self.assertFalse(client.objects)
+                self.assertEqual(kv.store.window_used, 0)
+
     def test_journal_only_delta_retirement_charges_full_payload(self):
         for mode in ("staged", "required"):
             with self.subTest(mode=mode):
                 data, _, _ = run(mode, delta=2, pooled=True, join=mode == "required")
                 stats = data["retirement"]
+                self.assertEqual(data["lifecycle"]["delta_read_reserve_bytes"], 0)
+                self.assertEqual(data["lifecycle"]["foreground_reserve_bytes"], 2 * 2 * 8)
                 self.assertEqual(stats["completed_scopes"], 4)
                 self.assertEqual(stats["completed_objects"], 128)
                 self.assertEqual(stats["completed_bytes"], 1280)

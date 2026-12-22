@@ -46,33 +46,76 @@ class ReplayLifecycle:
         self.measure_cpu = False
         self.writer = self.reaper = self.retirement = None
 
+    def _delta_window(self, spec, group, data, hint):
+        tx = data.transfer
+        window = self.store.window_bytes
+        row_group = data.delta.width * self.shape.row_bytes
+        # A single commit worker owns SDK leases. The other ring slots use the separate scratch budget.
+        commit = group * row_group
+        reads = 0
+        if tx.pull_foreground:
+            hint = 0
+        elif not data.direct:
+            readers = group if tx.scoped_reads else min(group, data.io_workers)
+            pages = (spec.context_rows + self.shape.page_rows - 1) // self.shape.page_rows
+            sources = ((self.shape.page_bytes, pages), (row_group, spec.steps - 1))
+            remaining = spec.topk
+            for size, available in sorted(sources, reverse=True):
+                selected = min(remaining, available)
+                reads += readers * selected * size
+                remaining -= selected
+            if tx.sparse_staged:
+                # Fragmented intervals can need a second buffer. Standard exact reads never round up to a page.
+                if (tx.read_policy.mode == "exact" and self.store.integrity_mode == "standard"
+                        and self.store.supports_read_intervals() and tx.host_cache is None):
+                    reads = min(reads, readers * spec.topk * self.shape.row_bytes)
+                reads *= 2
+        foreground = commit + reads + hint
+        if foreground > window:
+            minimum = 2 * (commit + reads) - 1 if hint else foreground
+            raise ValueError(f"step delta requires window_bytes >= {minimum} "
+                             f"(commit={commit}, reads={reads}, lookahead={hint}, configured={window})")
+        history = self.write_bytes if self.write_bytes + foreground <= window else 0
+        required = foreground + history
+        cache = tx.lease_cache
+        retained = 0
+        if cache is not None:
+            shard = max(self.shape.max_object_bytes, row_group // data.delta.parts)
+            budget = min(cache.budget, cache.limit * shard)
+            retained = min(budget, window - cache.reserve)
+            if required + retained > window:
+                raise ValueError(f"step delta with retained leases requires HISPARSE_STAGED_LEASE_RESERVE_BYTES "
+                                 f">= {required} and window_bytes > {required}, or window_bytes >= {required + budget} "
+                                 f"(commit={commit}, reads={reads}, history={history}, lookahead={hint})")
+        self.counts["delta_reserve_bytes"] = commit
+        self.counts["delta_read_reserve_bytes"] = reads
+        self.counts["delta_retained_limit_bytes"] = retained
+        self.counts["delta_history_reserve_bytes"] = history
+        return foreground
+
     def configure(self, spec, max_active, batch_size, data, clock):
         if self.pending or self.retiring:
             raise RuntimeError("previous replay still has outstanding history work")
         self.clock = clock
         self.measure_cpu = data.measure_cpu
         self.max_active = max_active
-        if self.write_bytes:
+        delta = getattr(data, "delta", None)
+        if self.write_bytes or delta is not None:
             group = min(batch_size, max_active)
-            readers = group if getattr(data.transfer, "scoped_reads", False) else min(group, data.io_workers)
-            delta = getattr(data, "delta", None)
-            per_reader = min(spec.topk, self.pages) * self.shape.page_bytes
-            if delta is not None:
-                shard_group = delta.width * self.shape.row_bytes
-                per_reader = min(spec.topk, self.pages + spec.steps - 1) * max(self.shape.page_bytes, shard_group)
-                self.counts["delta_reserve_bytes"] = group * shard_group
             hint = self.store.window_bytes // 2 if data.cache is not None and (
                 data.hint != "none" or data.transfer.group_lookahead) else 0
-            reserved = per_reader * readers
             if delta is not None:
-                # Only one group holds SDK leases. Additional ring slots use the separate step scratch budget.
-                reserved += self.counts["delta_reserve_bytes"]
-            elif hasattr(data, "writes"):
-                reserved = max(reserved, 2 * max(data.writes.depth, 1) * self.shape.max_object_bytes)
-                depth = data.writes.seals.depth
-                reserved += min(depth * self.shape.max_object_bytes, self.store.window_bytes // 4)
-            reserved += hint
+                reserved = self._delta_window(spec, min(group, spec.requests), data, hint)
+            else:
+                readers = group if getattr(data.transfer, "scoped_reads", False) else min(group, data.io_workers)
+                reserved = min(spec.topk, self.pages) * self.shape.page_bytes * readers
+                if hasattr(data, "writes"):
+                    reserved = max(reserved, 2 * max(data.writes.depth, 1) * self.shape.max_object_bytes)
+                    depth = data.writes.seals.depth
+                    reserved += min(depth * self.shape.max_object_bytes, self.store.window_bytes // 4)
+                reserved += hint
             self.counts["foreground_reserve_bytes"] = reserved
+        if self.write_bytes:
             if self.write_bytes + reserved <= self.store.window_bytes:
                 if self.writer is None:
                     self.writer = ThreadPoolExecutor(1, thread_name_prefix="kv-history")
