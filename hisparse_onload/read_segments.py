@@ -54,7 +54,10 @@ def _mapping(lease, size):
 
 
 class _Pool:
-    def __init__(self, *, max_bytes, max_registered_bytes, max_entries, max_segments, isolated):
+    def __init__(self, *, max_bytes, max_registered_bytes, max_entries, max_segments, isolated, overlap_segments=False):
+        if type(overlap_segments) is not bool:
+            raise ValueError("overlap_segments must be explicitly negotiated")
+        self._overlap = overlap_segments
         if isolated is not True:
             raise PermissionError("pool READ requires a dedicated isolated single-trust-domain mapping")
         if any(type(v) is not int or not 0 < v < 1 << 63 for v in (
@@ -180,24 +183,36 @@ class OwnerReadPool(_Pool):
                 or not 0 <= chunk_bytes <= self._max_registered or chunk_bytes % PAGESIZE):
             raise ValueError("expected an SDK reserve and page-aligned chunk size")
         self._metadata, self._register = metadata, register
-        self._reserve, self._chunk, self._owner = reserve_bytes, chunk_bytes, owner_id
+        self._reserve, self._chunk, self._owner = reserve_bytes, chunk_bytes or (PAGESIZE if self._overlap else 0), owner_id
         self._starts, self._guards = [], []
+        self._bounds = set()
         self._ordered = None
         self._generation = 1 + randbits(62)
 
     def _plan(self, mappings, refs):
         if self._ordered is None:
-            existing = sorted((base, base + n, guard, i) for i, (base, n, guard) in enumerate(
-                zip(self._starts, self._sizes, self._guards)))
-            self._ordered = existing, [x[0] for x in existing]
+            existing = sorted(((base, base + n, guard, i) for i, (base, n, guard) in enumerate(
+                zip(self._starts, self._sizes, self._guards))), key=lambda row: (row[0], row[1], row[3]))
+            starts = [x[0] for x in existing]
+            if self._overlap:
+                for i in range(1, len(existing)):
+                    if existing[i - 1][1] >= existing[i][1]:
+                        existing[i] = existing[i - 1]
+            self._ordered = existing, starts
         existing, starts = self._ordered
+        if self._overlap:
+            incoming = {(base, length) for base, length, _, _ in mappings}
+            if not incoming.issubset(self._bounds):
+                _check_segments(self._bounds | incoming)
         planned, slots = [], [None] * len(refs)
         for i, ((base, length, offset, guard), ref) in enumerate(zip(mappings, refs)):
             unit = self._chunk or length
             start = base + offset // unit * unit
             end = base + min(length, ((offset + ref.size - 1) // unit + 1) * unit)
             j = bisect_right(starts, start) - 1
-            if j >= 0 and existing[j][1] > start:
+            if self._overlap and (j < 0 or existing[j][1] < end):
+                planned.append((start, end, i))
+            elif j >= 0 and existing[j][1] > start:
                 left, right, old, index = existing[j]
                 if end > right or old.base != base or old.size != length:
                     raise BufferError("object crosses an existing READ segment")
@@ -315,6 +330,8 @@ class OwnerReadPool(_Pool):
             self._add_extents(refs, spans)
             if new:
                 self._ordered = None
+                if self._overlap:
+                    self._bounds.update((guard.base, guard.size) for _, _, guard in new)
             self._starts.extend(x for x, _, _ in new)
             self._sizes.extend(n for _, n, _ in new)
             self._guards.extend(g for _, _, g in new)
@@ -363,6 +380,7 @@ class OwnerReadPool(_Pool):
             self._ordered = None
             self._sizes.clear()
             self._guards.clear()
+            self._bounds.clear()
             self._registered = 0
             self._closed = True
 
@@ -465,7 +483,8 @@ class ReadPoolImports(_Pool):
                 generation = t
             if any(i not in spans for i in range(len(self._segments), len(sizes))):
                 raise ValueError("unexpected unused READ import")
-            self._check_extents(spans)
+            if not self._overlap:
+                self._check_extents(spans)
             started = perf_counter_ns()
             pending = []
             try:
@@ -473,7 +492,16 @@ class ReadPoolImports(_Pool):
                 for wire, size in plan:
                     region = self._create(self._import, (wire, size), size, pending, total)
                     total += region.registered_bytes
-                if pending and isinstance(self._import, NativeReadPoolImporter):
+                if self._overlap:
+                    regions = self._segments + pending if pending else self._segments
+                    for i, region in enumerate(pending, len(self._segments)):
+                        base = getattr(region, "base", None)
+                        if (type(base) is not int or base <= 0 or base % PAGESIZE or region.size != sizes[i]
+                                or base + sizes[i] >= 1 << 64):
+                            raise ValueError("invalid imported READ segment")
+                    spans = {0: [(regions[i].base + off, size) for _, i, off, _, size, _ in links]}
+                    self._check_extents(spans)
+                elif pending and isinstance(self._import, NativeReadPoolImporter):
                     _check_segments((r.base, r.size) for r in self._segments + pending)
             except BaseException:
                 if not self._unsafe:
@@ -569,7 +597,10 @@ class ReadPoolImports(_Pool):
                 self._keys.remove(ref.key)
                 self._used -= binding.size
                 tickets.append(binding.generation)
-                spans.setdefault(binding.index, []).append((binding.offset, binding.size))
+                if self._overlap:
+                    spans.setdefault(0, []).append((binding.region.base + binding.offset, binding.size))
+                else:
+                    spans.setdefault(binding.index, []).append((binding.offset, binding.size))
             self._remove_extents(spans)
             return tuple(tickets)
 

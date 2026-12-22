@@ -18,6 +18,7 @@ from hisparse_onload import DrainError, PageTransfer, RowLayout, Segment, ShardL
 from hisparse_onload.layout import compile_spans, merge_adjacent_spans
 from hisparse_onload.ops import _quarantined
 from hisparse_onload.private_tail import PrivateTail
+from hisparse_onload.retirement import PrivateRetirement
 from .replay_lifecycle import ReplayLifecycle
 from .replay_workload import _quantiles
 from .residency_counters import GATHER, OWNER_PHASE, STAGED_PHASE
@@ -133,6 +134,7 @@ class _Request:
     hot: torch.Tensor
     pages: dict = field(default_factory=dict)
     sampled: dict = field(default_factory=dict)
+    journal: object = None
     quarantined: bool = False
     packed: torch.Tensor | None = None
     packed_device: torch.Tensor | None = None
@@ -149,6 +151,16 @@ def _attention(kv, query):
 def _validate_direct_destination(device, owner_id):
     if device.type != "cuda" or not owner_id:
         raise ValueError("required RH2D needs a CUDA destination and verified worker IDs")
+
+
+def _join_request_limit(joined):
+    value = os.getenv("HISPARSE_PULL_JOIN_REQUESTS", "0")
+    if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) > 0x7fffffff:
+        raise ValueError("HISPARSE_PULL_JOIN_REQUESTS must be an integer in [0, 2147483647]")
+    limit = int(value)
+    if limit and not joined:
+        raise ValueError("HISPARSE_PULL_JOIN_REQUESTS requires HISPARSE_PULL_JOIN=1")
+    return limit
 
 
 class ReplayKV:
@@ -194,6 +206,7 @@ class ReplayKV:
             if self.publish_workers and not supports_batch:
                 raise RuntimeError("HISPARSE_PUBLISH_WORKERS requires an SDK with put_batch")
         self.lifecycle = None
+        self.retirement = PrivateRetirement.from_env() if store is not None else None
         if store is not None:
             write_bytes = int(os.getenv("HISPARSE_ASYNC_WRITE_BYTES", "0"))
             close_depth = int(os.getenv("HISPARSE_ASYNC_CLOSE_DEPTH", "0"))
@@ -269,6 +282,8 @@ class ReplayKV:
                              if self.publish_workers > 1 else None)
         self.threads = local()
         self.join_gpu_read = os.getenv("HISPARSE_PULL_JOIN", "0") == "1"
+        self.join_request_limit = _join_request_limit(self.join_gpu_read)
+        self.counts["pull_join_request_limit"] = self.join_request_limit
         if self.join_gpu_read and (not self.direct or not self.transfer.pull_foreground or self.pool is not None
                                    or self.gpu_targets is None or self.cache is not None or self.transfer.row_cache):
             raise ValueError("joined GPU READ needs one submitting thread, a shared target and no cache")
@@ -424,10 +439,21 @@ class ReplayKV:
         if not selection.misses:
             return 0
         pages = defaultdict(list)
-        for row, slot in selection.misses:
-            page, offset = divmod(row, self.shape.page_rows)
-            pages[page].append((offset, slot))
         dest = state.hot[layer] if self.gpu_targets is None else self.gpu_targets.target(selection.request_id, layer)
+        items = []
+        journal = state.journal
+        for row, slot in selection.misses:
+            if journal is not None and row >= self.context_rows:
+                selected = journal.items(row - self.context_rows, layer, dest, slot)
+                items.extend(selected)
+                if self.owner_id and len(state.sampled) < 16:
+                    state.sampled.update((item[0].key, item[0]) for item in selected)
+            else:
+                page, offset = divmod(row, self.shape.page_rows)
+                pages[page].append((offset, slot))
+        increments = len(items) // len(self.layouts)
+        if increments:
+            self.counts["sealed_read_rows"] += increments
         if state.packed is not None:
             count = self._pack_local(state, layer, pages)
             packed = state.packed_device[:count]
@@ -436,7 +462,6 @@ class ReplayKV:
             slots.copy_(state.indices[:count], non_blocking=True)
             dest.view(torch.uint8).reshape(self.hot_rows, -1).index_copy_(0, slots, packed)
             return len(pages)
-        items = []
         for page, pairs in pages.items():
             for i, (src_layout, dst_layout) in enumerate(self.layouts):
                 source = state.pages[layer, page, i]
@@ -463,18 +488,46 @@ class ReplayKV:
                 transfer.gather_batch(items, stream=stream, request_id=request_id)
             else:
                 scoped.extend((transfer, request_id, item) for item in items)
-        return len(pages)
+        return len(pages) + increments
+
+    def _submit_joined(self, reads, requests, stream):
+        self.transfer.pull.gather_scoped(self.transfer, reads, self.gpu_targets.slab, stream)
+        self.counts["pull_join_groups"] += 1
+        self.counts["pull_join_requests"] += requests
+        self.counts["pull_join_peak_requests"] = max(self.counts["pull_join_peak_requests"], requests)
+
+    def _fill_joined(self, layer, selections, stream):
+        limit = self.join_request_limit
+        if limit and len(selections) > limit:
+            slots = {self.gpu_targets.slot(s.request_id) for s in selections}
+            if len(slots) != len(selections):
+                raise ValueError("joined GPU READ subgroups must have disjoint request slots")
+        pages = requests = 0
+        reads = []
+        for selection in selections:
+            if not selection.misses:
+                continue
+            before = len(reads)
+            pages += self._fill(self.requests[selection.request_id], layer, selection, stream, reads)
+            if len(reads) == before:
+                continue
+            requests += 1
+            if requests == limit:
+                self._submit_joined(reads, requests, stream)
+                reads, requests = [], 0
+        if reads:
+            self._submit_joined(reads, requests, stream)
+        return pages
 
     def _fill_scoped(self, layer, selections, stream):
         from hisparse_onload.batch_groups import gather_scoped
 
-        reads = []
         try:
-            pages = sum(self._fill(self.requests[s.request_id], layer, s, stream, reads) for s in selections)
             if self.join_gpu_read:
-                self.transfer.pull.gather_scoped(self.transfer, reads, self.gpu_targets.slab, stream)
-            else:
-                gather_scoped(reads, stream=stream)
+                return self._fill_joined(layer, selections, stream)
+            reads = []
+            pages = sum(self._fill(self.requests[s.request_id], layer, s, stream, reads) for s in selections)
+            gather_scoped(reads, stream=stream)
             return pages
         except DrainError:
             for selection in selections:
@@ -674,8 +727,12 @@ class ReplayKV:
     def _sample_replicas(self, layer, selections, phase):
         for selection in selections:
             state = self.requests[selection.request_id]
-            pages = dict.fromkeys(row // self.shape.page_rows for row, _ in selection.misses)
+            pages = dict.fromkeys(row // self.shape.page_rows for row, _ in selection.misses
+                                  if state.journal is None or row < self.context_rows)
             refs = [state.pages[layer, page, i] for page in pages for i in range(len(self.layouts))]
+            if state.journal is not None:
+                refs.extend(item[0] for row, slot in selection.misses if row >= self.context_rows
+                            for item in state.journal.items(row-self.context_rows, layer, None, slot))
             refs = [ref for ref in refs if not isinstance(ref, PrivateTail)]
             if not refs:
                 continue
@@ -881,6 +938,11 @@ class ReplayKV:
             if detail is not None:
                 detail["verification_ns"] = verification_ns
 
+    def _retire_ref(self, state, old):
+        if self.retirement is None:
+            return state.writer.discard_ref(old, state.scope.discard)
+        state.writer.discard_ref(old, lambda ref: self.retirement.discard(state.scope, ref))
+
     def release(self, request_id):
         self._flush_pending()
         state = self.requests[request_id]
@@ -917,6 +979,7 @@ class ReplayKV:
             return
         if (self.cache is not None or self.transfer.staged_cache is not None or self.transfer.pull is not None
                 or self.transfer.row_cache is not None):
+            start = perf_counter_ns() if self.retirement else 0
             try:
                 self.transfer.for_store(state.scope.store).discard_host_cache()
             except BaseException:
@@ -924,24 +987,60 @@ class ReplayKV:
                 _quarantined.append((state, self.cache))
                 del self.requests[request_id]
                 raise
-        try:
-            with self._placement_lock:
-                self._check_placement(state, state.sampled.values(), False)
-        except BaseException as probe_error:
-            self._close_scope(request_id, state, probe_error)
-            raise
-        if self.lifecycle and self.lifecycle.reaper is not None:
-            state.hot = None
-            state.pages.clear()
-            state.sampled.clear()
+            finally:
+                if self.retirement:
+                    self.counts["retire_cache_drain_ns"] += perf_counter_ns() - start
+        close_async = (self.lifecycle and self.lifecycle.reaper is not None
+                       and not (state.journal and state.journal.pending_ops))
+        if not (self.retirement and close_async):
             try:
-                self.lifecycle.retire(state, self._dispose)
+                self._verify_retirement_placement(state)
+            except BaseException as probe_error:
+                self._close_scope(request_id, state, probe_error)
+                raise
+        if close_async:
+            if self.retirement:
+                # Every committed shard in this replay has the same physical size, including split K/V.
+                state.retire_objects = len(state.pages) - len(getattr(state, "unsealed", ()))
+                state.retire_bytes = state.retire_objects * self.shape.max_object_bytes
+                journal = getattr(state, "journal", None)
+                if journal is not None:
+                    state.retire_bytes += journal.payload_bytes
+                    state.retire_objects += journal.object_count
+            state.decode_values = state.journal = state.hot = None
+            state.packed = state.packed_device = state.indices = state.indices_device = None
+            state.pages.clear()
+            if not self.retirement:
+                state.sampled.clear()
+            try:
+                self.lifecycle.retire(state, self._verify_then_dispose if self.retirement else self._dispose)
             except BaseException as error:
                 self._close_scope(request_id, state, error)
                 raise
             del self.requests[request_id]
         else:
             self._close_scope(request_id, state)
+
+    def _verify_retirement_placement(self, state):
+        start = perf_counter_ns() if self.retirement else 0
+        try:
+            with self._placement_lock:
+                self._check_placement(state, state.sampled.values(), False)
+        finally:
+            if self.retirement:
+                self.counts["retire_placement_ns"] += perf_counter_ns() - start
+
+    def _verify_then_dispose(self, state):
+        if state.sampled:
+            try:
+                self._verify_retirement_placement(state)
+            except DrainError:
+                raise
+            except Exception as exc:
+                state.retire_probe_error = exc
+            finally:
+                state.sampled.clear()
+        self._dispose(state)
 
     def _dispose(self, state):
         if self.close_batch_size == 1:
@@ -952,6 +1051,8 @@ class ReplayKV:
     def _close_scope(self, request_id, state, original_error=None):
         start = perf_counter_ns()
         try:
+            if self.retirement:
+                self.retirement.drain(state.scope)
             self._dispose(state)
         except BaseException as cleanup_error:
             _quarantined.append(state)
@@ -980,8 +1081,12 @@ class ReplayKV:
                 if failed is None:
                     failed = exc
         try:
-            if self.lifecycle is not None:
-                self.lifecycle.close()
+            try:
+                if self.lifecycle is not None:
+                    self.lifecycle.close()
+            finally:
+                if self.retirement:
+                    self.retirement.close()
         finally:
             if self.publish_pool is not None:
                 self.publish_pool.shutdown(wait=True)
@@ -1005,6 +1110,9 @@ class ReplayKV:
         per_request = self.shape.request_bytes(self.context_rows, self.layers)
         selected_bytes = c["miss_rows"] * self.shape.row_bytes
         stats = dict(c)
+        if self.retirement:
+            stats["retirement"] = dict(self.retirement.stats(), cache_drain_ns=c["retire_cache_drain_ns"],
+                                       placement_ns=c["retire_placement_ns"])
         if self.lifecycle:
             stats["lifecycle"] = self.lifecycle.stats()
             stats["release_pool_ns"] = c["release_pool_ns"] + self.lifecycle.counts["retire_worker_ns"]

@@ -34,6 +34,8 @@ class ReadResult:
     native_plan: bool = False
     plan_ns: int = 0
     timing: dict | None = None
+    inferred_cqes: int = 0
+    inferred_bytes: int = 0
 
 
 def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold,
@@ -99,7 +101,7 @@ class RegisteredReadSession:
 
     def __init__(self, group, *, rails, source_bytes, destination_bytes, generation, is_live,
                  wait_reusable, max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1,
-                 stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy", _timing=None):
+                 stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy", zero_length_read_cqe=False, _timing=None):
         self._rails = tuple(rails)
         if (isinstance(rails, (str, bytes)) or not 1 <= len(self._rails) <= 256
                 or any(type(name) is not str or not name for name in self._rails)
@@ -113,6 +115,9 @@ class RegisteredReadSession:
             raise ValueError("expected positive timeout")
         if batch_routing not in ("legacy", "contiguous"):
             raise ValueError("unknown READ batch_routing")
+        if type(zero_length_read_cqe) is not bool:
+            raise ValueError("zero_length_read_cqe must be an explicit provider capability")
+        self._implicit_length = zero_length_read_cqe
         self._contiguous = batch_routing == "contiguous"
         self._next_rail = 0
         self._starts = None
@@ -264,7 +269,7 @@ class RegisteredReadSession:
         pending, credits, moved = {}, dict.fromkeys(waiting, 0), {}
         starts = self._starts
         single_source = starts is not None and len(starts) == 1
-        posts = completed = sges = 0
+        posts = completed = sges = inferred = inferred_bytes = 0
         failure = None
         while pending or (waiting and failure is None):
             for rail in tuple(waiting):
@@ -324,11 +329,16 @@ class RegisteredReadSession:
                     if event.status != 0:
                         raise ReadCompletionError(event.status)
                     wr = pending.pop(event.wr_id, None)
-                    if wr is None or self._rails[wr.rail] != event.rail or wr.nbytes != event.completed_bytes:
+                    if wr is None or self._rails[wr.rail] != event.rail:
                         raise DrainError("unexpected READ completion")
+                    if event.completed_bytes != wr.nbytes:
+                        if event.completed_bytes or not self._implicit_length:
+                            raise DrainError("unexpected READ completion length")
+                        inferred += 1
+                        inferred_bytes += wr.nbytes
                     completed += 1
                     sges += len(wr.src_sges)
-                    moved[event.rail] = moved.get(event.rail, 0) + event.completed_bytes
+                    moved[event.rail] = moved.get(event.rail, 0) + wr.nbytes
                     credits[event.rail] -= 1
                 if timing is not None:
                     timing["cq_process_ns"] += perf_counter_ns() - received
@@ -347,7 +357,7 @@ class RegisteredReadSession:
                                   cq_activity_waits=after.get("activity_waits", 0) - before.get("activity_waits", 0))
         self._remaining(deadline)
         return failure or ReadResult(sum(moved.values()), len(requests), sges, posts, completed, moved,
-                                     self._planned_natively, plan_ns, timing)
+                                     self._planned_natively, plan_ns, timing, inferred, inferred_bytes)
 
     @property
     def rails(self):
@@ -378,7 +388,8 @@ class RegisteredReadSession:
 
 def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_live, wait_reusable,
                       max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1, cq_batch=16, spin_polls=0,
-                      stats=None, stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy"):
+                      stats=None, stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy",
+                      zero_length_read_cqe=False):
     """Take ownership of one site registration, including on failed construction."""
     from collections.abc import Mapping
     from .urma_read_queue import open_registered_read_group
@@ -397,7 +408,7 @@ def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_
             generation=generation, is_live=is_live, wait_reusable=wait_reusable, max_wr_bytes=max_wr_bytes,
             queue_depth=queue_depth, max_dst_sge=max_dst_sge, post_chain=post_chain,
             stripe_threshold_bytes=stripe_threshold_bytes, timeout_s=timeout_s, batch_routing=batch_routing,
-            _timing=timing)
+            zero_length_read_cqe=zero_length_read_cqe, _timing=timing)
     except BaseException:
         group.release()
         raise

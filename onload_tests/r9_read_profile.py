@@ -9,7 +9,7 @@ from .read_replay import check, PULL
 from .replay_diagnose import diagnose
 
 
-_COUNTERS = """bytes batches wrs sges posts completions transfer_ns wr_plan_ns session_lock_ns reuse_ns
+_COUNTERS = """bytes batches wrs sges posts completions inferred_cqes inferred_bytes transfer_ns wr_plan_ns session_lock_ns reuse_ns
 post_ns cq_wait_ns cq_process_ns visible_ns cq_wait_calls cq_polls cq_empty cq_nonempty cq_activity_waits""".split()
 _HOST = """onload_ns planning_ns attention_ns writeback_ns process_onload_cpu_ns main_thread_onload_cpu_ns
 attention_index_ns attention_compute_submit_ns attention_wait_ns seal_poll_ns""".split()

@@ -10,6 +10,7 @@ import torch
 from hisparse_onload import DrainError, write_blocks
 from hisparse_onload.private_tail import PrivateTail
 from hisparse_onload.write_pipeline import WritePipeline
+from hisparse_onload.step_delta import DeltaOptions, StepWriter
 from .replay_workload import _quantiles
 from .residency_counters import WRITE
 from .resident_kv import DeviceHistory, LocalStoreHistory, NativePinnedHistory, TimedReplay
@@ -20,6 +21,14 @@ class Incremental:
         self.decode_steps = decode_steps
         super().__init__(*args, **kwargs)
         self.writes = WritePipeline()
+        self.delta = None
+        options = DeltaOptions.from_env() if self.store is not None else None
+        if options is not None:
+            if self.writes.seals.depth or self.writes.depth or self.transfer.tail_pool or self.hint != "none":
+                raise ValueError("step deltas require a dedicated step writer, no tails or speculative hints")
+            self.delta = StepWriter(self.transfer, options, layers=self.layers, parts=len(self.layouts),
+                                    row_bytes=self.shape.row_bytes, hot_rows=self.hot_rows,
+                                    device=self.device, verify=self.verify)
         self.fence_seals = os.getenv("HISPARSE_REPLAY_SEAL_FENCE") == "1"
         self.write_times = array("Q")
         self.write_groups = {"boundary": array("Q"), "partial": array("Q")}
@@ -69,6 +78,8 @@ class Incremental:
         state.unsealed = Counter()
         if state.scope:
             state.writer = self.transfer.for_store(state.scope.store)
+            if self.delta is not None:
+                state.journal = self.delta.journal(state.writer)
 
     def _local_append(self, layer, selections):
         shape = self.shape
@@ -95,6 +106,24 @@ class Incremental:
         finally:
             if stream is not None:
                 self._sync(stream, selections)
+
+    def _delta_append(self, layer, selections, detail):
+        start = perf_counter_ns()
+        rows = []
+        for s in selections:
+            state = self.requests[s.request_id]
+            rows.append((state.journal, s.step, state.decode_values[layer, s.step]))
+        objects = self.delta.append(layer, rows, detail=detail)
+        size = len(rows) * self.shape.row_bytes
+        if objects:
+            self.counts["decode_commits"] += objects
+            self.counts["decode_committed_bytes"] += self.layers * size
+            if self.verify:
+                for journal, step, _ in rows:
+                    if journal.committed != step + 1:
+                        raise AssertionError("unconfirmed delta watermark")
+        if self.transfer.profile:
+            self.transfer._record("write", start, size, size, "delta", {}, pages=objects)
 
     def _pool_append(self, layer, selections):
         changes = []
@@ -156,7 +185,7 @@ class Incremental:
                 self.writes.seals.submit(ref, op_id, install, step_key=step_key)
             if old is not None and not isinstance(old, PrivateTail):
                 state.sampled.pop(old.key, None)
-                state.writer.discard_ref(old, state.scope.discard)
+                self._retire_ref(state, old)
                 self.counts["decode_superseded_objects"] += 1
         self.counts["decode_replace_discard_ns"] += perf_counter_ns() - end
         if self.fence_seals and any(final for _, _, _, final, _ in changes):
@@ -217,7 +246,13 @@ class Incremental:
             before = self._transfer_counters() if self.store else Counter()
         start = perf_counter_ns()
         try:
-            if self.store is None:
+            if self.delta is not None:
+                previous = self.delta.counts.copy() if detail is not None else None
+                self._delta_append(layer_id, selections, detail)
+                if detail is not None:
+                    detail["step_delta"] = dict(self.delta.counts - previous)
+                    detail["delta_interval_ns"] = [start, perf_counter_ns()]
+            elif self.store is None:
                 self._local_append(layer_id, selections)
             else:
                 self._pool_append(layer_id, selections)
@@ -230,7 +265,16 @@ class Incremental:
                            decode_written_bytes=len(selections) * self.shape.row_bytes)
         if self.verify:
             check = perf_counter_ns()
-            self._verify_appends(layer_id, selections)
+            if self.delta is not None:
+                if layer_id + 1 == self.layers:
+                    for selection in selections:
+                        rid, step = selection.request_id, selection.step
+                        rows = (memoryview(self.shape.values(rid, layer, [self.context_rows + step])
+                                           .view(torch.uint8).numpy()).cast("B") for layer in range(self.layers))
+                        self.requests[rid].journal.verify(step, rows)
+                    self.counts["verified_decode_rows"] += len(selections) * self.layers
+            else:
+                self._verify_appends(layer_id, selections)
             cost = perf_counter_ns() - check
             self.counts["verification_ns"] += cost
             if detail is not None:
@@ -252,23 +296,36 @@ class Incremental:
     def release(self, request_id):
         state = self.requests[request_id]
         try:
+            if self.delta is not None:
+                self.delta.cancel()
             if self.writes.seals.depth and state.scope:
                 start = perf_counter_ns()
                 self.writes.seals.drain(transfer=state.writer)
                 self.counts["seal_release_ns"] += perf_counter_ns() - start
+        except DrainError:
+            state.quarantined = True
+            raise
         finally:
+            if state.journal is not None and state.journal.quarantined:
+                state.quarantined = True
             super().release(request_id)
         self.counts["decode_unsealed_bytes"] += sum(state.unsealed.values())
         self.counts["decode_unsealed_shards"] += len(state.unsealed)
 
     def close(self):
         try:
+            if self.delta is not None:
+                self.delta.close()
             self.writes.close()
         finally:
             super().close()
 
     def stats(self):
         data = super().stats()
+        if self.delta is not None:
+            data["step_delta"] = dict(self.delta.counts, layers=self.delta.width, depth=self.delta.options.depth,
+                                      nx_workers=self.delta.options.nx_workers, bound=self.delta.options.bound,
+                                      prepare_step=self.delta.options.prepare_step)
         data["residency_timings"]["writeback_ns"] = _quantiles(self.write_times)
         for name, values in self.write_groups.items():
             data["residency_timings"][f"writeback_{name}_samples"] = len(values)

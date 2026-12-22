@@ -49,7 +49,7 @@ class NativePullBinder:
         self._options = dict(options, max_wr_bytes=max_wr_bytes, queue_depth=queue_depth)
         self._fill_options = dict(self._options, **(fill_options or {}))
         allowed = {"max_wr_bytes", "queue_depth", "max_dst_sge", "post_chain", "cq_batch", "spin_polls",
-                   "stats", "stripe_threshold_bytes", "timeout_s", "batch_routing"}
+                   "stats", "stripe_threshold_bytes", "timeout_s", "batch_routing", "zero_length_read_cqe"}
         if self._fill_options.keys() - allowed:
             raise ValueError("unsupported READ queue options")
         self._fill = None if fill_lanes is None else dict(fill_lanes)

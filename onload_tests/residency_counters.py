@@ -22,7 +22,7 @@ STAGED += _names("read_pipeline_", "service_ns submitted wait_ns window_retries"
 STAGED += _names("read_uva_", "batches pages spans selected_bytes plan_bytes fallbacks")
 TUNING = SPARSE_TUNING + STAGED_TUNING + _names("HISPARSE_", """REQUIRE_OWNER_LEASES REQUIRE_OWNER_METADATA REQUIRE_OWNER_HANDLES PRIVATE_DATA_RECEIPT NATIVE_NX_BATCH SEAL_BORROW SEAL_BATCH_PAGES SEAL_TRACE_LIMIT SEAL_BATCH_POLLS SEAL_MULTI_PUBLISH SEAL_NX_WORKERS REPLAY_SEAL_FENCE TAIL_ARENA ASYNC_SEAL_DEPTH ASYNC_SEAL_WORKERS DIRECT_ASYNC_SEAL
 STAGED_PIPELINE PACKED_SINGLETONS UVA_MIN_SPANS REPLAY_COMPLETED_READS CACHE_OVERLAP PACK_MAX_COPIES PACK_REUSE_BYTES REUSE_EVENTS""")
-WRITE = _names("write_", """confirm_bytes confirm_calls confirm_ns indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
+WRITE = _names("write_", """bound_objects bound_bytes bound_bind_ns confirm_bytes confirm_calls confirm_ns indexed_objects indexed_bytes chunk_count chunk_table_bytes chunk_base64_bytes record_bytes
 metadata_prepare_ns queue_ns task_ns multi_publish_calls native_batch_calls native_fallback_groups
 data_receipts failed_groups intent_set_ns intent_set_calls intent_set_keys data_set_ns data_set_calls data_set_keys
 receipt_set_ns receipt_set_calls receipt_set_keys intent_verify_ns intent_verify_calls receipt_verify_ns receipt_verify_calls""")

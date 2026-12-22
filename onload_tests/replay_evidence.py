@@ -10,6 +10,7 @@ import re
 import sys
 
 from .residency_counters import TUNING
+from . import step_policy
 
 
 ROUTE_FIELDS = ("rh2d_mode", "rh2d_provider", "rh2d_multirail", "read_transport")
@@ -23,7 +24,7 @@ _SHARED_REPLAY_VARIABLES = ("HISPARSE_REPLAY_GC_POLICY", "HISPARSE_READ_TIMING",
                             "HISPARSE_REPLAY_OBSERVE_EVERY", "HISPARSE_REPLAY_FENCE_LAYERS",
                             "DATASYSTEM_CLIENT_URMA_EVENT_MODE")
 _TUNING_VARIABLES = (
-    *_SHARED_REPLAY_VARIABLES, *TUNING, "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN",
+    *_SHARED_REPLAY_VARIABLES, *TUNING, *step_policy.OPTIONS, "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS",
     "HISPARSE_LIVE_MANIFEST_BYTES", "HISPARSE_SCOPED_READS", "HISPARSE_PRIVATE_TAIL_BYTES",
     "HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
     "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_WRITE_PIPELINE",
@@ -98,7 +99,7 @@ def _runtime_identity(store):
     code = {name: _module_sha(name) for name in modules if store is not None or not name.startswith("yr.")}
     for name in ("replay_lifecycle", "resident_kv", "residency_matrix", "growing_replay",
                  "residency_counters", "residency_matched", "replay_observe", "system_observe",
-                 "read_replay", "replay_targets", "r9_gc", "portable_onload_probe"):
+                 "step_policy", "read_replay", "replay_targets", "r9_gc", "portable_onload_probe"):
         code[name] = _file_sha(Path(__file__).with_name(name + ".py"))
     if store is not None:
         code["active_sdk"] = _module_sha(type(store).__module__)
@@ -114,7 +115,7 @@ def _runtime_identity(store):
     # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
     for name in ("pull_transport", "pull_native", "private_read", "pull_control", "read_segments", "bar1_read",
-                 "urma_pull", "urma_read_queue", "urma_read_segments", "private_tail", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
+                 "urma_pull", "urma_read_queue", "urma_read_segments", "private_tail", "step_delta", "retirement", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
                  "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill", "packed_reads",
                  "direct_pipeline", "write_pipeline", "owner_gather", "prefix_snapshot", "sparse_reads", "owner_metadata"):
         source = base / (name + ".py")

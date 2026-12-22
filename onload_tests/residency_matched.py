@@ -62,6 +62,8 @@ def plan(case="origin", *, five=False, group="path", workload=None, shared_polic
                 source = "staged"
             patch = overrides.get(arm, overrides.get(source, {}))
             flags = {**env, **shared.get("env", {}), **patch.get("env", {})}
+            if flags.get("HISPARSE_DELTA_LAYERS") and TAIL not in shared.get("env", {}) and TAIL not in patch.get("env", {}):
+                flags[TAIL] = 0
             if read_matrix:
                 flags.setdefault("HISPARSE_READ_POLICY", 3)
                 flags.setdefault("HISPARSE_INTEGRITY_MODE", 1)
@@ -81,7 +83,7 @@ def _write_signature(row):
         "decode_commits", "decode_tail_updates", "decode_committed_bytes", "decode_base_read_bytes",
         "decode_unsealed_bytes", "decode_unsealed_shards", "write_intent_set_keys",
         "write_indexed_objects", "write_indexed_bytes", "write_chunk_count", "write_chunk_base64_bytes",
-        "write_data_set_keys", "write_receipt_set_keys", "write_data_receipts"))
+        "write_data_set_keys", "write_receipt_set_keys", "write_data_receipts", "write_bound_objects", "delta_layers", "delta_ack_steps"))
 
 
 def _assess(p, result, group, cv_limit):
@@ -210,7 +212,7 @@ def trial_rows(directory, group, cv_limit):
         require(run["capture_id"] == matrix._hash([plan, name]), "foreign trial")
         metrics = result["trials"][arm][int(phase[1:]) - 1]
         keep = {k: v for k, v in metrics.items() if k in fields or k.startswith((
-            "decode_write_", "history_write_", "batch_index_", "pull_", "gpu_target_", "gc_", "read_tail_",
+            "delta_", "retire_", "decode_write_", "history_write_", "batch_index_", "pull_", "gpu_target_", "gc_", "read_tail_",
             "read_sealing_", "steady_itl_", "ttft_proxy_", "tpot_"))}
         row = dict(plan_id=report["plan_id"], status=report["status"], exclusions=report["exclusions"],
                    case=plan["case"], phase=phase, job=index, arm=arm, diagnostic=plan["diagnostic"],

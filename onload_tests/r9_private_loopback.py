@@ -37,9 +37,11 @@ class PrivateLoopback(Loopback):
         return self.client.prepare_private(items)
 
 
-def setup(mode="required"):
+def setup(mode="required", *, bound=False):
     sdk, kv = load_test_sdk(), PoolKV()
     opts = dict(namespace="private-loopback", profile=True, integrity_mode="standard")
+    if bound:
+        opts["expected_owner_id"] = "B"
     owner = sdk.HiSparseStore(kv, 4 << 20, **opts)
     reader = sdk.HiSparseStore(kv, 4 << 20, rh2d_mode=mode, **opts)
     staging = None if mode == "required" else np.zeros(65536, np.uint8)
@@ -49,20 +51,23 @@ def setup(mode="required"):
     return channel, reader
 
 
-def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, join=False, events=None):
+def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, join=False, events=None, delta=0, bound=False):
     if join and (not pooled or mode != "required"):
         raise ValueError("joined loopback needs direct pooled targets")
+    if delta:
+        batch = 0
     spec = ReplaySpec(requests=4, steps=steps, context_rows=8, layers=2, topk=4, hot_rows=4,
                       pattern="window", locality_rows=4)
     shape = KVShape(4, 1, 2, "float16", "split-kv")
-    with (patch.dict(os.environ, HISPARSE_PROFILE="1", HISPARSE_PULL_JOIN="0", HISPARSE_PRIVATE_TAIL_BYTES="8192",
+    with (patch.dict(os.environ, HISPARSE_PROFILE="1", HISPARSE_PULL_JOIN="0", HISPARSE_PRIVATE_TAIL_BYTES="0" if delta else "8192",
+                     HISPARSE_DELTA_LAYERS=str(delta), HISPARSE_DELTA_BOUND=str(int(bound)),
                      HISPARSE_PRIVATE_DATA_RECEIPT=str(int(data_receipt)), HISPARSE_SEAL_BORROW="1",
                      HISPARSE_DIRECT_ASYNC_SEAL="1", HISPARSE_ASYNC_SEAL_DEPTH="16" if batch else "0",
                      HISPARSE_SEAL_BATCH_PAGES=str(batch or 1), HISPARSE_READ_POLICY="exact"),
           patch("onload_tests.replay_targets._destination",
                 side_effect=lambda device, n, **kw: (torch.empty(n, dtype=torch.uint8),)),
           patch("onload_tests.replay_kv._validate_direct_destination"), direct_mock()):
-        channel, store = setup(mode)
+        channel, store = setup(mode, bound=bound)
         original = store.private_request
 
         def admit(*args, **kwargs):
@@ -94,18 +99,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--join-read", action="store_true", help="add pooled GPU READ per-request and joined controls")
+    parser.add_argument("--delta-layers", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument("--bound", action="store_true")
     args = parser.parse_args()
+    if args.bound and not args.delta_layers:
+        parser.error("--bound requires --delta-layers")
     if not 8 <= args.steps <= 256:
         parser.error("use 8..256 steps for this bounded fixture")
     for mode in ("staged", "required"):
-        for group in (0, 4):
+        for group in ((0,) if args.delta_layers else (0, 4)):
             for joined in ((False, True) if args.join_read and mode == "required" else (False,)):
-                stats, result, link = run(mode, batch=group, steps=args.steps, pooled=args.join_read, join=joined)
+                stats, result, link = run(mode, batch=group, steps=args.steps, pooled=args.join_read, join=joined,
+                                          delta=args.delta_layers, bound=args.bound)
                 print(json.dumps(dict(mode=mode, batch=group, joined=joined, trace=result["trace_id"],
                                       rows=stats["verified_decode_rows"], attention=stats["verified_attention_outputs"],
                                       selected_bytes=stats["selected_onload_bytes"],
                                       sealed_rows=stats.get("sealed_read_rows", 0),
                                       tail_bytes=stats["transfer"].get("read_tail_selected_bytes", 0),
+                                      step_delta=stats.get("step_delta"), retirement=stats.get("retirement"),
                                       physical_transport_verified=False, owner=link.server.stats(),
                                       **link.tx.stats()), sort_keys=True))
 

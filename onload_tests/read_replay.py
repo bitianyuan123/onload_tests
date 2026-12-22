@@ -6,7 +6,7 @@ from pathlib import Path
 
 PULL = ("pull-host", "pull-gpu")
 DIRECT = ("required", "pull-gpu")
-OPTIONS = ("HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN")
+OPTIONS = ("HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS")
 MATRICES = {"direct": ("staged", "required", "pull-gpu"),
             "full": ("staged", "packed", "pull-host", "required", "pull-gpu")}
 
@@ -59,12 +59,21 @@ def validate_policy(arm, opts, growing):
               and env.get("HISPARSE_REPLAY_GPU_POOL") == 1, "READ requires exact standard, a fixed target and one issuer")
     if arm == "packed":
         check(env.get("HISPARSE_PACKED_INTERVALS") == 1, "packed comparison requires packed intervals")
+    limit = env.get("HISPARSE_PULL_JOIN_REQUESTS", 0)
+    check(type(limit) is int and 0 <= limit < 1 << 31 and (not limit or (arm == "pull-gpu" and env.get("HISPARSE_PULL_JOIN"))),
+          "bounded READ groups require joined GPU READ")
     check(arm == "pull-gpu" or not any(env.get(k) for k in OPTIONS[1:]), "GPU READ controls on another arm")
 
 
-def capacity(workload, page_bytes, row_bytes):
+def capacity(workload, page_bytes, row_bytes, delta_layers=0):
     active = min(workload["max_active"], workload["requests"])
     layers = workload["layers"] * active
+    if delta_layers:
+        pages = (workload["context_rows"] + workload["page_rows"] - 1) // workload["page_rows"] * layers
+        groups = (workload["layers"] + delta_layers - 1) // delta_layers
+        return dict(objects=(pages + workload["steps"] * groups * active) * (2 if workload["layout"] == "split-kv" else 1),
+                    payload_bytes=pages * page_bytes + workload["steps"] * layers * row_bytes,
+                    hot_bytes=layers * workload["hot_rows"] * row_bytes)
     pages = (workload["context_rows"] + workload["steps"]) // workload["page_rows"] * layers
     return dict(objects=pages * (2 if workload["layout"] == "split-kv" else 1),
                 payload_bytes=pages * page_bytes, hot_bytes=layers * workload["hot_rows"] * row_bytes)
@@ -154,6 +163,16 @@ def pull_metrics(data, arm, env):
         check(not tx.get("pull_copy_ns") and
               _number(tx, "pull_joined_calls") == (_number(tx, "pull_calls") if env.get("HISPARSE_PULL_JOIN") in (1, "1") else 0),
               "GPU READ was staged or join policy inactive")
+    inferred = _number(tx, lane + "_inferred_cqes")
+    inferred_bytes = _number(tx, lane + "_inferred_bytes")
+    check(inferred <= tx[lane + "_completions"] and inferred <= inferred_bytes <= total
+          and bool(inferred) == bool(inferred_bytes), "inferred READ completion mismatch")
+    limit = int(env.get("HISPARSE_PULL_JOIN_REQUESTS", 0))
+    check(_number(data, "pull_join_request_limit") == limit, "READ join limit drift")
+    if limit:
+        check(0 < _number(data, "pull_join_peak_requests") <= limit
+              and _number(data, "pull_join_groups") == tx["pull_joined_calls"]
+              and _number(data, "pull_join_requests") == tx["pull_joined_scopes"], "bounded READ join mismatch")
     later = data["cache_phases"]["later"]
     steady = _number(later, "pull_selected_bytes")
     check(0 < steady <= selected and 0 < _number(later, "pull_unique_bytes") <= steady
@@ -164,13 +183,15 @@ def pull_metrics(data, arm, env):
     metrics = {k: _number(tx, k) for k in ("read_tail_pages", "read_tail_selected_bytes",
                                           "read_sealing_pages", "read_sealing_bytes")}
     metrics.update(rails)
+    metrics.update((k, _number(data, k)) for k in ("pull_join_request_limit", "pull_join_groups",
+                                                   "pull_join_peak_requests", "pull_join_requests"))
     for prefix, fields in (("pull_", """prepare_calls prepared_objects prepare_ns prepare_rpc_ns import_ns
             prepare_publish_ns live_objects peak_objects history_prepare_calls history_prepared_objects
             history_prepare_ns write_prepare_calls write_prepared_objects write_prepare_ns demand_prepare_calls
             binds bind_ns bind_hits bind_remaps selected_bytes unique_bytes plan_ns lookup_and_queue_ns copy_ns
             calls joined_calls joined_scopes retire_calls retired_objects retire_ns retire_rpc_ns
             bar1_window_hits bar1_registrations"""),
-            (lane + "_", """bytes wrs sges posts completions transfer_ns batches wr_plan_ns native_plans""")):
+            (lane + "_", """bytes wrs sges posts completions transfer_ns batches wr_plan_ns native_plans inferred_cqes inferred_bytes""")):
         for field in fields.split():
             metrics[prefix + field] = _number(tx, prefix + field)
     for field in """session_lock_ns reuse_ns post_ns cq_wait_ns cq_process_ns visible_ns cq_wait_calls

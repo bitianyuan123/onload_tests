@@ -104,6 +104,41 @@ class _Store:
 
 
 class PoolTests(TestCase):
+    def test_straddling_page_window_and_import_alias(self):
+        def register(base, n, guard):
+            region = _region(n)
+            region.descriptor = str(base)
+            return region
+
+        def importer(wire, n):
+            region = _region(n)
+            region.base, region.size = int(wire), n
+            return region
+
+        p = self.pool(4, overlap_segments=True, register=register, importer=importer)
+        for ref, pos in zip(p.refs, [0, PAGE - 32, PAGE + 64, PAGE * 2 - 32]):
+            p.kv.map_page(ref, offset=pos, size=4*PAGE)
+        self.assertEqual(p.add([0])["segments"][0][1], PAGE)
+        manifest = p.prepare([1])
+        self.assertEqual(manifest["segments"][0][1], 2*PAGE)
+        manifest["bindings"][0][2] = 0
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            p.peer.install(manifest, [p.refs[1]])
+        manifest["bindings"][0][2] = PAGE - 32
+        p.peer.install(manifest, [p.refs[1]])
+        self.assertFalse(p.add([2])["segments"])
+        self.assertEqual(p.add([3])["segments"][0][1], 2*PAGE)
+        self.assertEqual(p.peer.source_bytes, (PAGE, 2*PAGE, 2*PAGE))
+        p.owner.retire(p.peer.retire(p.refs))
+
+    def test_overlap_still_charges_both_registrations(self):
+        p = self.pool(2, overlap_segments=True, max_registered_bytes=2*PAGE)
+        p.kv.map_page(p.refs[0], offset=0, size=3*PAGE)
+        p.kv.map_page(p.refs[1], offset=PAGE - 32)
+        p.prepare([0])
+        with self.assertRaisesRegex(BufferError, "budget"):
+            p.prepare([1])
+
     def pool(self, count=3, **kwargs):
         pool = _Store(count, **kwargs)
         self.addCleanup(pool.close)

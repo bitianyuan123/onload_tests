@@ -70,30 +70,43 @@ class PrivateOwnerReadControl(_PrivateRequests, OwnerReadControl):
 
     def _authorize_private(self, identities):
         started = perf_counter_ns()
-        keys, groups = [], defaultdict(list)
+        keys, indices_to_fetch, groups = [], [], defaultdict(list)
         sources = {name: self._source(name) for name in dict.fromkeys(row[3] for row in self._rows)}
         for i, (_, _, _, name, op_id) in enumerate(self._rows):
             store = sources[name].store
-            keys.append(store._key("intent" if store._data_receipt else "receipt", op_id))
+            if not op_id.startswith("hbd1:"):
+                keys.append(store._key("intent" if store._data_receipt else "receipt", op_id))
+                indices_to_fetch.append(i)
             groups[name].append(i)
-        items = [None] * len(keys)
-        records = []
+        items = [None] * len(self._rows)
+        records = [None] * len(items)
         before = perf_counter_ns()
         for first in range(0, len(keys), 1000):
             batch = keys[first:first + 1000]
             values = self._root._reader.get(batch)
             if len(values) != len(batch) or any(value is None for value in values):
                 raise PermissionError("missing private READ record")
-            records.extend(values)
+            for i, value in zip(indices_to_fetch[first:first + 1000], values, strict=True):
+                records[i] = value
             self._counts["record_get_calls"] += 1
         self._counts["record_get_ns"] += perf_counter_ns() - before
         for name, indices in groups.items():
             source = sources[name]
             refs = []
             for i in indices:
-                record = json.loads(records[i])
-                ref = source.store._private_intent_ref(self._rows[i][4], record)
-                if tuple(_public(ref)) != identities[i] or record != {"type": "object", "ref": ref.to_dict()}:
+                op = self._rows[i][4]
+                if records[i] is None:
+                    derive = getattr(source.store, "bound_ref", None)
+                    if not callable(derive):
+                        raise PermissionError("unsupported bound private READ")
+                    ref = derive(op)
+                    self._counts["bound_objects"] += 1
+                else:
+                    record = json.loads(records[i])
+                    ref = source.store._private_intent_ref(op, record)
+                    if record != {"type": "object", "ref": ref.to_dict()}:
+                        raise PermissionError("invalid private READ record")
+                if ref is None or tuple(_public(ref)) != identities[i]:
                     raise PermissionError("private READ identity differs from the stored record")
                 refs.append(ref)
             if source.token is None:

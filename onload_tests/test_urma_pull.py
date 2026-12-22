@@ -183,6 +183,22 @@ class SessionTests(unittest.TestCase):
         self.group.release.assert_not_called()
         self.assertEqual(self.quarantine, [self.session])
 
+    def test_provider_reports_no_success_length(self):
+        self.group.wait_completions.side_effect = lambda **kw: [replace(self.cq.pop(), completed_bytes=0)]
+        session = RegisteredReadSession(
+            self.group, rails=("a", "b"), source_bytes=128, destination_bytes=96, generation=1,
+            is_live=lambda g: g == 1, wait_reusable=self.fence, max_wr_bytes=4, queue_depth=2,
+            post_chain=3, zero_length_read_cqe=True)
+        result = session.read(((0, 0, 13),), generation=1)
+        self.assertEqual((result.nbytes, result.inferred_cqes, result.inferred_bytes), (13, 4, 13))
+        self.group.wait_completions.side_effect = lambda **kw: [replace(self.cq.pop(), completed_bytes=3)]
+        with self.assertRaises(DrainError):
+            session.read(((0, 0, 4),), generation=1)
+
+    def test_missing_length_rejected_by_default(self):
+        self.group.wait_completions.side_effect = lambda **kw: [replace(self.cq.pop(), completed_bytes=0)]
+        self.uncertain()
+
     def test_failed_rail(self):
         self.group.wait_completions.side_effect = lambda **kw: [replace(self.cq.pop(), status=7)]
         self.uncertain()

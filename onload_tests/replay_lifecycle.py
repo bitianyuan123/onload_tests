@@ -44,7 +44,7 @@ class ReplayLifecycle:
         self.disposals = []
         self.sweeps = []
         self.measure_cpu = False
-        self.writer = self.reaper = None
+        self.writer = self.reaper = self.retirement = None
 
     def configure(self, spec, max_active, batch_size, data, clock):
         if self.pending or self.retiring:
@@ -53,14 +53,21 @@ class ReplayLifecycle:
         self.measure_cpu = data.measure_cpu
         self.max_active = max_active
         if self.write_bytes:
+            group = min(batch_size, max_active)
+            readers = group if getattr(data.transfer, "scoped_reads", False) else min(group, data.io_workers)
+            delta = getattr(data, "delta", None)
             per_reader = min(spec.topk, self.pages) * self.shape.page_bytes
-            readers = min(batch_size, max_active)
-            if not getattr(data.transfer, "scoped_reads", False):
-                readers = min(readers, data.io_workers)
+            if delta is not None:
+                shard_group = delta.width * self.shape.row_bytes
+                per_reader = min(spec.topk, self.pages + spec.steps - 1) * max(self.shape.page_bytes, shard_group)
+                self.counts["delta_reserve_bytes"] = group * shard_group
             hint = self.store.window_bytes // 2 if data.cache is not None and (
                 data.hint != "none" or data.transfer.group_lookahead) else 0
             reserved = per_reader * readers
-            if hasattr(data, "writes"):
+            if delta is not None:
+                # Only one group holds SDK leases. Additional ring slots use the separate step scratch budget.
+                reserved += self.counts["delta_reserve_bytes"]
+            elif hasattr(data, "writes"):
                 reserved = max(reserved, 2 * max(data.writes.depth, 1) * self.shape.max_object_bytes)
                 depth = data.writes.seals.depth
                 reserved += min(depth * self.shape.max_object_bytes, self.store.window_bytes // 4)
@@ -75,10 +82,12 @@ class ReplayLifecycle:
                     self.writer = None
                 self.counts["history_window_bypasses"] += 1
         if self.close_depth and self.reaper is None:
-            self.reaper = ThreadPoolExecutor(1, thread_name_prefix="kv-retire")
+            self.retirement = getattr(data, "retirement", None)
+            self.reaper = self.retirement or ThreadPoolExecutor(1, thread_name_prefix="kv-retire")
 
     def before_admission(self, active):
-        while self.retiring and (active + len(self.retiring) >= self.max_active or self.retiring[0][1].done()):
+        limit = self.max_active + (self.close_depth if self.retirement else 0)
+        while self.retiring and (active + len(self.retiring) >= limit or self.retiring[0][1].done()):
             self._reap()
         self.counts["peak_accounted_requests"] = max(self.counts["peak_accounted_requests"],
                                                     active + len(self.retiring) + 1)
@@ -118,10 +127,18 @@ class ReplayLifecycle:
     def retire(self, state, close):
         while len(self.retiring) >= self.close_depth:
             self._reap()
-        self.retiring.append((state, self.reaper.submit(self._run, close, state)))
+        if self.retirement:
+            future = self.retirement.finish(state.scope, state.retire_bytes, state.retire_objects,
+                                            lambda: self._run(close, state))
+        else:
+            future = self.reaper.submit(self._run, close, state)
+        self.retiring.append((state, future))
         self.counts["retire_submitted"] += 1
-        self.counts["peak_retiring_bytes"] = max(self.counts["peak_retiring_bytes"],
-                                                len(self.retiring) * self.request_bytes)
+        if self.retirement:
+            self.counts["peak_retiring_bytes"] = self.retirement.stats()["peak_bytes"]
+        else:
+            self.counts["peak_retiring_bytes"] = max(self.counts["peak_retiring_bytes"],
+                                                    len(self.retiring) * self.request_bytes)
 
     def _reap(self):
         state, future = self.retiring[0]
@@ -141,6 +158,9 @@ class ReplayLifecycle:
             self.counts["retire_wait_ns"] += perf_counter_ns() - start
             if future.done():
                 self.retiring.popleft()
+        if getattr(state, "retire_probe_error", None) is not None:
+            self.counts["retire_probe_failures"] += 1
+            raise state.retire_probe_error
 
     def drain(self):
         with ExitStack() as cleanup:
@@ -149,7 +169,7 @@ class ReplayLifecycle:
 
     def close(self):
         with ExitStack() as cleanup:
-            for pool in (self.writer, self.reaper):
+            for pool in (self.writer, self.reaper if not self.retirement else None):
                 if pool is not None:
                     cleanup.callback(pool.shutdown, wait=True)
             self.drain()

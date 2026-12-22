@@ -215,6 +215,8 @@ class PullTransport:
                       completions=result.completions, transfer_ns=ns, batches=1,
                       wr_plan_ns=getattr(result, "plan_ns", 0),
                       native_plans=int(getattr(result, "native_plan", False)))
+        if getattr(result, "inferred_cqes", 0):
+            fields.update(inferred_cqes=result.inferred_cqes, inferred_bytes=result.inferred_bytes)
         if getattr(result, "timing", None):
             fields.update(result.timing)
         fields.update({f"rail_{i}_bytes": result.by_rail.get(rail, 0) for i, rail in enumerate(rails)})

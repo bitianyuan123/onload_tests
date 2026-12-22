@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from . import residency_counters as counters
 from .field_budget import Budget, Deferred, budget_args
-from . import read_replay
+from . import read_replay, step_policy
 from .replay_workload import ReplaySpec, _quantiles, request_latency_samples
 
 ARMS = ("hbm", "pinned", "ds-local", "staged", "required")
@@ -30,7 +30,7 @@ CASES = dict(origin={}, split=dict(layout="split-kv"),
                         cache_warmup_steps=1),
              capacity=dict(requests=8, steps=12, layers=40, context_rows=65536, page_rows=256, heads=8,
                            head_dim=128, hot_rows=64, topk=16, cache_warmup_steps=2))
-TUNABLE = counters.TUNING + read_replay.OPTIONS + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
+TUNABLE = step_policy.OPTIONS + counters.TUNING + read_replay.OPTIONS + ("HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
            "HISPARSE_SCOPED_READS", "HISPARSE_WRITE_PIPELINE", "HISPARSE_PRIVATE_TAIL_BYTES",
            "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_BATCH_ACQUIRE",
            "HISPARSE_DIRECT_DEPTH", "HISPARSE_DIRECT_CONCURRENT",
@@ -94,8 +94,9 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(isinstance(env, dict) and env.keys() <= set(TUNABLE) and
                 all(type(v) is int and v >= 0 for v in env.values()), "invalid tuning environment")
         read_replay.validate_policy(arm, opts, growing)
-        if case == "screen" and growing and rows > 1:
+        if case == "screen" and growing and rows > 1 and not env.get("HISPARSE_DELTA_LAYERS"):
             opts["env"] = env = {"HISPARSE_PRIVATE_TAIL_BYTES": active * work.layers * page, **env}
+        step_policy.validate(opts, args, width)
         require(env.get("HISPARSE_DIRECT_DEPTH", 1) in (1, 2, 4, 8), "unsupported direct depth")
         require(env.get("HISPARSE_WRITE_PIPELINE", 0) in (0, 1, 2, 4), "unsupported write depth")
         publish_layers = env.get("HISPARSE_PUBLISH_LAYERS", 1)
@@ -206,13 +207,13 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
             require(tail >= page * (work.layers * active + depth), "reserve room for pending direct seals")
         require(growing or not (tail or env.get("HISPARSE_WRITE_PIPELINE")), "write optimizations need decode_writeback")
         if growing and arm in read_replay.DIRECT:
-            require(work.context_rows % rows == 0 and (rows == 1 or tail >= page * work.layers * active),
+            require(work.context_rows % rows == 0 and (env.get("HISPARSE_DELTA_LAYERS") or rows == 1 or tail >= page * work.layers * active),
                     "direct replay needs page-aligned history and room for all private tails")
         if env.get("HISPARSE_DIRECT_DEPTH", 1) > 1:
             require(arm == "required" and not opts["host_cache_bytes"] and env.get("HISPARSE_DIRECT_CONCURRENT") == 1,
                     "concurrent RH2D requires confirmed CQ isolation and no host cache")
         require(all(env.get(k, 0) in (0, 1) for k in TUNABLE if k not in (
-            *counters.SPARSE_TUNING, *counters.STAGED_TUNING,
+            "HISPARSE_PULL_JOIN_REQUESTS", *step_policy.OPTIONS, *counters.SPARSE_TUNING, *counters.STAGED_TUNING,
             "HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_DIRECT_DEPTH",
             "HISPARSE_SEAL_TRACE_LIMIT", "HISPARSE_SEAL_BATCH_PAGES", "HISPARSE_SEAL_BATCH_POLLS", "HISPARSE_SEAL_NX_WORKERS", "HISPARSE_TAIL_ARENA",
             "HISPARSE_ASYNC_SEAL_WORKERS", "HISPARSE_ASYNC_SEAL_DEPTH", "HISPARSE_PACK_MAX_COPIES", "HISPARSE_PACK_REUSE_BYTES",
@@ -233,13 +234,15 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require((workers == 1 and cq == "serial") or (fill == "dualreg" and cq in ("exclusive", "per_group")),
                 "parallel fill needs explicit CQ ownership")
         tuning[arm] = opts
+    pull_widths = {tuning[arm]["env"].get("HISPARSE_DELTA_LAYERS", 0) for arm in arms if arm in read_replay.PULL}
+    require(len(pull_widths) <= 1, "READ arms need the same write grouping")
     jobs = [["check", a] for a in arms]
     for i in range(rounds):
         order = arms if i == 0 else arms[::-1] if i == 1 else arms[i-1:] + arms[:i-1]
         jobs.extend([[f"r{i+1}", a] for a in order])
     return dict(schema=1, case=case, arms=arms, workload=args, policies=tuning, pinned_copy=pinned_copy,
                 diagnostic=diagnostic, rounds=rounds, jobs=jobs, row_bytes=width, request_kv_bytes=size,
-                **({"read_capacity": read_replay.capacity(args, page, width)} if set(arms).intersection(read_replay.PULL) else {}),
+                **({"read_capacity": read_replay.capacity(args, page, width, next(iter(pull_widths)))} if set(arms).intersection(read_replay.PULL) else {}),
                 history_bytes=active * maximum, hot_bytes=active * work.layers * work.hot_rows * width,
                 **(dict(system_interval_ms=system_interval_ms) if system_interval_ms else {}),
                 **(dict(final_kv_bytes_per_request=maximum,
@@ -347,7 +350,7 @@ def validate(run, p, phase, arm):
         require(data["decode_written_rows"] == written and data["decode_written_bytes"] == written * p["row_bytes"]
                 and data["final_kv_bytes_per_request"] == p["final_kv_bytes_per_request"]
                 and data["decode_source_peak_bytes"] == p["decode_source_bytes"], "missing incremental writeback")
-        if arm in DS_ARMS:
+        if arm in DS_ARMS and not p["policies"][arm]["env"].get("HISPARSE_DELTA_LAYERS"):
             require(data.get("decode_commits", 0) + data.get("decode_tail_updates", 0)
                     == written * (2 if args["layout"] == "split-kv" else 1)
                     and data["transfer"]["write_selected_bytes"] == data["decode_written_bytes"]
@@ -508,6 +511,8 @@ def validate(run, p, phase, arm):
                 if "decode_" + key in data:
                     result["decode_" + key[:-2] + "ms"] = data["decode_" + key] / 1e6
                     result["history_" + key[:-2] + "ms"] = (data["sdk"][key] - data["decode_" + key]) / 1e6
+    if arm in DS_ARMS:
+        result.update(step_policy.audit(data, p["policies"][arm]["env"], args, replay))
     if run.get("session_wall_ns"):
         result["tokens_per_s_with_teardown"] = count * 1e9 / run["session_wall_ns"]
     for key in (("onload", "attention", "layer", "writeback") if growing else ("onload", "attention", "layer")):
@@ -589,7 +594,10 @@ def compare(directory):
     if any(row.get("steady_all_hot") for group in rows.values() for row in group):
         notes.append("All steady lookup batches were cache hits in at least one trial. Verify cold reads separately.")
     if p["workload"].get("decode_writeback"):
-        notes.append("Growing history with synthetic new KV. Direct mode reads unpublished private tails locally.")
+        if any(opts["env"].get("HISPARSE_DELTA_LAYERS") for opts in p["policies"].values()):
+            notes.append("Growing synthetic KV. Step writes wait for all group receipts and READ grants.")
+        else:
+            notes.append("Growing history with synthetic new KV. Direct mode reads unpublished private tails locally.")
     if "required" in p["arms"] and not next(iter(shared))[-1]:
         notes.append("No steady misses. Only the warmup can demonstrate the direct path.")
     if any(r.get("attention_deferred_layers") for group in rows.values() for r in group):

@@ -55,7 +55,7 @@ def _abort_group(entries):
             cleanup.callback(tail.transfer.store.abort, lease)
 
 
-def _commit_group(entries, nx_pool, trace):
+def _commit_group(entries, nx_pool, trace, *, defer_reads=False):
     store = entries[0][0].transfer.store
     begin = perf_counter_ns()
     try:
@@ -66,13 +66,20 @@ def _commit_group(entries, nx_pool, trace):
                 kwargs["profile_out"] = trace["sdk"] = {}
             refs = store.commit_sealed_batch([lease for _, lease, _ in entries], executor=nx_pool, **kwargs)
         except (OSError, RuntimeError):
-            refs = []
-            for tail, lease, _ in entries:
-                ref = tail.transfer.store.query_commit(lease.op_id)
-                if (getattr(ref, "op_id", None) != lease.op_id or ref.size != tail.size
-                        or ref.digest != sha256(tail.data).hexdigest()):
-                    raise
-                refs.append(ref)
+            refs = [None] * len(entries)
+            by_scope = {}
+            for i, (tail, lease, _) in enumerate(entries):
+                by_scope.setdefault(tail.transfer.store, []).append((i, lease.op_id))
+            for scope, batch in by_scope.items():
+                query = getattr(scope, "query_commits", None)
+                ids = [op for _, op in batch]
+                found = query(ids) if callable(query) else [scope.query_commit(op) for op in ids]
+                for (index, op), ref in zip(batch, found, strict=True):
+                    tail = entries[index][0]
+                    if (getattr(ref, "op_id", None) != op or ref.size != tail.size
+                            or ref.digest != sha256(tail.data).hexdigest()):
+                        raise
+                    refs[index] = ref
             _abort_group(entries)
         if len(refs) != len(entries):
             raise RuntimeError("incomplete seal receipts")
@@ -82,7 +89,7 @@ def _commit_group(entries, nx_pool, trace):
             if ref.op_id != lease.op_id or ref.size != tail.size:
                 raise ValueError("mismatched seal receipt")
             tx.store._check_ref(ref)
-            if getattr(tx, "pull", None) is not None:
+            if not defer_reads and getattr(tx, "pull", None) is not None:
                 pulls.setdefault(tx.pull, []).append((tx.store, ref))
     except BaseException:
         _abort_group(entries)
