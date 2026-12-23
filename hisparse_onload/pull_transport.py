@@ -217,6 +217,7 @@ class PullTransport:
                       completions=result.completions, transfer_ns=ns, batches=1,
                       wr_plan_ns=getattr(result, "plan_ns", 0),
                       native_plans=int(getattr(result, "native_plan", False)),
+                      thread_issues=int(getattr(result, "thread_issue", False)),
                       native_issues=int(getattr(result, "native_issue", False)))
         if getattr(result, "inferred_cqes", 0):
             fields.update(inferred_cqes=result.inferred_cqes, inferred_bytes=result.inferred_bytes)

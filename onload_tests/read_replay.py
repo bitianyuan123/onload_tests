@@ -201,6 +201,8 @@ def pull_metrics(data, arm, env):
         for channel in ([lane, "pull_fill"] if fill else [lane]):
             check(_number(tx, channel + "_native_issues") == _number(tx, channel + "_batches") > 0,
                   "native READ issue coverage mismatch")
+            check(tx.get(channel + "_thread_issues", 0) == int(env.get("HISPARSE_READ_THREAD", 0)) *
+                  _number(tx, channel + "_batches"), "native READ worker coverage mismatch")
     inferred = _number(tx, lane + "_inferred_cqes")
     inferred_bytes = _number(tx, lane + "_inferred_bytes")
     check(inferred <= tx[lane + "_completions"] and inferred <= inferred_bytes <= total
@@ -234,7 +236,7 @@ def pull_metrics(data, arm, env):
             (lane + "_", """bytes wrs sges posts completions transfer_ns batches wr_plan_ns native_plans inferred_cqes inferred_bytes""")):
         for field in fields.split():
             metrics[prefix + field] = _number(tx, prefix + field)
-    for field in """session_lock_ns reuse_ns post_ns cq_wait_ns cq_process_ns visible_ns cq_wait_calls
+    for field in """thread_queue_ns thread_wall_ns thread_cpu_ns session_lock_ns reuse_ns post_ns cq_wait_ns cq_process_ns visible_ns cq_wait_calls
                     cq_polls cq_empty cq_nonempty cq_activity_waits""".split():
         name = lane + "_" + field
         if name in tx:
@@ -243,7 +245,7 @@ def pull_metrics(data, arm, env):
         metrics.update(pull_history_selected_bytes=selected-sealed_bytes, pull_sealed_selected_bytes=sealed_bytes)
     metrics.update((k, v) for k, v in tx.items() if type(v) is int and
                    (k.startswith(("row_", "pull_fill_", "pull_joined_")) or
-                    k.endswith(("_issuer_pack_ns", "_native_issues", "_native_plans"))))
+                    k.endswith(("_issuer_pack_ns", "_thread_issues", "_native_issues", "_native_plans"))))
     metrics.update(pull_sealed_demand_bytes=sealed_bytes, pull_total_wire_bytes=total + fill,
                    pull_wire_per_demand=(total + fill) / (selected + hits),
                    pull_steady_bytes=later[lane + "_bytes"], pull_rail_count=len(rails),

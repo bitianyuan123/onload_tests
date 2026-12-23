@@ -20,11 +20,14 @@ class DeltaOptions:
     nx_workers: int = 1
     bound: bool = False
     prepare_step: bool = False
+    workers: int = 1
 
     def __post_init__(self):
         if (type(self.layers) is not int or not 1 <= self.layers <= 256 or type(self.depth) is not int
                 or self.depth not in (1, 2, 4, 8) or type(self.budget) is not int or not 0 < self.budget < 1 << 63
                 or type(self.nx_workers) is not int or self.nx_workers not in (1, 2, 4, 8)
+                or type(self.workers) is not int or self.workers not in (1, 2, 4, 8)
+                or self.workers > self.depth or self.workers > 1 and (not self.prepare_step or self.nx_workers != 1)
                 or type(self.bound) is not bool or type(self.prepare_step) is not bool):
             raise ValueError("invalid step delta policy")
 
@@ -35,13 +38,14 @@ class DeltaOptions:
         prepare = os.getenv("HISPARSE_DELTA_PREPARE_STEP", "0")
         if bound not in ("0", "1") or prepare not in ("0", "1"):
             raise ValueError("invalid delta commitment mode")
+        workers = int(os.getenv("HISPARSE_DELTA_WORKERS", "1"))
         if not width:
-            if "1" in (bound, prepare):
+            if workers != 1 or "1" in (bound, prepare):
                 raise ValueError("bound writes and step preparation require step deltas")
             return None
         return cls(width, int(os.getenv("HISPARSE_DELTA_DEPTH", "2")),
                    int(os.getenv("HISPARSE_DELTA_BYTES", str(4 << 20))),
-                   int(os.getenv("HISPARSE_DELTA_NX_WORKERS", "1")), bound == "1", prepare == "1")
+                   int(os.getenv("HISPARSE_DELTA_NX_WORKERS", "1")), bound == "1", prepare == "1", workers)
 
 
 class StepJournal:
@@ -132,7 +136,7 @@ class StepWriter:
         self.copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
         self._nx = (ThreadPoolExecutor(options.nx_workers, thread_name_prefix="kv-step-nx")
                     if options.nx_workers > 1 else None)
-        self._pool = ThreadPoolExecutor(1, thread_name_prefix="kv-step")
+        self._pool = ThreadPoolExecutor(options.workers, thread_name_prefix="kv-step")
         self._slots, self._pending = [], deque()
         self._traces = []
         self._batch = self._current = None

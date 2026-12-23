@@ -19,7 +19,7 @@ from .test_residency_breakdown import _capture
 
 
 class DeltaTests(TestCase):
-    def writer(self, layers=2, width=1, budget=128):
+    def writer(self, layers=2, width=1, budget=128, workers=1):
         client = NativeKVFixture()
         root = fixture_store(4096, client=client)
         tx = PageTransfer(root)
@@ -27,7 +27,7 @@ class DeltaTests(TestCase):
         self.addCleanup(lambda: self.assertFalse(client.objects))
         for scope in scopes:
             self.addCleanup(scope.close)
-        writer = StepWriter(tx, DeltaOptions(width, budget=budget), layers=layers, parts=2, row_bytes=8,
+        writer = StepWriter(tx, DeltaOptions(width, budget=budget, workers=workers, prepare_step=workers > 1), layers=layers, parts=2, row_bytes=8,
                             hot_rows=8, device=torch.device("cpu"), verify=True)
         self.addCleanup(writer.close)
         rows = [(writer.journal(tx.for_store(scope.store)), 0, torch.arange(8, dtype=torch.uint8) + i)
@@ -75,6 +75,35 @@ class DeltaTests(TestCase):
                 journal.verify(0, [bytes(row), bytes(8)])
         with self.assertRaises(ValueError):
             writer.append(0, rows)
+
+    def test_later_group_can_finish_first_without_early_visibility(self):
+        for fail in (False, True):
+            writer, rows = self.writer(workers=2)
+            finished = Event()
+            original = writer._commit
+            def reorder(slot, batch, group, *args):
+                if group == 0:
+                    if not finished.wait(2):
+                        raise TimeoutError("commits did not overlap")
+                    if fail:
+                        raise RuntimeError("earlier group failed")
+                result = original(slot, batch, group, *args)
+                if group == 1:
+                    self.assertFalse(any(j.committed for j, *_ in rows))
+                    finished.set()
+                return result
+
+            with patch.object(writer, "_commit", reorder):
+                writer.append(0, rows)
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "earlier group"):
+                        writer.append(1, rows)
+                    self.assertFalse(any(j.committed for j, *_ in rows))
+                else:
+                    self.assertEqual(writer.append(1, rows), 8)
+                    for journal, _, row in rows:
+                        journal.verify(0, [bytes(row)] * 2)
+                self.assertTrue(finished.is_set())
 
     def test_lost_reply_reconciled_once_per_scope(self):
         writer, rows = self.writer(layers=1)

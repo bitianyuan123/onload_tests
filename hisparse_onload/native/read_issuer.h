@@ -140,6 +140,10 @@ PyObject *issue(PyObject *, PyObject *args) {
         hso_urma_range parts[HSO_URMA_CHAIN_MAX * HSO_URMA_MAX_READ_DST_SGE];
         const hso_urma_slice *sources[HSO_URMA_CHAIN_MAX];
         while (completed < posted || (!failed && posted < work.size())) {
+            bool prefetched = false;
+            int total = 0;
+            unsigned sweeps = 0;
+            Size pollStart = 0;
             for (auto &r : rails) {
                 while (!failed && r.next < r.indices.size() && r.outstanding < unsigned(depth)) {
                     if (own(PyObject_CallNoArgs(live)).get() != Py_True) {
@@ -165,8 +169,16 @@ PyObject *issue(PyObject *, PyObject *args) {
                         }
                         rc = post(r.binding->lane, sources, r.binding->destination,
                                   descriptors, n, parts, ranges, &accepted, &status);
+                        // Keep the GIL released between the final accepted post and first CQ sweep.
+                        if (!rc && accepted == n && posted + n == work.size()) {
+                            pollStart = clockNs();
+                            if (double(pollStart) / 1e9 < deadline) {
+                                prefetched = true;
+                                total = poll(queues.data(), queues.size(), capacity, spins, &sweeps);
+                            }
+                        }
                     }
-                    if (timed) postNs += clockNs() - start;
+                    if (timed) postNs += (prefetched ? pollStart : clockNs()) - start;
                     ++calls;
                     if (rc < 0 && !accepted) {
                         failed = 1;
@@ -182,15 +194,15 @@ PyObject *issue(PyObject *, PyObject *args) {
                 }
             }
             if (posted == completed) break;
-            auto start = timed ? clockNs() : 0;
-            int total;
+            auto start = prefetched ? pollStart : (timed ? clockNs() : 0);
             for (;;) {
-                remaining(deadline);
-                unsigned sweeps = 0;
-                {
+                if (!prefetched) {
+                    remaining(deadline);
+                    sweeps = 0;
                     ReleaseGIL allow;
                     total = poll(queues.data(), queues.size(), capacity, spins, &sweeps);
                 }
+                prefetched = false;
                 check(total >= 0 && sweeps && sweeps <= unsigned(spins + 1), "native READ CQ poll failed");
                 polls += Size(sweeps) * queues.size();
                 if (total) break;

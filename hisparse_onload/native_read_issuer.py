@@ -1,9 +1,12 @@
 """Session-local adapter for the registered A READ ABI."""
 
 import ctypes as C
+import os
+from threading import local
 
 from .urma_read_queue import RegisteredReadGroup
 
+_workers = local()
 _POST = b"hso_urma_post_read_vector_chain"
 _POLL = b"hso_urma_poll_many"
 
@@ -31,6 +34,8 @@ class NativeIssuer:
         bindings = tuple(getattr(q, "_capsules", (q._capsule,)) for q in queues)
         self._group = group
         self._issue = issue
+        self.threaded = os.getenv("HISPARSE_READ_THREAD", "0") == "1"
+        self.stats = {}
         self._bindings = bindings, tuple(starts or (0,))
         self._post, self._poll = _function(lib, _POST), _function(lib, _POLL)
         self._limits = min(depth, 65536), chain, len(queues[0]._events), group._spins, implicit, timing
@@ -42,8 +47,17 @@ class NativeIssuer:
         group = self._group
         if group._release_failed or not group._queues:
             raise RuntimeError("native READ group unavailable")
-        result = self._issue(*self._bindings, requests, self._post, self._poll, first, *self._limits,
-                             deadline, live, self._wait, cqe_error)
+        args = (*self._bindings, requests, self._post, self._poll, first, *self._limits,
+                deadline, live, self._wait, cqe_error)
+        if self.threaded:
+            from _hisparse_read_plan import open_worker, thread_issue
+            if not hasattr(_workers, "handle"):
+                _workers.handle = open_worker()
+            result, queue, wall, cpu = thread_issue(_workers.handle, args, self._limits[-1])
+            if self._limits[-1]:
+                self.stats.update(thread_queue_ns=queue, thread_wall_ns=wall, thread_cpu_ns=cpu)
+        else:
+            result = self._issue(*args)
         if group._counts is not None:
             posts, complete, sges = result[3:6]
             polls, nonempty, batches, waits = result[8:12]

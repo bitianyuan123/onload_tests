@@ -200,8 +200,13 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         multi = env.get("HISPARSE_SEAL_MULTI_PUBLISH", 0)
         arena = env.get("HISPARSE_TAIL_ARENA", 0)
         require(arena in (0, 1, 2) and (not arena or tail), "tail arena requires a budget")
+        delta_multi = bool(env.get("HISPARSE_DELTA_LAYERS") and multi)
+        if delta_multi:
+            require(env.get("HISPARSE_DELTA_NX_WORKERS", 1) == 1 and not env.get("HISPARSE_NATIVE_NX_BATCH")
+                    and (args["layout"] == "split-kv" or min(active, args["batch_size"]) > 1),
+                    "step multi-publish needs distinct keys and no competing NX path")
         require(1 <= group <= max(depth, 1) and 1 <= polls <= 64 and nx in (1, 2, 4, 8)
-                and (group > 1 or (polls == nx == 1 and not multi))
+                and (group > 1 or (polls == nx == 1 and (not multi or delta_multi)))
                 and (not multi or nx == 1) and (not env.get("HISPARSE_REPLAY_SEAL_FENCE") or depth),
                 "invalid grouped seal policy")
         if direct_seal:

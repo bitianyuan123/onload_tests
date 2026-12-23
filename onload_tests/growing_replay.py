@@ -327,7 +327,7 @@ class Incremental:
         data = super().stats()
         if self.delta is not None:
             data["step_delta"] = dict(self.delta.counts, layers=self.delta.width, depth=self.delta.options.depth,
-                                      nx_workers=self.delta.options.nx_workers, bound=self.delta.options.bound,
+                                      workers=self.delta.options.workers, nx_workers=self.delta.options.nx_workers, bound=self.delta.options.bound,
                                       prepare_step=self.delta.options.prepare_step)
         data["residency_timings"]["writeback_ns"] = _quantiles(self.write_times)
         for name, values in self.write_groups.items():
@@ -345,6 +345,7 @@ class Incremental:
                 history = self.history_sdk[key]
                 if history > data["sdk"][key]:
                     raise RuntimeError("scope write measurements exceed total")
+                data["history_" + key] = history
                 data["decode_" + key] = data["sdk"][key] - history
             if data["transfer"].get("tail_used_bytes"):
                 raise RuntimeError("private tails not retired")

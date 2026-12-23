@@ -92,6 +92,30 @@ class TestMappedHistory(unittest.TestCase):
         self.assertEqual(scope.store.window_used, 0)
         scope.close()
 
+    def test_device_address_binding_preserves_order_and_shared_leases(self):
+        import ctypes
+
+        pool = MappedHistoryPool(device="cpu", budget_bytes=4 * PAGESIZE)
+        scope = fixture_store(4 * PAGESIZE).private_request()
+        a, b = scope.put("a", b"first"), scope.put("b", b"second")
+        with self.assertRaises(ValueError):
+            pool.bind_addresses(scope.store, [])
+        batch = pool.bind_addresses(scope.store, [b, a])
+        alias = pool.bind_addresses(scope.store, [b])
+        self.assertEqual([ctypes.string_at(p, n) for p, n in zip(batch.addresses, (6, 5))], [b"second", b"first"])
+        self.assertEqual(pool.stats()["mapped_history_table_bytes"], 0)
+        self.assertEqual(pool.stats()["mapped_history_plan_bytes_per_side"], 0)
+        batch.close()
+        self.assertEqual(batch.addresses, ())
+        self.assertEqual(ctypes.string_at(alias.addresses[0], 6), b"second")
+        self.assertEqual(scope.store.window_used, 6)
+        with self.assertRaises(BufferError):
+            scope.close()
+        alias.close()
+        self.assertEqual(pool.stats()["mapped_history_leases"], 0)
+        self.assertEqual(pool.stats()["mapped_history_registered_bytes"], 0)
+        scope.close()
+
     def test_partial_registration_rolls_back_and_releases_all(self):
         pool, scope, refs, _, _ = self.fixture()
         before = []

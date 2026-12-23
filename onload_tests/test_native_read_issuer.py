@@ -50,7 +50,37 @@ class NativeIssuerTests(unittest.TestCase):
             stripe_threshold_bytes=threshold, batch_routing=routing,
             zero_length_read_cqe=implicit, stats=OwnerQueueStats())
 
-    def test_joined_growing_replay_over_registered_native_queues(self):
+    @patch.dict(os.environ, HISPARSE_READ_THREAD="1")
+    def test_threaded_rejection_and_ambiguous_completions(self):
+        self.test_rejected_suffix_drains_prefix_and_session_remains_usable()
+        self.test_unknown_submission_bad_length_status_and_failed_visibility_retain_registration()
+
+    @patch.dict(os.environ, HISPARSE_READ_THREAD="1")
+    def test_worker_keeps_scope_and_rechecks_revocation(self):
+        from contextvars import ContextVar
+        from threading import get_ident
+        token = ContextVar("token")
+        token.set(7)
+        threads = set()
+
+        def live(generation):
+            threads.add(get_ident())
+            return token.get() == generation
+
+        session = self.session(2, live=live, chain=1)
+        for _ in range(10):
+            result = session.read([(0, 0, 0, 12)], generation=7)
+            self.assertTrue(result.thread_issue)
+            self.assertGreater(result.timing["thread_cpu_ns"], 0)
+            self.assertEqual(len(threads - {get_ident()}), 1)
+        session.close()
+        self.test_revoked_during_submission_drains_accepted_only()
+
+    @patch.dict(os.environ, HISPARSE_READ_THREAD="1")
+    def test_threaded_joined_growing_read(self):
+        self.test_joined_growing_replay_over_registered_native_queues(threaded=True)
+
+    def test_joined_growing_replay_over_registered_native_queues(self, threaded=False):
         from hisparse_onload.ops import _bytes
         from .r9_private_loopback import PrivateLoopback, run
         from .read_replay import pull_metrics
@@ -70,7 +100,7 @@ class NativeIssuerTests(unittest.TestCase):
         with patch.object(PrivateLoopback, "bind", bind):
             for mode, arm in (("staged", "pull-host"), ("required", "pull-gpu")):
                 data, _, link = run(mode, pooled=True, join=True, delta=2, queue=True)
-                metrics = pull_metrics(data, arm, dict(HISPARSE_PULL_JOIN=1, HISPARSE_NATIVE_READ=1))
+                metrics = pull_metrics(data, arm, dict(HISPARSE_PULL_JOIN=1, HISPARSE_NATIVE_READ=1, HISPARSE_READ_THREAD=int(threaded)))
                 self.assertEqual(data["verified_attention_outputs"], 96)
                 self.assertEqual(data["verified_decode_rows"], 96)
                 self.assertEqual(metrics["pull_demand_prepare_calls"], 0)

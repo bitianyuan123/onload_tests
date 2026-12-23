@@ -37,6 +37,7 @@ class ReadResult:
     inferred_cqes: int = 0
     inferred_bytes: int = 0
     native_issue: bool = False
+    thread_issue: bool = False
 
 
 def _plan(spans, source_bytes, destination_bytes, rails, max_wr_bytes, max_dst_sge, threshold,
@@ -155,6 +156,9 @@ class RegisteredReadSession:
         self._timing = timing == "1"
         self._issuer = None
         issuer = os.getenv("HISPARSE_READ_ISSUER", "python")
+        worker = os.getenv("HISPARSE_READ_THREAD", "0")
+        if worker not in ("0", "1") or worker == "1" and issuer != "native":
+            raise ValueError("READ thread requires a native issuer")
         if issuer == "native":
             from .native_read_issuer import NativeIssuer
             self._issuer = NativeIssuer(group, self._starts, self._depth, self._chain, self._implicit_length, self._timing)
@@ -289,7 +293,7 @@ class RegisteredReadSession:
             timing.update(visible_ns=perf_counter_ns() - start, post_ns=post_ns, cq_wait_ns=wait_ns,
                           cq_process_ns=process_ns, cq_wait_calls=batches, cq_polls=polls,
                           cq_nonempty=nonempty, cq_empty=polls - nonempty, cq_activity_waits=waits,
-                          issuer_pack_ns=pack_ns)
+                          issuer_pack_ns=pack_ns, **self._issuer.stats)
         self._remaining(deadline)
         if failure == 1:
             return PostRejected(f"native READ suffix rejected: {status}")
@@ -299,7 +303,8 @@ class RegisteredReadSession:
             raise DrainError("incomplete native READ")
         by_rail = {name: n for name, n in zip(self._rails, moved, strict=True) if n}
         return ReadResult(sum(moved), count, sges, calls, completed, by_rail,
-                          self._planned_natively, plan_ns, timing, inferred, inferred_bytes, native_issue=True)
+                          self._planned_natively, plan_ns, timing, inferred, inferred_bytes, native_issue=True,
+                          thread_issue=self._issuer.threaded)
 
     def _queue_snapshot(self):
         snapshot = getattr(self._group, "queue_stats", None)

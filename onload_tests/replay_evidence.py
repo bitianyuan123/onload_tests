@@ -25,7 +25,7 @@ _SHARED_REPLAY_VARIABLES = ("HISPARSE_REPLAY_GC_POLICY", "HISPARSE_READ_TIMING",
                             "HISPARSE_REPLAY_OBSERVE_EVERY", "HISPARSE_REPLAY_FENCE_LAYERS",
                             "DATASYSTEM_CLIENT_URMA_EVENT_MODE")
 _TUNING_VARIABLES = (
-    *_SHARED_REPLAY_VARIABLES, *TUNING, *step_policy.OPTIONS, *fusion_policy.OPTIONS, "HISPARSE_READ_ISSUER", "HISPARSE_READ_PLANNER", "HISPARSE_ROW_ENGINE", "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS",
+    "DATASYSTEM_ASYNC_RELEASE_BATCH", *_SHARED_REPLAY_VARIABLES, *TUNING, *step_policy.OPTIONS, *fusion_policy.OPTIONS, "HISPARSE_READ_ISSUER", "HISPARSE_READ_PLANNER", "HISPARSE_ROW_ENGINE", "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS",
     "HISPARSE_LIVE_MANIFEST_BYTES", "HISPARSE_SCOPED_READS", "HISPARSE_PRIVATE_TAIL_BYTES",
     "HISPARSE_PUBLISH_WORKERS", "HISPARSE_PUBLISH_LAYERS", "HISPARSE_CLOSE_BATCH_SIZE", "HISPARSE_ASYNC_CLOSE_DEPTH",
     "HISPARSE_ASYNC_WRITE_BYTES", "HISPARSE_CACHE_BATCH", "HISPARSE_WRITE_PIPELINE",
@@ -118,7 +118,7 @@ def _runtime_identity(store):
         code[extension] = _file_sha(spec.origin) if spec and spec.origin else None
     # Optional route modules are lazily imported. Fingerprint the installed package in both modes.
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
-    for name in ("joined_staging", "miss_queue", "mapped_history", "mapped_history_kernels", "native_read_issuer",
+    for name in ("bound_history", "indexer_queue", "stream_signal", "joined_staging", "miss_queue", "mapped_history", "mapped_history_kernels", "native_read_issuer",
                  "row_cache", "row_io", "row_directory", "row_policy", "pull_transport", "pull_native", "private_read", "pull_control", "read_segments", "bar1_read",
                  "urma_pull", "urma_read_queue", "urma_read_segments", "private_tail", "step_delta", "retirement", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
                  "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill", "packed_reads",

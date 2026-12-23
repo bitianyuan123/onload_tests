@@ -6,6 +6,9 @@
 #include <vector>
 #include <ctime>
 #include <functional>
+#include <condition_variable>
+#include <thread>
+#include <unistd.h>
 #include "urma_io.h"
 
 namespace {
@@ -46,6 +49,7 @@ Size number(PyObject *item) {
 }
 
 #include "read_issuer.h"
+#include "read_worker.h"
 #include "joined_plan.h"
 
 struct Span { Size src, dst, n; };
@@ -250,6 +254,64 @@ PyObject *plan(PyObject *, PyObject *args) {
     }
 }
 
+Ref groupRecords(const char *bytes, Py_ssize_t size, int pageRows, int history, int hot) {
+    auto pages = own(PyDict_New());
+    auto journal = own(PyList_New(0));
+    for (Py_ssize_t i = 0; i < size; i += 8) {
+        int32_t row, slot;
+        memcpy(&row, bytes + i, 4);
+        memcpy(&slot, bytes + i + 4, 4);
+        check(row >= 0 && slot >= 0 && slot < hot, "invalid compact queue pair");
+        PyObject *group = journal.get();
+        if (row < history) {
+            auto key = own(PyLong_FromLong(row / pageRows));
+            group = PyDict_GetItemWithError(pages.get(), key.get());
+            if (!group) {
+                if (PyErr_Occurred()) throw Error{};
+                auto list = own(PyList_New(0));
+                if (PyDict_SetItem(pages.get(), key.get(), list.get()) < 0) throw Error{};
+                group = list.get();
+            }
+            row %= pageRows;
+        }
+        auto pair = own(Py_BuildValue("(ii)", row, slot));
+        if (PyList_Append(group, pair.get()) < 0) throw Error{};
+    }
+    return own(PyTuple_Pack(2, pages.get(), journal.get()));
+}
+
+PyObject *splitBatch(PyObject *, PyObject *args) {
+    Py_buffer data{};
+    int pitch, width, hot, pageRows;
+    PyObject *bound;
+    if (!PyArg_ParseTuple(args, "y*iiiiO", &data, &pitch, &width, &hot, &pageRows, &bound)) return nullptr;
+    struct Release { Py_buffer *p; ~Release() { PyBuffer_Release(p); } } release{&data};
+    try {
+        auto b = length(bound);
+        check(b && pitch > width && pitch <= 65552 && width > 0 && width <= 65536 && hot > 0 &&
+              pageRows > 0 && data.len > 0 && data.len % (8 * pitch) == 0 && data.len / (8 * pitch) == b,
+              "invalid batch geometry");
+        auto result = own(PyList_New(b));
+        auto base = static_cast<const char *>(data.buf);
+        Py_ssize_t empty = 0, total = 0;
+        for (Py_ssize_t i = 0; i < b; ++i) {
+            auto p = base + i * 8 * pitch;
+            int32_t header[2];
+            memcpy(header, p, 8);
+            int n = header[0];
+            check(header[1] == 0 && n >= 0 && n <= std::min(hot, width), "invalid or conflicting device miss plan");
+            Size history = number(PySequence_Fast_GET_ITEM(bound, i));
+            check(history <= INT_MAX, "invalid history length");
+            auto groups = groupRecords(p + 8, n * 8, pageRows, int(history), hot);
+            auto item = own(Py_BuildValue("(iOO)", n, PyTuple_GET_ITEM(groups.get(), 0), PyTuple_GET_ITEM(groups.get(), 1)));
+            PyList_SET_ITEM(result.get(), i, item.release());
+            total += n;
+            empty += !n;
+        }
+        return Py_BuildValue("(Onn)", result.get(), total, empty);
+    } catch (const Error &) { return nullptr; }
+}
+
 PyObject *splitMisses(PyObject *, PyObject *args) {
     Py_buffer data{};
     int pageRows, history;
@@ -261,37 +323,103 @@ PyObject *splitMisses(PyObject *, PyObject *args) {
     try {
         check(pageRows > 0 && history >= 0 && data.len % 8 == 0 && data.len <= 65536 * 8,
               "invalid compact queue buffer");
-        auto pages = own(PyDict_New());
-        auto journal = own(PyList_New(0));
-        auto *bytes = static_cast<const char *>(data.buf);
-        for (Py_ssize_t i = 0; i < data.len; i += 8) {
-            int32_t row, slot;
-            memcpy(&row, bytes + i, 4);
-            memcpy(&slot, bytes + i + 4, 4);
-            check(row >= 0 && slot >= 0, "invalid compact queue pair");
-            PyObject *group = journal.get();
-            if (row < history) {
-                auto key = own(PyLong_FromLong(row / pageRows));
-                group = PyDict_GetItemWithError(pages.get(), key.get());
-                if (!group) {
-                    if (PyErr_Occurred()) throw Error{};
-                    auto list = own(PyList_New(0));
-                    if (PyDict_SetItem(pages.get(), key.get(), list.get()) < 0) throw Error{};
-                    group = list.get();
-                }
-                row %= pageRows;
-            }
-            auto pair = own(Py_BuildValue("(ii)", row, slot));
-            if (PyList_Append(group, pair.get()) < 0) throw Error{};
-        }
-        return PyTuple_Pack(2, pages.get(), journal.get());
+        return groupRecords(static_cast<const char *>(data.buf), data.len, pageRows, history, INT_MAX).release();
     } catch (const Error &) {
         return nullptr;
     }
 }
 
+PyObject *waitSignal(PyObject *, PyObject *args) {
+    Py_buffer view{};
+    long long expected;
+    int spins, timeout;
+    if (!PyArg_ParseTuple(args, "y*Lii", &view, &expected, &spins, &timeout)) return nullptr;
+    struct Release { Py_buffer *p; ~Release() { PyBuffer_Release(p); } } release{&view};
+    auto *word = static_cast<const uint32_t *>(view.buf);
+    if (view.len < 4 || reinterpret_cast<uintptr_t>(word) % alignof(uint32_t) ||
+        expected <= 0 || expected > UINT32_MAX || spins < 1 || spins > 65536 ||
+        timeout < 1 || timeout > 10000000) {
+        PyErr_SetString(PyExc_ValueError, "invalid stream completion word or wait budget");
+        return nullptr;
+    }
+    Size polls = 1, sleeps = 0;
+    if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != expected) {
+        bool expired = false;
+        {
+            ReleaseGIL allow;
+            Size deadline = clockNs() + Size(timeout) * 1000;
+            for (;;) {
+                ++polls;
+                if (__atomic_load_n(word, __ATOMIC_ACQUIRE) == expected) break;
+                if (polls > unsigned(spins) || (polls & 63) == 0) {
+                    if (clockNs() >= deadline) { expired = true; break; }
+                }
+                if (polls > unsigned(spins)) {
+                    timespec interval{0, 5000};
+                    nanosleep(&interval, nullptr);
+                    ++sleeps;
+                } else {
+#if defined(__aarch64__)
+                    __asm__ volatile("yield");
+#elif defined(__x86_64__)
+                    __builtin_ia32_pause();
+#endif
+                }
+            }
+        }
+        if (expired) {
+            PyErr_SetString(PyExc_TimeoutError, "GPU miss publication timed out");
+            return nullptr;
+        }
+    }
+    return Py_BuildValue("(KK)", (unsigned long long)polls, (unsigned long long)sleeps);
+}
+
+PyObject *indexRows(PyObject *, PyObject *args) {
+    Py_buffer data{};
+    int pitch, width, grouped;
+    if (!PyArg_ParseTuple(args, "y*iip", &data, &pitch, &width, &grouped)) return nullptr;
+    struct Release { Py_buffer *b; ~Release() { PyBuffer_Release(b); } } release{&data};
+    try {
+        check(width > 0 && width <= 65536 && pitch > width && pitch <= 65544 &&
+              data.len > 0 && data.len % (16 * pitch) == 0, "invalid indexer mailbox");
+        auto out = own(PyList_New(0));
+        auto p = static_cast<const char *>(data.buf);
+        Py_ssize_t total = 0;
+        for (Py_ssize_t i = 0; i < data.len; i += 16 * pitch) {
+            long long header[2];
+            memcpy(header, p + i, 16);
+            if (header[0] == -2) {
+                PyErr_SetString(PyExc_IndexError, "invalid request index");
+                throw Error{};
+            }
+            check(header[0] >= 0 && header[0] <= width, "invalid indexer count");
+            auto batch = grouped ? own(PyList_New(header[0])) : Ref{};
+            for (long long j = 0; j < header[0]; ++j) {
+                long long pair[2];
+                memcpy(pair, p + i + (j + 1) * 16, 16);
+                if (grouped) {
+                    auto row = own(Py_BuildValue("(LL)", pair[0], pair[1]));
+                    PyList_SET_ITEM(batch.get(), j, row.release());
+                } else {
+                    auto row = own(Py_BuildValue("(LLL)", header[1], pair[0], pair[1]));
+                    if (PyList_Append(out.get(), row.get()) < 0) throw Error{};
+                }
+            }
+            if (grouped && PyList_Append(out.get(), batch.get()) < 0) throw Error{};
+            total += header[0];
+        }
+        return Py_BuildValue("(On)", out.get(), total);
+    } catch (const Error &) { return nullptr; }
+}
+
 PyMethodDef methods[] = {
+    {"wait_signal", waitSignal, METH_VARARGS, nullptr},
+    {"index_rows", indexRows, METH_VARARGS, nullptr},
+    {"split_batch", splitBatch, METH_VARARGS, nullptr},
     {"split_misses", splitMisses, METH_VARARGS, nullptr},
+    {"open_worker", openWorker, METH_NOARGS, nullptr},
+    {"thread_issue", threadIssue, METH_VARARGS, nullptr},
     {"issue", issue, METH_VARARGS, nullptr},
     {"plan", plan, METH_VARARGS, nullptr},
     {"joined_plan", joined_plan, METH_VARARGS, nullptr},

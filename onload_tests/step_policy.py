@@ -2,7 +2,7 @@
 
 OPTIONS = tuple("HISPARSE_" + name for name in """
     DELTA_LAYERS DELTA_DEPTH DELTA_BYTES DELTA_NX_WORKERS DELTA_BOUND DELTA_PREPARE_STEP
-    RETIRE_BYTES RETIRE_BATCH RETIRE_MAX_US RETIRE_RETRIES""".split())
+    RETIRE_BYTES RETIRE_BATCH RETIRE_MAX_US RETIRE_RETRIES HISTORY_BOUND DELTA_WORKERS""".split())
 
 
 def check(valid, reason):
@@ -16,8 +16,17 @@ def validate(opts, work, row_bytes):
     check(capacity < 1 << 63 and 1 <= env.get("HISPARSE_RETIRE_BATCH", 64) <= 500
           and env.get("HISPARSE_RETIRE_MAX_US", 2000) <= 1_000_000
           and env.get("HISPARSE_RETIRE_RETRIES", 1) <= 8
-          and (capacity or not any(k in env for k in OPTIONS[7:])), "invalid retirement policy")
+          and (capacity or not any(k in env for k in OPTIONS[7:10])), "invalid retirement policy")
     width = env.get("HISPARSE_DELTA_LAYERS", 0)
+    history = env.get("HISPARSE_HISTORY_BOUND", 0)
+    check(history in (0, 1) and (not history or width and env.get("HISPARSE_PRIVATE_DATA_RECEIPT") == 1
+          and env.get("HISPARSE_INTEGRITY_MODE") == 1 and work["context_rows"] % work["page_rows"] == 0
+          and not env.get("HISPARSE_ASYNC_WRITE_BYTES")),
+          "bound history requires synchronous admission, private data receipts and standard integrity")
+    workers = env.get("HISPARSE_DELTA_WORKERS", 1)
+    check(workers in (1, 2, 4, 8) and (workers == 1 or width and env.get("HISPARSE_DELTA_PREPARE_STEP")
+          and env.get("HISPARSE_DELTA_NX_WORKERS", 1) == 1 and workers <= env.get("HISPARSE_DELTA_DEPTH", 2)
+          and workers <= (work["layers"] + width - 1) // width), "invalid concurrent delta writer policy")
     if not width:
         check(not any(k in env for k in OPTIONS[1:4]) and not env.get("HISPARSE_DELTA_BOUND")
               and not env.get("HISPARSE_DELTA_PREPARE_STEP"),
@@ -56,7 +65,8 @@ def audit(data, env, work, replay):
         groups = (work["layers"] + width - 1) // width
         objects = groups * count * (2 if work["layout"] == "split-kv" else 1)
         bound = bool(env.get("HISPARSE_DELTA_BOUND"))
-        check(delta["layers"] == width and delta["depth"] == env.get("HISPARSE_DELTA_DEPTH", 2)
+        check(delta.get("workers", 1) == env.get("HISPARSE_DELTA_WORKERS", 1)
+              and delta["layers"] == width and delta["depth"] == env.get("HISPARSE_DELTA_DEPTH", 2)
               and delta["nx_workers"] == env.get("HISPARSE_DELTA_NX_WORKERS", 1) and delta["bound"] is bound
               and delta["peak_groups"] <= delta["depth"] and delta["scratch_bytes"] <= delta["peak_scratch_bytes"] <= env.get("HISPARSE_DELTA_BYTES", 4 << 20)
               and delta["ack_steps"] == count and delta["ack_batches"] == batches and delta["groups"] == batches * groups,
@@ -77,6 +87,20 @@ def audit(data, env, work, replay):
               and (not bound or (data["decode_write_bound_bytes"] == delta["bytes"]
                                  and not data.get("decode_write_intent_set_keys")
                                  and not data.get("decode_write_receipt_set_keys"))), "bound commit protocol mismatch")
+        if env.get("HISPARSE_HISTORY_BOUND"):
+            expected = work["requests"] * work["layers"] * (work["context_rows"] // work["page_rows"])
+            expected *= 2 if work["layout"] == "split-kv" else 1
+            check(work["context_rows"] % work["page_rows"] == 0 and expected > 0
+                  and data.get("history_write_bound_objects") == expected
+                  and 0 < data.get("history_write_confirm_bytes", 0) == data.get("history_write_bound_bytes")
+                  and not data.get("history_write_intent_set_keys")
+                  and not data.get("history_write_receipt_set_keys"), "unconfirmed or unbound history")
+        if env.get("HISPARSE_SEAL_MULTI_PUBLISH"):
+            multi = sum(n for size, n in replay["batches_by_size"].items()
+                        if int(size) * (2 if work["layout"] == "split-kv" else 1) > 1)
+            stages = 1 + int(not bound) + int(not env.get("HISPARSE_PRIVATE_DATA_RECEIPT"))
+            check(data.get("decode_write_multi_publish_calls", 0) == multi * groups * stages > 0,
+                  "delta fixed-owner multi-publish count mismatch")
         result.update(("delta_" + k, int(v)) for k, v in delta.items())
     if retirement:
         r = retirement

@@ -10,7 +10,7 @@ from .replay_diagnose import diagnose
 from .step_policy import check
 
 
-def _batch(rows, origin, width):
+def _batch(rows, origin, width, workers=1):
     first, last = rows[0], rows[-1]
     start, end = first["start_ns"], last["end_ns"]
     check(all(r["requests"] and [(q["request_id"], q["step"]) for q in r["requests"]] ==
@@ -31,11 +31,13 @@ def _batch(rows, origin, width):
                                 - sample["step_prepare_ns"])
     check(sample["write_other_ns"] >= 0, "overlapping foreground clocks")
     previous = start
+    intervals = []
     for index, g in enumerate(groups):
         times = [g[k + "_ns"] for k in ("issued", "worker", "copied", "leased", "start", "commit", "prepared")]
-        check(g["group"] == index and start <= times[0] <= times[-1] <= end and previous <= times[1]
+        check(g["group"] == index and start <= times[0] <= times[-1] <= end and (workers > 1 or previous <= times[1])
               and times == sorted(times), "unordered worker timestamps")
         previous = times[-1]
+        intervals.extend(((times[1], 1), (times[-1], -1)))
         sample.update(objects=g["objects"], payload_bytes=g["payload_bytes"],
                       queue_ns=times[1]-times[0], d2h_wait_ns=times[2]-times[1],
                       lease_ns=times[3]-times[2], commit_ns=times[5]-times[4],
@@ -45,6 +47,13 @@ def _batch(rows, origin, width):
         for key in ("write_data_set_ns", "write_confirm_ns", "write_intent_set_ns", "write_intent_verify_ns",
                     "write_metadata_prepare_ns", "write_checksum_ns", "write_queue_ns"):
             sample[key] += g["sdk"].get(key, 0)
+    active, last_t = 0, start
+    for t, change in sorted(intervals):
+        if active > 1:
+            sample["parallel_worker_ns"] += t - last_t
+        active += change
+        check(active <= workers, "too many active delta workers")
+        last_t = t
     return dict(start_offset_ns=start-origin, first_step=first["requests"][0]["step"], **sample)
 
 
@@ -65,7 +74,7 @@ def profile(run, trace):
             check(row["layer"] == len(pending), "invalid batch order")
             pending.append(row)
             if len(pending) == layers:
-                sample = _batch(pending, origin, meta["layers"])
+                sample = _batch(pending, origin, meta["layers"], meta.get("workers", 1))
                 for k in ("groups", "objects", "payload_bytes", "requests"):
                     over[k] += sample[k]
                 if all(q["step"] >= warm for q in row["requests"]):

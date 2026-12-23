@@ -3,12 +3,16 @@ import os
 
 OPTIONS = ("HISPARSE_MISS_QUEUE_WIDTH", "HISPARSE_NATIVE_READ", "HISPARSE_JOIN_ROW_BYTES",
            "HISPARSE_JOIN_OVERLAP_GRANULE", "HISPARSE_JOIN_FILL_BPS", "HISPARSE_MAPPED_HISTORY_BYTES",
-           "HISPARSE_JOIN_SLOT_ALIGN", "HISPARSE_JOIN_ROW_SCATTER")
+           "HISPARSE_JOIN_SLOT_ALIGN", "HISPARSE_JOIN_ROW_SCATTER", "HISPARSE_READ_THREAD", "HISPARSE_MISS_SIGNAL")
 
 
 def validate(arm, opts, work):
     env = opts["env"]
-    width, native, size, granule, rate, mapped, align, scatter = (env.get(k, 0) for k in OPTIONS)
+    width, native, size, granule, rate, mapped, align, scatter, worker, signal = (env.get(k, 0) for k in OPTIONS)
+    if signal and (not width or not 1 <= signal <= 65536):
+        raise ValueError("invalid GPU miss signal budget")
+    if worker not in (0, 1) or worker and not native:
+        raise ValueError("READ thread requires native READ")
     if native not in (0, 1) or max(size, mapped, rate) >= 2**63:
         raise ValueError("invalid native issue or memory/rate budget")
     if scatter not in (0, 1) or scatter and not size:
@@ -80,6 +84,8 @@ def audit(data, env):
     if bool(tx.get("row_scatter_cuda_kernels")) != bool(moved and env.get("HISPARSE_JOIN_ROW_SCATTER")):
         raise ValueError("batched row scatter coverage mismatch")
     if queue:
+        if queue.get("signal_batches", 0) != (queue["batches"] if env.get("HISPARSE_MISS_SIGNAL") else 0):
+            raise ValueError("GPU queue signal coverage mismatch")
         if (queue["device"] != "cuda" or queue["width"] != width or queue["miss_rows"] != data["miss_rows"]
                 or queue["batches"] != data["attention_batches"] or queue["input_rows"] != data["topk_rows"]
                 or queue["record_bytes"] != 8 * (queue["requests"] + queue["miss_rows"])):

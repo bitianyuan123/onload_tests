@@ -113,8 +113,10 @@ class DeferredSeals:
             raise ValueError("invalid async seal depth or worker count")
         self.batch = int(os.getenv("HISPARSE_SEAL_BATCH_PAGES", "1"))
         self.max_polls = int(os.getenv("HISPARSE_SEAL_BATCH_POLLS", "1"))
+        seal_multi = (os.getenv("HISPARSE_SEAL_MULTI_PUBLISH") == "1"
+                      and (self.depth or not int(os.getenv("HISPARSE_DELTA_LAYERS", "0"))))
         if (not 1 <= self.batch <= max(self.depth, 1) or not 1 <= self.max_polls <= 64
-                or (self.batch == 1 and (self.max_polls != 1 or os.getenv("HISPARSE_SEAL_MULTI_PUBLISH") == "1"))):
+                or (self.batch == 1 and (self.max_polls != 1 or seal_multi))):
             raise ValueError("invalid seal batch size, depth or poll limit")
         self.nx_workers = int(os.getenv("HISPARSE_SEAL_NX_WORKERS", "1"))
         if self.nx_workers not in (1, 2, 4, 8) or (self.nx_workers > 1 and (

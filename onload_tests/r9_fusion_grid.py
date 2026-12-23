@@ -7,9 +7,32 @@ from . import read_replay, residency_matched as matched, residency_matrix as mat
 from .r9_step_grid import grid as write_grid
 
 
+def _write(case, work, common, strategy):
+    controls = write_grid(case, work, common)
+    if strategy in controls:
+        return controls[strategy]
+    flags = {
+        "batch": dict(SEAL_MULTI_PUBLISH=1),
+        "batch-bound": dict(DELTA_BOUND=1, SEAL_MULTI_PUBLISH=1),
+        "both-bound": dict(DELTA_BOUND=1, HISTORY_BOUND=1),
+        "both-nx": dict(DELTA_BOUND=1, HISTORY_BOUND=1, DELTA_NX_WORKERS=4, PUBLISH_WORKERS=4),
+        "both-batch": dict(DELTA_BOUND=1, HISTORY_BOUND=1, SEAL_MULTI_PUBLISH=1),
+        "both-pipe": dict(DELTA_BOUND=1, HISTORY_BOUND=1, SEAL_MULTI_PUBLISH=1,
+                          DELTA_LAYERS=2, DELTA_PREPARE_STEP=1),
+        "both-concurrent": dict(DELTA_BOUND=1, HISTORY_BOUND=1, SEAL_MULTI_PUBLISH=1,
+                                DELTA_LAYERS=2, DELTA_PREPARE_STEP=1, DELTA_WORKERS=2),
+        "both-layers": dict(DELTA_BOUND=1, HISTORY_BOUND=1, SEAL_MULTI_PUBLISH=1,
+                            PUBLISH_LAYERS=4, PUBLISH_WORKERS=1),
+    }
+    if strategy not in flags:
+        raise ValueError("unknown write strategy")
+    return {arm: dict(opts, env={**opts["env"], **{"HISPARSE_" + k: v for k, v in flags[strategy].items()}})
+            for arm, opts in controls["group"].items()}
+
+
 def grid(case, work, *, write="group", shared=None, routes="pull", local=False, join_limit=2,
          row_bytes=1048576, fill_bps=268435456, granule=128, mapped_bytes=0):
-    base = write_grid(case, work, shared or {})[write]
+    base = _write(case, work, shared or {}, write)
     if set(base) != {"staged", "required"} or routes not in ("pull", "full"):
         raise ValueError("choose a common write policy and two or five remote routes")
     width = matrix.spec({**matrix.COMMON, **matrix.CASES[case], **work}).topk
@@ -17,7 +40,7 @@ def grid(case, work, *, write="group", shared=None, routes="pull", local=False, 
         raise ValueError("expected positive budgets, with local arm for mapping")
     variants = {}
 
-    def add(name, *, join=True, bound=0, native=False, queue=False, rows=False, overlap=False, mapped=False, scatter=True):
+    def add(name, *, join=True, bound=0, native=False, worker=False, signal=0, queue=False, rows=False, overlap=False, mapped=False, scatter=True):
         policies = {}
         for arm in (*(("ds-local",) if local else ()), *read_replay.MATRICES[routes]):
             source = base["required" if arm in read_replay.DIRECT else "staged"]
@@ -25,6 +48,10 @@ def grid(case, work, *, write="group", shared=None, routes="pull", local=False, 
             if arm in read_replay.PULL:
                 env.update(HISPARSE_PULL_JOIN=int(join), HISPARSE_PULL_JOIN_REQUESTS=bound,
                            HISPARSE_MISS_QUEUE_WIDTH=width if queue else 0, HISPARSE_NATIVE_READ=int(native))
+                if signal:
+                    env["HISPARSE_MISS_SIGNAL"] = signal
+                if worker:
+                    env["HISPARSE_READ_THREAD"] = 1
                 if rows:
                     env.update(HISPARSE_JOIN_ROW_BYTES=row_bytes,
                                HISPARSE_JOIN_OVERLAP_GRANULE=granule if overlap else 0,
@@ -42,11 +69,16 @@ def grid(case, work, *, write="group", shared=None, routes="pull", local=False, 
     add("native", native=True)
     add("queue", queue=True)
     add("queue-native", native=True, queue=True)
+    add("queue-signal", native=True, queue=True, signal=2048)
+    add("signal-worker", native=True, queue=True, signal=2048, worker=True)
+    add("queue-worker", native=True, queue=True, worker=True)
+    add("worker", native=True, worker=True)
     add("cache-legacy", rows=True, scatter=False)
     add("cache", rows=True)
     add("overlap", rows=True, overlap=True)
     add("native-overlap", rows=True, overlap=True, native=True)
     add("combined", native=True, queue=True, rows=True, overlap=True)
+    add("combined-worker", native=True, worker=True, queue=True, rows=True, overlap=True)
     if mapped_bytes:
         add("mapped", mapped=True)
         add("combined-mapped", native=True, queue=True, rows=True, overlap=True, mapped=True)

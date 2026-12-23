@@ -196,6 +196,7 @@ class ReplayKV:
             raise ValueError("local_copy must be packed or spans")
         self.local_pinned, self.local_copy, self.verify = local_pinned, local_copy, verify
         self.store, self.owner_id, self.consumer_id = store, owner_id, consumer_id
+        self.bound_history = store is not None and os.getenv("HISPARSE_HISTORY_BOUND") == "1"
         self.publish_workers, self.publish_layers, self.close_batch_size = 0, 1, 1
         if store is not None:
             supports_batch = callable(getattr(store, "put_batch", None))
@@ -349,7 +350,10 @@ class ReplayKV:
 
         before_build = self.counts["build_payload_ns"]
         start = perf_counter_ns()
-        if self.publish_pool is None:
+        if self.bound_history:
+            from hisparse_onload.bound_history import publish
+            refs, identities = publish(state.scope.store, items(), self.publish_pool)
+        elif self.publish_pool is None:
             refs = state.scope.put_batch(items())
         else:
             refs = state.scope.put_batch(items(), executor=self.publish_pool)
@@ -359,7 +363,8 @@ class ReplayKV:
         for index, ref in enumerate(refs):
             offset, i = divmod(index, parts)
             layer, page = divmod(first + offset, pages_per_layer)
-            if ref.op_id != f"{layer}/{page}/{i}":
+            expected = identities[index] if self.bound_history else f"{layer}/{page}/{i}"
+            if ref.op_id != expected:
                 raise RuntimeError("private KV batch returned an unexpected operation")
             state.pages[layer, page, i] = ref
         build = self.counts["build_payload_ns"] - before_build
@@ -409,9 +414,9 @@ class ReplayKV:
 
     def _write_history(self, state, request_id):
         n = (self.context_rows + self.shape.page_rows - 1) // self.shape.page_rows
-        if self.publish_workers:
+        if self.publish_workers or self.bound_history:
             limit = self.publish_layers * n
-            if self.publish_layers > 1:
+            if self.publish_layers > 1 or self.bound_history:
                 limit = min(limit, 256 // len(self.layouts), max(1, self.store.window_bytes // self.shape.page_bytes))
             if self.lifecycle and self.lifecycle.writer is not None:
                 limit = min(limit, self.lifecycle.write_bytes // self.shape.page_bytes)

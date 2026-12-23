@@ -6,6 +6,7 @@ from time import perf_counter_ns
 import torch
 
 from . import ops
+from .stream_signal import StreamSignal
 
 
 def _alias(lib, buf):
@@ -39,7 +40,6 @@ class MissQueue:
             self.device = self.tags.device
             self.stream = torch.cuda.current_stream(self.device)
             self.claims = torch.full((slots, hot_rows), 2**31-1, dtype=torch.int32, device=device)
-            self.event = torch.cuda.Event()
             lib = ops._native()
             if not hasattr(lib, "hisparse_queue_misses"):
                 raise RuntimeError("rebuild the R9 CUDA copy library with the miss queue")
@@ -47,6 +47,8 @@ class MissQueue:
             self.launch.argtypes = [ct.c_void_p]*5 + [ct.c_int]*6 + [ct.c_void_p]
             self.launch.restype = ct.c_int
             with torch.cuda.device(self.device):
+                self.signal = StreamSignal.configured(_alias, lib)
+                self.event = self.signal or torch.cuda.Event()
                 self.header, self.mail = _alias(lib, self.bounds), _alias(lib, self.out)
 
     def _check(self):
@@ -94,7 +96,7 @@ class MissQueue:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("host miss consumption requires eager execution")
 
-    def produce(self, plan, layer, bindings, *, upload=None):
+    def produce(self, plan, layer, bindings, *, upload=None, group=None):
         """plan[B,K,2] = logical row, HBM slot. Bindings give request slot and exclusive row limit."""
         self.validate(plan, layer, bindings)
         b = len(bindings)
@@ -116,17 +118,29 @@ class MissQueue:
                                    self.stream.cuda_stream):
                         raise RuntimeError("miss compaction launch failed")
                     self.event.record(self.stream)
-                    self.event.synchronize()
-            compact = []
-            for i in range(b):
-                count, error = map(int, self.host[i, 0])
-                if error or not 0 <= count <= min(plan.shape[1], self.hot):
-                    raise ValueError("invalid or conflicting device miss plan")
-                compact.append(self.host[i, 1:count+1])
-            n = sum(map(len, compact))
+                    submitted = perf_counter_ns()
+                    if self.signal:
+                        self.signal.wait(self.counts)
+                    else:
+                        self.event.synchronize()
+                    self.counts["ready_wait_ns"] += perf_counter_ns()-submitted
+            ready = perf_counter_ns()
+            if group is not None:
+                from _hisparse_read_plan import split_batch
+                compact, n, empty = split_batch(self.host[:b], self.pitch, plan.shape[1], self.hot, *group)
+                self.counts.update(native_batches=1, native_groups=b-empty)
+            else:
+                compact = []
+                for i in range(b):
+                    count, error = map(int, self.host[i, 0])
+                    if error or not 0 <= count <= min(plan.shape[1], self.hot):
+                        raise ValueError("invalid or conflicting device miss plan")
+                    compact.append(self.host[i, 1:count+1])
+                n = sum(map(len, compact))
+                empty = sum(not len(rows) for rows in compact)
             self.counts.update(batches=1, requests=b, input_rows=b * plan.shape[1], miss_rows=n,
-                               record_bytes=8*(b+n), empty=sum(not len(rows) for rows in compact),
-                               produce_ns=perf_counter_ns()-start)
+                               record_bytes=8*(b+n), empty=empty,
+                               produce_ns=ready-start, decode_records_ns=perf_counter_ns()-ready)
             return compact
         except BaseException:
             self.failed = True

@@ -26,10 +26,7 @@ class ReplayMisses:
                                   pin_memory=replay.device.type == "cuda")
         self.device = torch.empty_like(self.source, device=replay.device)
         self.counts = self.queue.counts
-        self.split = None
-        if os.getenv("HISPARSE_READ_PLANNER") == "native":
-            from _hisparse_read_plan import split_misses
-            self.split = split_misses
+        self.split = os.getenv("HISPARSE_READ_PLANNER") == "native"
 
     def fill(self, replay, layer, selections, stream):
         start = perf_counter_ns()
@@ -46,22 +43,25 @@ class ReplayMisses:
         trace = view.numpy()
         for i, s in enumerate(selections):
             trace[i, :, 0], trace[i, :, 1] = s.rows, s.slots
+        group = None
+        if self.split:
+            limits = [replay.context_rows if replay.requests[s.request_id].journal is not None else 2**31-1
+                      for s in selections]
+            group = replay.shape.page_rows, limits
         self.counts["replay_pack_ns"] += perf_counter_ns()-start
-        records = self.queue.produce(plan, layer, bindings, upload=view)
+        records = self.queue.produce(plan, layer, bindings, upload=view, group=group)
         success = False
         try:
             decode = perf_counter_ns()
             prepared = []
-            for s, rows in zip(selections, records, strict=True):
-                if len(rows) != len(s.misses) or replay.verify and tuple(map(tuple, rows.tolist())) != s.misses:
-                    raise AssertionError("device residency differs from the independent replay oracle")
-                if self.split and len(rows):
-                    journal = replay.requests[s.request_id].journal
-                    bound = replay.context_rows if journal is not None else 2**31-1
-                    pairs = GroupedMisses(len(rows), *self.split(rows, replay.shape.page_rows, bound))
-                    self.counts["native_groups"] += 1
-                else:
-                    pairs = rows.tolist()
+            for i, (s, rows) in enumerate(zip(selections, records, strict=True)):
+                pairs = GroupedMisses(*rows) if self.split else rows.tolist()
+                if len(pairs) != len(s.misses):
+                    raise AssertionError("wrong GPU miss count")
+                if replay.verify:
+                    raw = self.queue.host[i, 1:len(pairs)+1] if self.split else rows
+                    if tuple(map(tuple, raw.tolist())) != s.misses:
+                        raise AssertionError("device residency differs from the independent replay oracle")
                 prepared.append(replace(s, misses=pairs))
             self.counts["consume_ns"] += perf_counter_ns()-decode
             pages = replay._fill_scoped(layer, prepared, stream)

@@ -95,7 +95,7 @@ def _aliases(regions, payloads):
 class MappedHistoryPool:
     """For isolated, trusted SHM only. The CPU reference never registers real memory."""
 
-    def __init__(self, *, layouts, device, budget_bytes):
+    def __init__(self, *, layouts=None, device, budget_bytes):
         if type(budget_bytes) is not int or not 0 < budget_bytes < 1 << 63:
             raise ValueError("positive mapped history budget required")
         self.device = torch.device(device)
@@ -108,6 +108,22 @@ class MappedHistoryPool:
                 raise RuntimeError("mapped history needs the CUDA copy library with host registration")
         elif self.device.type != "cpu":
             raise ValueError("only CPU reference and CUDA supported")
+        self.layouts = ()
+        if layouts is not None:
+            self._configure_layouts(layouts)
+        self.timing = self.cuda and os.getenv("HISPARSE_READ_TIMING") == "1"
+        self.budget = budget_bytes
+        self._regions = []
+        self._lock = Lock()
+        self._counts = Counter(dict.fromkeys((
+            "registered_bytes", "peak_registered_bytes", "lease_bytes", "peak_lease_bytes",
+            "table_bytes", "peak_table_bytes", "leases", "registrations", "unregistrations",
+            "shm_leases", "acquire_ns", "register_ns", "table_ns", "gather_calls", "gather_rows",
+            "gather_bytes", "gather_submit_ns", "release_ns", "quarantined",
+            "timed_calls", "device_ns", "fence_ns", "plan_waits", "plan_wait_ns", "plan_bytes_per_side", "peak_plan_bytes_per_side",
+        ), 0))
+
+    def _configure_layouts(self, layouts):
         self.layouts = tuple(layouts)
         if not self.layouts:
             raise ValueError("mapped history layouts required")
@@ -128,17 +144,6 @@ class MappedHistoryPool:
         self.row_bytes = sum(seg[-1] for seg in self.segments)
         if max(self.slots, self.page_rows) >= 1 << 31 or self.width > 65535 * 1024 or len(targets) > 65535:
             raise ValueError("mapped history layout exceeds launch bounds")
-        self.timing = self.cuda and os.getenv("HISPARSE_READ_TIMING") == "1"
-        self.budget = budget_bytes
-        self._regions = []
-        self._lock = Lock()
-        self._counts = Counter(dict.fromkeys((
-            "registered_bytes", "peak_registered_bytes", "lease_bytes", "peak_lease_bytes",
-            "table_bytes", "peak_table_bytes", "leases", "registrations", "unregistrations",
-            "shm_leases", "acquire_ns", "register_ns", "table_ns", "gather_calls", "gather_rows",
-            "gather_bytes", "gather_submit_ns", "release_ns", "quarantined",
-            "timed_calls", "device_ns", "fence_ns", "plan_waits", "plan_wait_ns", "plan_bytes_per_side", "peak_plan_bytes_per_side",
-        ), 0))
 
     def _charge(self, name, amount):
         self._counts[name] += amount
@@ -203,6 +208,8 @@ class MappedHistoryPool:
 
     def bind(self, store, pages):
         """Bind immutable (layer, page, shard) refs only. Keep mutable tails outside the table."""
+        if not self.layouts:
+            raise ValueError("bind requires page layouts")
         keys = sorted(pages)
         parts = len(self.layouts)
         if (not keys or len(keys) >= 1 << 31 or any(len(k) != 3 or any(type(x) is not int or x < 0 for x in k)
@@ -214,6 +221,16 @@ class MappedHistoryPool:
         refs = [pages[key] for key in keys]
         if any(r.size != self.layouts[key[2]][0].page_bytes for key, r in zip(keys, refs)):
             raise ValueError("invalid mapped object size")
+        return self._bind_refs(store, refs, index_map)
+
+    def bind_addresses(self, store, refs):
+        """Return ordered lease-backed aliases. Drain all consumer streams before close()."""
+        refs = tuple(refs)
+        if not refs or any(type(r.size) is not int or r.size <= 0 for r in refs):
+            raise ValueError("expected nonempty immutable objects")
+        return self._bind_refs(store, refs, None)
+
+    def _bind_refs(self, store, refs, index_map):
         total = sum(r.size for r in refs)
         if total > self.budget:
             raise BufferError("history payload exceeds mapping budget")
@@ -241,6 +258,9 @@ class MappedHistoryPool:
                     self._regions.sort(key=lambda r: r.start)
                 self._counts["register_ns"] += perf_counter_ns() - started
                 self._counts["shm_leases"] += sum(g is not None for _, _, g in payloads)
+            if index_map is None:
+                binding.addresses = tuple(aliases)
+                return binding
             started = perf_counter_ns()
             binding.initialize(aliases)
             with self._lock:
@@ -272,6 +292,7 @@ class _History:
         self.ring = []
         self.sequence = self.plan_bytes = 0
         self.begin = None
+        self.addresses = ()
 
     def initialize(self, aliases):
         pool = self.pool
@@ -413,5 +434,6 @@ class _History:
                 pool._charge("plan_bytes_per_side", -self.plan_bytes)
                 pool._counts["release_ns"] += perf_counter_ns() - started
             self.leases.clear()
+            self.addresses = ()
             self.ring.clear()
             self.pages = self.layout = None
