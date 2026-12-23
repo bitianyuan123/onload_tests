@@ -1,6 +1,6 @@
 # R9 多请求 READ、GPU 缺行队列与本机映射
 
-[可执行的现场任务](r9-v10-field.md) · [开发机逐组记录](r9-read-fusion-cpu.jsonl) · [逐步提交和退役](r9-step-write.md) · [私有授权协议](r9-private-decode-read.md) · [页块与布局图册](../hisparse-r8-layout-atlas.html)
+[当前现场任务](r9-v11-field.md) · [v11 写回和设备页表](r9-v11-design.md) · [开发机逐组记录](r9-read-fusion-cpu.jsonl) · [逐步提交和退役](r9-step-write.md) · [私有授权协议](r9-private-decode-read.md) · [页块与布局图册](../hisparse-r8-layout-atlas.html)
 
 ## 1　需求与证据
 
@@ -177,4 +177,4 @@ stateDiagram-v2
 
 两套环境各通过 1,303 项 pytest 与 1,024 个子测试，25 项条件跳过，包括真实 CUDA、外部 Mooncake 和默认关闭的 Triton 解释器。另开 Triton 解释器复测映射，两版各 12 项通过、1 项真实 CUDA 跳过。vLLM 源码环境缺生成的版本模块，产生一条版本告警。host_copy 的 CTest 通过。CUDA 13 的 SM89 共享库离线构建通过。CUDA 12.8 直接构建遇到宿主 glibc 的 sinpi/cospi 声明冲突，使用临时兼容头屏蔽这两条重复声明后也编译通过。未修改系统头文件，12.8 原生工具链兼容性与设备执行仍待现场确认。Triton 设备页表内核通过 SM89 离线编译。现场任务的 11 段 Bash 已做语法检查，29 个运行配置完成离线参数解析与计划检查，未启动现场 provider。
 
-复现步骤、硬件前提、正式配对、异常注入和最终交付见[现场任务](r9-v10-field.md)。软件夹具对 128 步使用 CPU 版队列和规划器的组合控制实验。可选计数器未出现时，归档只对确知未启用的项填零。新代码尚无双机性能结论。
+复现步骤、硬件前提、正式配对、异常注入和最终交付见[v10 历史任务](r9-v10-field.md)。软件夹具对 128 步使用 CPU 版队列和规划器的组合控制实验。可选计数器未出现时，归档只对确知未启用的项填零。新代码尚无双机性能结论。

@@ -1,6 +1,8 @@
 # HiSparse on DataSystem
 
-**R9 v10 多请求 READ**　[当前现场任务](docs/compat/r9-v10-field.md) · [两条 Lab 路线的融合设计、接口和验证](docs/compat/r9-read-fusion.md) · [CPU 逐组记录](docs/compat/r9-read-fusion-cpu.jsonl)
+**R9 v11 写回与框架接入**　[本轮现场任务](docs/compat/r9-v11-field.md) · [v10 归档复核](docs/compat/r9-v10-return.md) · [实现与设计边界](docs/compat/r9-v11-design.md) · [CPU 逐组记录](docs/compat/r9-v11-cpu.jsonl)
+
+**R9 v10 多请求 READ**　[v10 历史任务](docs/compat/r9-v10-field.md) · [两条 Lab 路线的融合设计、接口和验证](docs/compat/r9-read-fusion.md) · [CPU 逐组记录](docs/compat/r9-read-fusion-cpu.jsonl)
 
 **R9 v9 写回**　[上一轮现场任务](docs/compat/r9-v9-field.md) · [逐步写入和退役](docs/compat/r9-step-write.md) · [直通实测与长尾分析](docs/compat/r9-v8-return.md) · [Lab V9 数据复核](docs/compat/r9-lab-v9-evidence.md)
 

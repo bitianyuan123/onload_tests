@@ -1,6 +1,6 @@
 # R9 私有 KV 的逐步确认、增量写入和异步退役
 
-> 本文保留原版本的验证范围。新一轮请使用 [v10 现场任务](r9-v10-field.md)和[多请求 READ 设计](r9-read-fusion.md)。
+> 本文保留原版本的验证范围。新一轮请使用 [v11 现场任务](r9-v11-field.md)和[写回与框架接入设计](r9-v11-design.md)。
 
 [现场任务](r9-v9-field.md) · [R9 v8 实测复核](r9-v8-return.md) · [Lab V9 实测复核](r9-lab-v9-evidence.md) · [封页基线](r9-seal-evidence.md) · [持续 READ 协议](r9-private-decode-read.md)
 

@@ -1,6 +1,6 @@
 # hisparse-lab 的 staged 路径与 R9 对照
 
-> 本文保留原版本的验证范围。新一轮请使用 [v10 现场任务](r9-v10-field.md)和[多请求 READ 设计](r9-read-fusion.md)。
+> 本文保留原版本的验证范围。新一轮请使用 [v11 现场任务](r9-v11-field.md)和[写回与框架接入设计](r9-v11-design.md)。
 
 [R9 落地设计与本地验证](r9-staged-design.md) · [现场验收](r9-staged-field.md)
 
