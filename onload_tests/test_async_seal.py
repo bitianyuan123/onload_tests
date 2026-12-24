@@ -25,6 +25,68 @@ class SealTests(TestCase):
         return self.tx.write(ident, b"cd", self.layout, self.layout, [(0, 1)], 4, tail_valid=3,
                              base_ref=partial, tail_exclusive=True, defer_seal=True)
 
+    def test_drain_store_leaves_other_pending_store_pinned(self):
+        other = self.store.private_request()
+        self.addCleanup(other.close)
+        with patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="32"):
+            alt = PageTransfer(other.store, profile=True)
+        ready, resume, installed = Event(), Event(), []
+        commit = self.writer.commit
+
+        def slow(lease):
+            ready.set()
+            self.assertTrue(resume.wait(4))
+            return commit(lease)
+
+        with patch.object(self.writer, "commit", slow):
+            try:
+                self.queue.submit(self.tail("slow"), "slow", installed.append)
+                self.assertTrue(ready.wait(3))
+                with patch.object(self, "tx", alt):
+                    self.queue.submit(self.tail("quick"), "quick", installed.append)
+                self.queue.drain_store(other.store)
+                self.assertEqual([r.op_id for r in installed], ["quick"])
+                self.assertEqual(self.queue.held, 4)
+                other.close()
+            finally:
+                resume.set()
+                self.queue.close()
+        self.assertEqual([r.op_id for r in installed], ["quick", "slow"])
+        self.assertFalse(self.store.window_used)
+
+    def test_backpressure_accepts_any_finished_seal(self):
+        from concurrent.futures import wait
+
+        allow_second, third, early = Event(), Event(), []
+        commit = self.writer.commit
+        installed = []
+
+        def ordered(lease):
+            if lease.op_id == "first":
+                early.append(third.wait(4))
+            elif lease.op_id == "second":
+                self.assertTrue(allow_second.wait(4))
+            return commit(lease)
+
+        def wake(futures, **options):
+            allow_second.set()
+            return wait(futures, **options)
+
+        with (patch.object(self.writer, "commit", ordered),
+              patch("hisparse_onload.async_seal.wait", wake)):
+            try:
+                for name in ("first", "second", "third"):
+                    self.queue.submit(self.tail(name), name, lambda ref: installed.append(ref.op_id))
+                self.assertEqual(installed, ["second"])
+                self.assertEqual(self.tx.stats()["seal_backpressure_waits"], 1)
+            finally:
+                allow_second.set()
+                third.set()
+                self.queue.close()
+        self.assertEqual(early, [True])
+        self.assertCountEqual(installed, ["first", "second", "third"])
+        self.assertFalse(self.store.window_used)
+
     def test_read_during_commit_and_out_of_order_install_on_caller(self):
         ready, resume = Event(), Event()
         receipts = []

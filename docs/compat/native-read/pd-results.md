@@ -61,7 +61,7 @@ flowchart TB
 | 设备映射 | 保留原 64 MiB 预算，`HISPARSE_DS_MAP_STRIDE_BYTES` 可改变单次注册覆盖范围，默认为 64 KiB 或更大的 OS 页。首次触及注册，之后命中复用 | `read_ds_map_register_ns` 包含在 prepare 内。关注 registrations、hits、evictions、fallback 及 pin 峰值。CUDA 不保证首批免注册 |
 | URMA 原池 | B 必须预注册。`DS_NATIVE_READ_REQUIRE_REGISTERED=1` 要求发起方已经注册对应目的段，未注册就拒绝。默认 0 可走原来的首次注册 | 查看首次和稳态注册、fallback、源与目标内存段身份。直读目标仍是主机窗口，后续 GPU 消费 mapped 内存，本轮没有 RH2D 直写 HBM |
 | 地址计划 | 保持会话锁保护，复用同键查找，借用只读授权，避免每区间复制实例字符串和 protobuf | `intervals`、冷键数、BIND 和查表 CPU 时间 |
-| 链与多路 | `DS_NATIVE_READ_CHAIN=1..32`，`DS_NATIVE_READ_PIPELINE=1..4`。每个分组先提交各 rail 的多条链再统一等待，默认 32 和 1 | `posts/wrs`、`post_ns`、`wait_ns`、实际各端口计数。多条链不保证多口参与 |
+| 链与多路 | `DS_NATIVE_READ_CHAIN=1..32`，`DS_NATIVE_READ_PIPELINE=1..4`。默认 32 和 1。深度大于 1 时默认逐链补发，REFILL=0 恢复整波等待 | `posts/wrs`、`post_ns`、`wait_ns`、实际各端口计数。多条链不保证多口参与 |
 | SGE | `DS_NATIVE_READ_DST_SGE=1..6`，默认 1。实测目标 provider 的 READ 只编码首个远端源 SGE，连续同段源可散布到多个目的，跨空洞继续拆 WR | `dst_sges/wrs`、字节与原计划一致。目的原本连续时可能已合并，开大上限不能保证收益 |
 | CQE | `DS_NATIVE_READ_GROUP_WAIT=1` 默认开启。每个 WR 保留独立事件与完成检查。32 位完成位和 32 位错误位在一个原子字中更新，最后一个完成唤醒整组。错误、超时和部分提交回到逐项核查 | `completion_groups`、`wrs==completed`、唤醒次数、单批 p99。减少软件等待次数，不改变硬件 CQE 数量 |
 | 写回 | 新页归 D。继承尾页首次追加可指定 `base_store`。索引页按块批量写或多层流水。可选异步封页仍要排空后公布 | 首次 CoW、非边界 mirror、封页、交接末端、回收分别计时。未写完的页不可作为完整公共前缀 |
@@ -72,14 +72,44 @@ flowchart TB
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `c9ed59ad1523` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `7aadf4b981de` | 开发机兼容验证，基于上游 `d880fd19a` |
-| vLLM | `codex/hisparse-extent-lease` | `db3f709f2e3e` | 联合页源与调度 |
-| SGLang | `codex/hisparse-extent-lease` | `9b68c4e8e806` | DSA disaggregation |
+| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `8e7c7e36de15` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `bdee4b636916` | 开发机兼容验证，基于上游 `d880fd19a` |
+| vLLM | `codex/hisparse-extent-lease` | `8bc8479159cc` | 联合页源与调度 |
+| SGLang | `codex/hisparse-extent-lease` | `8b82d47b83f7` | DSA disaggregation |
 | hisparse-lab | `codex/hisparse-native-read` | `73a1a4836210` | 沿用既有回放器，无新增生产进程 |
 | onload_tests | `codex/hisparse-extent-lease` | 本文所在提交 | 共享适配、验证和现场任务 |
 
-### 首次创建确认与封页的本地验证
+### 本次新增的共用会话实验
+
+`delivery-nr.log` 之后仍无新现场结果。原 `extent_decode.py` 的 D 进程彼此独立。本轮建立同一读会话的五组对照，详细原理见[多请求并发设计](pd-concurrency.md)。以下为两请求、每请求一个 64 页 Extent，A Worker 代理接口的 **Python SDK + 内存替身** 实验。每组先预热 8 步，再采样 128 步，正反序各一次。表中是合并 256 步的墙钟中位数，单位 µs。测试替身用信号量模拟 1 或 2 个并发名额，500 µs 为每次调用主动 sleep 的参数。真实线程调度会改变等待时间。未启动 DS 服务、网络、GPU 或模型。
+
+| SDK | 每请求缺行 | 注入等待 µs | 顺序 | 线程上限 1 | 线程上限 2 | 一次合批 | 并行分片 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| B089 | 1 | 0 | 147.3 | 241.1 | 233.0 | **101.3** | 175.5 |
+| B089 | 1 | 500 | 1287.8 | 1342.0 | 773.5 | **676.6** | 769.5 |
+| B089 | 16 | 0 | 465.1 | 582.3 | 584.8 | **418.4** | 544.8 |
+| B089 | 16 | 500 | 1624.5 | 1572.4 | 1036.1 | **1002.5** | 1102.8 |
+| 主线 | 1 | 0 | 146.7 | 238.1 | 240.3 | **106.4** | 206.4 |
+| 主线 | 1 | 500 | 1289.2 | 1340.5 | 775.5 | **676.5** | 744.3 |
+| 主线 | 16 | 0 | 470.5 | 591.0 | 586.1 | **422.8** | 546.6 |
+| 主线 | 16 | 500 | 1627.5 | 1572.7 | 1041.7 | **1005.3** | 1075.1 |
+
+两次独立调用的等待可以重叠。固定调用成本较高时，减少调用次数的收益更大。在 B089 每请求一行、注入等待 500 µs 时，线程上限从 1 提至 2 后，进程 CPU 中位数为 310.0 → 290.3 µs。一次合批为 125.2 µs，分片为 237.6 µs。单批不用提交第二次任务。该试验没有模拟带宽随传输量变化、SQ 拥塞或 CPU 与设备重叠，不足以给出现场分片阈值。保留并发 1、分片关闭的默认值，先测真实并发请求，再单独测大批分片。
+
+在 `docs/compat/pd-snapshot` 下运行 `python -B measure_shared_cpu.py`。两版原始记录在 `shared_cpu.json`，每行样本为墙钟和进程 CPU 纳秒。B089 使用 584 B/行，两请求每步分别取 1,168 或 18,688 B。字节核对和租约释放在计时外。
+
+| 本轮验证 | B089 | 主线 | 边界 |
+|---|---:|---:|---|
+| Python SDK | 191 通过 | 190 通过 | 新增 4 项各重复 50 轮。乱序完成、分片失败后排空、窗口和重复范围、开关边界 |
+| 原生会话 GTest | 24 通过 | 24 通过 | 新增 4 项各重复 200 轮，含控制操作和未确认目的缓冲 |
+| URMA 计划 GTest | 16 通过 | 14 通过 | 随机次序各重复 60 轮，含续发与部分失败。B089 测发送额度 |
+| ARMv9 + USE_URMA | 6 个单元 | 5 个单元 | pybind、Client、代理、传输封装与 Manager，另含 B089 Jetty。仅交叉语法验证 |
+| vLLM | 92 通过，11 子测试 | 同左 | 2 请求 × 2 层，Worker 和 Client 各一次 64 B 读，缺页拒绝 |
+| SGLang | 73 通过，1 跳过 | 同左 | 2 请求 × 2 层，12 B，模拟传输从 2 次降到 1 次。真实 Worker 跳过 |
+| 共享适配与 P/D 工具 | 68 项跳过 2，45 项跳过 1，14 项通过 | 同左 | 两组适配测试有重叠。阻塞请求 A，B 可独立封页退出 |
+| 五组对照命令行 | 两种读模式各正逆一轮 | 同左 | 内存替身、4 请求 × 16 行。全部校验通过。另有屏障强制重叠测试 |
+
+### 前版首次创建确认与封页的本地验证
 
 最后一次现场回传仍为 `delivery-nr.log`。下表来自 x86_64 内存替身、当前真实 SDK 和预生成的 1,024 页。E=64，每组 38,338,560 B，先各预热一次，再按 AB/BA 测八对。外层和内部均为同一线程的 thread_time_ns。写入含逻辑条目构造，独立测发布和领取。比例为每对 `1 − created/legacy` 的中位数。命令为在 `docs/compat/pd-snapshot` 运行 `python3 -B measure_creation.py`，原始值见同目录 `creation_cpu.json`。
 

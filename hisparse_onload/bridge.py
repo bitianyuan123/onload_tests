@@ -848,6 +848,12 @@ class PageTransfer:
 
     def _gather_scoped_chunk(self, chunk, stream, admissions=()):
         transfer, request_id, _ = chunk[0]
+        if self.profile and len(chunk) > 1:
+            targets = len({id(item[1]) for _, _, item in chunk})
+            if targets > 1:
+                with self._lock:
+                    self._counts["read_scoped_multi_target_chunks"] += 1
+                    self._counts["read_scoped_multi_targets"] += targets
         items = [entry[2] for entry in chunk]
         if all(entry[0] is transfer and entry[1] == request_id for entry in chunk):
             return transfer._gather_chunk(items, stream, request_id, admissions)

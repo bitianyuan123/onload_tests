@@ -5,6 +5,8 @@
 | 文件 | 用途 |
 |---|---|
 | `checkout.sh` | 在已存在的工作目录检出固定的 B089、vLLM、SGLang 与 Lab。已有目录须为相同提交且干净，脚本不会覆盖已有修改 |
+| `shared_decode.py`、`run_shared.sh`、`compare_shared.py` | 单进程共用 D 的原生读会话，分别测顺序、多线程串行、多线程并发、一次合批和并行分片。见[配置与验收](../native-read/pd-concurrency.md) |
+| `test_shared_decode.py`、`measure_shared_cpu.py`、`shared_cpu.json` | 屏障强制重叠验证与两请求 CPU 对照。注入的固定等待只用于区分并发收益和 Python 开销 |
 | `probe_creation.py` | 独立 Worker 冒烟，确认新建、重复、冲突和读回。要求已升级的 B089 |
 | `run_write_pairs.sh`、`compare_writes.py` | 同一 HSP4 场景交替执行 legacy、created、identity，核对真实创建证据、读回、封页时钟、授权和内容一致性。执行顺序与边界见[现场任务](../native-read/field.md) |
 | `measure_creation.py`、`creation_cpu.json` | 同一线程 CPU 时钟、八对写入。使用 SDK 及内存替身，不测网络或 Worker |
