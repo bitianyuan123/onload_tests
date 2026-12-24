@@ -1,5 +1,7 @@
 # R9 v13 ｜DataSystem 管理物理读租约
 
+> [v14 更新](r9-v14-design.md) 已在两版 DS 接入 Worker 授权与 Client 发起的 READ，较新分支已合入上游 d880fd19a。本文保留原版本的判断和对照路径。
+
 [上游变更和冲突](r9-upstream-boundaries.md) · [现场验收](r9-v13-field.md) · [原生 packed Get](r9-worker-read.md) · [GPU 主动 READ](r9-bar1-read.md) · [私有追加](r9-v12-design.md)
 
 ## 1　需求分析与判断
