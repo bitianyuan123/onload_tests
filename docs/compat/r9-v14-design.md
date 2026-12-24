@@ -1,5 +1,7 @@
 # R9 v14 ｜Worker 授权，客户端发起 URMA READ
 
+> [v15 更新](r9-v15-design.md) 增加了 B 端原池隔离分配与可选预注册，保留快照对照。新一轮现场验收使用 [v15 任务书](r9-v15-field.md)。
+
 [现场任务](r9-v14-field.md) · [回放计数](r9-v14-cpu.jsonl) · [v13 Worker READ](r9-v13-design.md) · [上游边界](r9-upstream-boundaries.md) · [聚合策略](r9-urma-aggregation.md) · [BAR1](r9-bar1-read.md) · [写回](r9-v12-design.md)
 
 ## 1　需求分析
