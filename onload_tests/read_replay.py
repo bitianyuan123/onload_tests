@@ -56,12 +56,18 @@ def validate_client_stats(tx, expected):
     if not expected:
         check(not stats, "unexpected DataSystem client READ grants")
         return
+    logical = stats.get("logical_bytes", stats.get("snapshot_bytes", 0))
+    partition = stats.get("partition_grants", 0)
     check(all(type(v) is int and v >= 0 for v in stats.values())
           and stats.get("enabled") == 1 and 1 <= stats.get("rails", 0) <= 4
           and stats.get("granted") == stats.get("released") == tx["pull_prepared_objects"] > 0
           and stats.get("prepare_calls", 0) >= tx["pull_prepare_calls"] > 0
           and stats.get("release_calls", 0) > 0 and stats.get("sdk_prepare_ns", 0) > 0
-          and 0 < stats["snapshot_bytes"] * stats["rails"] <= stats["registered_bytes"]
+          and 0 < logical * stats["rails"] <= stats["registered_bytes"]
+          and logical == stats.get("partition_bytes", 0) + stats.get("snapshot_bytes", 0)
+          and stats.get("preregistered", 0) <= partition <= stats["granted"]
+          and bool(partition) == bool(stats.get("partition_bytes"))
+          and (partition < stats["granted"]) == bool(stats.get("snapshot_bytes"))
           and 0 < stats["peak_registered_bytes"] <= stats["registered_bytes"]
           and not stats.get("prepare_errors") and not tx.get("pull_demand_prepare_calls")
           and all(stats.get(k) == 0 for k in ("live", "pending", "live_registered_bytes")),

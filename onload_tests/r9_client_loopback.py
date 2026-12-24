@@ -19,7 +19,8 @@ from .r9_pull_loopback import Loopback, PoolKV
 class ClientFixture(PoolKV):
     rail_count = 2
 
-    def __init__(self):
+    def __init__(self, source="snapshot"):
+        self.source = source
         super().__init__()
         self.regions, self.imported = {}, set()
         self.events = []
@@ -41,14 +42,16 @@ class ClientFixture(PoolKV):
             self.serial += 1
             n = ((len(value) + PAGESIZE - 1) // PAGESIZE) * PAGESIZE
             base = self.serial << 24
-            self.regions[session, key] = (base, value)
+            partition = self.source != "snapshot"
+            self.regions[session, key] = (base, value if partition else memoryview(value).tobytes())
             rows = []
             for i in range(rails):
                 eid = bytes([1 + i]) * 16
                 segment = _WIRE.pack(eid, 2, i, base, n, 0x41, self.serial)
                 rows.append(dict(index=i, eid=eid, uasid=2, jetty_id=4, jetty_token=5, segment=segment))
             result.append(dict(key=key, size=len(value), owner="B", epoch=self.epoch, token=f"11111111-1111-1111-1111-{self.serial:012x}",
-                               version=self.serial, rails=rows))
+                               version=self.serial, rails=rows, read_partition=partition,
+                               preregistered=self.source == "prepared"))
         return result
 
     def release_direct_reads(self, keys, session, *, rails):
@@ -80,8 +83,8 @@ class ClientFixture(PoolKV):
     bind = Loopback.bind
 
 
-def setup(mode, *, bound=False, entries=4096, batch=128, group_retire=True):
-    sdk, kv = load_test_sdk(), ClientFixture()
+def setup(mode, *, bound=False, entries=4096, batch=128, group_retire=True, source="snapshot"):
+    sdk, kv = load_test_sdk(), ClientFixture(source)
     opts = dict(namespace="ds-client-loopback", profile=True, integrity_mode="standard")
     if bound:
         opts["expected_owner_id"] = "B"
@@ -89,7 +92,8 @@ def setup(mode, *, bound=False, entries=4096, batch=128, group_retire=True):
     store._hisparse_backend = "datasystem"
     imports = DirectImports(kv, max_bytes=4 << 20, max_registered_bytes=32 << 20,
                             max_entries=entries, max_segments=entries)
-    control = DirectControl(kv, kv, imports, batch_size=batch, group_retire=group_retire)
+    control = DirectControl(kv, kv, imports, batch_size=batch, group_retire=group_retire,
+                            read_source="partition" if source != "snapshot" else "snapshot")
     staging = None if mode == "required" else np.zeros(65536, np.uint8)
     tx = PullTransport(control, imports, kv.bind, staging=staging)
     store._hisparse_pull = tx
@@ -98,9 +102,9 @@ def setup(mode, *, bound=False, entries=4096, batch=128, group_retire=True):
     return channel, store
 
 
-def run(mode, steps, *, group_retire=True, **kwargs):
+def run(mode, steps, *, group_retire=True, source="snapshot", **kwargs):
     from functools import partial
-    with patch.object(replay, "setup", partial(setup, group_retire=group_retire)):
+    with patch.object(replay, "setup", partial(setup, group_retire=group_retire, source=source)):
         data, result, channel = replay.run(mode, pooled=True, join=True, steps=steps, **kwargs)
     tx = data["transfer"]
     assert not channel.kv.live and not channel.kv.regions
@@ -113,11 +117,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--ungrouped", action="store_true")
+    parser.add_argument("--source", choices=("snapshot", "partition", "prepared"), default="snapshot")
     args = parser.parse_args()
     for mode in ("staged", "required"):
-        data, _, _ = run(mode, args.steps, group_retire=not args.ungrouped)
+        data, _, _ = run(mode, args.steps, group_retire=not args.ungrouped, source=args.source)
         tx = data["transfer"]
-        print(json.dumps(dict(simulated=True, mode=mode, steps=args.steps, misses=data["miss_rows"],
+        print(json.dumps(dict(simulated=True, source=args.source, mode=mode, steps=args.steps, misses=data["miss_rows"],
                               **{k: v for k, v in tx.items() if k.startswith("pull_ds_") or "_rail_" in k})))
 
 

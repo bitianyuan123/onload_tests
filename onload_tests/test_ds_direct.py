@@ -45,6 +45,30 @@ class DirectTests(TestCase):
             self.assertEqual(counts["pull_ds_live_registered_bytes"], 0)
             self.assertEqual(kv.events, [("grant", 4), ("release", 3), ("release", 1)])
 
+    def test_partition_source_and_receipts(self):
+        for source in ("partition", "prepared"):
+            for mode in ("staged", "required"):
+                data, _, _ = run(mode, 12, source=source)
+                tx = data["transfer"]
+                validate_client_stats(tx, True)
+                self.assertEqual(tx["pull_ds_snapshot_bytes"], 0)
+                self.assertEqual(tx["pull_ds_partition_bytes"], tx["pull_ds_logical_bytes"])
+                self.assertEqual(tx["pull_ds_partition_grants"], tx["pull_ds_granted"])
+                self.assertEqual(tx["pull_ds_preregistered"], tx["pull_ds_granted"] if source == "prepared" else 0)
+                for key in ("logical_bytes", "partition_bytes", "partition_grants", "snapshot_bytes", "preregistered"):
+                    with self.assertRaises(ValueError):
+                        validate_client_stats(dict(tx, **{"pull_ds_" + key: 1 << 52}), True)
+
+    def test_wrong_source_revokes_before_import(self):
+        for wanted, other in (("partition", "snapshot"), ("snapshot", "prepared")):
+            link, store = setup("staged", source=wanted)
+            link.kv.source = other
+            with self.assertRaisesRegex(PermissionError, "memory source"):
+                link.tx.prepare(store, [store.put("wrong", b"bad")])
+            self.assertFalse(link.kv.regions or link.kv.imported)
+            self.assertEqual(link.kv.events, [("grant", 1), ("release", 1)])
+            link.tx.close()
+
     def test_scoped_decode_and_receipts(self):
         for mode in ("staged", "required"):
             data, _, _ = run(mode, 12)

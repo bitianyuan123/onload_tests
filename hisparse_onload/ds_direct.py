@@ -26,6 +26,8 @@ class _Lease:
 class _Grant(_Lease):
     ticket: int
     descriptor: bytes
+    partition: bool
+    prepared: bool
 
 
 class DirectImports(ReadPoolImports):
@@ -125,7 +127,7 @@ class DirectImports(ReadPoolImports):
 class DirectControl:
     """Worker owns physical lifetime. A capability is never reused across epochs or reopened."""
 
-    def __init__(self, reader, link, imports, *, batch_size=128, group_retire=True):
+    def __init__(self, reader, link, imports, *, batch_size=128, group_retire=True, read_source="any"):
         if (not callable(getattr(reader, "supports_direct_reads", None)) or reader.supports_direct_reads() is not True
                 or not all(callable(getattr(reader, f, None)) for f in ("prepare_direct_reads", "release_direct_reads"))):
             raise NotImplementedError("DataSystem SDK lacks direct READ admission")
@@ -135,6 +137,9 @@ class DirectControl:
         self.reader, self.link, self.imports = reader, link, imports
         if type(group_retire) is not bool:
             raise ValueError("group_retire must be boolean")
+        if read_source not in ("any", "partition", "snapshot"):
+            raise ValueError("select any, partition or snapshot as direct READ source")
+        self._read_source = read_source
         self._group_retire = group_retire
         self._issuing = None
         self._batch_size = batch_size
@@ -148,6 +153,11 @@ class DirectControl:
     def _validate(self, row, ref, session):
         owner, epoch, token = row["owner"], row["epoch"], row["token"]
         version, size, rails = row["version"], row["size"], row["rails"]
+        partition = row.get("read_partition", False)
+        prepared = row.get("preregistered", False)
+        if (type(partition) is not bool or type(prepared) is not bool or (prepared and not partition)
+                or self._read_source not in ("any", "partition" if partition else "snapshot")):
+            raise PermissionError("unexpected direct READ memory source")
         if (row["key"] != ref.key or type(size) is not int or size != ref.size
                 or type(version) is not int or not 0 < version < 1 << 64
                 or not all(type(s) is str and s for s in (owner, epoch, token))
@@ -168,7 +178,7 @@ class DirectControl:
         self.link.connect(rails)
         self._peer = owner, epoch
         self._generation += 1
-        return _Grant(session, ref.key, length, self._generation, b"".join(descriptor))
+        return _Grant(session, ref.key, length, self._generation, b"".join(descriptor), partition, prepared)
 
     def _release(self, groups):
         if os.getpid() != self._pid:
@@ -210,7 +220,11 @@ class DirectControl:
                 grants.extend(self._validate(row, ref, session) for row, ref in zip(rows, batch, strict=True))
             self._live.update((g.ticket, _Lease(g.session, g.key, g.nbytes)) for g in grants)
             charge = sum(g.nbytes for g in grants) * self.link.rail_count
-            self._counts.update(granted=len(grants), snapshot_bytes=sum(r.size for r in refs),
+            logical = sum(r.size for r in refs)
+            copied = sum(r.size for r, g in zip(refs, grants, strict=True) if not g.partition)
+            self._counts.update(granted=len(grants), logical_bytes=logical, snapshot_bytes=copied,
+                                partition_bytes=logical - copied, partition_grants=sum(g.partition for g in grants),
+                                preregistered=sum(g.prepared for g in grants),
                                 registered_bytes=charge, live_registered_bytes=charge)
             self._counts["peak_registered_bytes"] = max(self._counts["peak_registered_bytes"],
                                                         self._counts["live_registered_bytes"])
@@ -361,6 +375,7 @@ def open_direct(reader, *, mode, options):
     batch = options.pop("batch_size", 128)
     capacity = options.pop("session_capacity", 4)
     group_retire = options.pop("group_retire", True)
+    source = options.pop("read_source", "any")
     n = options.pop("staging_bytes", 0)
     if mode == "required":
         if n or not isinstance(options.get("gpu"), dict):
@@ -369,7 +384,7 @@ def open_direct(reader, *, mode, options):
         raise ValueError("staged client READ requires page-aligned staging_bytes and no GPU mapping")
     link = ClientLink(**options)
     imports = DirectImports(link, max_segments=limits["max_entries"], **limits)
-    control = DirectControl(reader, link, imports, batch_size=batch, group_retire=group_retire)
+    control = DirectControl(reader, link, imports, batch_size=batch, group_retire=group_retire, read_source=source)
     slab = None
     if n:
         import torch

@@ -36,7 +36,21 @@ class _Endpoint(PoolKV):
         ctx = {f"r{i}": _capsule(lib.mock_owner_context(i), CONTEXT) for i in range(2)}
         self.exporter = NativeReadPoolExporter(lib, contexts=ctx)
         self.holds = {}
+        self.ready = {}
+        self.allocations = []
+        self.partition = False
         self.events = []
+
+    def register(self, key):
+        data = self.objects[key]
+        slab = mmap(-1, PAGESIZE)
+        slab[:len(data)] = data
+        base = C.addressof(C.c_ubyte.from_buffer(slab))
+        guard = SimpleNamespace(base=base, size=PAGESIZE, slab=slab)
+        if self.partition:
+            self.objects[key] = memoryview(slab)[:len(data)].toreadonly()
+            self.allocations.append((self.objects[key], slab))
+        return self.exporter(base, PAGESIZE, guard)
 
     @staticmethod
     def supports_direct_reads():
@@ -47,18 +61,15 @@ class _Endpoint(PoolKV):
         rows = []
         for key in keys:
             data = self.objects[key]
-            slab = mmap(-1, PAGESIZE)
-            slab[:len(data)] = data
-            base = C.addressof(C.c_ubyte.from_buffer(slab))
-            guard = SimpleNamespace(base=base, size=PAGESIZE, slab=slab)
-            region = self.holds[session, key] = self.exporter(base, PAGESIZE, guard)
+            prepared = key in self.ready
+            region = self.holds[session, key] = self.ready.pop(key) if prepared else self.register(key)
             endpoints = []
             for i in range(rails):
                 wire = region.descriptor[i * _WIRE.size:(i + 1) * _WIRE.size]
                 eid, uasid = _WIRE.unpack(wire)[:2]
                 endpoints.append(dict(index=i, jetty_id=i + 3, jetty_token=41, segment=wire, eid=eid, uasid=uasid))
             rows.append(dict(key=key, size=len(data), version=1, owner="B", epoch="first", token=f"lease{len(rows)}",
-                             rails=endpoints))
+                             rails=endpoints, read_partition=self.partition, preregistered=prepared))
         return rows
 
     def release_direct_reads(self, keys, session, *, rails):
@@ -67,7 +78,14 @@ class _Endpoint(PoolKV):
             region = self.holds.pop((session, key))
             slab = region.guard.slab
             region.revoke_and_drain()
+            if not self.partition:
+                slab.close()
+
+    def close_partitions(self):
+        for value, slab in self.allocations:
+            value.release()
             slab.close()
+        self.allocations.clear()
 
 
 class _Target(np.ndarray):
@@ -105,6 +123,7 @@ class NativeDirectTest(TestCase):
         self.lib.fixture_fail_register(0)
         self.lib.mock_configure(0, 0, 0, 0)
         self.kv = _Endpoint(self.lib)
+        self.addCleanup(self.kv.close_partitions)
         store = load_test_sdk().HiSparseStore(self.kv, PAGESIZE, namespace="client-direct", integrity_mode="standard")
         self.request = store.private_request()
         self.addCleanup(self.request.close)
@@ -133,10 +152,16 @@ class NativeDirectTest(TestCase):
                           gpu=dict(provider="fixture", bar1_max_bytes=2 * PAGESIZE) if gpu else None)
         imports = DirectImports(link, max_entries=4, max_segments=4, max_registered_bytes=8 * PAGESIZE,
                                 max_bytes=256)
-        return PullTransport(DirectControl(self.kv, link, imports), imports, link,
+        source = "partition" if self.kv.partition else "snapshot"
+        return PullTransport(DirectControl(self.kv, link, imports, read_source=source), imports, link,
                              staging=None if gpu else self.target)
 
-    def run_transfer(self, gpu):
+    def run_transfer(self, gpu, partition=False):
+        self.kv.partition = partition
+        if partition:
+            for ref in self.refs:
+                self.kv.ready[ref.key] = self.kv.register(ref.key)
+            self.assertEqual(self.lib.fixture_active_segments(), 8)
         tx = self.link(gpu)
         self.addCleanup(tx.close)
         tx.prepare(self.scope, self.refs, origin="history")
@@ -168,6 +193,10 @@ class NativeDirectTest(TestCase):
                                 rail_1_bytes=16, native_issues=1, native_plans=1, thread_issues=1).items():
             self.assertEqual(stats[prefix + field], steps * unit, field)
         self.assertEqual(self.lib.test_post_calls(), 2 * steps)
+        self.assertEqual(stats["pull_ds_preregistered"], 4 if partition else 0)
+        self.assertEqual(stats["pull_ds_snapshot_bytes"], 0 if partition else 256)
+        self.assertEqual(stats["pull_ds_partition_bytes"], 256 if partition else 0)
+        self.assertFalse(self.kv.ready)
         self.assertEqual(stats["pull_binds"], 1)
         self.assertEqual(stats["pull_bind_hits"], steps - 1)
         self.assertEqual(stats["pull_ds_live_registered_bytes"], 8 * PAGESIZE)
@@ -190,6 +219,12 @@ class NativeDirectTest(TestCase):
 
     def test_gpu_thread_issuer_wr_lists_visibility_and_release(self):
         self.run_transfer(True)
+
+    def test_borrow_prepared_partition_to_staged(self):
+        self.run_transfer(False, partition=True)
+
+    def test_borrow_prepared_partition_to_gpu(self):
+        self.run_transfer(True, partition=True)
 
     def test_rejected_native_import_retires_every_ds_grant(self):
         tx = self.link(False)
