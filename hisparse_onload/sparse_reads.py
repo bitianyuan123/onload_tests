@@ -276,8 +276,11 @@ def acquire_staged(transfer, items, admissions, scopes=None):
     partial = False
     exact = policy.mode == "exact"
     sources = {} if exact or transfer.profile else None
+    last_target = object()
     for ref, dst, src, target, pairs in items:
-        bound = len(_bytes(dst, True))
+        if dst is not last_target:
+            bound = len(_bytes(dst, True))
+            last_target = dst
         spans = compile_spans(src, target, pairs, ref.size, bound)
         compiled.append((bound, spans))
         coords = [(s, n) for s, _, n in spans.tolist()]
@@ -318,7 +321,8 @@ def acquire_staged(transfer, items, admissions, scopes=None):
     if partial and policy.share_ranges and not exact:
         share_ranges(store, requests, policy)
     if transfer.profile:
-        counts["read_sparse_plan_ns"] += perf_counter_ns() - started
+        planned = perf_counter_ns()
+        counts["read_sparse_plan_ns"] += planned - started
     reuse = getattr(transfer.staged_cache, "acquire_intervals", None)
     if reuse is not None:
         def fetch(indices, parts):
@@ -332,10 +336,10 @@ def acquire_staged(transfer, items, admissions, scopes=None):
     else:
         leases, stats = _fetch(store, requests, partial, scopes)
         missing = None
-    with ExitStack() as cleanup:
-        for lease in leases:
-            cleanup.callback(transfer._release_read, lease)
+    try:
         if transfer.profile:
+            fetched = perf_counter_ns()
+            counts["read_sparse_fetch_ns"] += fetched - planned
             if reuse is not None:
                 actual_cold = sum(n for _, parts in dict.fromkeys(cold) for _, n in parts)
                 counts["read_sparse_raw_cold_bytes"] += actual_cold
@@ -399,8 +403,13 @@ def acquire_staged(transfer, items, admissions, scopes=None):
                 history.completed(ref.key, 0 if actual == full else len(actual))
             mapped.append((ref, dst, src, target, pairs))
         if transfer.profile:
+            counts["read_sparse_unpack_ns"] += perf_counter_ns() - fetched
             counts["read_sparse_pack_bytes"] += stats.get("sparse_copy_bytes", 0)
             with transfer._lock:
                 transfer._counts.update(counts)
-        cleanup.pop_all()
+    except BaseException:
+        with ExitStack() as cleanup:
+            for lease in leases:
+                cleanup.callback(transfer._release_read, lease)
+        raise
     return leases, mapped

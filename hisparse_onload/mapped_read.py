@@ -33,7 +33,10 @@ class ReadMappings:
     def __init__(self, limit, device, library, quota):
         self.limit, self.device = limit, device
         self.library, self.quota = library, quota
-        self.stride = min(65536, limit) // PAGESIZE * PAGESIZE or PAGESIZE
+        stride = int(os.getenv("HISPARSE_DS_MAP_STRIDE_BYTES", str(max(65536, PAGESIZE))))
+        if stride < PAGESIZE or stride % PAGESIZE or stride > 1 << 30:
+            raise ValueError("DS mapping stride must be page-aligned and at most 1 GiB")
+        self.stride = min(stride, limit) // PAGESIZE * PAGESIZE or PAGESIZE
         self.regions = OrderedDict()
         self.lock = Lock()
         self.used = 0
@@ -79,12 +82,14 @@ class ReadMappings:
                     if not self._evict(counters):
                         raise _Declined("quota") from exc
             alias = ctypes.c_void_p()
+            start = perf_counter_ns()
             try:
                 status = self.library.hisparse_map_host(address, size, 1, ctypes.byref(alias))
             except BaseException as exc:
                 self.faulted = True
                 ops._quarantined.append(guard)
                 raise ops.DrainError("CUDA registration result unknown") from exc
+            counters["read_ds_map_register_ns"] += perf_counter_ns() - start
             if status == -2 or (not status and not alias.value):
                 self.faulted = True
                 ops._quarantined.append(guard)
@@ -199,7 +204,8 @@ def gather_registered(transfer, leases, items, stream):
                 plan = _MappedPlan(runs, payload, lib.hisparse_copy_registered, owners=leases, absolute=True)
                 reuse = int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0"))
                 if transfer.profile:
-                    counters["read_ds_map_prepare_ns"] = perf_counter_ns() - start
+                    prepared = perf_counter_ns()
+                    counters["read_ds_map_prepare_ns"] = prepared - start
                 ticket = _submit(plan, dst, stream, None, None, reuse)
                 if ticket is None:
                     with cache.lock:
@@ -210,6 +216,9 @@ def gather_registered(transfer, leases, items, stream):
                         raise _Declined("descriptors")
                 submitted = perf_counter_ns() if transfer.profile else 0
                 ticket.wait()
+                if transfer.profile:
+                    counters["read_ds_map_submit_ns"] = submitted - prepared
+                    counters["read_ds_map_wait_ns"] = perf_counter_ns() - submitted
                 counters.update(read_ds_map_batches=1, read_ds_map_bytes=payload, read_ds_map_spans=len(runs))
                 return payload, submitted
     except _Declined as exc:

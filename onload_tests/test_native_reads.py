@@ -167,6 +167,19 @@ class MappingTests(unittest.TestCase):
         self.addCleanup(view.release)
         return SimpleNamespace(view=view, shm_region=lambda: (self.base, len(self.data), offset, self.data))
 
+    def test_mapping_stride_registers_adjacent_pages_once(self):
+        with patch.dict(os.environ, HISPARSE_DS_MAP_STRIDE_BYTES=str(2 * PAGESIZE)):
+            pool = ReadMappings(4 * PAGESIZE, "device", self.lib, self.quota)
+        for offset in (4, PAGESIZE + 4):
+            with pool.plan([self.lease(offset)], [self.item], 8, self.counters) as (runs, _):
+                self.assertEqual(int(runs[0, 0]), self.base + 4096 + offset + 4)
+        self.assertEqual(self.counters["read_ds_map_registrations"], 1)
+        self.assertEqual(self.counters["read_ds_map_hits"], 1)
+        self.assertEqual(pool.used, 2 * PAGESIZE)
+        pool.close()
+        with patch.dict(os.environ, HISPARSE_DS_MAP_STRIDE_BYTES="7"), self.assertRaises(ValueError):
+            ReadMappings(PAGESIZE, "device", self.lib, self.quota)
+
     def test_lru_never_evicts_active_region_and_reuses_same_mapping(self):
         a, b = self.lease(12), self.lease(PAGESIZE)
         with self.pool.plan([a], [self.item], 8, self.counters) as (runs, payload):

@@ -19,6 +19,20 @@ class WritePipelineTests(unittest.TestCase):
         self.addCleanup(pipeline.close)
         return pipeline.write_layers(self.transfer, "op", layers, self.layout, [(0, 0)], 4)
 
+    def test_readonly_base_for_first_local_append(self):
+        owner = self.store.private_request()
+        ref = owner.put("inherited", b"ABxx")
+        pipeline = WritePipeline(0)
+        self.addCleanup(pipeline.close)
+        rows = (("a", b"CD", ref), ("b", b"EF", None))
+        results = pipeline.write_layers(self.transfer, "step", rows, self.layout, [(0, 1)], 4,
+                                        base_store=owner.store)
+        with self.store.acquire_read(results["a"]) as full:
+            self.assertEqual(bytes(full.view), b"ABCD")
+        with owner.store.acquire_read(ref) as old:
+            self.assertEqual(bytes(old.view), b"ABxx")
+        owner.close()
+
     def test_caller_submits_both_dmas_and_commit_waits_for_finalize(self):
         caller = get_ident()
         second = Event()
