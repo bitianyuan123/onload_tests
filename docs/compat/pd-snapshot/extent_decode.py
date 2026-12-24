@@ -13,6 +13,7 @@ from time import process_time_ns as cpu
 from uuid import uuid4
 
 from hisparse_onload import open_store
+from hisparse_onload.async_seal import commit_confirmed
 
 from cold_decode import page, role
 from probe_pd import PAGE, delta, require
@@ -154,12 +155,24 @@ def decode(store, ticket, rank, args, barrier):
     for j in range(args.steps):
         positions = selected(j, args.pages, args.pattern)
         seal = (j + 1) % 64 == 0
-        write_ns = 0
+        write_ns = write_cpu_ns = 0
+        publication = {}
         if seal:
             data = page((rank << 40) + args.pages + j)
-            t = now()
-            committed = tail.put(f"tail/{j}", data)
-            write_ns = now() - t
+            op_id = f"tail/{j}"
+            before = store.native_read_stats()
+            t, c = now(), cpu()
+            if hasattr(tail.store, "begin_decode_write"):
+                lease = tail.store.begin_decode_write(op_id, memoryview(data))
+                try:
+                    committed = commit_confirmed(tail.store, lease, op_id, PAGE)
+                except BaseException:
+                    tail.store.abort(lease)
+                    raise
+            else:
+                committed = tail.put(op_id, data)
+            write_ns, write_cpu_ns = now() - t, cpu() - c
+            publication = delta(before, store.native_read_stats())
         row = (j * 17) % 64
         spans = ((row * 576, 576), (36864 + row * 8, 8))
         prior = store.native_read_stats()
@@ -209,6 +222,8 @@ def decode(store, ticket, rank, args, barrier):
                 "read_wall_ns": ready - lookup,
                 "release_ns": released - releasing,
                 "seal_ns": write_ns,
+                "seal_cpu_ns": write_cpu_ns,
+                "publication": {k: v for k, v in publication.items() if v},
                 "keys": stats["native_keys"],
                 "native": {k: v for k, v in diff.items() if v},
             }
@@ -475,7 +490,10 @@ def main():
     if args.extent_pages == 1:
         result["index_format"] = "hsp2"
     result.update(
-        status="incomplete", live_bytes=live, publish=[], retire_ns=[], decode=[]
+        status="incomplete", live_bytes=live, publish=[], retire_ns=[], decode=[],
+        seal_source="frozen_sdk",
+        confirm_created=os.getenv("HISPARSE_CONFIRM_CREATED", "1") == "1",
+        decode_identity=os.getenv("HISPARSE_DECODE_IDENTITY", "0") == "1",
     )
     with args.output.open("x") as f:
         try:

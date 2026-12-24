@@ -13,7 +13,7 @@ from test_probe_pd import Fixture
 
 class GrantEndpoint(Fixture):
     def __init__(self, storage):
-        super().__init__(storage, threading.Lock())
+        super().__init__(storage, threading.RLock())
         self.groups = {}
         self.stats.update(
             read_ns=0, commit_bind_installed=0, commit_bind_verified_bytes=0

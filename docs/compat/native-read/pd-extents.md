@@ -2,6 +2,8 @@
 
 **一个请求领取一次根引用。一个 Extent 保活一次物理来源。一次 READ 只请求真实缺行所需的区间。** 三种粒度分别约束可见性、内存复用和传输。`extent_pages=1` 保持旧的对象布局，仍使用新的请求租约和回收协议。大于 1 时按下述规则合并写入。生产路径只包含推理进程内的连接器、适配库、DS Client 和 DataSystem 集群。
 
+本轮新增[首次创建确认与私有封页](pd-write.md)。正常新建保留父摘要和请求根校验，省去载荷读回。只有单独启用的 D 私有终态页可省首次摘要。
+
 ## 1　需求和架构边界
 
 同一个 D 同时解码多个请求，长上下文历史已经在 B 的内存池，A 的 DRAM 和显存都不足以复制全部 KV。容量成本既包括 KV 也包括键、对象头、页表、活跃注册和异常隔离中的内存。目标是把历史数据留在 B，让 A 按真实 miss 取回所需字节，降低进入 decode 前的授权成本和结束后的撤销成本。
@@ -158,7 +160,7 @@ flowchart TD
 
 | 阶段 | 保留的检查 | 观察项 |
 |---|---|---|
-| `_seal_extent` | HSP4 省掉逐页扫描。`_payload_ref` 的父摘要、普通提交确认或 Worker `VerifyCommit` 保留 | `extent_page_hashes / extent_page_hash_bytes / extent_page_hash_ns` 分别为次数、扫描的 KV 字节与耗时。父对象另看 `write_checksum_ns / write_confirm_ns` |
+| `_seal_extent` | HSP4 省掉逐页扫描。`_payload_ref` 保留父摘要。已确认首次创建跳过完整复核；其余由 Worker 校验或由 SDK 读回 | `extent_page_hashes / extent_page_hash_bytes / extent_page_hash_ns` 分别为次数、扫描的 KV 字节与耗时。父对象另看 `write_checksum_ns / write_confirm_ns` |
 | `publish_request / claim_request` | 不可变回执、索引根摘要、角色唯一、区间和授权。分片每批最多读取 32 个 | `pd_hsp3_indexes / pd_hsp4_indexes` 统计编码次数，`pd_index_page_digest_bytes` 是目录内摘要占用，`pd_index_bytes / pd_index_parts` 是总字节和分片数。按调用前后差值看，重试会再次计入编码 |
 | `standard` 局部 READ | 区间、长度、授权版本和完成。等长错误内容可能无法检出。读满父对象时校验其摘要 | `exact_bytes / verified_bytes`、WR、完成数、授权和 RPC |
 | `strict / sample` | 依旧按块验证或抽中后校验整个父对象 | 单列扩大后的读取字节和窗口需求 |
@@ -329,9 +331,11 @@ pd-live → pd-root → pd-index[i] → private parent / receipt → intent
 | 主线 · HSP3 | 97.51 | 25.97 | 25.30 | 25.30 | 2.097 | 0.447 |
 | 主线 · HSP4 | 70.74 | 0 | 25.25 | 25.32 | 1.719 | 0.411 |
 
-本次 CPU 替身中 P 写入时间约减少 27%。父摘要与普通确认仍占主要部分。下一步优先测真实 B089 上的 P 写、索引发布、D 恢复 Indexer、物理预绑定及大面积本地重叠的变化。这里没有测量 ARM 吞吐、真实 10 GiB 载荷和持续 decode 收益。在已加载配套 SDK 的环境进入 `docs/compat/pd-snapshot`，执行 `python -B measure_seal.py`。逐次数据在同目录 `seal_cpu.json`，运行方法见 `README.md`。
+前版 CPU 替身中 P 写入时间约减少 27%。旧测试外层为线程 CPU 时钟，分段为经过时间，不能据此计算严格 CPU 占比。[新建确认实验](pd-results.md)已统一时钟并记录分组证据。下一步优先测真实 B089 上的 P 写、索引发布、D 恢复 Indexer、物理预绑定及大面积本地重叠的变化。这里没有测量 ARM 吞吐、真实 10 GiB 载荷和持续 decode 收益。在已加载配套 SDK 的环境进入 `docs/compat/pd-snapshot`，执行 `python -B measure_seal.py`。逐次数据在同目录 `seal_cpu.json`，运行方法见 `README.md`。
 
-### 可复核的实现入口
+### HSP4 初版源码索引
+
+以下固定行号对应本次提交确认优化之前的 HSP4 基线。当前实现见[提交协议与接口](pd-write.md)和[当前配套提交](pd-results.md)。
 
 - B089 的 [PageSlice 与区间目录 · L118](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L118)、[合并与裁剪 · L650](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L650)、[封存 · L3215](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L3215)、[请求授权 · L3902](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L3902)和[依赖回收 · L4403](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L4403)。
 - B089 的 [撤销决策 · L3214](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/client/object_cache/object_client_impl.cpp#L3214)、[B 断开隔离 · L50](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/worker/object_cache/native_read_exports.h#L50)和[A 代理清理 · L572](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L572)。

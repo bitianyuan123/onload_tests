@@ -55,11 +55,14 @@ def trial(fmt, data):
         "publish_ns": published - written,
         "claim_adopt_ack_ns": acked - begin,
         **{
-            k: stats[k]
+            k: stats.get(k, 0)
             for k in (
                 "extent_page_hash_ns",
                 "extent_page_hash_bytes",
                 "write_checksum_ns",
+                "write_checksum_bytes",
+                "write_data_created_keys",
+                "write_confirm_bytes",
                 "write_confirm_ns",
                 "pd_index_bytes",
             )

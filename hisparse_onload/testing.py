@@ -48,6 +48,33 @@ class NativeKVFixture:
         return []
 
 
+class ConfirmedKVFixture(NativeKVFixture):
+    """Model authoritative NX outcomes, optionally with a transport's grant hook."""
+
+    supports_immutable_confirmed = True
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.RLock()
+
+    def set_immutable_batch_confirmed(
+        self, entries, *, durable=False, grant_set=None, trusted=False, frozen=False
+    ):
+        replies = []
+        for key, value in entries:
+            with self.lock:
+                created = key not in self.objects
+                installed = False
+                if created and grant_set is not None:
+                    installed = self.set_immutable_and_bind(
+                        key, value, grant_set=grant_set, trusted=trusted, durable=durable
+                    )
+                else:
+                    self.set_immutable(key, value, durable=durable)
+                replies.append((created, installed))
+        return replies
+
+
 class Buffer:
     def __init__(self, data):
         self.data = data

@@ -19,8 +19,9 @@ def commit_confirmed(store, lease, op_id, size):
                 ref = store.query_commit(op_id)
             except (OSError, RuntimeError):
                 raise error from None
+            expected = getattr(lease, "decode_ref", None)
             if (getattr(ref, "op_id", None) != op_id or ref.size != size
-                    or ref.digest != sha256(payload).hexdigest()):
+                    or (ref != expected if expected is not None else ref.digest != sha256(payload).hexdigest())):
                 raise
             store.abort(lease)
             return ref
@@ -39,7 +40,10 @@ def _commit(store, lease, op_id, size):
 class DeferredSeals:
     def __init__(self):
         self.depth = int(os.getenv("HISPARSE_ASYNC_SEAL_DEPTH", "0"))
-        self.borrow = os.getenv("HISPARSE_SEAL_BORROW") == "1"
+        borrow = os.getenv("HISPARSE_SEAL_BORROW")
+        if borrow not in (None, "0", "1"):
+            raise ValueError("HISPARSE_SEAL_BORROW must be 0 or 1")
+        self.borrow = None if borrow is None else borrow == "1"
         self.allow_direct = os.getenv("HISPARSE_DIRECT_ASYNC_SEAL") == "1"
         self.workers = int(os.getenv("HISPARSE_ASYNC_SEAL_WORKERS", "1"))
         if self.depth not in (0, 1, 2, 4, 8, 16, 32, 64) or self.workers not in (1, 2, 4):
@@ -117,10 +121,12 @@ class DeferredSeals:
             self._complete(self.jobs.popleft())
             if self.failure:
                 self.poll()
-        borrow = self.borrow and callable(getattr(store, "begin_sealed_write", None))
+        borrow = getattr(store, "confirm_created", False) if self.borrow is None else self.borrow
+        borrow = borrow and callable(getattr(store, "begin_sealed_write", None))
         if borrow:
             tail.data = memoryview(tail.data).toreadonly()
-            lease = store.begin_sealed_write(op_id, tail.data)
+            begin = getattr(store, "begin_decode_write", store.begin_sealed_write)
+            lease = begin(op_id, tail.data)
         else:
             lease = store.begin_write(op_id, tail.size)
         inline = tail.size > store.window_bytes // 4

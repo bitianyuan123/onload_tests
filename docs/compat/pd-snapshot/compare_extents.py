@@ -70,6 +70,9 @@ def summarize(record, reference):
         )
     }
     out.update(
+        confirm_created=record.get("confirm_created"),
+        decode_identity=record.get("decode_identity"),
+        seal_source=record.get("seal_source"),
         objects_per_request=expected,
         per_request_kv_bytes=n * PAGE,
         samples=len(samples),
@@ -78,6 +81,11 @@ def summarize(record, reference):
         out[name] = quantiles(
             [s[name] for s in samples if name != "seal_ns" or s[name]]
         )
+    seals = [s for s in samples if s["seal_ns"]]
+    if all("seal_cpu_ns" in s for s in seals):
+        out["seal_cpu_ns"] = quantiles([s["seal_cpu_ns"] for s in seals])
+        for key in ("commit_bind_created_bytes", "commit_bind_verified_bytes", "commit_bind_installed"):
+            out[key] = sum(s.get("publication", {}).get(key, 0) for s in seals)
     out["read_steady_ns"] = quantiles(
         [s["read_wall_ns"] for s in samples if not s["seal_ns"]]
     )
@@ -155,6 +163,13 @@ def summarize(record, reference):
             "extent_page_hash_bytes",
             "extent_page_hash_ns",
             "write_checksum_ns",
+            "write_checksum_bytes",
+            "write_data_created_bytes",
+            "write_data_created_keys",
+            "write_data_unconfirmed_keys",
+            "write_intent_verify_calls",
+            "write_receipt_verify_calls",
+            "write_confirm_calls",
             "write_confirm_ns",
             "write_confirm_bytes",
             "write_data_set_ns",
@@ -185,6 +200,9 @@ def require_pairs(results):
                 "pages",
                 "extent_pages",
                 "parallel_publish",
+                "confirm_created",
+                "decode_identity",
+                "seal_source",
             )
         )
         groups[key][r["index_format"]].append(r)

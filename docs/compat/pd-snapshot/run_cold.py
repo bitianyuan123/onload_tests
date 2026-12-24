@@ -80,6 +80,7 @@ def summarize(out, variant, steps):
         "bind_rpc_calls",
         "seal_commit_bind_installed",
         "seal_commit_bind_verified_bytes",
+        "seal_commit_bind_created_bytes",
         "seal_refreshes",
         "seal_rpc_calls",
     ):

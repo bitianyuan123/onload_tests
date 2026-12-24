@@ -151,6 +151,8 @@ class HostPageCache:
                     or ref.offset % ref.size or not 0 <= ref.offset <= parent.size - ref.size):
                 raise ValueError("invalid immutable extent slice")
             return id(scope), parent.key, parent.digest, ref.offset, ref.size
+        if ref.digest is None and getattr(scope, "decode_identity", False) and ".m.data4." in ref.key:
+            return id(scope), ref.key, ref.size, None
         if not ref.key or not ref.digest:
             raise ValueError("expected an immutable object key and digest")
         return id(scope), ref.key, ref.size, ref.digest

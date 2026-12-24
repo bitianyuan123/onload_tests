@@ -179,8 +179,9 @@ class RangeCache(SelectionCache):
                 lease = _Lease(self, scope.acquire_cached_read_guard(ref))
                 failure.callback(release, lease)
                 leases.append(lease)
-                if ref.durable or ref.chunk_bytes or ".m.data3." not in ref.key:
-                    raise ValueError("byte reuse requires unindexed data3 memory objects")
+                if (ref.durable or ref.chunk_bytes
+                        or not (".m.data3." in ref.key or ".m.data4." in ref.key)):
+                    raise ValueError("byte reuse requires unindexed data3 or data4 memory objects")
                 key = (id(scope), weakref.ref(scope), ref, scope.cached_read_version(ref))
                 plan = groups.get(key)
                 if plan is None:

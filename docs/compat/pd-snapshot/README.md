@@ -5,6 +5,11 @@
 | 文件 | 用途 |
 |---|---|
 | `checkout.sh` | 在已存在的工作目录检出固定的 B089、vLLM、SGLang 与 Lab。已有目录须为相同提交且干净，脚本不会覆盖已有修改 |
+| `probe_creation.py` | 独立 Worker 冒烟，确认新建、重复、冲突和读回。要求已升级的 B089 |
+| `run_write_pairs.sh`、`compare_writes.py` | 同一 HSP4 场景交替执行 legacy、created、identity，核对真实创建证据、读回、封页时钟、授权和内容一致性。执行顺序与边界见[现场任务](../native-read/field.md) |
+| `measure_creation.py`、`creation_cpu.json` | 同一线程 CPU 时钟、八对写入。使用 SDK 及内存替身，不测网络或 Worker |
+| `measure_terminal.py`、`terminal_cpu.json` | 预生成冻结页，交替测原确认、首次创建回执、私有身份封页。每种策略 1,024 个单线程 CPU 样本，无真实传输和设备 |
+| `test_compare_writes.py` | CPU 模拟三种写入、两种读取和随写授权。缺少首次确认或配对条件不一致会拒收 |
 | `extent_decode.py` | 真实 DS 容量、并发与逐字节验收。支持串行或并发 P 写入，每请求一个 D 进程，全部确认并退役后并发 READ。参数及预算见现场任务第 3A 节 |
 | `compare_extents.py` | 核对 workload、rank、摘要、读取字节、完成数和样本数。输出逐组分位数和计数。`--require-pairs` 只接受相同负载、模式和并发度的 HSP3/HSP4 成对输入。必须先隔离失败样本并记录原因 |
 | `test_extent_decode.py` | 用共享内存替身覆盖并发进程、两种模式、逐页与 Extent、三类轨迹、两次封页及错误摘要拒绝 |

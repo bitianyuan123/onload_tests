@@ -1,5 +1,7 @@
 # P/D 分离下的请求页表与原生 READ
 
+私有写入确认以[Extent 首次创建与封页](pd-write.md)为准。P/D 快照仅接收可交接的内容引用。终态页必须先转成带摘要的对象。
+
 **本版在 Prefill 端发布不可变请求索引，Decode 端一次领取并在本机安装。** 主 KV 的独占已封存页可直接移交清理责任。D 可在 ACK 前批量预绑定。首次触及已授权冷页也可由受信 Client 直接读取，预算外对象才按需绑定。详见[请求租约与 Extent](pd-extents.md)和[物理读授权与封页](pd-grants.md)。A Worker 代理模式每个实际读取批仍有本机 RPC。本文描述 `codex/hisparse-extent-lease` 配套代码，旧版未交接私有页的结论仅适用于 NR 基线。
 
 ## 1　需求与适用范围

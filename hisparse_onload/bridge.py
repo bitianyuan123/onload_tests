@@ -1227,7 +1227,7 @@ class PageTransfer:
     ):
         """Submit on the caller's stream. An executor owns wait and commit until its future resolves."""
         started = perf_counter_ns() if self.profile else 0
-        original = None
+        original = write = None
         base_read_ns = 0
         if base_store is not None and base_ref is None:
             raise ValueError("base_store requires base_ref")
@@ -1259,13 +1259,31 @@ class PageTransfer:
             else:
                 if self.lease_cache is not None:
                     self.lease_cache.make_space(size)
-                with reader.acquire_read(base_ref) as base:
-                    original = bytes(base.view)
+                try:
+                    with reader.acquire_read(base_ref) as base:
+                        if (getattr(self.store, "confirm_created", False)
+                                and self.store.window_bytes - self.store.window_used >= size):
+                            try:
+                                write = self.store.begin_write(op_id, size)
+                            except BufferError as exc:
+                                if not getattr(exc, "window_reservation_failed", False):
+                                    raise
+                        if write is None:
+                            original = bytes(base.view)
+                        else:
+                            write.view[:] = base.view
+                except BaseException:
+                    if write is not None:
+                        self.store.abort(write)
+                    raise
                 if self.profile:
                     base_read_ns = perf_counter_ns() - started - lookup_ns
-        if self.lease_cache is not None:
-            self.lease_cache.make_space(size)
-        write = self.store.begin_write(op_id, size)
+                    with self._lock:
+                        self._counts["write_cow_direct_bytes" if write is not None else "write_cow_snapshot_bytes"] += size
+        if write is None:
+            if self.lease_cache is not None:
+                self.lease_cache.make_space(size)
+            write = self.store.begin_write(op_id, size)
         try:
             if original is not None:
                 write.view[:] = original

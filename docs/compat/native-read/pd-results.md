@@ -72,14 +72,51 @@ flowchart TB
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `d13f645082f2` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `4cf2ffaad8cd` | 开发机兼容验证，基于上游 `d880fd19a` |
-| vLLM | `codex/hisparse-extent-lease` | `bd5b020ec476` | 联合页源与调度 |
-| SGLang | `codex/hisparse-extent-lease` | `e04e3d70f923` | DSA disaggregation |
+| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `c9ed59ad1523` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `7aadf4b981de` | 开发机兼容验证，基于上游 `d880fd19a` |
+| vLLM | `codex/hisparse-extent-lease` | `db3f709f2e3e` | 联合页源与调度 |
+| SGLang | `codex/hisparse-extent-lease` | `9b68c4e8e806` | DSA disaggregation |
 | hisparse-lab | `codex/hisparse-native-read` | `73a1a4836210` | 沿用既有回放器，无新增生产进程 |
 | onload_tests | `codex/hisparse-extent-lease` | 本文所在提交 | 共享适配、验证和现场任务 |
 
-### HSP4 开发机验证和现场断点
+### 首次创建确认与封页的本地验证
+
+最后一次现场回传仍为 `delivery-nr.log`。下表来自 x86_64 内存替身、当前真实 SDK 和预生成的 1,024 页。E=64，每组 38,338,560 B，先各预热一次，再按 AB/BA 测八对。外层和内部均为同一线程的 thread_time_ns。写入含逻辑条目构造，独立测发布和领取。比例为每对 `1 − created/legacy` 的中位数。命令为在 `docs/compat/pd-snapshot` 运行 `python3 -B measure_creation.py`，原始值见同目录 `creation_cpu.json`。
+
+| SDK | 原写入 ms | 新写入 ms | 配对降幅 | 新写入父摘要 ms | 新建数 | 正常复核 Get 字节 |
+|---|---:|---:|---:|---:|---:|---:|
+| B089 | 69.42 | 43.95 | 36.74% | 25.21 | 16 | 38,338,560 → 0 |
+| 主线 | 70.46 | 44.51 | 36.57% | 25.25 | 16 | 38,338,560 → 0 |
+
+测量独立于上次模拟跳过确认的实验。本次跳过逻辑来自 SDK 正式实现，创建结果由测试替身提供。P 仍扫描 38,338,560 B。两版新旧索引均为 1,775 B。B089 发布 CPU 中位数 1.735 → 1.729 ms，领取到 ACK 0.415 → 0.414 ms。样本无法支持交接收益结论。没有将该比例套用到双机、10 GiB、高并发、GPU 或 TTFT/TPOT。
+
+#### D 端私有整页封存
+
+在同一目录执行 `python3 -B measure_terminal.py`，逐次 CPU 时间保存在 `terminal_cpu.json`。每组提交 128 个独立的 37,440 B 冻结页。三种策略各预热一组，随后正序和逆序交替执行八组，每个版本、每种策略各有 1,024 个样本。计时从 `begin_decode_write` 到 `commit_confirmed` 返回，结果校对和回收在计时外。这里的 128 次封存不代表一次请求的 128 步 decode。
+
+| SDK | 原确认 p50 / p99 µs | 首次创建回执 p50 / p99 µs | 回执加私有身份 p50 / p99 µs | 取消最后一次摘要的配对降幅 |
+|---|---:|---:|---:|---:|
+| B089 | 97.67 / 131.91 | 75.16 / 128.64 | 49.15 / 74.42 | 34.61% |
+| 主线 | 98.24 / 129.78 | 76.11 / 103.06 | 50.11 / 97.27 | 34.22% |
+
+分位数用合并样本计算，最后一列取八组 `1 − median(identity) / median(created)` 的中位数。两种新路径的正常确认读回均为 0 B，只有私有身份路径连首次摘要也省去。B089 仅加回执时 p99 从 131.91 降到 128.64 µs，降幅小于 p50。单线程 CPU 测量没有真实 Worker、授权、排队、READ 或 GPU，不能据此认定封页边界的服务长尾已经消失。现场应配对核对异步队列积压、前台等待、可见时间和结束排空。
+
+#### 两版开发机验证范围
+
+| 验证范围 | B089 | 主线 | 边界 |
+|---|---:|---:|---|
+| SDK、Extent、创建结果 | 187 通过 | 186 通过 | 含并行部分失败、收到错误内容、丢答、策略关闭、旧协议、回收 |
+| Python 绑定接口替身 | 13 + 17 通过 | 13 + 17 通过 | 包含读授权、批量结果、只读借用和 data4 读取 |
+| C++ interval_owner_hints_test | 16 通过 | 13 通过 | 本机原生 GTest，代次与摘要类型隔离 |
+| ARMv9 + USE_URMA | 3 个客户端及 4 个服务端编译单元 | 4 个客户端及 4 个服务端编译单元 | 生成协议后用 Neoverse N2 交叉编译器做语法检查，包含服务端测试。未链接运行集群 |
+| 新旧 protobuf | 2 条消息链 | 2 条消息链 | 请求字段保序、旧响应缺省、旧版本读取新消息。未连接真实鉴权服务 |
+| 共享适配与回放 | 66 项跳过 2，43 项跳过 1 | 同左 | 两组有重叠，不求和。另有 13 项 P/D 工具测试均通过 |
+| vLLM | 89 通过，11 个子测试 | 同左 | 128 步、两次封页、重叠页相等与冲突、分块 P 二次交接。无真实 CUDA |
+| SGLang | 71 通过，1 个跳过 | 同左 | 真实 Worker 用例留待现场 |
+
+主线运行时不进入现场矩阵。共享适配层只统计本机执行过的测试，真实负载还要证明 B 完成写入、Worker 无重复扫描、真实内存和读回流量。各指标见[详细设计](pd-write.md)和[现场任务](field.md)。
+
+### 前版 HSP4 开发机验证和现场断点
 
 `delivery-nr.log` 是最后一次现场回传。从请求根交接、预绑定与封页回授，到请求租约、Extent、HSP4，都没有后续 B089 实机数据。第 1 节的映射结果只能用作复现目标。精确比较先在相同版本上逐项开关，再用历史环境复跑验证是否回归。
 

@@ -80,7 +80,8 @@ def observe(store, ticket, steps, retire):
             if store.native_commit_bind:
                 require(
                     publishing.get("commit_bind_installed") == 1
-                    and publishing.get("commit_bind_verified_bytes") == PAGE
+                    and (publishing.get("commit_bind_verified_bytes", 0)
+                         + publishing.get("commit_bind_created_bytes", 0)) == PAGE
                     and not any(
                         publishing.get(k)
                         for k in (

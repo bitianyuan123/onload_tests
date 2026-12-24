@@ -235,14 +235,14 @@ sequenceDiagram
   else full or flush
     T->>S: put / put_batch(op_id, bytes)
     S->>B: NX(intent)
-    S->>C: set_immutable_batch_and_bind(entries, grant_set)
-    C->>B: Publish(NX, commit_grant)
-    B->>B: verify data3 · pin · export
+    S->>C: set_immutable_batch_confirmed(entries, grant_set)
+    C->>B: Publish(NX, want_created, commit_grant)
+    B->>B: Pin(version) + match ShmUnit or VerifyCommit
     B-->>C: status + optional NativeReadReplyPb
     C->>C: InstallNativeGrants · WarmNativeGrants
-    C-->>S: installed per object
+    C-->>S: created, installed per object
     opt unconfirmed
-      S->>B: get_commit_buffers · verify length and digest
+      S->>B: get_read_only_buffers · compare payload
     end
     S->>B: receipt when configured
     S-->>F: ObjectRef after completion
@@ -252,8 +252,8 @@ sequenceDiagram
 1. D 继承未满页，首次修改按原 reader 读取旧内容并写时复制。不可修改 P 的原对象。`HISPARSE_PRIVATE_TAIL_BYTES` 为进程内可变页预算，容量不足走原路径。未满页只允许按有效位读取。全页未确认写回前，读者继续由有效 tail 或旧映射服务。
 2. `private_tail.append_tail` 和 `PrivateTail.gather_batch` 分别写入本机尾页和读取已写行。`HISPARSE_ASYNC_SEAL_DEPTH` 限制异步封页深度。同步写回通过 `begin_write → write_blocks → wait → commit`，尾页路径可直接以已组装的字节 `put`。只有提交得到可用引用后才替换源页，公用前缀还必须满足完整角色和有效行要求并发布 manifest。
 3. 混合批中，本机尾页原来会截断相邻的远端读取。两个框架验证目的行不重叠后调用 `gather_scoped(..., disjoint=True)`。`_partition_tail` 仅在同一个受保护的传输域内稳定拆分本机与远端，保留组内顺序。无法证明目的独立时保留原顺序。`HISPARSE_MERGE_TAILS=0` 可复现未合并版本。
-4. `native_commit_bind=true` 只用于受信 Client 的私有内存对象，要求 `standard` 或 `sample` 对应的 data3。`_PrivateStore._commit_with_grants` 在发布前记录待回收 op_id 和 key。同一私有域连续封页共用一个集合。`SetImmutableBatchAndBind` 一次接收最多 256 个独立对象，底层仍逐对象执行 NX Publish，不能按一次网络往返或原子事务计费。
-5. `ObjectClientImpl::PublishAndBind` 将绑定请求放入 `PublishReqPb.commit_grant`。B 在发布成功后用 `nativeExports_->Apply` 校验对象、长度及内容摘要并尝试授权。D 还要校验返回会话、序号、长度、实例、版本与导入状态。只有安装确认的条目可以省去原来的整对象读回确认。绑定失败且主写成功时保留普通确认，后续按需 BIND。写结果不明时按同一 op_id 查询或核对，不能换新 ID 重写。`commit_and_bind` 是现有私有提交内部的可选协议，不要求框架另调用一个同名函数。
+4. `native_commit_bind=true` 只用于受信 Client 的私有内存对象，默认使用 data3。标准模式的私有终态页可选择 data4。`_PrivateStore._commit_with_grants` 在发布前记录待回收 op_id 和 key。同一私有域连续封页共用一个集合。`SetImmutableBatchAndBind` 一次接收最多 256 个独立对象，底层仍逐对象执行 NX Publish，不能按一次网络往返或原子事务计费。
+5. `ObjectClientImpl::PublishAndBind` 把授权请求附在 Publish 上。首次新建且 Pin 的版本与分配一致时直接授权。非首次的 data3 授权仍须校验摘要，data4 不能靠摘要授权。D 校验会话、序号、长度、实例、版本和导入状态。已创建但未绑定时不读回，首次 READ 再 BIND。没有创建证据且没有已验证授权时才走 SDK 复核。详见[提交确认与异常恢复](pd-write.md)。
 6. 同一原生会话的发布和 READ 受互斥锁保护。异步线程可以重叠部分 CPU 和设备工作，发布在锁内等待时仍可能拖慢读者。应测锁等待、发布、校验、连接预热和封页排空。`commit_bind_publish_ns` 单项不能解释整个封页长尾。
 
 ### 增量回收和并发失效
