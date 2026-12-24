@@ -84,7 +84,9 @@ def _write_signature(row):
         "decode_commits", "decode_tail_updates", "decode_committed_bytes", "decode_base_read_bytes",
         "decode_unsealed_bytes", "decode_unsealed_shards", "write_intent_set_keys",
         "write_indexed_objects", "write_indexed_bytes", "write_chunk_count", "write_chunk_base64_bytes",
-        "write_data_set_keys", "write_receipt_set_keys", "write_data_receipts", "write_bound_objects", "delta_layers", "delta_ack_steps"))
+        "write_data_set_keys", "write_receipt_set_keys", "write_data_receipts", "write_bound_objects", "delta_layers", "delta_ack_steps",
+        "append_owner", "append_chunk_steps", "append_depth", "append_written_bytes", "append_seal_calls",
+        "append_sealed_bytes", "append_control_calls", "append_read_rows"))
 
 
 def _assess(p, result, group, cv_limit):
@@ -106,6 +108,10 @@ def _assess(p, result, group, cv_limit):
         for row in rows:
             env = p["policies"].get(arm, {}).get("env", {})
             if arm in read_replay.PULL:
+                if env.get("HISPARSE_APPEND_MODE") and not row.get("append_read_rows"):
+                    reasons.add("no_append_readback")
+                if env.get("HISPARSE_APPEND_MODE") and not row.get("append_provider_rpc_audited"):
+                    reasons.add("unaudited_append_provider")
                 require(row.get("pull_steady_bytes", 0) > 0, "missing steady READ bytes")
             elif env.get("HISPARSE_MAPPED_HISTORY_BYTES"):
                 require(row.get("mapped_history_gather_bytes", 0) > 0, "missing local device table gather")
@@ -216,7 +222,7 @@ def trial_rows(directory, group, cv_limit):
         require(run["capture_id"] == matrix._hash([plan, name]), "foreign trial")
         metrics = result["trials"][arm][int(phase[1:]) - 1]
         keep = {k: v for k, v in metrics.items() if k in fields or k.startswith((
-            "miss_queue_", "mapped_history_", "row_", "delta_", "retire_", "decode_write_", "history_write_", "batch_index_", "pull_", "gpu_target_", "gc_", "read_tail_",
+            "miss_queue_", "mapped_history_", "row_", "delta_", "append_", "retire_", "decode_write_", "history_write_", "batch_index_", "pull_", "gpu_target_", "gc_", "read_tail_",
             "read_sealing_", "steady_itl_", "ttft_proxy_", "tpot_"))}
         row = dict(plan_id=report["plan_id"], status=report["status"], exclusions=report["exclusions"],
                    case=plan["case"], phase=phase, job=index, arm=arm, diagnostic=plan["diagnostic"],

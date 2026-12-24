@@ -1,7 +1,11 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "urma_binding.h"
 
 #include <errno.h>
 #include <string.h>
+#include <time.h>
 
 static int check_lane(const hso_urma_lane *lane)
 {
@@ -368,4 +372,45 @@ int hso_urma_poll_many(hso_urma_poll_queue *queues, uint32_t count, uint32_t cap
         }
     } while (!total && *sweeps <= spin_polls);
     return total;
+}
+
+static uint64_t append_clock_ns(void)
+{
+    struct timespec t;
+    return clock_gettime(CLOCK_MONOTONIC, &t) ? 0 : (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+int hso_urma_append_one(const hso_urma_binding *b, uint64_t src_offset, uint64_t dst_offset,
+                        uint64_t length, uint64_t wr_id, uint32_t spins, hso_urma_append_result *r)
+{
+    if (!b || !r || spins > HSO_URMA_SPIN_MAX)
+        return -EINVAL;
+    *r = (hso_urma_append_result){0};
+    hso_urma_write wr = {wr_id, dst_offset, 1};
+    hso_urma_range range = {src_offset, length};
+    uint64_t start = append_clock_ns();
+    int status = 0;
+    int ret = hso_urma_post_chain(b->lane, b->source, b->destination, &wr, 1, &range, 1, &r->accepted, &status);
+    uint64_t posted = append_clock_ns();
+    r->provider_status = status;
+    if (start && posted >= start)
+        r->post_ns = posted - start;
+    if (ret)
+        return ret;
+    hso_urma_cqe events[2];
+    int n;
+    do {
+        ++r->polls;
+        n = poll_bounded(b->lane, events, 2);
+    } while (!n && r->polls <= spins);
+    uint64_t end = append_clock_ns();
+    if (posted && end >= posted)
+        r->poll_ns = end - posted;
+    if (n < 0 || n > 1)
+        return HSO_URMA_POST_UNKNOWN;
+    if (n) {
+        r->completion = events[0];
+        r->completed = 1;
+    }
+    return 0;
 }

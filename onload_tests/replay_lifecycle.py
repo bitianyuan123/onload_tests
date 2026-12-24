@@ -49,6 +49,10 @@ class ReplayLifecycle:
     def _delta_window(self, spec, group, data, hint):
         tx = data.transfer
         window = self.store.window_bytes
+        if getattr(data, "appending", False):
+            if min(self.max_active, spec.requests) * data.delta.stride > data.delta.budget:
+                raise ValueError("append pinned budget below peak active cohort")
+            return 0
         row_group = data.delta.width * self.shape.row_bytes
         # A single commit worker owns SDK leases. The other ring slots use the separate scratch budget.
         commit = group * row_group

@@ -114,6 +114,13 @@ int hso_urma_bind_host_slot(const hso_urma_lane *lane, uint64_t source_va, uint6
     return bind_write_slot(lane, source_va, size, borrowed_source, wire, offset, size, false, result);
 }
 
+int hso_urma_bind_append_window(const hso_urma_lane *lane, uint64_t source_va, uint64_t source_size,
+                                const hso_urma_slice *borrowed_source, const hso_urma_host_segment *wire,
+                                uint64_t logical_bytes, hso_urma_binding **result)
+{
+    return bind_write_slot(lane, source_va, source_size, borrowed_source, wire, 0, logical_bytes, false, result);
+}
+
 int hso_urma_bind_gpu_slot(const hso_urma_lane *lane, uint64_t source_va, uint64_t source_size,
                            const hso_urma_slice *borrowed_source, const hso_urma_host_segment *wire,
                            uint64_t offset, uint64_t dest_size, hso_urma_binding **result)

@@ -6,6 +6,7 @@ from threading import Lock, RLock
 from time import perf_counter_ns
 
 from . import ops
+from .append_log import AppendRange
 from .joined_staging import StagedScatter
 from .layout import CompactSource, compile_spans
 from .routing import request_scope
@@ -108,6 +109,20 @@ class _Lane:
         indexed = {}
         for row in rows:
             indexed.setdefault(row[0], []).append(row)
+        if getattr(tx, "append_provider", None) is not None:
+            for ref in tuple(indexed):
+                if not isinstance(ref, AppendRange):
+                    continue
+                ranges = indexed.pop(ref)
+                for i in range(0, len(ranges), 4096):
+                    spans = [(0, src, dst, n) for _, src, dst, n in ranges[i:i+4096]]
+                    start = perf_counter_ns()
+                    result, rails = ref.read(spans, target, kind=self.name, stream=stream)
+                    tx._record(self.name, result, perf_counter_ns()-start, rails)
+                    tx._add(append_read_calls=1, append_read_bytes=result.nbytes)
+                    yield result.nbytes
+            if not indexed:
+                return
         keys = tuple(indexed)
         target_key = _target_key(target, stream)
         for context in tx.imports.windows(keys):
@@ -544,9 +559,17 @@ class PullTransport:
         planned = perf_counter_ns()
         with self.foreground.lock, self._safe(), ExitStack() as guards:
             scopes = {}
+            private = []
             for ref in union:
-                scopes.setdefault(owners[ref], []).append(ref)
+                refs = scopes.setdefault(owners[ref], [])
+                if isinstance(ref, AppendRange):
+                    ref.check_owner(owners[ref], self)
+                    private.append(ref)
+                else:
+                    refs.append(ref)
             for scope, refs in scopes.items():
+                if not refs:
+                    continue
                 guards.enter_context(self._guards(scope, refs))
                 if any(r not in self._versions for r in refs):
                     raise PermissionError("READ source was not prepared at admission")
@@ -565,14 +588,23 @@ class PullTransport:
                     raise ops.DrainError("incomplete staged batch")
                 self._add(**stats)
                 path, extra = "pull_staged", dict(pull_copy_ns=stats["joined_copy_ns"])
+            for ref in private:
+                ref.check_owner(owners[ref], self)
             for scope, refs in scopes.items():
                 self._check_versions(refs, scope)
             self._add(selected_bytes=selected, unique_bytes=unique, plan_ns=planned - started,
                       lookup_and_queue_ns=checked - planned, calls=1, joined_calls=1, joined_scopes=len(scopes))
             if transfer.profile:
                 extra[f"read_{path}_selected_bytes"] = selected
-                transfer._record("read", started, sum(row[0].size for row in segments), selected,
-                                 path, extra, pages=len(segments))
+                if private:
+                    bound = sum(row[0].size for row in segments if not isinstance(row[0], AppendRange))
+                    if packed is None:
+                        bound += sum(n for ref in private for _, n in union[ref])
+                    else:
+                        bound += sum(n for ref, _, _, n in packed[1] if isinstance(ref, AppendRange))
+                else:
+                    bound = sum(row[0].size for row in segments)
+                transfer._record("read", started, bound, selected, path, extra, pages=len(segments))
 
     def _direct(self, segments, stream):
         from .bridge import _rh2d_destination

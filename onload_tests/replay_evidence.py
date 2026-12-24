@@ -120,7 +120,7 @@ def _runtime_identity(store):
     base = Path(sys.modules["hisparse_onload.bridge"].__file__).parent
     for name in ("bound_history", "indexer_queue", "stream_signal", "joined_staging", "miss_queue", "mapped_history", "mapped_history_kernels", "native_read_issuer",
                  "row_cache", "row_io", "row_directory", "row_policy", "pull_transport", "pull_native", "private_read", "pull_control", "read_segments", "bar1_read",
-                 "urma_pull", "urma_read_queue", "urma_read_segments", "private_tail", "step_delta", "retirement", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
+                 "urma_pull", "urma_read_queue", "urma_read_segments", "private_tail", "append_log", "append_control", "append_urma", "step_delta", "retirement", "async_seal", "cache_overlap", "batch_groups", "multirail", "providers", "rail_plan", "registered_transport", "routing", "urma_owner",
                  "host_cache", "host_cache_transport", "urma_host_cache", "owner_fill", "packed_reads",
                  "direct_pipeline", "write_pipeline", "owner_gather", "prefix_snapshot", "sparse_reads", "owner_metadata"):
         source = base / (name + ".py")

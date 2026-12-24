@@ -36,6 +36,17 @@ int hso_urma_post_chain(const hso_urma_lane *lane, const hso_urma_slice *source,
                         const hso_urma_range *src_sges, uint32_t range_count, uint32_t *accepted,
                         int *provider_status);
 
+typedef struct {
+    uint64_t post_ns, poll_ns;
+    uint32_t accepted, polls, completed;
+    int32_t provider_status;
+    hso_urma_cqe completion;
+} hso_urma_append_result;
+
+/* Exclusive CQ. A successful post with completed=0 must be polled, never reposted. */
+int hso_urma_append_one(const hso_urma_binding *binding, uint64_t src_offset, uint64_t dst_offset,
+                        uint64_t length, uint64_t wr_id, uint32_t spins, hso_urma_append_result *result);
+
 /* One authorized local slice per source SGE, all on one connection and one target grant. */
 int hso_urma_post_vector_chain(const hso_urma_lane *lane, const hso_urma_slice *const *sources,
                         const hso_urma_slice *destination, const hso_urma_write *writes, uint32_t count,

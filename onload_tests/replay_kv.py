@@ -481,14 +481,14 @@ class ReplayKV:
             if journal is not None and row >= self.context_rows:
                 selected = journal.items(row - self.context_rows, layer, dest, slot)
                 items.extend(selected)
-                if self.owner_id and len(state.sampled) < 16:
+                if self.owner_id and len(state.sampled) < 16 and not self.appending:
                     state.sampled.update((item[0].key, item[0]) for item in selected)
             else:
                 page, offset = divmod(row, self.shape.page_rows)
                 pages[page].append((offset, slot))
         increments = len(items) // len(self.layouts)
         if increments:
-            self.counts["sealed_read_rows"] += increments
+            self.counts["append_read_rows" if self.appending else "sealed_read_rows"] += increments
         if state.packed is not None:
             count = self._pack_local(state, layer, pages)
             packed = state.packed_device[:count]

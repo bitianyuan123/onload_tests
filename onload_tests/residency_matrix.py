@@ -92,7 +92,8 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require(opts.keys() == DEFAULTS.keys(), "unexpected policy field")
         env = opts["env"]
         require(isinstance(env, dict) and env.keys() <= set(TUNABLE) and
-                all(type(v) is int and v >= 0 for v in env.values()), "invalid tuning environment")
+                all((v in ("private", "owner") if k == "HISPARSE_APPEND_MODE" else type(v) is int and v >= 0)
+                    for k, v in env.items()), "invalid tuning environment")
         read_replay.validate_policy(arm, opts, growing)
         fusion_policy.validate(arm, opts, args)
         if case == "screen" and growing and rows > 1 and not env.get("HISPARSE_DELTA_LAYERS"):
@@ -240,6 +241,11 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         require((workers == 1 and cq == "serial") or (fill == "dualreg" and cq in ("exclusive", "per_group")),
                 "parallel fill needs explicit CQ ownership")
         tuning[arm] = opts
+    append = any(opts["env"].get("HISPARSE_APPEND_MODE") for opts in tuning.values())
+    if append:
+        require(tuple(arms) == read_replay.PULL and len({
+            tuple(opts["env"].get(k) for k in step_policy.APPEND + step_policy.APPEND_TUNING) for opts in tuning.values()}) == 1,
+            "append requires the same write policy on both READ arms")
     pull_widths = {tuning[arm]["env"].get("HISPARSE_DELTA_LAYERS", 0) for arm in arms if arm in read_replay.PULL}
     require(len(pull_widths) <= 1, "READ arms need the same write grouping")
     jobs = [["check", a] for a in arms]
@@ -248,7 +254,8 @@ def plan(case="origin", arms=ARMS, workload=None, policies=None, pinned_copy="vl
         jobs.extend([[f"r{i+1}", a] for a in order])
     return dict(schema=1, case=case, arms=arms, workload=args, policies=tuning, pinned_copy=pinned_copy,
                 diagnostic=diagnostic, rounds=rounds, jobs=jobs, row_bytes=width, request_kv_bytes=size,
-                **({"read_capacity": read_replay.capacity(args, page, width, next(iter(pull_widths)))} if set(arms).intersection(read_replay.PULL) else {}),
+                **({"read_capacity": read_replay.capacity(args, page, width, next(iter(pull_widths)), append=append)} if set(arms).intersection(read_replay.PULL) else {}),
+                **({"append_capacity": step_policy.append_capacity(args, width)} if append else {}),
                 history_bytes=active * maximum, hot_bytes=active * work.layers * work.hot_rows * width,
                 **(dict(system_interval_ms=system_interval_ms) if system_interval_ms else {}),
                 **(dict(final_kv_bytes_per_request=maximum,
@@ -520,7 +527,7 @@ def validate(run, p, phase, arm):
                     result["decode_" + key[:-2] + "ms"] = data["decode_" + key] / 1e6
                     result["history_" + key[:-2] + "ms"] = (data["sdk"][key] - data["decode_" + key]) / 1e6
     if arm in DS_ARMS:
-        result.update(step_policy.audit(data, p["policies"][arm]["env"], args, replay))
+        result.update(step_policy.audit(data, p["policies"][arm]["env"], args, replay, verify=check))
     if run.get("session_wall_ns"):
         result["tokens_per_s_with_teardown"] = count * 1e9 / run["session_wall_ns"]
     for key in (("onload", "attention", "layer", "writeback") if growing else ("onload", "attention", "layer")):
@@ -581,7 +588,7 @@ def compare(directory):
             rows[arm].append(metrics)
     medians = {}
     for arm, trials in rows.items():
-        optional = {k for r in trials for k in r if k.startswith(("row_", "pull_fill_", "pull_joined_"))}
+        optional = {k for r in trials for k in r if k.startswith(("row_", "pull_fill_", "pull_joined_", "append_"))}
         for r in trials:
             for k in optional:
                 r.setdefault(k, 0)
@@ -608,7 +615,9 @@ def compare(directory):
     if any(row.get("steady_all_hot") for group in rows.values() for row in group):
         notes.append("All steady lookup batches were cache hits in at least one trial. Verify cold reads separately.")
     if p["workload"].get("decode_writeback"):
-        if any(opts["env"].get("HISPARSE_DELTA_LAYERS") for opts in p["policies"].values()):
+        if any(opts["env"].get("HISPARSE_APPEND_MODE") for opts in p["policies"].values()):
+            notes.append("Request-private READ/WRITE reservations. Owner seals and DataSystem commits are distinct.")
+        elif any(opts["env"].get("HISPARSE_DELTA_LAYERS") for opts in p["policies"].values()):
             notes.append("Growing synthetic KV. Step writes wait for all group receipts and READ grants.")
         else:
             notes.append("Growing history with synthetic new KV. Direct mode reads unpublished private tails locally.")

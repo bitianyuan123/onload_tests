@@ -52,14 +52,14 @@ def setup(mode="required", *, bound=False):
 
 
 def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, join=False, events=None, delta=0, bound=False,
-        queue=False, rows=None, spec=None):
+        queue=False, rows=None, spec=None, append_provider=None, layout="split-kv"):
     if join and not pooled:
         raise ValueError("joined loopback needs pooled targets")
     if delta:
         batch = 0
     spec = spec or ReplaySpec(requests=4, steps=steps, context_rows=8, layers=2, topk=4, hot_rows=4,
                       pattern="window", locality_rows=4)
-    shape = KVShape(4, 1, 2, "float16", "split-kv")
+    shape = KVShape(4, 1, 2, "float16", layout)
     with (patch.dict(os.environ, HISPARSE_PROFILE="1", HISPARSE_PULL_JOIN="0", HISPARSE_PRIVATE_TAIL_BYTES="0" if delta else "8192",
                      HISPARSE_DELTA_LAYERS=str(delta), HISPARSE_DELTA_BOUND=str(int(bound)),
                      HISPARSE_PRIVATE_DATA_RECEIPT=str(int(data_receipt)), HISPARSE_SEAL_BORROW="1",
@@ -70,6 +70,8 @@ def run(mode="required", *, batch=4, data_receipt=True, steps=12, pooled=False, 
           patch("hisparse_onload.row_cache.allocate_slab", side_effect=lambda n: np.empty(n, np.uint8)),
           patch("onload_tests.replay_kv._validate_direct_destination"), direct_mock()):
         channel, store = setup(mode, bound=bound)
+        if append_provider:
+            channel.tx.append_provider = append_provider(channel)
         if rows:
             store._hisparse_row_cache = rows
         original = store.private_request

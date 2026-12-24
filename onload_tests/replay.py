@@ -240,7 +240,7 @@ def execute(a):
                     channel.close()
                 raise ValueError("READ arm requires pre-admission and a matching foreground transport")
             cap = read_replay.capacity(vars(a), shape.page_bytes, shape.row_bytes,
-                                       int(os.getenv("HISPARSE_DELTA_LAYERS", "0")))
+                                       int(os.getenv("HISPARSE_DELTA_LAYERS", "0")), append=bool(os.getenv("HISPARSE_APPEND_MODE")))
             try:
                 channel.imports.check_capacity(cap["objects"], cap["payload_bytes"])
             except BaseException:

@@ -31,8 +31,23 @@ def _write(case, work, common, strategy):
 
 
 def grid(case, work, *, write="group", shared=None, routes="pull", local=False, join_limit=2,
-         row_bytes=1048576, fill_bps=268435456, granule=128, mapped_bytes=0):
-    base = _write(case, work, shared or {}, write)
+         row_bytes=1048576, fill_bps=268435456, granule=128, mapped_bytes=0, append_chunk_steps=None, append_depth=None,
+         append_workers=None, append_native_single=False):
+    append = write in ("append-private", "append-owner")
+    if append and (routes != "pull" or local):
+        raise ValueError("append needs the joined READ pair without local controls")
+    if not append and (append_chunk_steps is not None or append_depth is not None or append_workers is not None or append_native_single):
+        raise ValueError("append budgets require an append write policy")
+    base = _write(case, work, shared or {}, "group" if append else write)
+    if append:
+        layers = {**matrix.COMMON, **matrix.CASES[case], **work}["layers"]
+        for opts in base.values():
+            opts["env"] = dict(opts["env"], HISPARSE_DELTA_LAYERS=layers,
+                               HISPARSE_APPEND_MODE=write.removeprefix("append-"),
+                               HISPARSE_APPEND_CHUNK_STEPS=64 if append_chunk_steps is None else append_chunk_steps,
+                               HISPARSE_APPEND_NATIVE_SINGLE=int(append_native_single),
+                               HISPARSE_APPEND_WORKERS=1 if append_workers is None else append_workers,
+                               HISPARSE_APPEND_DEPTH=2 if append_depth is None else append_depth)
     if set(base) != {"staged", "required"} or routes not in ("pull", "full"):
         raise ValueError("choose a common write policy and two or five remote routes")
     width = matrix.spec({**matrix.COMMON, **matrix.CASES[case], **work}).topk
@@ -63,7 +78,8 @@ def grid(case, work, *, write="group", shared=None, routes="pull", local=False, 
         matched.plan(case, workload=work, group="strategy", read_matrix=routes, five=local, policies=policies, rounds=1)
         variants[name] = policies
 
-    add("serial", join=False)
+    if not append:
+        add("serial", join=False)
     add("bounded", bound=join_limit)
     add("joined")
     add("native", native=True)
@@ -73,6 +89,8 @@ def grid(case, work, *, write="group", shared=None, routes="pull", local=False, 
     add("signal-worker", native=True, queue=True, signal=2048, worker=True)
     add("queue-worker", native=True, queue=True, worker=True)
     add("worker", native=True, worker=True)
+    if append:
+        return variants
     add("cache-legacy", rows=True, scatter=False)
     add("cache", rows=True)
     add("overlap", rows=True, overlap=True)
@@ -90,6 +108,10 @@ def main():
     parser.add_argument("--case", choices=matrix.CASES, default="screen")
     parser.add_argument("--workload", type=Path, required=True)
     parser.add_argument("--write", default="group")
+    parser.add_argument("--append-chunk-steps", type=int)
+    parser.add_argument("--append-depth", type=int)
+    parser.add_argument("--append-workers", type=int, choices=(1, 2, 4, 8))
+    parser.add_argument("--append-native-single", action="store_true")
     parser.add_argument("--shared", type=Path)
     parser.add_argument("--routes", choices=("pull", "full"), default="pull")
     parser.add_argument("--local", action="store_true")

@@ -66,11 +66,14 @@ def validate_policy(arm, opts, growing):
     check(arm in PULL or not env.get("HISPARSE_PULL_JOIN"), "joined READ on another arm")
 
 
-def capacity(workload, page_bytes, row_bytes, delta_layers=0):
+def capacity(workload, page_bytes, row_bytes, delta_layers=0, *, append=False):
     active = min(workload["max_active"], workload["requests"])
     layers = workload["layers"] * active
     if delta_layers:
         pages = (workload["context_rows"] + workload["page_rows"] - 1) // workload["page_rows"] * layers
+        if append:
+            return dict(objects=pages * (2 if workload["layout"] == "split-kv" else 1),
+                        payload_bytes=pages * page_bytes, hot_bytes=layers * workload["hot_rows"] * row_bytes)
         groups = (workload["layers"] + delta_layers - 1) // delta_layers
         return dict(objects=(pages + workload["steps"] * groups * active) * (2 if workload["layout"] == "split-kv" else 1),
                     payload_bytes=pages * page_bytes + workload["steps"] * layers * row_bytes,
@@ -180,6 +183,10 @@ def pull_metrics(data, arm, env):
     misses = _number(data, "miss_rows")
     check(misses > 0 and not data["selected_onload_bytes"] % misses, "invalid READ row width")
     sealed_bytes = sealed_rows * data["selected_onload_bytes"] // misses
+    append_bytes = _number(data, "append_read_rows") * data["selected_onload_bytes"] // misses
+    check(append_bytes + sealed_bytes <= selected + hits and
+          (not append_bytes or data.get("append") and not hits and not committed)
+          and _number(tx, "pull_append_read_bytes") == append_bytes, "invalid append READ payload")
     check(sealed_bytes <= selected + hits and (not sealed_bytes or committed > 0), "invalid sealed READ payload")
     total = selected if gpu else unique
     _lane(tx, lane, total)
@@ -242,7 +249,9 @@ def pull_metrics(data, arm, env):
         if name in tx:
             metrics[name] = _number(tx, name)
     if not rows:
-        metrics.update(pull_history_selected_bytes=selected-sealed_bytes, pull_sealed_selected_bytes=sealed_bytes)
+        metrics.update(pull_history_selected_bytes=selected-sealed_bytes-append_bytes, pull_sealed_selected_bytes=sealed_bytes)
+        if data.get("append"):
+            metrics.update(pull_append_selected_bytes=append_bytes, pull_append_read_calls=_number(tx, "pull_append_read_calls"))
     metrics.update((k, v) for k, v in tx.items() if type(v) is int and
                    (k.startswith(("row_", "pull_fill_", "pull_joined_")) or
                     k.endswith(("_issuer_pack_ns", "_thread_issues", "_native_issues", "_native_plans"))))

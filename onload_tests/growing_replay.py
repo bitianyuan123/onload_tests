@@ -8,6 +8,7 @@ from time import perf_counter_ns
 import torch
 
 from hisparse_onload import DrainError, write_blocks
+from hisparse_onload.append_log import AppendWriter
 from hisparse_onload.private_tail import PrivateTail
 from hisparse_onload.write_pipeline import WritePipeline
 from hisparse_onload.step_delta import DeltaOptions, StepWriter
@@ -24,12 +25,16 @@ class Incremental:
         self.writes = WritePipeline()
         self.delta = None
         options = DeltaOptions.from_env() if self.store is not None else None
+        self.appending = bool(os.getenv("HISPARSE_APPEND_MODE"))
+        if self.appending and options is None:
+            raise ValueError("append mode requires explicit full-layer deltas")
         if options is not None:
             if self.writes.seals.depth or self.writes.depth or self.transfer.tail_pool or self.hint != "none":
                 raise ValueError("step deltas require a dedicated step writer, no tails or speculative hints")
-            self.delta = StepWriter(self.transfer, options, layers=self.layers, parts=len(self.layouts),
-                                    row_bytes=self.shape.row_bytes, hot_rows=self.hot_rows,
-                                    device=self.device, verify=self.verify)
+            args = dict(layers=self.layers, parts=len(self.layouts), row_bytes=self.shape.row_bytes,
+                        hot_rows=self.hot_rows, device=self.device, verify=self.verify)
+            self.delta = (AppendWriter(self.transfer, options, steps=self.decode_steps, **args) if self.appending
+                          else StepWriter(self.transfer, options, **args))
             if self.lifecycle is None:
                 self.lifecycle = ReplayLifecycle(self.store, self.shape, self.context_rows, self.layers, 0, 0)
         self.fence_seals = os.getenv("HISPARSE_REPLAY_SEAL_FENCE") == "1"
@@ -82,7 +87,13 @@ class Incremental:
         if state.scope:
             state.writer = self.transfer.for_store(state.scope.store)
             if self.delta is not None:
-                state.journal = self.delta.journal(state.writer)
+                try:
+                    if self.appending and (not self.join_gpu_read or self.transfer.row_cache is not None):
+                        raise ValueError("append requires joined targets without row caching")
+                    state.journal = self.delta.journal(state.writer)
+                except BaseException:
+                    super().release(request_id)
+                    raise
 
     def _local_append(self, layer, selections):
         shape = self.shape
@@ -126,7 +137,7 @@ class Incremental:
                     if journal.committed != step + 1:
                         raise AssertionError("unconfirmed delta watermark")
         if self.transfer.profile:
-            self.transfer._record("write", start, size, size, "delta", {}, pages=objects)
+            self.transfer._record("write", start, size, size, "append" if self.appending else "delta", {}, pages=objects)
 
     def _pool_append(self, layer, selections):
         changes = []
@@ -253,7 +264,7 @@ class Incremental:
                 previous = self.delta.counts.copy() if detail is not None else None
                 self._delta_append(layer_id, selections, detail)
                 if detail is not None:
-                    detail["step_delta"] = dict(self.delta.counts - previous)
+                    detail["append_delta" if self.appending else "step_delta"] = dict(self.delta.counts - previous)
                     detail["delta_interval_ns"] = [start, perf_counter_ns()]
             elif self.store is None:
                 self._local_append(layer_id, selections)
@@ -301,6 +312,8 @@ class Incremental:
         try:
             if self.delta is not None:
                 self.delta.cancel()
+                if self.appending and state.journal is not None:
+                    state.journal.retire()
             if self.writes.seals.depth and state.scope:
                 start = perf_counter_ns()
                 self.writes.seals.drain(transfer=state.writer)
@@ -325,7 +338,9 @@ class Incremental:
 
     def stats(self):
         data = super().stats()
-        if self.delta is not None:
+        if self.appending:
+            data["append"] = self.delta.stats()
+        elif self.delta is not None:
             data["step_delta"] = dict(self.delta.counts, layers=self.delta.width, depth=self.delta.options.depth,
                                       workers=self.delta.options.workers, nx_workers=self.delta.options.nx_workers, bound=self.delta.options.bound,
                                       prepare_step=self.delta.options.prepare_step)
