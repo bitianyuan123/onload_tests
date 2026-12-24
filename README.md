@@ -1,6 +1,6 @@
 # HiSparse on DataSystem
 
-**R9 v15 B 端原池零拷贝**　[设计和 API](docs/compat/r9-v15-design.md) · [现场任务](docs/compat/r9-v15-field.md) · [CPU 计数](docs/compat/r9-v15-cpu.jsonl)
+**R9 v15 B 端原池零拷贝**　[设计和 API](docs/compat/r9-v15-design.md) · [从 v11 接续到 v15 的累计验收任务](docs/compat/r9-v15-field.md) · [CPU 计数](docs/compat/r9-v15-cpu.jsonl)
 
 **R9 v14 Worker 授权与 Client READ**　[设计和 API](docs/compat/r9-v14-design.md) · [现场任务](docs/compat/r9-v14-field.md) · [CPU 计数](docs/compat/r9-v14-cpu.jsonl)
 
