@@ -38,6 +38,41 @@ class Client(NativeKVFixture):
 
 @unittest.skipUnless(hasattr(load_test_sdk().HiSparseStore, "release_native_reads"), "requires DS native SDK")
 class NativeReads(unittest.TestCase):
+    def test_mixed_tails_keep_remote_reads_in_one_batch_only_for_disjoint_slots(self):
+        from hisparse_onload.private_tail import PrivateTail
+        kv = Client()
+        store = load_test_sdk().HiSparseStore(kv, 256, integrity_mode="standard", native_read_mode="client",
+                                              native_read_trusted=True)
+        with patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="64", HISPARSE_SCOPED_READS="1",
+                        HISPARSE_MERGE_TAILS="1", HISPARSE_DS_MAP_BYTES="0"):
+            tx = PageTransfer(store, profile=True)
+        dst, layout, reads = bytearray(8), RowLayout.linear(2, 2), []
+        for i in range(2):
+            req = store.private_request()
+            self.addCleanup(req.close)
+            transfer = tx.for_store(req.store)
+            ref = req.put("base", b"0A1B")
+            tail = PrivateTail(transfer, bytearray(b"2C3D"), 3)
+            reads.extend([(transfer, str(i), (ref, dst, layout, layout, [(i, 2*i)])),
+                          (tail, str(i), (tail, dst, layout, layout, [(i, 2*i+1)]))])
+        gather_scoped(reads, disjoint=True)
+        self.assertEqual(dst, b"0A2C1B3D")
+        self.assertEqual(len(kv.calls), 1)
+        kv.calls.clear()
+        gather_scoped(reads)
+        self.assertEqual(len(kv.calls), 2)
+
+    def test_grant_config_rejected_before_connect(self):
+        kv = SimpleNamespace(KVClient=Mock())
+        with patch.object(bridge, "import_module", return_value=kv):
+            for changes in (dict(native_read_prebind="all"), dict(native_read_prebind="prefetch"),
+                            dict(native_commit_bind=True), dict(request_index_format="unsupported"),
+                            dict(native_commit_bind=True, native_read_mode="client", native_read_trusted=True,
+                                 integrity_mode="strict", sparse_chunk_bytes=128)):
+                with self.assertRaises(ValueError):
+                    bridge.open_store(changes)
+            kv.KVClient.assert_not_called()
+
     def test_range_cache_only_reads_new_bytes_through_native_endpoint(self):
         a, b = Client(), Client()
         a.objects = b.objects

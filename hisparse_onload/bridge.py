@@ -108,9 +108,25 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
         validate = getattr(HiSparseStore, "validate_read_config", None)
         if not callable(validate) or not callable(getattr(HiSparseStore, "release_native_reads", None)):
             raise RuntimeError("upgrade the DataSystem SDK to enable native READ")
-        validate(native_read_mode=read_mode, native_read_trusted=trusted, **options)
+        validated = validate(native_read_mode=read_mode, native_read_trusted=trusted, **options)
+        if config.get("native_commit_bind") and validated[0] == "strict":
+            raise ValueError("native_commit_bind requires standard or sample data3 objects")
         if not host_only:
             options.update(native_read_mode=read_mode, native_read_trusted=trusted)
+    if "request_index_format" in config:
+        options["request_index_format"] = config["request_index_format"]
+    if not host_only:
+        for key in ("native_read_prebind", "native_read_prebind_bytes", "native_commit_bind"):
+            if key in config:
+                options[key] = config[key]
+        policy = options.get("native_read_prebind", "lazy")
+        budget = options.get("native_read_prebind_bytes", 0)
+        bind = options.get("native_commit_bind", False)
+        if (policy not in ("all", "prefetch", "lazy") or type(budget) is not int or budget < 0
+                or (policy == "prefetch" and not budget) or (policy != "lazy" and read_mode == "off")
+                or type(bind) is not bool or (bind and read_mode != "client")
+                or options.get("request_index_format", "compact") not in ("compact", "json")):
+            raise ValueError("invalid physical grant or request index configuration")
     if "expected_owner_id" in config:
         options["expected_owner_id"] = config["expected_owner_id"]
     mode = _read_mode(config.get("rh2d_mode", "staged"))
@@ -369,6 +385,7 @@ class PageTransfer:
                              and store.shares_read_session(store) is True)
         tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))
         self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
+        self.merge_tails = bool(tail_bytes and self.scoped_reads and os.getenv("HISPARSE_MERGE_TAILS", "1") == "1")
         self.write_base = write_base if self.tail_pool is None and self.rh2d_mode == "staged" else None
         self.direct_pipeline = None
         self.device_gather_limit = self._device_limit(store)

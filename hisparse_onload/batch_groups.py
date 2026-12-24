@@ -28,8 +28,34 @@ def _domain(entry):
     return transfer._lock if getattr(transfer, "scoped_reads", False) is True else None
 
 
-def gather_scoped(reads, *, stream=None):
-    """Keep submission order and only merge staged scopes belonging to the same transfer."""
+def _partition_tail(reads):
+    from .private_tail import PrivateTail
+
+    first = reads[0][0]
+    transfer = first.transfer if isinstance(first, PrivateTail) else first
+    if not getattr(transfer, "merge_tails", False):
+        return reads
+    start = next((i for i, item in enumerate(reads) if isinstance(item[0], PrivateTail)), None)
+    if start is None or start == len(reads) - 1:
+        return reads
+    domain = _domain((transfer,))
+    remote, local = [], []
+    for item in reads:
+        source = item[0]
+        tail = isinstance(source, PrivateTail)
+        if _domain((source.transfer if tail else source,)) is not domain:
+            return reads
+        (local if tail else remote).append(item)
+    if remote and transfer.profile:
+        with transfer._lock:
+            transfer._counts["read_tail_partitions"] += 1
+    return remote + local
+
+
+def gather_scoped(reads, *, stream=None, disjoint=False):
+    """Only callers that checked all destination slots may reorder private tails."""
+    if disjoint and isinstance(reads, (list, tuple)) and len(reads) > 2:
+        reads = _partition_tail(reads)
     reads = iter(reads)
     first = next(reads, None)
     if first is None:
