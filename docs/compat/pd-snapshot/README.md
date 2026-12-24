@@ -1,10 +1,15 @@
 # P/D 交接的验证工具
 
-[请求页表、API 和并发设计](../native-read/pd-runtime.md) · [NR 实测与本轮边界](../native-read/pd-results.md) · [B089 现场任务](../native-read/field.md)
+[请求租约、Extent 与精准读取](../native-read/pd-extents.md) · [请求页表、API 和并发设计](../native-read/pd-runtime.md) · [NR 实测与本轮边界](../native-read/pd-results.md) · [B089 现场任务](../native-read/field.md)
 
 | 文件 | 用途 |
 |---|---|
 | `checkout.sh` | 在已存在的工作目录检出固定的 B089、vLLM、SGLang 与 Lab。已有目录须为相同提交且干净，脚本不会覆盖已有修改 |
+| `extent_decode.py` | 真实 DS 容量、并发与逐字节验收。P 先写入独立历史，每请求一个 D 进程，全部确认并退役后并发 READ。参数及预算见现场任务第 3A 节 |
+| `compare_extents.py` | 核对 workload、rank、摘要、读取字节、完成数和样本数。输出逐组分位数和计数。必须先隔离失败样本并记录原因 |
+| `test_extent_decode.py` | 用共享内存替身覆盖并发进程、两种模式、逐页与 Extent、三类轨迹、两次封页及错误摘要拒绝 |
+| `measure_extents.py`、`extent_codec.json` | 仅合成逻辑索引。已安装本分支 SDK 后执行 `python measure_extents.py --extent-pages 64 --mib 10240`。峰值含 P 和 D 及两端临时对象 |
+| `extent_memory.cpp`、`extent_memory.csv` | 使用 DS 原生会话测试的头文件与链接依赖单独编译合成探针。glibc 的 mallinfo2 口径。执行 `PAGES_PER_OBJECT=64 ./probe 4482`，每个配置用新进程。CSV 的 grain-analysis 是旧单组算法，extent-native-size 是本次结果 |
 | `probe_pd.py` | 两个独立 Python 进程接入真实 DS。P 发布 4 个私有域，D 领取并 ACK，P 退役后 D 逐字节检查冷批和 128 次热读。IPC 只交换控制信号和统计 |
 | `test_probe_pd.py` | 用共享替身复核生命周期和探针断言。仅用于 CPU 回归，不能测量 URMA |
 | `summarize.py` | 读取 `run_matrix.py` 的回放结果并按运行输出 JSONL，复用固定 Lab 的签名和分位数算法。拒绝不完整计时、摘要不匹配、计数器重置和 READ 未完成 |

@@ -1,10 +1,10 @@
 # P/D 分离下的请求页表与原生 READ
 
-**本版在 Prefill 端发布不可变请求索引，Decode 端一次领取并在本机安装。** 主 KV 的独占已封存页可直接移交清理责任。D 可在 ACK 前批量预绑定。首次触及已授权冷页也可由受信 Client 直接读取，预算外对象才按需绑定。详见[物理读授权与封页](pd-grants.md)。A Worker 代理模式每个实际读取批仍有本机 RPC。本文描述 `codex/hisparse-pd-snapshot` 配套代码，旧版未交接私有页的结论仅适用于 NR 基线。
+**本版在 Prefill 端发布不可变请求索引，Decode 端一次领取并在本机安装。** 主 KV 的独占已封存页可直接移交清理责任。D 可在 ACK 前批量预绑定。首次触及已授权冷页也可由受信 Client 直接读取，预算外对象才按需绑定。详见[请求租约与 Extent](pd-extents.md)和[物理读授权与封页](pd-grants.md)。A Worker 代理模式每个实际读取批仍有本机 RPC。本文描述 `codex/hisparse-extent-lease` 配套代码，旧版未交接私有页的结论仅适用于 NR 基线。
 
 ## 1　需求与适用范围
 
-P 已算完长上下文，D 的主机和显存都无法容纳所有请求的完整历史。D 必须获得全部**可用行的索引和访问权**，并能在 P 回收交接记录后继续生成。传送完整历史、提前固定全部数据页、每步遍历远端目录都会增加准入或稳态成本。
+P 已算完长上下文，D 的主机和显存都无法容纳所有请求的完整历史。D 必须获得全部**可用行的索引和访问权**，并能在 P 确认退役后继续生成。传送完整历史、提前固定全部数据页、每步遍历远端目录都会增加准入或稳态成本。
 
 | 对象 | 本版保证 | 限制 |
 |---|---|---|
@@ -108,13 +108,13 @@ classDiagram
   Page --> Adoption : transfer.store
 ```
 
-图中省略 SDK 内部类名前导下划线。DS 的对象键是字符串。请求根、分片、领取记录都是普通 DS 对象，Master 不维护 Python 页表。D 的 `claim.shards` 是只读映射，`_GrantedStore._allowed` 是授权引用的 frozenset。默认 HSP2 按域编码对象键，支持旧版 JSON。安装后按逻辑编号本地查表，无须再次解析索引。
+图中省略 SDK 内部类名前导下划线。DS 的对象键是字符串。请求根、分片、领取记录都是普通 DS 对象，Master 不维护 Python 页表。D 的 `claim.shards` 是只读映射，`_GrantedStore._allowed` 为整页引用集合或 HSP3 切片权限目录。默认 HSP2 按域编码对象键，支持旧版 JSON。安装后按逻辑编号本地查表，无须再次解析索引。
 
 | 级别与位置 | 键 | 值、用途及生命周期 |
 |---|---|---|
 | 请求路由 | 推理请求、尝试 | 一次性 ticket。vLLM 用 `kv_transfer_params` 传递，SGLang 从 bootstrap room、prompt、布局和共享 secret 派生。相同 prompt 可对应不同私有进度 |
-| DS 写入端 | `pd-reservation(ticket)` | `{digest,parts}`。一次发布内容约束。同一票据改内容会冲突 |
-| DS 写入端 | `pd-index(hash(ticket)/i)` | 分片上限 1 MiB。拼接后为 `{format:1,metadata,roles}`。`roles[role]=[source_scope或null,ref.to_dict()]`。各分片登记依赖的不可变数据键 |
+| DS 写入端 | `pd-reservation(ticket)` | `{digest,parts,sources}`。一次发布内容约束。同一票据改内容会冲突 |
+| DS 写入端 | `pd-index(hash(ticket)/i)` | 分片上限 1 MiB。拼接后为 HSP2、HSP3 或兼容 JSON。JSON 形式为 `{format:1,metadata,roles}`。`roles[role]=[source_scope或null,ref.to_dict()]`。各分片登记依赖的不可变数据键 |
 | DS 写入端 | `pd-root(ticket)` | 摘要和分片数，依赖所有分片。先写数据、冻结私有域、校验索引，再发布这一可见入口 |
 | DS 私有域 | `handoff(source)` | 禁止复用的私有来源，记录票据摘要、该域 op 清单、索引摘要。仍在写、已有其它持有者的域不能直接交付 |
 | DS 写入端 | `pd-gate / pd-end` | 取消与领取共用一个 NX 键。领取者含随机会话与 claimant 摘要。终态绑定同一身份 |
@@ -123,7 +123,7 @@ classDiagram
 | SGLang 本地 | `(layer,page)` 与请求槽 | `state.pages` 持有传输器及引用，`state.length` 限定有效尾行。`req_to_token` 给逻辑位置，`req_to_host_pool` 和设备表属于 D |
 | A 代理或受信 Client | session 内对象键 | `bindings` 缓存 B 的物理授权和实例。受窗口容量、连接和对象生命周期约束。与请求逻辑持有权分开回收 |
 
-对象键由 SDK 按 namespace、持久化策略、种类和标识摘要构造。每个已封存主 KV 对象通常是一个层、一个分片的一个源块。一个请求逻辑块可能还覆盖多个 indexer 对象。物理授权不写入请求根。`ObjectRef` 仅描述身份和完整性，不授予任意读权。
+对象键由 SDK 按 namespace、持久化策略、种类和标识摘要构造。单页配置中每个已封存主 KV 对象通常是一个层、一个分片的一个源块。私有 Extent 可容纳多个同层源块。一个请求逻辑块可能还覆盖多个 indexer 对象。物理授权不写入请求根。`ObjectRef` 仅描述身份和完整性，不授予任意读权。
 
 ### 接口与 IPO
 
@@ -131,11 +131,11 @@ classDiagram
 |---|---|---|---|
 | `publish_request(ticket,entries,metadata)` | `role → (store,ref)`、框架描述 | 依作用域固定次序加本地锁，校验回执与对象存在性，NX 预留，批量写 fence，写分片和根。排他的私有域整体冻结 | `_RequestOffer`。成功后原 owner.close 只脱离本机。未确认的写入沿用原输入重试 |
 | `claim_request(ticket,claimant,expected_metadata=...)` | 票据、随机操作身份、可选期望描述 | 读根、分片、摘要及作用域，检查描述，再竞争唯一 gate。失败不安装 | `_RequestClaim.metadata / shards`。同进程活会话可重试，同 nonce 不跨会话继承 |
-| `claim.adopt()` | 已校验的引用集合 | 去重后每 500 键一组增加逻辑引用并重新验证存在性，在 D 创建同一受限 reader | `_Adoption`。合法角色可共享批次，越权引用、跨会话混用均失败 |
+| `claim.adopt()` | 已校验的引用集合 | 建立 pd-live 对根的嵌套引用，持有一个根 GRef，再批量校验父对象，在 D 创建同一受限 reader | `_Adoption`。合法角色可共享批次，越权引用、跨会话混用均失败 |
 | `adoption.prepare_native_reads(roles)` | 主 KV 角色列表 | 按对象去重并根据预算选择，调用 Client BIND 或 Worker PREPARE | 已准备的键数。all 未就绪时拒绝 ACK |
 | `ack / abort` | 决定和领取身份 | 成功安装所需准备后确认，失败时先排空并撤销。ACK 结果不明重试原决定 | 已 ACK 的 D 可继续读，P 可退役。旧 `claim_handoff.store` 在 ACK 后仍关闭，只有显式 adopt 的独立持有者可继续读 |
-| `finish_request(ticket)` | 已确认终态 | 清理未转移对象、删除索引，取消或 abort 才删除已列私有对象。ACK 后这些对象归 D | P 可重试。仍在领取时拒绝 |
-| `adoption.close()` | 已 ACK 且无本地别名、DMA 和借用 | 关闭入口、减少逻辑引用、批量删除接管的私有载荷与回执、写释放记录 | 不删除公共对象。失败可重试。显式集合和非共享私有按需绑定增量回收。公共按需绑定可以留在受限窗口 |
+| `finish_request(ticket)` | 已确认终态 | 处理未移交操作，写 pd-retired。ACK 后保留根和分片到 D 也确认退出 | P 可重试。仍在领取时拒绝 |
+| `adoption.close()` | 已 ACK 且无本地别名、DMA 和借用 | 先撤物理授权与根 GRef，写 pd-released。双方确认后按依赖次序回收私有对象 | 不删除公共对象。失败可重试。显式集合和非共享私有按需绑定增量回收。公共按需绑定可以留在受限窗口 |
 | `purge_requests_offline(tickets)` | 已静默、不会复用的票据 | 核对 P 退役及 D 释放，清除控制记录和原私有域 fence | 不允许在线超时清扫。旧 secret、票据及其命名空间必须从业务路由永久撤销 |
 
 
@@ -155,7 +155,8 @@ sequenceDiagram
     P-->>D: ticket · generation · length
     D->>B: claim_request · Get(root, index)
     D->>B: SetImmutable(pd-gate)
-    D->>A: adopt · increase_refs
+    D->>B: adopt · pd-live NX
+    D->>A: increase_refs(root)
     D->>G: gather_scoped(indexer)
     D->>A: prepare_native_reads(roles)
     opt all or budgeted
@@ -272,7 +273,8 @@ stateDiagram-v2
     Retired --> Both: D close
     Cancelled --> Both: P finish_request
     Aborted --> Both: P finish_request
-    Both --> [*]: purge_requests_offline
+    Both --> Collected: collect by dependency order
+    Collected --> [*]: purge_requests_offline
 ```
 
 每步新增行在 D 自有域追加。第一次改写继承的私有尾页时，`base_store` 从受限 reader 获取旧行，`begin_write` 预留窗口，`write_blocks` 写入字节，完成确认后 `commit` 生成新引用。使用本机延迟封页时，追加先进入本机 tail，在封页完成时再替换为对象引用。只有写入成功才更新本机映射与有效位。公共 manifest 只发布完整的联合单位。历史请求根不因本机每次追加而改写。
@@ -294,7 +296,7 @@ P 发布后冻结本代页表。D 的本地副本对这一代只读，后续追�
 | ACK 响应丢失 | 幂等重试原决定。未确认时禁止发布本机半张页表，保留隔离资源 | 改成 abort，或者让新的 D 重复采样 |
 | 部分 WR 失败或超时 | 逐 WR 核对成功和失败。未确认排空时隔离连接、目标和源引用 | 消费部分结果或复用仍在写入的槽 |
 | 崩溃发生在分片写完之前 | 无根则不能领取，保存原发布输入重试。丢失发布上下文会留下未发布对象，需离线核对 | 将控制记录的存在视为数据齐全 |
-| D 在 ACK 后进程消失 | 先停止旧会话并核对写权、物理授权和未回收对象。D 未写释放记录时拒绝离线清理 | 认为 DS 自动具备故障接管或自动回收全部孤儿 |
+| D 在 ACK 后进程消失 | 先停止旧会话并核对写权、物理授权和未回收对象。只有外部完成隔离与物理回收，维护端才可用 recover_request_offline 恢复释放记录 | 认为 DS 自动具备故障接管或自动回收全部孤儿 |
 
 控制粒度是一次票据。固定写入端 `ObjectClientImpl::SetImmutableOnWorker` 使用 CAUSAL 和 NX，同一版本的领取是单次条件创建。没有跨 Worker 的通用 CAS。若引入同一请求跨代自动接管，需要强一致记录 `(request_uid, revision, owner_epoch, session, snapshot_id)`。以期望 revision 发布下一代，服务端拒绝旧 epoch 的进度、输出和删除。当前实现没有该故障转移能力，禁止跨写入端自动重试。
 
@@ -302,7 +304,7 @@ P 发布后冻结本代页表。D 的本地副本对这一代只读，后续追�
 
 ### B089 在领取入口检查身份并竞争唯一领取权
 
-[hisparse.py · L3863–3872](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/python/yr/datasystem/hisparse.py#L3863-L3872)
+[hisparse.py · L4467–4476](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L4467-L4476)
 
 ```python
             if self._private is None:
@@ -314,14 +316,14 @@ P 发布后冻结本代页表。D 的本地副本对这一代只读，后续追�
                 self._offer.parent._checked_record(self._offer.gate, self._gate)
                 self._private = private
                 self.metadata = metadata
-                self.shards = MappingProxyType(shards)
+                self.shards = shards if isinstance(shards, _SliceTable) else MappingProxyType(shards)
 ```
 
 这是控制面的一次性操作。_checked_record 在固定 Worker 上条件创建并读回核实，成功后才生成进程内只读表。主线对应实现为 _RequestClaim._open。
 
 ### vLLM 从 D 的分配结果构造角色到块号的对应关系
 
-[request_handoff.py · L98–113](https://github.com/bitianyuan123/vllm/blob/1ffe3592506b5c6ce7833f8b2241c261b75897c9/vllm/v1/hisparse/request_handoff.py#L98-L113)
+[request_handoff.py · L99–114](https://github.com/bitianyuan123/vllm/blob/004e264cd7a09a700f6661eababa495fac1f23c7/vllm/v1/hisparse/request_handoff.py#L99-L114)
 
 ```python
 @dataclass(frozen=True)
@@ -346,7 +348,7 @@ source 与 indexer 的编号属于不同块组。q 是跨引擎一致的顺序�
 
 ### vLLM 确认接管并发布本地映射
 
-[request_handoff.py · L366–378](https://github.com/bitianyuan123/vllm/blob/1ffe3592506b5c6ce7833f8b2241c261b75897c9/vllm/v1/hisparse/request_handoff.py#L366-L378)
+[request_handoff.py · L396–408](https://github.com/bitianyuan123/vllm/blob/004e264cd7a09a700f6661eababa495fac1f23c7/vllm/v1/hisparse/request_handoff.py#L396-L408)
 
 ```python
     try:
@@ -368,7 +370,7 @@ source 与 indexer 的编号属于不同块组。q 是跨引擎一致的顺序�
 
 ### SGLang 区分接管引用与物化私有副本
 
-[hisparse_datasystem_handoff.py · L451–464](https://github.com/bitianyuan123/sglang/blob/43a64967e15104bc9b1e8d1cafa3adb8e10f8839/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L451-L464)
+[hisparse_datasystem_handoff.py · L474–487](https://github.com/bitianyuan123/sglang/blob/f4b7e1ff19ecf839d110a275bbb44072e5a3f37e/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L474-L487)
 
 ```python
         for start in range(first, len(logical), c.page_size):

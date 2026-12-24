@@ -113,6 +113,11 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
             raise ValueError("native_commit_bind requires standard or sample data3 objects")
         if not host_only:
             options.update(native_read_mode=read_mode, native_read_trusted=trusted)
+    if "extent_pages" in config:
+        count = config["extent_pages"]
+        if type(count) is not int or not 1 <= count <= 1024:
+            raise ValueError("invalid extent_pages")
+        options["extent_pages"] = count
     if "request_index_format" in config:
         options["request_index_format"] = config["request_index_format"]
     if not host_only:
@@ -1153,6 +1158,52 @@ class PageTransfer:
                     **({"read_direct_queued_ns": queued} if deferred else {}),
                 },
             )
+
+    def write_extent(self, op_id, src_tensor, src_layout, dst_layout, page_pairs, page_bytes, *, stream=None):
+        """Gather complete private pages into a single DS write window and seal once."""
+        import numpy as np
+        from .layout import row_pairs
+
+        count = len(page_pairs)
+        size = count * page_bytes
+        if (not 2 <= count <= getattr(self.store, "extent_pages", 1)
+                or page_bytes != dst_layout.page_bytes or size > 64 << 20
+                or not callable(getattr(self.store, "commit_extent", None))):
+            raise ValueError("expected a bounded private extent with one physical stride")
+        started = perf_counter_ns() if self.profile else 0
+        rows = dst_layout.page_rows
+        mapping = np.empty((count * rows, 2), dtype=np.int64)
+        for i, pairs in enumerate(page_pairs):
+            part = row_pairs(pairs)
+            if len(part) != rows or int(part[:, 1].max()) >= rows:
+                raise ValueError("extent writes require every logical row")
+            target = mapping[i * rows:(i + 1) * rows]
+            target[:] = part
+            target[:, 1] += i * rows
+        if self.lease_cache is not None:
+            self.lease_cache.make_space(size)
+        write = self.store.begin_write(op_id, size)
+        try:
+            bound = perf_counter_ns() if self.profile else 0
+            done = write_blocks(src_tensor, write.view, src_layout, dst_layout, mapping,
+                                stream=stream, mapped=self.mapped)
+            submitted = perf_counter_ns() if self.profile else 0
+            done.wait()
+            drained = perf_counter_ns() if self.profile else 0
+            refs = self.store.commit_extent(write, page_bytes)
+        except DrainError:
+            _quarantined.append(write)
+            raise
+        except BaseException:
+            self.store.abort(write)
+            raise
+        if self.profile:
+            times = dict(write_bind_ns=bound - started, write_submit_ns=submitted - bound,
+                         write_drain_ns=drained - submitted, commit_ns=perf_counter_ns() - drained,
+                         write_extents=1, write_extent_pages=count)
+            self._record("write", started, size, done.copied_bytes, done.path, times, pages=count)
+        return refs
+
 
     def write(
         self,

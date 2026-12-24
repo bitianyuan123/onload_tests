@@ -2,6 +2,8 @@
 
 **D 在 ACK 前以自己的身份批量绑定历史主 KV。** 此后，即使某个对象的内容从未进入 D 的 DRAM，只要授权、连接和注册仍有效，受信 Client 就能直接对 B 的原池发起单边 URMA READ。新封存私有页可以在写回复中取得授权。代理路径仍通过 A Worker。新协议已接入两个框架，真实硬件收益需在 B089 复测。
 
+本章沿用单页示例，启用私有分组后物理键改为父对象。详见[请求租约、Extent 和故障恢复](pd-extents.md)。
+
 ## 1　需求分析与架构
 
 对于单请求 10 GiB 以上的历史 KV，D 不能预先把所有 payload 搬入本地。相同的 top-k 轨迹可能长期只看少数页，也可能每层都第一次碰到几个远端页。后者即使缓存了完整逻辑页表，仍会在首读等待 BIND。需求是把可预计的控制成本移出逐层读取，在准入耗时、锁页规模、读长尾和写回可见性之间提供可测的选择。
@@ -89,9 +91,9 @@ classDiagram
 
 | 所在位置 | 键和容器 | 值、修改时机与生命周期 |
 |---|---|---|
-| DS 内存对象 | namespace 派生的 `pd-root(ticket)`、`pd-index(ticket,i)` | 根有 digest、parts，分片对已提交 KV 建依赖。P 先写分片再写根。D 成功接管后 P 可退役索引 |
+| DS 内存对象 | namespace 派生的 `pd-root(ticket)`、`pd-index(ticket,i)` | 根有 digest、parts、sources，分片对已提交 KV 建依赖。P 先写分片再写根。D 成功接管后 P 可标记退役，索引保留到 D 退出 |
 | DS 控制记录 | `pd-reservation / pd-gate / pd-end / pd-released` | 预留摘要，领取者与会话，终态，D 清理记录。NX 加读回核对，重复同一结果可恢复，冲突拒绝 |
-| D 的 SDK | `shards[role]`、`_holds` | role 可指同一对象。唯一键每 500 个执行持有和存活校验。跨机器并发靠 DS gate 与对象引用控制 |
+| D 的 SDK | `shards[role]`、`_holds` | role 可指同一对象。一个请求根 GRef 和 pd-live 保护完整依赖，按物理键批量复核存活。跨机器并发靠 DS gate 与对象引用控制 |
 | D 的框架 | vLLM `pages[block]` 或 SGLang `state.pages[layer,page]` | D 重新分配本机块和槽。保存 reader 与 ref 或本机 tail。有效行和本机别名由框架维护 |
 | 发起 READ 的进程 | `unordered_map<string,NativeReadGrantPb> bindings` | 键为当前会话中的对象键，值含段信息、大小、版本和实例。代理模式中 D 只保留 `proxyKeys`，实际地址在 A |
 | SDK 客户端会话 | `groups_[group]`、`refs_[key]` | 哈希集合及计数，绑定相同页的请求共享同一会话内的有效描述符。只有最后一个集合退出才通知物理释放 |
@@ -273,7 +275,7 @@ stateDiagram-v2
 ```
 
 - `release_native_grants(group, keys)` 只移除给出的成员。省略 keys 或空列表代表整组。`release_native_keys(keys)` 只处理无显式持有的按需键。`discard` 按 op_id 找到键，确认撤销后再删除对象。请求结束先检查活动的读取、缓存借用和写回，再释放剩余集合。每个控制批最多 10,000 键。一个请求退出不关闭共享会话。
-- 直读为 `DROP`，代理为 `TRIM → DROP`。本地先撤地址再发送，未确认的键记入 `pendingDrops`。控制请求的 `sequence` 在本会话单调增加，过期操作被拒绝，pin 后复查以防旧绑定覆盖新撤销。两端应同步升级。整会话 `release_native_reads` 对仍有持有者的会话拒绝执行。
+- 独占组覆盖完整会话时发送 `CLEAR` 或 `CLEAR_PROXY`。增量释放时直读为 `DROP`，代理为 `TRIM → DROP`。本地先撤地址再发送，未确认的键记入 `pendingDrops`。控制请求的 `sequence` 在本会话单调增加，过期操作被拒绝，pin 后复查以防旧绑定覆盖新撤销。两端应同步升级。整会话 `release_native_reads` 对仍有持有者的会话拒绝执行。
 - 请求 gate 负责选择唯一接管者，物理序号约束单会话的控制顺序。多个 D 可以用不同票据共享同一不可变公共对象。它们独立持有 DS 引用和物理授权，私有尾页各自写时复制。无需在整个请求生命期持有分布式写锁。ACK 状态不确定时只允许原会话重试。进程崩溃和未排空 DMA 需要隔离与人工核验，不能仅凭 TTL 无条件复用地址。
 - B 的原池可能被作为整段导入。对象级 DROP 管理合作方的生命周期，不能提供恶意客户端隔离。仅在批准的独立信任域打开 `native_read_trusted_client`。硬件撤权、异常进程清理、会话终止记录的长期容量仍需部署评估。
 
@@ -289,14 +291,14 @@ stateDiagram-v2
 
 | 模块 | 入口 |
 |---|---|
-| 紧凑索引序列化与键重建 | [hisparse.py · L3576](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/python/yr/datasystem/hisparse.py#L3576) |
-| ACK 前按角色选择对象 | [hisparse.py · L3461](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/python/yr/datasystem/hisparse.py#L3461) |
-| 同一私有域的封页与撤销 | [hisparse.py · L2963](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/python/yr/datasystem/hisparse.py#L2963) |
-| NativeReadRequestPb 和 NativeReadGrantPb | [object_posix.proto · L167](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/src/datasystem/protos/object_posix.proto#L167) |
-| PrepareNativeReads 与 PullNativeRanges | [object_client_impl.cpp · L3365](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/src/datasystem/client/object_cache/object_client_impl.cpp#L3365) |
-| PublishAndBind 确认与补偿 | [object_client_impl.cpp · L4580](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/src/datasystem/client/object_cache/object_client_impl.cpp#L4580) |
-| A 代理冷键定位 | [worker_oc_service_get_impl.cpp · L290](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L290) |
-| B 对已提交内容做校验并尝试导出 | [worker_oc_service_publish_impl.cpp · L430](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/src/datasystem/worker/object_cache/service/worker_oc_service_publish_impl.cpp#L430) |
-| 原池 pin 与序号复核 | [native_read_exports.h · L48](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/src/datasystem/worker/object_cache/native_read_exports.h#L48) |
-| vLLM 过滤本机前缀和已恢复的索引 | [request_handoff.py · L324](https://github.com/bitianyuan123/vllm/blob/1ffe3592506b5c6ce7833f8b2241c261b75897c9/vllm/v1/hisparse/request_handoff.py#L324) |
-| SGLang 按层安装继承页 | [hisparse_datasystem_handoff.py · L445](https://github.com/bitianyuan123/sglang/blob/43a64967e15104bc9b1e8d1cafa3adb8e10f8839/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L445) |
+| 紧凑索引序列化与键重建 | [hisparse.py · L4040](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L4040) |
+| ACK 前按角色选择对象 | [hisparse.py · L3918](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L3918) |
+| 同一私有域的封页与撤销 | [hisparse.py · L3394](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L3394) |
+| NativeReadRequestPb 和 NativeReadGrantPb | [object_posix.proto · L167](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/protos/object_posix.proto#L167) |
+| PrepareNativeReads 与 PullNativeRanges | [object_client_impl.cpp · L3396](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/client/object_cache/object_client_impl.cpp#L3396) |
+| PublishAndBind 确认与补偿 | [object_client_impl.cpp · L4651](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/client/object_cache/object_client_impl.cpp#L4651) |
+| A 代理冷键定位 | [worker_oc_service_get_impl.cpp · L292](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L292) |
+| B 对已提交内容做校验并尝试导出 | [worker_oc_service_publish_impl.cpp · L431](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/worker/object_cache/service/worker_oc_service_publish_impl.cpp#L431) |
+| 原池 pin 与序号复核 | [native_read_exports.h · L50](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/worker/object_cache/native_read_exports.h#L50) |
+| vLLM 过滤本机前缀和已恢复的索引 | [request_handoff.py · L354](https://github.com/bitianyuan123/vllm/blob/004e264cd7a09a700f6661eababa495fac1f23c7/vllm/v1/hisparse/request_handoff.py#L354) |
+| SGLang 按层安装继承页 | [hisparse_datasystem_handoff.py · L468](https://github.com/bitianyuan123/sglang/blob/f4b7e1ff19ecf839d110a275bbb44072e5a3f37e/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L468) |

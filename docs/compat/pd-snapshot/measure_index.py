@@ -78,11 +78,8 @@ def check(count):
     endpoint.counts.clear()
     reader = claim.adopt()
     adopt_calls = dict(endpoint.counts)
-    assert (
-        adopt_calls["retain_keys"]
-        == (adopt_calls.get("size_keys", 0) + adopt_calls.get("exist_keys", 0))
-        == count
-    )
+    assert adopt_calls["retain_keys"] == 1
+    assert adopt_calls.get("size_keys", 0) + adopt_calls.get("exist_keys", 0) == count + 3  # gate, live, root
     claim.ack()
     p.finish_request(ticket)
     reader.close()

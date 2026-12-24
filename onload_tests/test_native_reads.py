@@ -62,6 +62,41 @@ class NativeReads(unittest.TestCase):
         gather_scoped(reads)
         self.assertEqual(len(kv.calls), 2)
 
+    @unittest.skipUnless(hasattr(load_test_sdk(), "PageSlice"), "requires the extent SDK")
+    def test_extent_c4_write_and_one_physical_read(self):
+        kv = Client()
+        sdk = load_test_sdk()
+        layout = RowLayout(64, 37440, (Segment(0, 576, 576), Segment(36864, 8, 8)))
+        page = layout.page_bytes
+        store = sdk.HiSparseStore(kv, 4 * page, integrity_mode="standard", extent_pages=3,
+                                  native_read_mode="client", native_read_trusted=True)
+        owner = store.private_request()
+        with patch.dict(os.environ, HISPARSE_READ_POLICY="exact", HISPARSE_DS_MAP_BYTES="0",
+                        HISPARSE_SCOPED_READS="1", HISPARSE_ACQUIRE_PAGES="8"):
+            tx = PageTransfer(owner.store, profile=True)
+        data = bytearray((i * 73 + i // 101) % 256 for i in range(3 * page))
+        groups = [[(64 * block + i, i) for i in range(64)] for block in (2, 0, 1)]
+        with self.assertRaises(ValueError):
+            tx.write_extent("bad", data, layout, layout, [groups[0], groups[1][1:]], page)
+        refs = tx.write_extent("history", data, layout, layout, groups, page)
+        self.assertEqual(len(set(r.parent for r in refs)), 1)
+        self.assertEqual(store.window_used, 0)
+        self.assertEqual(tx.stats()["write_extent_pages"], 3)
+        out = bytearray([193] * page)
+        expected = bytearray(out)
+        items = []
+        for block, row, target in ((2, 63, 6), (0, 1, 7), (1, 0, 15)):
+            items.append((refs[block], out, layout, layout, [(row, target)]))
+            ops.gather_rows(data, expected, layout, layout, [(groups[block][row][0], target)]).wait()
+        tx.gather_batch(items)
+        self.assertEqual(out, expected)
+        self.assertEqual(len(kv.calls), 1)
+        self.assertEqual({k for k, _, _ in kv.calls[0][1]}, {refs[0].parent.key})
+        self.assertEqual(sum(n for _, _, n in kv.calls[0][1]), 584 * len(items))
+        self.assertEqual(store.window_used, 0)
+        owner.close()
+
+
     def test_grant_config_rejected_before_connect(self):
         kv = SimpleNamespace(KVClient=Mock())
         with patch.object(bridge, "import_module", return_value=kv):

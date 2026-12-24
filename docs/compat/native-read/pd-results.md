@@ -72,28 +72,30 @@ flowchart TB
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-pd-snapshot-b089` | `dd4a812481e7` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-pd-snapshot-mainline` | `688f4f81d2a9` | 开发机兼容验证，基于上游 `d880fd19a` |
-| vLLM | `codex/hisparse-pd-snapshot` | `1ffe3592506b` | 联合页源与调度 |
-| SGLang | `codex/hisparse-pd-snapshot` | `43a64967e151` | DSA disaggregation |
+| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `1f9da616a0ac` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `d714d5c9a8b2` | 开发机兼容验证，基于上游 `d880fd19a` |
+| vLLM | `codex/hisparse-extent-lease` | `004e264cd7a0` | 联合页源与调度 |
+| SGLang | `codex/hisparse-extent-lease` | `f4b7e1ff19ec` | DSA disaggregation |
 | hisparse-lab | `codex/hisparse-native-read` | `73a1a4836210` | 沿用既有回放器，无新增生产进程 |
-| onload_tests | `codex/hisparse-pd-snapshot` | 本文所在提交 | 共享适配、验证和现场任务 |
+| onload_tests | `codex/hisparse-extent-lease` | 本文所在提交 | 共享适配、验证和现场任务 |
 
-| 证据 | B089 | 主线 | 未覆盖 |
+### Extent 分支开发机验证
+
+| 验证范围 | B089 | 主线 | 证据边界 |
 |---|---:|---:|---|
-| DS `tests/python/test_hisparse.py` | 154 通过 | 153 通过 | 原生多机仲裁和原池硬件 |
-| vLLM P/D、外部源、Indexer、Connector | 144 通过 | 144 通过 | 每版另有 11 个子测试通过，2 项已有预期失败。平台识别与 pin allocator 两项单独指定 CPU 运行 |
-| SGLang coordinator | 66 通过 | 66 通过 | 每版跳过 1 项真实 Worker 测试，Triton 使用 CPU 解释器 |
-| 共享读写、映射、流水及缓存 | 62 通过 | 62 通过 | 各跳过 2 项设备测试 |
-| Lab native_read 适配测试 | 8 通过 | 8 通过 | CPU 轨迹与接口 |
-| 双进程探针的 CPU 测试 | 1 通过 | 1 通过 | spawn 分离两个进程，DS、URMA 和计数为替身。真实探针必须重跑 |
-| C++ 原生会话与授权 | 15 通过 | 15 通过 | 无真实 UDMA 投递 |
-| C++ 区间与对象摘要 | 15 通过 | 12 通过 | 两版历史用例数不同 |
-| Python 原生绑定接口模拟 | 5 + 2 通过 | 5 + 2 通过 | 使用桩和隔离函数，未加载现场扩展 |
+| SDK `test_hisparse*.py` | 173 通过 | 172 通过 | 含 9 项切片与精确读取测试、模拟真实嵌套拒删和级联、争用及恢复 |
+| 原生会话 / Python 绑定 | 20 + 8 通过 | 20 + 8 通过 | CPU gtest、绑定替身。两版均对 Client、pybind、Worker Get、Publish、Worker 服务共 5 个编译单元进行 Neoverse N2、USE_URMA 语法检查 |
+| vLLM P/D 和 external_source | 69 通过 | 69 通过 | 每版另有 11 个子测试。真实类与 CPU 张量 |
+| SGLang | 70 通过 | 70 通过 | 每版跳过 1 项真 Worker 测试，Triton 解释执行 |
+| 共享读写、映射、流水和缓存 | 63 通过 | 63 通过 | 各跳过 2 项设备测试。含 C4 三页合并写，选中三行一次批读 1,752 B |
+| P/D 测试工具 / Lab 适配 | 11 + 8 通过 | 11 + 8 通过 | 含并发两个 D 进程、Client 与代理、控制计数替身。另有 3 项矩阵测试 |
+| 10 GiB 等价控制面 | 6 种粒度 | 6 种粒度 | [容量表和复现口径](pd-extents.md)。合成索引和原生会话表，未运行真实 10 GiB 载荷 |
+
+从逐键增加逻辑引用改为只持有一个根 GRef。`measure_index.py` 当前 2,048 个物理对象的 adopt 实测为 1 个 retain 键、2,051 个存在性检查键，含 gate、live 和 root。B089 用大小查询，主线用 exist。授权和校验仍按物理对象增长。第 4 节保留旧分支逐页持有的基线数据，不应用于本次回收协议。
 
 本地 P/D 用例覆盖 128 轮新增行、尾页写时复制、精确补行、独立会话竞争、错代、损坏分片、ACK 丢失、缓存借用和读租约。`probe_pd.py` 令 P 先完成退役，再准许 D 发起读取。4 个独立私有域每批 8 个区间，热读 128 批应为 299,008 B。此处是验证目标和 CPU 结果，不是 B089 现场吞吐结论。
 
-本轮两版 `object_client_impl.cpp`、`worker_oc_service_get_impl.cpp`、Python 绑定、`fast_transport_manager_wrapper.cpp` 在启用 USE_URMA 的环境中交叉生成 AArch64 对象。发布服务及两版差异化写 RPC 另做 AArch64 语法检查。以下为上轮已有构建记录。
+前版两版 `object_client_impl.cpp`、`worker_oc_service_get_impl.cpp`、Python 绑定、`fast_transport_manager_wrapper.cpp` 在启用 USE_URMA 的环境中交叉生成 AArch64 对象。发布服务及两版差异化写 RPC 另做 AArch64 语法检查。以下为上轮已有构建记录。
 
 两版 `urma_manager.cpp`、`fast_transport_manager_wrapper.cpp`、`worker_oc_service_get_impl.cpp` 和 `object_client_impl.cpp` 已面向 AArch64 Neoverse-N2 交叉生成对象。主线现场补丁使用的枚举名不能可靠地用 `#ifdef` 探测。改为 CMake 试编译，旧头文件下物理端口仍可查询，缺少 bonding ABI 时返回不支持。使用旧头文件及引入新 bonding 头的本地组合分别通过探测和 ARM 对象编译。brpc 在动态构建检测到 Snappy 后启用链接。没有重建整套 wheel，也没有在现场部署主线。
 
@@ -101,7 +103,7 @@ flowchart TB
 
 本版本的性能结论仍待现场验证。优先复测同一映射预算、同一回放条件下的客户端与代理 p99，然后分别评估注册步长、组等待、多链、SGE 及并发。请勿用前版性能填补 P/D 数据。
 
-## 4　当前提交的开发机对照
+## 4　前版 P/D 单页验证基线
 
 这一节使用 `docs/compat/pd-snapshot` 下的脚本。真实 SDK、页源和混合批由 CPU 执行，端点是内存替身。`local-evidence.json` 记录序列化长度、逐步轨迹汇总、摘要和配套版本。新版本暂无现场时延，不能套用第 1 节 NR 数字。
 
