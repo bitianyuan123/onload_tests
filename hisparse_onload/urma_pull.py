@@ -103,7 +103,7 @@ class RegisteredReadSession:
 
     def __init__(self, group, *, rails, source_bytes, destination_bytes, generation, is_live,
                  wait_reusable, max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1,
-                 stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy", zero_length_read_cqe=False, _timing=None):
+                 stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy", zero_length_read_cqe=False, _timing=None, native_default=False):
         self._rails = tuple(rails)
         if (isinstance(rails, (str, bytes)) or not 1 <= len(self._rails) <= 256
                 or any(type(name) is not str or not name for name in self._rails)
@@ -144,7 +144,7 @@ class RegisteredReadSession:
         if self._max_sge > 6 or self._chain > 32 or self._max_bytes >= 1 << 32:
             raise ValueError("READ limits exceed the native ABI")
         self._native_plan = None
-        planner = os.getenv("HISPARSE_READ_PLANNER", "python")
+        planner = os.getenv("HISPARSE_READ_PLANNER", "native" if native_default else "python")
         if planner == "native":
             from _hisparse_read_plan import plan
             self._native_plan = plan
@@ -155,7 +155,7 @@ class RegisteredReadSession:
             raise ValueError("expected HISPARSE_READ_TIMING=0 or 1")
         self._timing = timing == "1"
         self._issuer = None
-        issuer = os.getenv("HISPARSE_READ_ISSUER", "python")
+        issuer = os.getenv("HISPARSE_READ_ISSUER", "native" if native_default else "python")
         worker = os.getenv("HISPARSE_READ_THREAD", "0")
         if worker not in ("0", "1") or worker == "1" and issuer != "native":
             raise ValueError("READ thread requires a native issuer")
@@ -448,7 +448,7 @@ class RegisteredReadSession:
 def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_live, wait_reusable,
                       max_wr_bytes, queue_depth, max_dst_sge=1, post_chain=1, cq_batch=16, spin_polls=0,
                       stats=None, stripe_threshold_bytes=1, timeout_s=30.0, batch_routing="legacy",
-                      zero_length_read_cqe=False):
+                      zero_length_read_cqe=False, native_default=False):
     """Take ownership of one site registration, including on failed construction."""
     from collections.abc import Mapping
     from .urma_read_queue import open_registered_read_group
@@ -467,7 +467,7 @@ def open_read_session(reg, *, source_bytes, rails, read_library, generation, is_
             generation=generation, is_live=is_live, wait_reusable=wait_reusable, max_wr_bytes=max_wr_bytes,
             queue_depth=queue_depth, max_dst_sge=max_dst_sge, post_chain=post_chain,
             stripe_threshold_bytes=stripe_threshold_bytes, timeout_s=timeout_s, batch_routing=batch_routing,
-            zero_length_read_cqe=zero_length_read_cqe, _timing=timing)
+            zero_length_read_cqe=zero_length_read_cqe, _timing=timing, native_default=native_default)
     except BaseException:
         group.release()
         raise

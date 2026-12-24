@@ -135,6 +135,12 @@ def open_pull_transport(config, reader, owner, *, mode, profile, namespace):
     options = config.get("options", {})
     if not isinstance(options, dict):
         raise ValueError("read_transport.options must be an object")
+    if config.get("provider") == "datasystem":
+        from .ds_direct import open_direct
+
+        if config.get("foreground", "read") != "read":
+            raise ValueError("DataSystem client READ requires foreground=read")
+        return open_direct(reader, mode=mode, options=dict(options))
     factory = _installed_factory("hisparse_onload.pull_transports", config.get("provider"))
     tx = factory(reader=reader, owner=owner, mode=mode, profile=profile, namespace=namespace,
                  options=dict(options))

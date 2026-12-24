@@ -7,7 +7,7 @@ from pathlib import Path
 PULL = ("pull-host", "pull-gpu")
 DIRECT = ("required", "pull-gpu")
 OPTIONS = ("HISPARSE_WORKER_READ", "HISPARSE_WORKER_PREPARE", "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS")
-MATRICES = {"pull": PULL, "direct": ("staged", "required", "pull-gpu"),
+MATRICES = {"pull": PULL, "client": ("packed", *PULL), "direct": ("staged", "required", "pull-gpu"),
             "full": ("staged", "packed", "pull-host", "required", "pull-gpu")}
 
 
@@ -42,10 +42,30 @@ def transport_inputs(args, plan):
         check((arm in plan["arms"]) == bool(path), f"provide {arm} config only for a planned READ arm")
         if path:
             paths[arm] = transport_config(path)
+    if tuple(plan["arms"][-3:]) == MATRICES["client"]:
+        check(all(spec["provider"] == "datasystem" for spec in paths.values()),
+              "client matrix requires Worker-authorized DS client READ on both arms")
     factory = getattr(args, "gpu_target_factory", None)
     if factory:
         check("pull-gpu" in paths, "holder requires a GPU READ comparison")
     return dict(paths=paths, factory=factory)
+
+
+def validate_client_stats(tx, expected):
+    stats = {k[8:]: v for k, v in tx.items() if k.startswith("pull_ds_")}
+    if not expected:
+        check(not stats, "unexpected DataSystem client READ grants")
+        return
+    check(all(type(v) is int and v >= 0 for v in stats.values())
+          and stats.get("enabled") == 1 and 1 <= stats.get("rails", 0) <= 4
+          and stats.get("granted") == stats.get("released") == tx["pull_prepared_objects"] > 0
+          and stats.get("prepare_calls", 0) >= tx["pull_prepare_calls"] > 0
+          and stats.get("release_calls", 0) > 0 and stats.get("sdk_prepare_ns", 0) > 0
+          and 0 < stats["snapshot_bytes"] * stats["rails"] <= stats["registered_bytes"]
+          and 0 < stats["peak_registered_bytes"] <= stats["registered_bytes"]
+          and not stats.get("prepare_errors") and not tx.get("pull_demand_prepare_calls")
+          and all(stats.get(k) == 0 for k in ("live", "pending", "live_registered_bytes")),
+          "missing or undrained client READ grants")
 
 
 def validate_worker_stats(sdk, env, issued):
@@ -255,6 +275,7 @@ def pull_metrics(data, arm, env):
     metrics = {k: _number(tx, k) for k in ("read_tail_pages", "read_tail_selected_bytes",
                                           "read_sealing_pages", "read_sealing_bytes")}
     metrics.update(rails)
+    metrics.update((k, _number(tx, k)) for k in tx if k.startswith("pull_ds_"))
     metrics.update((k, _number(data, k)) for k in ("pull_join_request_limit", "pull_join_groups",
                                                    "pull_join_peak_requests", "pull_join_requests"))
     for prefix, fields in (("pull_", """prepare_calls prepared_objects prepare_ns prepare_rpc_ns import_ns

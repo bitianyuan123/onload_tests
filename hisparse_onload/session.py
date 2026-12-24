@@ -28,12 +28,12 @@ class ReadCapabilities:
 
 
 def negotiate(transfer, device, *, require_packed=False, require_direct=False, require_durable=False,
-              require_worker_read=False):
+              require_worker_read=False, require_client_read=False):
     """Report software capabilities. Device visibility is checked on each actual transfer."""
     store = transfer.store
     if device not in ("cpu", "cuda", "npu"):
         raise ValueError("unknown execution device")
-    if any(type(v) is not bool for v in (require_packed, require_direct, require_durable, require_worker_read)):
+    if any(type(v) is not bool for v in (require_packed, require_direct, require_durable, require_worker_read, require_client_read)):
         raise TypeError("requirements must be booleans")
     if not callable(getattr(store, "resolve_snapshot", None)):
         raise NotImplementedError("missing scoped prefix snapshots")
@@ -66,7 +66,14 @@ def negotiate(transfer, device, *, require_packed=False, require_direct=False, r
             raise ValueError("Worker READ cannot share an external read authority")
         authority = "datasystem-worker"
     elif mode != "staged" or getattr(transfer, "pull", None) is not None:
-        authority = "provider"
+        from .ds_direct import DirectControl
+
+        control = getattr(getattr(transfer, "pull", None), "control", None)
+        authority = "datasystem-client" if isinstance(control, DirectControl) else "provider"
+        if authority == "datasystem-client" and (backend != "datasystem" or durable or intervals != "pull"):
+            raise ValueError("invalid DataSystem client READ route")
+    if require_client_read and authority != "datasystem-client":
+        raise NotImplementedError("native client READ not selected")
     if require_worker_read and authority != "datasystem-worker":
         raise NotImplementedError("native Worker READ not selected")
     placement = {"datasystem": "fixed-writer", "mooncake": "directory-replica"}.get(backend, "external")
@@ -75,7 +82,8 @@ def negotiate(transfer, device, *, require_packed=False, require_direct=False, r
         fill = "rows"
     return ReadCapabilities(backend, device, mode, placement, durable, intervals, transfer.device_gather_limit,
                             fill, store.window_bytes, read_authority=authority,
-                            preauthorize=authority == "datasystem-worker" and store.worker_preauthorize)
+                            preauthorize=authority == "datasystem-client" or
+                            (authority == "datasystem-worker" and store.worker_preauthorize))
 
 
 @dataclass(frozen=True, slots=True)

@@ -301,7 +301,8 @@ def execute(a):
             result["holder_target"] = bool(a.gpu_target_factory)
         if arm in ("staged", "required", "packed", *read_replay.PULL):
             from hisparse_onload.session import negotiate
-            result["read_capabilities"] = asdict(negotiate(data.transfer, a.device))
+            client_read = pull and effective["read_transport"]["provider"] == "datasystem"
+            result["read_capabilities"] = asdict(negotiate(data.transfer, a.device, require_client_read=client_read))
         from hisparse_onload import pinned_budget_stats
         initial_budget = pinned_budget_stats()
         provenance = collect_evidence(config={} if arm and store is None else config,

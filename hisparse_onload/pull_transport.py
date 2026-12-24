@@ -218,7 +218,9 @@ class PullTransport:
         self.background = _Lane("fill", self)
         self.by_id, self._versions, self._auto = {}, {}, set()
         self._scope_refs = {}
-        self._pins = {} if callable(getattr(type(control), "prepare_private", None)) else None
+        from .ds_direct import DirectControl
+        self._scoped_admission = isinstance(control, DirectControl)
+        self._pins = {} if self._scoped_admission or callable(getattr(type(control), "prepare_private", None)) else None
         self._users, self._counts = Counter(), Counter()
         self._lock, self._control = Lock(), Lock()
         self.poisoned = self.closed = False
@@ -247,6 +249,8 @@ class PullTransport:
         bar1_stats = getattr(self.bind, "bar1_stats", None)
         if callable(bar1_stats):
             snapshot.update(bar1_stats())
+        if callable(getattr(type(self.control), "direct_stats", None)):
+            snapshot.update(self.control.direct_stats())
         return snapshot
 
     def _poison(self):
@@ -345,7 +349,7 @@ class PullTransport:
             for ref in fresh:
                 scope = store if owners is None else owners[ref]
                 if self._pins is not None:
-                    if not hasattr(scope, "_source_scope"):
+                    if not self._scoped_admission and not hasattr(scope, "_source_scope"):
                         raise PermissionError("private READ needs a request scope")
                     pins[ref] = scope.acquire_cached_read_guard(ref)
                 versions[ref] = scope, scope.cached_read_version(ref)
@@ -355,14 +359,18 @@ class PullTransport:
             raise
         if pins:
             self._pins.update(pins)
+        manifest, imported = None, False
         try:
             posted = perf_counter_ns()
-            if self._pins is not None:
+            if self._scoped_admission:
+                manifest = self.control.prepare_scoped([(versions[r][0], r) for r in fresh])
+            elif self._pins is not None:
                 manifest = self.control.prepare_private([(versions[r][0], r) for r in fresh])
             else:
                 manifest = self.control.prepare(fresh)
             received = perf_counter_ns()
             self.imports.install(manifest, fresh)
+            imported = True
             installed = perf_counter_ns()
             with self.foreground.lock, self.background.lock:
                 self._versions.update(versions)
@@ -370,6 +378,15 @@ class PullTransport:
                 for ref, (scope, _) in versions.items():
                     self._scope_refs.setdefault(id(scope), {})[ref] = None
         except BaseException as error:
+            if self._scoped_admission and not imported and not isinstance(error, ops.DrainError):
+                try:
+                    self.control.cancel_prepare(manifest)
+                    for ref in pins:
+                        self._pins.pop(ref).release()
+                except BaseException as exc:
+                    self._poison()
+                    raise ops.DrainError("READ admission rollback unconfirmed") from exc
+                raise
             self._poison()
             raise ops.DrainError("READ prepare failed, reconcile remote tickets before reuse") from error
         now = perf_counter_ns()

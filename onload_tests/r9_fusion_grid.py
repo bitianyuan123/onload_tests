@@ -32,7 +32,9 @@ def _write(case, work, common, strategy):
 
 def grid(case, work, *, write="group", shared=None, routes="pull", local=False, join_limit=2,
          row_bytes=1048576, fill_bps=268435456, granule=128, mapped_bytes=0, append_chunk_steps=None, append_depth=None,
-         append_workers=None, append_native_single=False):
+         append_workers=None, append_native_single=False, worker_control=None):
+    if worker_control is not None and (routes != "client" or worker_control not in ("packed", "demand", "prepare")):
+        raise ValueError("select a Worker control only in the client matrix")
     append = write in ("append-private", "append-owner")
     if append and (routes != "pull" or local):
         raise ValueError("append needs the joined READ pair without local controls")
@@ -48,8 +50,8 @@ def grid(case, work, *, write="group", shared=None, routes="pull", local=False, 
                                HISPARSE_APPEND_NATIVE_SINGLE=int(append_native_single),
                                HISPARSE_APPEND_WORKERS=1 if append_workers is None else append_workers,
                                HISPARSE_APPEND_DEPTH=2 if append_depth is None else append_depth)
-    if set(base) != {"staged", "required"} or routes not in ("pull", "full"):
-        raise ValueError("choose a common write policy and two or five remote routes")
+    if set(base) != {"staged", "required"} or routes not in ("pull", "full", "client"):
+        raise ValueError("choose a common write policy and a supported remote route set")
     width = matrix.spec({**matrix.COMMON, **matrix.CASES[case], **work}).topk
     if min(row_bytes, fill_bps, join_limit, granule) <= 0 or mapped_bytes and not local:
         raise ValueError("expected positive budgets, with local arm for mapping")
@@ -60,6 +62,10 @@ def grid(case, work, *, write="group", shared=None, routes="pull", local=False, 
         for arm in (*(("ds-local",) if local else ()), *read_replay.MATRICES[routes]):
             source = base["required" if arm in read_replay.DIRECT else "staged"]
             env = dict(source["env"])
+            if arm == "packed" and routes == "client":
+                env["HISPARSE_PACKED_SINGLETONS"] = 1
+                if worker_control != "packed":
+                    env.update(HISPARSE_WORKER_READ=1, HISPARSE_WORKER_PREPARE=int(worker_control != "demand"))
             if arm in read_replay.PULL:
                 env.update(HISPARSE_PULL_JOIN=int(join), HISPARSE_PULL_JOIN_REQUESTS=bound,
                            HISPARSE_MISS_QUEUE_WIDTH=width if queue else 0, HISPARSE_NATIVE_READ=int(native))
@@ -113,7 +119,8 @@ def main():
     parser.add_argument("--append-workers", type=int, choices=(1, 2, 4, 8))
     parser.add_argument("--append-native-single", action="store_true")
     parser.add_argument("--shared", type=Path)
-    parser.add_argument("--routes", choices=("pull", "full"), default="pull")
+    parser.add_argument("--routes", choices=("pull", "full", "client"), default="pull")
+    parser.add_argument("--worker-control", choices=("packed", "demand", "prepare"))
     parser.add_argument("--local", action="store_true")
     for field, value in (("join-limit", 2), ("row-bytes", 1048576), ("fill-bps", 268435456),
                          ("granule", 128), ("mapped-bytes", 0)):

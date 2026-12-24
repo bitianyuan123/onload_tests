@@ -361,6 +361,9 @@ def run_replay(spec, backend, *, max_active, batch_size, row_trace=None, layer_t
                 for rid in batch:
                     if rid in lifecycle.pending:
                         records[rid]["backing_ready"] = lifecycle.history_ready(rid) - start
+            targets = getattr(backend, "gpu_targets", None)
+            if getattr(targets, "deferred_prepare", False) is True:
+                targets.prepare_after_admission()
             cpu_start = time.process_time_ns() if windows.measure_cpu else 0
             sweep_start = elapsed()
             for layer in range(spec.layers):

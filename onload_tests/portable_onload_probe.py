@@ -94,6 +94,14 @@ def _destination(device, size, *, factory=None, lease=None):
     return dst, lambda: dst.fill_(255), torch.cuda.current_stream().synchronize, lambda: dst.cpu().numpy()
 
 
+def aligned_gpu_storage(nbytes, *, alignment=2 << 20):
+    """Return a whole, owned BAR1 window. Only the requested prefix is a logical target."""
+    import torch
+    size = ((nbytes + alignment - 1) // alignment) * alignment
+    storage = torch.empty(size + alignment - 1, device="cuda", dtype=torch.uint8)
+    return storage.narrow(0, -storage.data_ptr() % alignment, size)
+
+
 def _payload(seed, page, rows, width):
     return np.random.default_rng([seed, page]).integers(0, 255, (rows, width), dtype=np.uint8)
 
@@ -236,8 +244,16 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
     try:
         start = perf_counter_ns()
         options = dict(factory=gpu_target_factory, lease=target_lease) if gpu_target_factory is not None else {}
-        dst, reset, fence, visible = _destination(device, destination_bytes, **options)
-        retained.append(dst)
+        client_read = config.get("read_transport", {}).get("provider") == "datasystem"
+        if client_read and prepare_bar1 and gpu_target_factory is None:
+            import torch
+            window = aligned_gpu_storage(destination_bytes)
+            dst = window[:destination_bytes]
+            reset, fence, visible = lambda: dst.fill_(255), torch.cuda.current_stream().synchronize, lambda: dst.cpu().numpy()
+        else:
+            dst, reset, fence, visible = _destination(device, destination_bytes, **options)
+            window = dst
+        retained.append(window)
         target_ns = perf_counter_ns() - start
         if writer_config is not None:
             writer = open_store(dict(writer_config, namespace=namespace, profile=True), host_only=True)
@@ -248,7 +264,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
             writer = reader
         tx = PageTransfer(reader, profile=True)
         retained.append(tx)
-        caps = negotiate(tx, device, require_direct=mode == "required" and not hybrid)
+        caps = negotiate(tx, device, require_direct=mode == "required" and not hybrid, require_client_read=client_read)
         expected = config.get("backend", "datasystem")
         if caps.route != mode or (expected != "plugin" and caps.backend != expected):
             raise RuntimeError("backend or route mismatch")
@@ -275,7 +291,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                 raise ValueError("pre-registration requires the A-initiated GPU READ route")
             import torch
             begin = perf_counter_ns()
-            tx.pull.bind.prepare_gpu(dst, stream=torch.cuda.current_stream(dst.device))
+            tx.pull.bind.prepare_gpu(window, stream=torch.cuda.current_stream(dst.device))
             prepare_ns = perf_counter_ns() - begin
         admit_ns = perf_counter_ns() - start
         admission_delta = _delta(_counters(tx), before)
@@ -353,6 +369,7 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
                     or route.get(lane + "_bytes", 0) != (target if mode == "required" else raw)
                     or route.get(lane + "_completions", 0) != route.get(lane + "_wrs", 0)
                     or route.get("pull_prepare_calls") or route.get("pull_demand_prepare_calls")
+                    or route.get("pull_ds_prepare_calls") or route.get("pull_ds_release_calls")
                     or evidence["sdk"].get("read_native_calls") or evidence["sdk"].get("resolve_calls")):
                 raise RuntimeError("unexpected pull control work or incomplete READ evidence")
         elif mode == "staged":
@@ -407,6 +424,12 @@ def run(config, *, writer_config=None, mode, device="cpu", steps=100, warmup=10,
         start = perf_counter_ns()
         tx.close_reads()
         teardown_ns = perf_counter_ns() - start
+        if client_read:
+            from .read_replay import validate_client_stats
+
+            closed = tx.stats()
+            validate_client_stats(closed, True)
+            evidence["client_after_close"] = {k: v for k, v in closed.items() if k.startswith("pull_ds_")}
         if _BAR1_GAUGES.intersection(route):
             closed = tx.stats()
             evidence["bar1_after_close"] = {k: closed.get(k) for k in _BAR1_GAUGES}

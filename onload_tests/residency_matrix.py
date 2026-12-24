@@ -419,6 +419,13 @@ def validate(run, p, phase, arm):
                 "history publication group differs from plan")
         transfer = data["transfer"]
         read_replay.validate_worker_stats(data["sdk"], opts["env"], data["issued_shards"])
+        authority = run.get("read_capabilities", {}).get("read_authority")
+        read_replay.validate_client_stats(transfer, authority == "datasystem-client")
+        if arm in read_replay.PULL and tuple(p["arms"][-3:]) == read_replay.MATRICES["client"]:
+            require(authority == "datasystem-client", "missing DS client READ authority")
+        if authority == "datasystem-client":
+            require(arm in read_replay.PULL and run["read_capabilities"].get("preauthorize") is True,
+                    "client READ requires admission and a dedicated READ arm")
         if opts["env"].get("HISPARSE_WORKER_READ"):
             capability = run.get("read_capabilities", {})
             require(capability.get("read_authority") == "datasystem-worker"
