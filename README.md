@@ -1,6 +1,8 @@
 # HiSparse on DataSystem
 
-**R9 v12 私有追加与异步封存**　[本轮现场任务](docs/compat/r9-v12-field.md) · [架构与本地回归](docs/compat/r9-v12-design.md) · [v11 现场复核](docs/compat/r9-v11-return.md) · [URMA 接口](docs/compat/r9-append-urma.md) · [双版 SDK](docs/compat/r9-append-sdk.md)
+**R9 v13 DataSystem 原生读租约**　[设计与边界](docs/compat/r9-v13-design.md) · [上游侵入面和演进](docs/compat/r9-upstream-boundaries.md) · [现场任务](docs/compat/r9-v13-field.md)
+
+**R9 v12 私有追加与异步封存**　[历史现场任务](docs/compat/r9-v12-field.md) · [架构与本地回归](docs/compat/r9-v12-design.md) · [v11 现场复核](docs/compat/r9-v11-return.md) · [URMA 接口](docs/compat/r9-append-urma.md) · [双版 SDK](docs/compat/r9-append-sdk.md)
 
 **R9 v11 写回与框架接入**　[v11 历史任务](docs/compat/r9-v11-field.md) · [v10 归档复核](docs/compat/r9-v10-return.md) · [实现与设计边界](docs/compat/r9-v11-design.md) · [CPU 逐组记录](docs/compat/r9-v11-cpu.jsonl)
 
