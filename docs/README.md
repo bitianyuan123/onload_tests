@@ -1,6 +1,8 @@
 # HiSparse on DataSystem 设计文档
 
-**R9 v11 写回与框架接入**　[本轮现场任务](compat/r9-v11-field.md) · [v10 归档复核](compat/r9-v10-return.md) · [实现与设计边界](compat/r9-v11-design.md) · [CPU 逐组记录](compat/r9-v11-cpu.jsonl)
+**R9 v12 私有追加与异步封存**　[本轮现场任务](compat/r9-v12-field.md) · [架构与本地回归](compat/r9-v12-design.md) · [v11 现场复核](compat/r9-v11-return.md) · [URMA 接口](compat/r9-append-urma.md) · [双版 SDK](compat/r9-append-sdk.md)
+
+**R9 v11 写回与框架接入**　[v11 历史任务](compat/r9-v11-field.md) · [v10 归档复核](compat/r9-v10-return.md) · [实现与设计边界](compat/r9-v11-design.md) · [CPU 逐组记录](compat/r9-v11-cpu.jsonl)
 
 **R9 v10 多请求 READ**　[v10 历史任务](compat/r9-v10-field.md) · [两条 Lab 路线的融合设计、接口和验证](compat/r9-read-fusion.md) · [CPU 逐组记录](compat/r9-read-fusion-cpu.jsonl)
 

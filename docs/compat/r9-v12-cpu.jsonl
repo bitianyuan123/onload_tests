@@ -1,0 +1,28 @@
+{"attention": 1024, "control": {"release": 4, "reserve": 4}, "fixture": "decode", "hardware": false, "policy": "private", "read_rows": 1016, "route": "staged", "sdk": "b089", "verified_bytes": 8192}
+{"attention": 1024, "control": {"release": 4, "reserve": 4, "seal": 16}, "fixture": "decode", "hardware": false, "policy": "owner", "read_rows": 1016, "route": "staged", "sdk": "b089", "verified_bytes": 8192}
+{"attention": 1024, "control": {"release": 4, "reserve": 4}, "fixture": "decode", "hardware": false, "policy": "private", "read_rows": 1016, "route": "required", "sdk": "b089", "verified_bytes": 8192}
+{"attention": 1024, "control": {"release": 4, "reserve": 4, "seal": 16}, "fixture": "decode", "hardware": false, "policy": "owner", "read_rows": 1016, "route": "required", "sdk": "b089", "verified_bytes": 8192}
+{"bytes_per_write": 8, "cpu_ns": 24746, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 24270, "p99_ns": 36459, "pair": 1, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 14123, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13229, "p99_ns": 23260, "pair": 1, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13512, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13290, "p99_ns": 14729, "pair": 2, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 24732, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 24360, "p99_ns": 35539, "pair": 2, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 25008, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 24689, "p99_ns": 33219, "pair": 3, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13543, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13340, "p99_ns": 14530, "pair": 3, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13566, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13349, "p99_ns": 15370, "pair": 4, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 25247, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 24650, "p99_ns": 41169, "pair": 4, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 25351, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 24929, "p99_ns": 36570, "pair": 5, "sdk": "b089", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13619, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13320, "p99_ns": 19768, "pair": 5, "sdk": "b089", "warmup": 512}
+{"attention": 1024, "control": {"release": 4, "reserve": 4}, "fixture": "decode", "hardware": false, "policy": "private", "read_rows": 1016, "route": "staged", "sdk": "mainline", "verified_bytes": 8192}
+{"attention": 1024, "control": {"release": 4, "reserve": 4, "seal": 16}, "fixture": "decode", "hardware": false, "policy": "owner", "read_rows": 1016, "route": "staged", "sdk": "mainline", "verified_bytes": 8192}
+{"attention": 1024, "control": {"release": 4, "reserve": 4}, "fixture": "decode", "hardware": false, "policy": "private", "read_rows": 1016, "route": "required", "sdk": "mainline", "verified_bytes": 8192}
+{"attention": 1024, "control": {"release": 4, "reserve": 4, "seal": 16}, "fixture": "decode", "hardware": false, "policy": "owner", "read_rows": 1016, "route": "required", "sdk": "mainline", "verified_bytes": 8192}
+{"bytes_per_write": 8, "cpu_ns": 25122, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 24519, "p99_ns": 40699, "pair": 1, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13665, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13389, "p99_ns": 20091, "pair": 1, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13619, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13410, "p99_ns": 15340, "pair": 2, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 25564, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 25020, "p99_ns": 40360, "pair": 2, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 29067, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 25100, "p99_ns": 49518, "pair": 3, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13631, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13230, "p99_ns": 21979, "pair": 3, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13625, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13389, "p99_ns": 17580, "pair": 4, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 25238, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 24740, "p99_ns": 38108, "pair": 4, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 25123, "fixture": "wr", "hardware": false, "measured": 4096, "native": false, "p50_ns": 24760, "p99_ns": 34849, "pair": 5, "sdk": "mainline", "warmup": 512}
+{"bytes_per_write": 8, "cpu_ns": 13585, "fixture": "wr", "hardware": false, "measured": 4096, "native": true, "p50_ns": 13360, "p99_ns": 16478, "pair": 5, "sdk": "mainline", "warmup": 512}
