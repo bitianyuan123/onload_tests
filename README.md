@@ -1,5 +1,9 @@
 # HiSparse on DataSystem
 
+**R9 P/D 分离**　[请求级页表和引用转移](docs/compat/r9-pd-design.md) · [现场任务，仅限 B089](docs/compat/r9-pd-field.md) · [双版 CPU 计数](docs/compat/r9-pd-cpu.jsonl)
+
+本分支从 v15 分出。请等正在运行的 B089 任务归档后，再用新的工作树验收 P/D。下列版本记录用于追溯，旧任务书的版本选择不适用于本轮。
+
 **R9 v15 B 端原池零拷贝**　[设计和 API](docs/compat/r9-v15-design.md) · [从 v11 接续到 v15 的累计验收任务](docs/compat/r9-v15-field.md) · [CPU 计数](docs/compat/r9-v15-cpu.jsonl)
 
 **R9 v14 Worker 授权与 Client READ**　[设计和 API](docs/compat/r9-v14-design.md) · [现场任务](docs/compat/r9-v14-field.md) · [CPU 计数](docs/compat/r9-v14-cpu.jsonl)
