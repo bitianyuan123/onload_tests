@@ -45,6 +45,7 @@ class _MappedPlan:
     packed: _PackPlan | None = None
     source: int = 0
     owners: object = None
+    absolute: bool = False
 
     @property
     def plan_offset(self):
@@ -206,8 +207,11 @@ def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0):
                 if plan.owners is not None:
                     keep.append(plan.owners)
                 started = True
-                status = plan.kernel(plan.source or pinned.data_ptr(), dst.data_ptr(),
-                                     pinned.data_ptr() + plan.plan_offset, len(plan.runs), stream.cuda_stream)
+                if plan.absolute:
+                    status = plan.kernel(dst.data_ptr(), pinned.data_ptr(), len(plan.runs), stream.cuda_stream)
+                else:
+                    status = plan.kernel(plan.source or pinned.data_ptr(), dst.data_ptr(),
+                                         pinned.data_ptr() + plan.plan_offset, len(plan.runs), stream.cuda_stream)
                 if status == -1:
                     started = False
                     raise _Unmapped

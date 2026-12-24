@@ -10,6 +10,7 @@ from weakref import ref as weakref
 
 from hisparse_onload import PageTransfer
 from hisparse_onload.lab_ranges import C4
+from hisparse_onload.lab_write_base import WriteBase
 from hisparse_onload.testing import fixture_store
 
 _SIZE = C4.page_bytes
@@ -22,9 +23,8 @@ class WriteBaseTest(unittest.TestCase):
         self.src = bytes(i % 251 for i in range(_SIZE))
 
     def transfer(self, budget):
-        with patch.dict(os.environ, HISPARSE_LAB_WRITE_BASE_BYTES=str(budget),
-                        HISPARSE_PRIVATE_TAIL_BYTES="0"):
-            return PageTransfer(self.store, profile=True)
+        with patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="0"):
+            return PageTransfer(self.store, profile=True, write_base=WriteBase(budget) if budget else None)
 
     def append(self, row, previous=None, *, exclusive=True, owner=None):
         if owner is None:

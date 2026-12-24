@@ -65,6 +65,17 @@ def _release_device_read(lease, destination, stream):
 def open_store(config, *, require_prefix_candidate=False, host_only=False):
     """Open a session; host-only metadata and whole-page clients need no device provider."""
     backend = config.get("backend", "datasystem")
+    read_mode = config.get("native_read_mode", "off")
+    trusted = config.get("native_read_trusted", False)
+    if read_mode not in ("off", "worker", "client") or type(trusted) is not bool:
+        raise ValueError("expected native_read_mode off, worker or client and boolean native_read_trusted")
+    if read_mode == "client" and not trusted:
+        raise ValueError("direct client READ requires native_read_trusted=True")
+    if read_mode != "off" and (backend != "datasystem" or config.get("durable", False)
+                               or config.get("rh2d_mode", "staged") != "staged" or config.get("rh2d_provider")
+                               or config.get("rh2d_multirail") is not None or config.get("read_transport") is not None
+                               or config.get("mapped_history_bytes") or config.get("packed_intervals") is False):
+        raise ValueError("native READ requires volatile staged DataSystem packed intervals")
     if backend == "plugin":
         from .store_plugins import open_plugin
 
@@ -90,8 +101,16 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
             getattr(HiSparseStore, "requires_full_verification", None)):
         raise RuntimeError("upgrade the DataSystem SDK to configure integrity")
     options = dict(integrity)
-    if "packed_intervals" in config:
-        options["packed_intervals"] = config["packed_intervals"]
+    for key in ("packed_intervals", "sparse_chunk_bytes", "sparse_index_max_bps"):
+        if key in config:
+            options[key] = config[key]
+    if read_mode != "off":
+        validate = getattr(HiSparseStore, "validate_read_config", None)
+        if not callable(validate) or not callable(getattr(HiSparseStore, "release_native_reads", None)):
+            raise RuntimeError("upgrade the DataSystem SDK to enable native READ")
+        validate(native_read_mode=read_mode, native_read_trusted=trusted, **options)
+        if not host_only:
+            options.update(native_read_mode=read_mode, native_read_trusted=trusted)
     if "expected_owner_id" in config:
         options["expected_owner_id"] = config["expected_owner_id"]
     mode = _read_mode(config.get("rh2d_mode", "staged"))
@@ -101,6 +120,8 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     if fill_path not in ("copy", "dualreg"):
         raise ValueError("host_cache.fill_path must be copy or dualreg")
     if fill_path == "dualreg":
+        if read_mode != "off":
+            raise ValueError("native READ is incompatible with external cache fill providers")
         if mode != "staged" or provider not in (None, "multirail"):
             raise ValueError("dualreg requires staged with a native or registered multirail provider")
         if not all(callable(getattr(HiSparseStore, k, None)) for k in ("register_host_cache", "read_into_host_cache")):
@@ -138,6 +159,19 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     kv = import_module("yr.datasystem.kv_client")
     reader_options = {**common, **local}
     writer_options = {**common, **owner}
+    if read_mode != "off":
+        clients = (reader_options, writer_options)
+        endpoints = [(params.get("host"), params.get("port")) for params in clients]
+        if (not all(host and port for host, port in endpoints) or endpoints[0] == endpoints[1]
+                or any(params.get("service_discovery") is not None for params in clients)):
+            raise ValueError("native READ requires explicit and distinct local and remote worker endpoints")
+        if "fast_transport_mem_size" in config:
+            raise ValueError("put fast_transport_mem_size in client_options for both DataSystem clients")
+        default = getattr(kv, "DEFAULT_FAST_TRANSPORT_MEM_SIZE", 256 << 20)
+        limit = getattr(kv, "MAX_FAST_TRANSPORT_MEM_SIZE", 2 << 30)
+        sizes = [params.setdefault("fast_transport_mem_size", default) for params in clients]
+        if any(type(size) is not int or not 1 <= size <= limit for size in sizes) or sizes[0] != sizes[1]:
+            raise ValueError(f"DataSystem clients must share fast_transport_mem_size in [1, {limit}] bytes")
     placement = getattr(kv, "DataPlacementPolicy", None)
     if placement is None:
         for params in (reader_options, writer_options):
@@ -186,6 +220,8 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
         profile=profile,
         **options,
     )
+    if not host_only and read_mode != "off" and getattr(store, "native_read_mode", None) != read_mode:
+        raise RuntimeError("DataSystem SDK did not enable the requested native READ mode")
     if mode == "required" and getattr(store, "rh2d_mode", None) != mode:
         raise RuntimeError("DataSystem SDK did not enable required RH2D reads")
     if mode != "staged" and provider == "multirail":
@@ -194,6 +230,8 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
                       or not callable(getattr(store, "gather_device_batch", None))):
             raise RuntimeError("owner device gather requires required mode and the matching SDK capability")
     store._hisparse_backend = backend
+    if not host_only and read_mode != "off":
+        store._hisparse_native_profile = bool(profile)
     store._hisparse_host_fill = fill_path if cache_options is not None else "none"
     return _configure_host_cache(store, cache_options, mode, fill_path, profile)
 
@@ -237,8 +275,9 @@ class _CachedRead:
 
 class PageTransfer:
     def __init__(self, store, *, mapped=None, profile=None, host_cache=None, admission_hits=2,
-                 allow_required_hits=False, group_lookahead=True, read_policy=None):
+                 allow_required_hits=False, group_lookahead=True, read_policy=None, write_base=None):
         self.store = store
+        self.native_read_mode = getattr(store, "native_read_mode", "off")
         self.rh2d_mode = _read_mode(getattr(store, "rh2d_mode", "staged"))
         configured = getattr(store, "_hisparse_host_cache_settings", None)
         if configured is not None:
@@ -257,9 +296,19 @@ class PageTransfer:
         self.mapped = (
             os.getenv("HISPARSE_MAP_HOST") == "1" if mapped is None else mapped
         )
+        if profile is None and self.native_read_mode != "off":
+            profile = getattr(store, "_hisparse_native_profile", None)
         if profile is None:
             profile = store._hisparse_host_cache_profile if configured is not None else os.getenv("HISPARSE_PROFILE") == "1"
         self.profile = profile
+        native = self.native_read_mode != "off"
+        if native and any(k.startswith("HISPARSE_LAB_") and v not in ("", "0") for k, v in os.environ.items()):
+            raise ValueError("native READ does not accept legacy Lab overrides")
+        if native and (self.rh2d_mode != "staged" or getattr(store, "packed_intervals", None) is not True
+                       or (host_cache is not None and host_cache.fill_path == "dualreg")):
+            raise ValueError("native READ requires staged packed reads without external cache fills")
+        if read_policy is None and native and "HISPARSE_READ_POLICY" not in os.environ:
+            read_policy = ReadPolicy(mode="exact")
         self.read_policy = ReadPolicy.from_env() if read_policy is None else read_policy
         if not isinstance(self.read_policy, ReadPolicy):
             raise TypeError("expected ReadPolicy")
@@ -267,6 +316,15 @@ class PageTransfer:
         self.range_history = RangeHistory.from_env(self.read_policy, self.rh2d_mode, host_cache)
         self.sparse_staged = self.rh2d_mode == "staged" and self.read_policy.mode != "page"
         self.observe_cache = os.getenv("HISPARSE_CACHE_OBSERVE", "1") != "0" and type(host_cache) is HostPageCache
+        self.ds_map_bytes = int(os.getenv("HISPARSE_DS_MAP_BYTES", "0"))
+        map_setting = os.getenv("HISPARSE_DS_MAP_REQUIRED", "0")
+        if not 0 <= self.ds_map_bytes < 1 << 63 or map_setting not in ("0", "1"):
+            raise ValueError("invalid DS mapping settings")
+        self.ds_map_required = map_setting == "1"
+        if self.ds_map_required and not self.ds_map_bytes:
+            raise ValueError("required DS mapping needs HISPARSE_DS_MAP_BYTES")
+        if self.ds_map_bytes and (self.rh2d_mode != "staged" or not callable(getattr(store, "read_mapping_cache", None))):
+            raise ValueError("DS mapping requires staged reads and a compatible SDK")
         self.batch_cache = os.getenv("HISPARSE_CACHE_BATCH") == "1"
         self.batch_acquire = os.getenv("HISPARSE_BATCH_ACQUIRE", "1") != "0"
         self.pack_reads = os.getenv("HISPARSE_PACK_READS") == "1"
@@ -279,7 +337,7 @@ class PageTransfer:
         if (self.acquire_pages or self.submit_pages) and not self.batch_acquire:
             raise ValueError("staged widths require batch acquire")
         self.staged_cache = SelectionCache(budget, entries, self.profile, threshold) if budget else None
-        range_budget = int(os.getenv("HISPARSE_LAB_RANGE_CACHE_BYTES", "0"))
+        range_budget = int(os.getenv("HISPARSE_RANGE_CACHE_BYTES", os.getenv("HISPARSE_LAB_RANGE_CACHE_BYTES", "0")))
         self.lease_cache = None
         if lease_bytes:
             if (budget or range_budget or self.read_policy.mode != "page" or not self.batch_acquire
@@ -289,11 +347,13 @@ class PageTransfer:
                                           self._release_read)
             self.staged_cache = self.lease_cache
         if range_budget:
-            from .lab_rpc import RangeCache
+            from .range_cache import RangeCache
 
+            if self.ds_map_bytes:
+                raise ValueError("range reuse copies compact bytes and cannot retain DS window mappings")
             if (not self.sparse_staged or self.read_policy.mode != "exact" or budget
                     or self.host_cache is not None or self.range_history is not None):
-                raise ValueError("lab range reuse requires staged exact without other caches")
+                raise ValueError("range reuse requires staged exact without other caches")
             self.staged_cache = RangeCache(range_budget, entries, self.profile)
         if self.staged_cache is not None:
             self.staged_cache.check(store)
@@ -303,18 +363,13 @@ class PageTransfer:
         self.scoped_reads = (self.batch_acquire and eligible and self.rh2d_mode == "staged"
                              and (not self.sparse_staged or (host_cache is None and self.range_history is None
                                   and callable(getattr(store, "acquire_scoped_sparse_reads", None))))
-                             and os.getenv("HISPARSE_SCOPED_READS") == "1"
+                             and os.getenv("HISPARSE_SCOPED_READS", "1" if native else "0") == "1"
                              and callable(getattr(store, "acquire_scoped_reads", None))
                              and callable(getattr(store, "shares_read_session", None))
                              and store.shares_read_session(store) is True)
         tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))
         self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
-        self.write_base = None
-        base_bytes = int(os.getenv("HISPARSE_LAB_WRITE_BASE_BYTES", "0"))
-        if base_bytes and self.tail_pool is None and self.rh2d_mode == "staged":
-            from .lab_write_base import WriteBase
-
-            self.write_base = WriteBase(base_bytes)
+        self.write_base = write_base if self.tail_pool is None and self.rh2d_mode == "staged" else None
         self.direct_pipeline = None
         self.device_gather_limit = self._device_limit(store)
         if self.read_policy.mode == "exact":
@@ -343,6 +398,8 @@ class PageTransfer:
 
     def for_store(self, store):
         mode = _read_mode(getattr(store, "rh2d_mode", self.rh2d_mode))
+        if self.native_read_mode != "off" and getattr(store, "native_read_mode", None) != self.native_read_mode:
+            raise ValueError("native READ mode changed across scopes")
         if self.rh2d_mode != "auto" and mode != self.rh2d_mode:
             raise ValueError(f"{self.rh2d_mode} transfer cannot bind a {mode} store")
         if self.host_cache is not None:
@@ -417,6 +474,8 @@ class PageTransfer:
             self.host_cache.wait_prefetch()
             lease = self.store.acquire_read(ref)
         acquired = perf_counter_ns() if self.profile else 0
+        if self.ds_map_bytes:
+            return self._copy_group([lease], [item], stream, started, acquired, (ref,) if admit else ())
         self._copy_read(lease, item, stream, started, acquired, admit)
 
     def _copy_read(self, lease, item, stream, started, acquired, admit=False):
@@ -874,7 +933,8 @@ class PageTransfer:
             with self._lock:
                 self._counts["read_staged_acquire_batches"] += 1
                 self._counts["read_staged_acquire_pages"] += len(items)
-        if len(leases) != len(items) or (not self.submit_pages and not (self.pack_reads and self.scoped_reads)):
+        if (len(leases) != len(items)
+                or (not self.ds_map_bytes and not self.submit_pages and not (self.pack_reads and self.scoped_reads))):
             return self._copy_group(leases, items, stream, started, acquired, admissions)
         begin = 0
         try:
@@ -903,6 +963,34 @@ class PageTransfer:
         try:
             if len(leases) != len(items):
                 raise RuntimeError("SDK returned an incomplete batch of read leases")
+            if self.ds_map_bytes:
+                from .mapped_read import gather_registered
+
+                dst = items[0][1]
+                mapped = None
+                if _tensor(dst) and dst.is_cuda:
+                    try:
+                        mapped = gather_registered(self, leases, items, stream)
+                    except DrainError:
+                        _quarantined.append(leases)
+                        remaining = ()
+                        raise
+                elif self.ds_map_required:
+                    raise RuntimeError("DS mapped gather requires a CUDA destination")
+                if mapped is not None:
+                    copied, submitted = mapped
+                    for lease, item in zip(leases, items):
+                        if item[0] in admissions:
+                            self.host_cache.admit(self.store, item[0], lease.view)
+                    with ExitStack() as releases:
+                        for lease in remaining:
+                            releases.callback(self._release_read, lease)
+                    if self.profile:
+                        times = dict(acquire_ns=acquired - started, gather_submit_ns=submitted - acquired,
+                                     gather_drain_release_ns=perf_counter_ns() - submitted)
+                        self._record("read", started, sum(item[0].size for item in items),
+                                     copied, "mapped", times, pages=len(items))
+                    return
             if self.pack_reads and self.rh2d_mode == "staged" and not self.mapped:
                 from .packed_reads import gather_packed
 

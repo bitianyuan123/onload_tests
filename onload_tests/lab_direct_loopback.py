@@ -16,9 +16,17 @@ from hisparse_onload.lab_local import HostConsumer
 
 from . import lab_staged as lab
 from .lab_review import _check_placement, _source_accounting
-from .lab_direct_owner import owner_store
+from hisparse_onload import open_store
+from hisparse_onload.lab_direct import PITCH, settings as direct_settings
 from .staged_c4_sweep import settings
 from .test_lab_direct import connected, setup_mock
+
+
+def owner_store(config, cfg, namespace):
+    dst = config["owner"]
+    return open_store(dict(config, local=dst, namespace=namespace, durable=False, integrity_mode="standard",
+                           packed_intervals=False, rh2d_mode="staged", expected_owner_id=cfg["owner_id"],
+                           window_bytes=direct_settings(cfg)["max_pages"] * PITCH), host_only=True)
 
 
 class _HostReplay(HostConsumer):

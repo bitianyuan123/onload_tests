@@ -1,0 +1,265 @@
+"""Run with a DataSystem source SDK on PYTHONPATH. No worker, device, or Lab service is required."""
+
+import ctypes
+from collections import Counter
+from contextlib import nullcontext
+from mmap import PAGESIZE, mmap
+from threading import Lock
+import os
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from hisparse_onload import PageTransfer, RowLayout, Segment, bridge, ops
+from hisparse_onload.batch_groups import gather_scoped
+from hisparse_onload.mapped_read import ReadMappings, _Declined
+from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
+
+
+class Client(NativeKVFixture):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def supports_native_reads(self):
+        return True
+
+    def native_read_intervals(self, mode, intervals, *, trusted):
+        self.calls.append((mode, intervals, trusted))
+
+        class Batch(list):
+            native_calls = 1
+
+            def compact_view(self, start, count):
+                return b"".join(i.data for i in self[start:start + count])
+
+        return Batch(Buffer(self.objects[key][offset:offset + length]) for key, offset, length in intervals)
+
+
+@unittest.skipUnless(hasattr(load_test_sdk().HiSparseStore, "release_native_reads"), "requires DS native SDK")
+class NativeReads(unittest.TestCase):
+    def test_range_cache_only_reads_new_bytes_through_native_endpoint(self):
+        a, b = Client(), Client()
+        a.objects = b.objects
+        store = load_test_sdk().HiSparseStore(a, 256, owner_client=b, integrity_mode="standard",
+                                              packed_intervals=True, native_read_mode="worker")
+        ref = store.put("history", bytes(range(64)))
+        with patch.dict(os.environ, HISPARSE_RANGE_CACHE_BYTES="128", HISPARSE_READ_POLICY="exact"):
+            tx = PageTransfer(store)
+            self.assertEqual(type(tx.staged_cache).__module__, "hisparse_onload.range_cache")
+            layout = RowLayout.linear(64, 1)
+            for rows in ((2, 9), (2, 9, 15), (15, 9)):
+                dst = bytearray(64)
+                tx.gather(ref, dst, layout, layout, [(x, i) for i, x in enumerate(rows)])
+                self.assertEqual(dst[:len(rows)], bytes(rows))
+            self.assertEqual([sum(n for _, _, n in ranges) for _, ranges, _ in a.calls], [2, 1])
+            tx.clear_staged_cache()
+            with patch.dict(os.environ, HISPARSE_LAB_WRITE_BASE_BYTES="2048"), self.assertRaises(ValueError):
+                PageTransfer(store)
+
+    def test_real_store_and_scoped_gather_use_selected_endpoint_and_exact_ranges(self):
+        for mode in ("worker", "client"):
+            a, b = Client(), Client()
+            a.objects = b.objects
+            a.init = b.init = Mock()
+            options = dict(native_read_mode=mode, native_read_trusted=mode == "client", integrity_mode="standard",
+                           local=dict(host="a", port=1), owner=dict(host="b", port=2),
+                           window_bytes=256, namespace="test", profile=True)
+            kv = SimpleNamespace(KVClient=Mock(side_effect=[a, b]))
+            with patch.object(bridge, "import_module", return_value=kv), patch.dict(os.environ):
+                os.environ.pop("HISPARSE_SCOPED_READS", None)
+                os.environ.pop("HISPARSE_READ_POLICY", None)
+                store = bridge.open_store(options)
+                tx = PageTransfer(store)
+                self.assertTrue(tx.scoped_reads)
+                self.assertEqual(tx.read_policy.mode, "exact")
+            requests = [store.private_request(), store.private_request()]
+            payloads = [b"abcdefgh1234", b"ABCDEFGH5678"]
+            refs = [req.put("history", data) for req, data in zip(requests, payloads)]
+            layout = RowLayout(4, 12, (Segment(0, 2, 2), Segment(8, 1, 1)))
+            dst = bytearray(12)
+            entries = [(tx.for_store(req.store), index, (ref, dst, layout, layout, [(2, index)]))
+                       for index, (req, ref) in enumerate(zip(requests, refs))]
+            a.get_read_only_buffers = b.get_read_only_buffers = Mock(side_effect=AssertionError("unexpected Get"))
+            gather_scoped(entries)
+            self.assertEqual(dst, b"efEF" + bytes(4) + b"37" + bytes(2))
+            expected = [(ref.key, off, size) for ref in refs for off, size in ((4, 2), (10, 1))]
+            active, inactive = (a, b) if mode == "worker" else (b, a)
+            self.assertEqual(active.calls, [(mode, expected, mode == "client")])
+            self.assertFalse(inactive.calls)
+            self.assertEqual(store.profile_snapshot()[f"read_native_{mode}_bytes"], 6)
+            self.assertEqual(store.window_used, 0)
+            for request in requests:
+                request.close()
+
+    def test_create_store_preflight_and_shared_transport_pool(self):
+        settings = dict(native_read_mode="worker", local=dict(host="a", port=1), owner=dict(host="b", port=2),
+                        window_bytes=256, namespace="test", integrity_mode="standard")
+        kv = SimpleNamespace(KVClient=Mock())
+        with patch.object(bridge, "import_module", return_value=kv), patch.dict(os.environ, clear=True):
+            for extra in (dict(integrity_mode="strict"), dict(integrity_mode=None), dict(packed_intervals=0),
+                          dict(sparse_chunk_bytes=4), dict(read_transport="lab"), dict(mapped_history_bytes=8),
+                          dict(owner=settings["local"]), dict(fast_transport_mem_size=256 << 20),
+                          dict(owner=dict(host="b", port=2, fast_transport_mem_size=16 << 20)),
+                          dict(client_options=dict(fast_transport_mem_size=0)),
+                          dict(client_options=dict(fast_transport_mem_size=(2 << 30) + 1))):
+                with self.subTest(extra=extra), self.assertRaises(ValueError):
+                    bridge.open_store({**settings, **extra})
+            kv.KVClient.assert_not_called()
+            for mainline, budget in ((False, 256 << 20), (True, 128 << 20)):
+                a, b = Client(), Client()
+                a.objects = b.objects
+                a.init = b.init = Mock()
+                kv.KVClient = Mock(side_effect=[a, b])
+                if mainline:
+                    kv.DataPlacementPolicy = SimpleNamespace(REQUIRED_SAME_NODE=object())
+                    settings["client_options"] = dict(fast_transport_mem_size=budget)
+                store = bridge.open_store({**settings, "integrity_mode": "strict", "sparse_chunk_bytes": 2})
+                local, remote = [call.kwargs for call in kv.KVClient.call_args_list]
+                self.assertEqual([local["fast_transport_mem_size"], remote["fast_transport_mem_size"]], [budget] * 2)
+                if mainline:
+                    self.assertTrue(local["enable_local_cache"])
+                    self.assertFalse(remote["enable_local_cache"])
+                    self.assertIs(remote["data_placement_policy"], kv.DataPlacementPolicy.REQUIRED_SAME_NODE)
+                else:
+                    self.assertFalse(local["enable_cross_node_connection"] or remote["enable_cross_node_connection"])
+                ref = store.put("k", b"abcd")
+                self.assertIn(".m.data2.", ref.key)
+                with store.acquire_read(ref) as lease:
+                    self.assertEqual(bytes(lease.view), b"abcd")
+                self.assertEqual(a.calls, [("worker", [(ref.key, 0, 4)], False)])
+
+    def test_config_fail_closed(self):
+        for options in ({"native_read_mode": "client"}, {"native_read_mode": "invalid"},
+                        {"native_read_mode": "worker", "rh2d_mode": "required"},
+                        {"native_read_mode": "worker", "packed_intervals": False},
+                        {"native_read_mode": "client", "native_read_trusted": 1},
+                        {"native_read_mode": "worker", "backend": "mooncake"}):
+            with self.assertRaises(ValueError):
+                bridge.open_store(options)
+
+
+class MappingTests(unittest.TestCase):
+    def setUp(self):
+        self.data = mmap(-1, 4 * PAGESIZE)
+        self.addCleanup(self.data.close)
+        self.base = ctypes.addressof(ctypes.c_char.from_buffer(self.data))
+        self.lib = Mock()
+        self.lib.hisparse_unmap_host.return_value = 0
+        self.lib.hisparse_map_host.side_effect = self.register
+        self.quota = ops._PinnedBudget(4 * PAGESIZE)
+        self.pool = ReadMappings(PAGESIZE, "device", self.lib, self.quota)
+        self.counters = Counter()
+        self.layout = RowLayout.linear(2, 4)
+        self.item = (None, None, self.layout, self.layout, [(1, 0)])
+        self.torch = SimpleNamespace(Tensor=type("Tensor", (), {}), cuda=SimpleNamespace(device=lambda device: nullcontext()))
+        self.modules = patch.dict("sys.modules", torch=self.torch)
+        self.modules.start()
+        self.addCleanup(self.modules.stop)
+
+    def register(self, address, size, readonly, output):
+        self.assertEqual(readonly, 1)
+        ctypes.cast(output, ctypes.POINTER(ctypes.c_void_p))[0] = address + 4096
+        return 0
+
+    def lease(self, offset):
+        view = memoryview(self.data)[offset:offset + 8].toreadonly()
+        self.addCleanup(view.release)
+        return SimpleNamespace(view=view, shm_region=lambda: (self.base, len(self.data), offset, self.data))
+
+    def test_lru_never_evicts_active_region_and_reuses_same_mapping(self):
+        a, b = self.lease(12), self.lease(PAGESIZE)
+        with self.pool.plan([a], [self.item], 8, self.counters) as (runs, payload):
+            self.assertEqual((runs.tolist(), payload), ([[self.base + 4096 + 16, 0, 4]], 4))
+            with self.assertRaisesRegex(_Declined, "budget"), self.pool.plan([b], [self.item], 8, self.counters):
+                pass
+            with self.pool.plan([a], [self.item], 8, self.counters):
+                self.assertEqual(self.lib.hisparse_map_host.call_count, 1)
+            with self.assertRaises(ops.DrainError):
+                self.pool.close()
+        with self.pool.plan([b], [self.item], 8, self.counters):
+            self.assertEqual(self.counters["read_ds_map_evictions"], 1)
+            self.assertEqual(self.quota.used, PAGESIZE)
+        self.pool.close()
+        self.assertEqual(self.quota.used, 0)
+        self.assertEqual(self.lib.hisparse_unmap_host.call_count, 2)
+
+    def test_split_across_registration_boundary_and_reject_bad_mapping(self):
+        pool = ReadMappings(2 * PAGESIZE, "device", self.lib, self.quota)
+        pool.stride = PAGESIZE
+        start = pool.stride - 6
+        lease = self.lease(start)
+        with pool.plan([lease], [self.item], 8, self.counters) as (runs, payload):
+            alias = self.base + 4096 + pool.stride
+            self.assertEqual(runs.tolist(), [[alias - 2, 0, 2], [alias, 2, 2]])
+            self.assertEqual(payload, 4)
+        lease.shm_region = lambda: (self.base, len(self.data), 0, self.data)
+        with self.assertRaises(ValueError), pool.plan([lease], [self.item], 8, self.counters):
+            pass
+        pool.close()
+
+    def test_uncertain_dma_retains_registration_and_source(self):
+        with patch.object(ops, "_quarantined", []) as quarantine:
+            with self.assertRaises(ops.DrainError), self.pool.plan(
+                [self.lease(0)], [self.item], 8, self.counters
+            ):
+                raise ops.DrainError("event failed")
+            with self.assertRaises(ops.DrainError):
+                self.pool.close()
+            self.assertFalse(self.lib.hisparse_unmap_host.called)
+            self.assertEqual(self.quota.used, PAGESIZE)
+            self.assertTrue(quarantine)
+
+    def test_map_failure_does_not_leak_pin_budget(self):
+        self.lib.hisparse_map_host.side_effect = None
+        self.lib.hisparse_map_host.return_value = -1
+        with self.assertRaisesRegex(_Declined, "unsupported"), self.pool.plan(
+            [self.lease(0)], [self.item], 8, self.counters
+        ):
+            pass
+        self.assertEqual(self.quota.used, 0)
+        self.pool.close()
+
+
+class MappedDeviceTests(unittest.TestCase):
+    def test_registered_c4_two_source_mappings_one_launch_and_reuse(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires PyTorch")
+        if not torch.cuda.is_available():
+            self.skipTest("requires CUDA hardware")
+        if not hasattr(ops._native(), "hisparse_copy_registered"):
+            if os.environ.get("HISPARSE_TEST_REQUIRE_MAPPED") == "1":
+                self.fail("missing registered gather symbol")
+            self.skipTest("load the CUDA copy library")
+        from hisparse_onload.mapped_read import gather_registered
+
+        layout = RowLayout(64, 37440, (Segment(0, 576, 576), Segment(36864, 8, 8)))
+        key = torch.device("cuda", torch.cuda.current_device())
+        target = torch.full((layout.page_bytes,), 199, dtype=torch.uint8, device=key)
+        stream = torch.cuda.current_stream(key)
+        expected = bytearray([199] * layout.page_bytes)
+        entries, leases = [], []
+        pool = ReadMappings(4 * 65536, key, ops._native(), ops._pinned_quota)
+        for i, row in enumerate((2, 63)):
+            data = mmap(-1, 2 * 65536)
+            self.addCleanup(data.close)
+            base = ctypes.addressof(ctypes.c_char.from_buffer(data))
+            offset = 65536 - 576 * row - 144
+            data[offset:offset + layout.page_bytes] = bytes([i + 21]) * layout.page_bytes
+            view = memoryview(data)[offset:offset + layout.page_bytes].toreadonly()
+            self.addCleanup(view.release)
+            leases.append(SimpleNamespace(view=view, shm_region=Mock(return_value=(base, len(data), offset, data))))
+            entries.append((None, target, layout, layout, [(row, i)]))
+            ops.gather_rows(view, expected, layout, layout, [(row, i)]).wait()
+        self.addCleanup(pool.close)
+        tx = SimpleNamespace(store=SimpleNamespace(read_mapping_cache=Mock(return_value=pool)), ds_map_bytes=pool.limit,
+                             ds_map_required=True, profile=True, _lock=Lock(), _counts=Counter())
+        for _ in range(2):
+            copied, _ = gather_registered(tx, leases, entries, stream)
+            self.assertEqual(copied, 2 * 584)
+            self.assertEqual(target.cpu().numpy().tobytes(), bytes(expected))
+        self.assertEqual(tx._counts["read_ds_map_batches"], 2)
+        self.assertEqual(tx._counts["read_ds_map_registrations"], 4)
+        self.assertEqual(tx._counts["read_ds_map_hits"], 4)

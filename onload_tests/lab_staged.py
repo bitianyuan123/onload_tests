@@ -286,7 +286,13 @@ class Reader:
         self.keep_newest = os.getenv("HISPARSE_LAB_KEEP_NEWEST") == "1"
         self.kept_row = None
         self.store = _store(a)
-        self.tx = ops.PageTransfer(self.store, mapped=False, profile=True)
+        write_base = None
+        capacity = int(os.getenv("HISPARSE_LAB_WRITE_BASE_BYTES", "0"))
+        if capacity:
+            from hisparse_onload.lab_write_base import WriteBase
+
+            write_base = WriteBase(capacity)
+        self.tx = ops.PageTransfer(self.store, mapped=False, profile=True, write_base=write_base)
         if a.arm == "registered" and getattr(self.tx.host_cache, "fill_path", None) != "dualreg":
             raise Unsupported("registered path was not activated")
         self.source = work.Source(self.tx, num_pages=66)

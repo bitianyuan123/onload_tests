@@ -26,6 +26,11 @@ class _Borrow:
         self.cache, self.entry, self.guard = cache, entry, guard
         self.view = entry.lease.view[:]
 
+    def shm_region(self):
+        if self.view is None:
+            raise RuntimeError("retained view was released")
+        return self.entry.lease.shm_region()
+
     def release(self):
         if self.view is not None:
             self.view.release()

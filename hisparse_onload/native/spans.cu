@@ -1,4 +1,5 @@
 #include "spans.h"
+#include "indexer_queue.cuh"
 #include <cuda_runtime.h>
 #include <algorithm>
 
@@ -11,7 +12,7 @@ __device__ void copy_span(const char *src, char *dst, std::uint64_t n, unsigned 
     for (std::uint64_t i = lane; i < n / sizeof(T); i += warpSize) out[i] = in[i];
 }
 
-template<bool Hybrid>
+template<bool Hybrid, bool Absolute = false>
 __global__ void copy_kernel(const char *src, char *dst, const ByteSpan *plan, std::size_t count,
                             const char *cold, std::size_t offset, std::size_t bytes)
 {
@@ -19,7 +20,7 @@ __global__ void copy_kernel(const char *src, char *dst, const ByteSpan *plan, st
     const auto warp = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
     for (std::size_t i = warp; i < count; i += gridDim.x * blockDim.x / warpSize) {
         const ByteSpan span = plan[i];
-        const char *in = src + span.source;
+        const char *in = Absolute ? reinterpret_cast<const char *>(span.source) : src + span.source;
         if constexpr (Hybrid) {
             const auto relative = span.source - offset;
             if (relative < bytes && span.size <= bytes - relative) in = cold + relative;
@@ -71,6 +72,19 @@ extern "C" int hisparse_copy_pinned(const void *source, void *destination,
     status = pinned_alias(plan, &plan_device);
     if (status) return status;
     return hisparse_copy_device(src_device, destination, static_cast<const ByteSpan *>(plan_device), count, stream);
+}
+
+extern "C" int hisparse_copy_registered(void *destination, const ByteSpan *plan,
+                                        std::size_t count, cudaStream_t stream)
+{
+    if (!count) return cudaSuccess;
+    void *alias = nullptr;
+    int status = pinned_alias(plan, &alias);
+    if (status) return status;
+    const int blocks = static_cast<int>(std::min<std::size_t>(1 + (count - 1) / 8, 65535));
+    copy_kernel<false, true><<<blocks, 256, 0, stream>>>(nullptr, static_cast<char *>(destination),
+            static_cast<const ByteSpan *>(alias), count, nullptr, 0, 0);
+    return cudaGetLastError();
 }
 
 extern "C" int hisparse_copy_hybrid(const void *source, void *destination, const ByteSpan *plan,

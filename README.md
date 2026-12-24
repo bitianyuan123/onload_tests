@@ -1,6 +1,10 @@
 # HiSparse on DataSystem
 
-**hisparse-lab · V8 复核与下一轮验收**　[现场 Agent 完整任务](docs/compat/lab-v8-next-field.md) · [V8 证据与瓶颈](docs/compat/lab-v8-review.md) · [提前 READ、C++ 线程和私有写回](docs/compat/lab-v8-next.md) · [本地验证](docs/compat/lab-v8-next-validation.json)
+**原生 READ 联调**　[版本和验证范围](docs/compat/native-read/README.md) · [架构与实现](docs/compat/native-read/design.md) · [离线阅读版](docs/compat/native-read/index.html) · [现场 Agent 任务](docs/compat/native-read/field.md)
+
+当前分支通过 DS Worker 代理或进程内 SDK 直读。独立 owner 的启动入口已移除。下列历史任务仅用于查阅原分支。
+
+**历史方案 · hisparse-lab V8 复核**　[现场 Agent 完整任务](docs/compat/lab-v8-next-field.md) · [V8 证据与瓶颈](docs/compat/lab-v8-review.md) · [提前 READ、C++ 线程和私有写回](docs/compat/lab-v8-next.md) · [本地验证](docs/compat/lab-v8-next-validation.json)
 
 **历史方案 · 缺行通知与 CUDA Graph**　[设计及限制](docs/compat/lab-miss-queue.md) · [本地验证](docs/compat/lab-miss-queue-validation.json) · [现场 Agent 任务](docs/compat/lab-miss-queue-field.md)
 

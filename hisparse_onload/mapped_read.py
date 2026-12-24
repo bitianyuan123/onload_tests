@@ -1,0 +1,223 @@
+"""Bounded CUDA registration of DataSystem receive windows and local SHM."""
+
+import ctypes
+import os
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass
+from mmap import PAGESIZE
+from threading import Lock
+from time import perf_counter_ns
+
+import numpy as np
+
+from . import ops
+from .layout import compile_spans
+from .packed_reads import _MappedPlan, _submit
+
+
+class _Declined(Exception):
+    pass
+
+
+@dataclass
+class _Region:
+    guard: object
+    alias: int
+    charge: int
+    size: int
+    users: int = 0
+
+
+class ReadMappings:
+    def __init__(self, limit, device, library, quota):
+        self.limit, self.device = limit, device
+        self.library, self.quota = library, quota
+        self.stride = min(65536, limit) // PAGESIZE * PAGESIZE or PAGESIZE
+        self.regions = OrderedDict()
+        self.lock = Lock()
+        self.used = 0
+        self.faulted = False
+
+    def _remove(self, address):
+        entry = self.regions[address]
+        if entry.users:
+            raise BufferError("CUDA registration has active consumers")
+        if self.library.hisparse_unmap_host(address):
+            self.faulted = True
+            ops._quarantined.append(entry)
+            raise ops.DrainError("CUDA host unregistration failed")
+        del self.regions[address]
+        self.used -= entry.charge
+        self.quota.release(entry.charge)
+
+    def _evict(self, counters):
+        idle = next((addr for addr, entry in self.regions.items() if not entry.users), None)
+        if idle is None:
+            return False
+        self._remove(idle)
+        counters["read_ds_map_evictions"] += 1
+        return True
+
+    def _acquire(self, address, size, guard, counters):
+        region = self.regions.get(address)
+        if region is not None:
+            if region.size != size:
+                raise RuntimeError("DS mapping changed while its guard is live")
+            self.regions.move_to_end(address)
+            counters["read_ds_map_hits"] += 1
+        else:
+            charge = (size + PAGESIZE - 1) // PAGESIZE * PAGESIZE
+            while self.used + charge > self.limit:
+                if not self._evict(counters):
+                    raise _Declined("budget")
+            while True:
+                try:
+                    self.quota.reserve(charge, 0)
+                    break
+                except BufferError as exc:
+                    if not self._evict(counters):
+                        raise _Declined("quota") from exc
+            alias = ctypes.c_void_p()
+            try:
+                status = self.library.hisparse_map_host(address, size, 1, ctypes.byref(alias))
+            except BaseException as exc:
+                self.faulted = True
+                ops._quarantined.append(guard)
+                raise ops.DrainError("CUDA registration result unknown") from exc
+            if status == -2 or (not status and not alias.value):
+                self.faulted = True
+                ops._quarantined.append(guard)
+                raise ops.DrainError("CUDA host registration cleanup unconfirmed")
+            if status:
+                self.quota.release(charge)
+                if status == -1:
+                    raise _Declined("unsupported")
+                raise RuntimeError(f"CUDA host registration failed ({status})")
+            region = self.regions[address] = _Region(guard, alias.value, charge, size)
+            self.used += charge
+            counters.update(read_ds_map_registrations=1, read_ds_map_registered_bytes=charge)
+        region.users += 1
+        return region
+
+    @contextmanager
+    def plan(self, leases, items, bound, counters):
+        rows, held = [], {}
+        payload = 0
+        try:
+            for lease, (_, _, source, target, pairs) in zip(leases, items, strict=True):
+                spans = compile_spans(source, target, pairs, len(lease.view), bound)
+                if not len(spans):
+                    continue
+                region = getattr(lease, "shm_region", None)
+                if not callable(region):
+                    raise _Declined("unmapped")
+                try:
+                    base, size, offset, guard = region()
+                except (ValueError, NotImplementedError) as exc:
+                    raise _Declined("unmapped") from exc
+                if (base <= 0 or offset < 0 or len(lease.view) > size - offset or base + size > 1 << 64
+                        or guard is None or ops._bytes(lease.view, False).ctypes.data != base + offset):
+                    raise ValueError("invalid DS read mapping")
+                if base % PAGESIZE:
+                    raise _Declined("alignment")
+                for src, dest, length in spans.tolist():
+                    pos = offset + src
+                    payload += length
+                    while length:
+                        block = pos // self.stride * self.stride
+                        address = base + block
+                        if address not in held:
+                            with self.lock:
+                                if self.faulted:
+                                    raise ops.DrainError("DS registration cache quarantined")
+                                held[address] = self._acquire(address, min(self.stride, size - block), guard, counters)
+                        entry = held[address]
+                        delta = pos - block
+                        take = min(entry.size - delta, length)
+                        if take <= 0:
+                            raise ValueError("DS mapping no longer spans the requested bytes")
+                        rows.append((entry.alias + delta, dest, take))
+                        pos, dest, length = pos + take, dest + take, length - take
+            if not rows:
+                raise _Declined("empty")
+            end = 0
+            for dest, size in sorted((d, n) for _, d, n in rows):
+                if dest < end:
+                    raise _Declined("overlap")
+                end = dest + size
+            yield np.asarray(rows, dtype=np.uint64), payload
+        except ops.DrainError:
+            with self.lock:
+                self.faulted = True
+            ops._quarantined.append((leases, self))
+            held.clear()
+            raise
+        finally:
+            if held:
+                with self.lock:
+                    for region in held.values():
+                        region.users -= 1
+
+    def close(self):
+        with self.lock:
+            if self.faulted or any(entry.users for entry in self.regions.values()):
+                raise ops.DrainError("DS CUDA mappings are still in use or quarantined")
+            if self.regions:
+                import torch
+
+                with torch.cuda.device(self.device):
+                    for address in list(self.regions):
+                        self._remove(address)
+
+
+def gather_registered(transfer, leases, items, stream):
+    import torch
+
+    target = items[0][1]
+    counters = Counter()
+    start = perf_counter_ns() if transfer.profile else 0
+    try:
+        lib = ops._native()
+        if not all(hasattr(lib, name) for name in
+                   ("hisparse_copy_registered", "hisparse_map_host", "hisparse_unmap_host")):
+            raise _Declined("library")
+        if any(item[1] is not target for item in items):
+            raise _Declined("targets")
+        dst = ops._bytes(target, True)
+        stream = stream if stream is not None else torch.cuda.current_stream(dst.device)
+        if stream.device != dst.device:
+            raise ValueError("stream belongs to a different device")
+        with torch.cuda.device(dst.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("DS host registration requires eager execution")
+            cache = transfer.store.read_mapping_cache(
+                lambda: ReadMappings(transfer.ds_map_bytes, dst.device, lib, ops._pinned_quota))
+            if dst.device != cache.device or transfer.ds_map_bytes != cache.limit:
+                raise _Declined("device")
+            with cache.plan(leases, items, len(dst), counters) as (runs, payload):
+                plan = _MappedPlan(runs, payload, lib.hisparse_copy_registered, owners=leases, absolute=True)
+                reuse = int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0"))
+                if transfer.profile:
+                    counters["read_ds_map_prepare_ns"] = perf_counter_ns() - start
+                ticket = _submit(plan, dst, stream, None, None, reuse)
+                if ticket is None:
+                    with cache.lock:
+                        freed = cache._evict(counters)
+                    if freed:
+                        ticket = _submit(plan, dst, stream, None, None, reuse)
+                    if ticket is None:
+                        raise _Declined("descriptors")
+                submitted = perf_counter_ns() if transfer.profile else 0
+                ticket.wait()
+                counters.update(read_ds_map_batches=1, read_ds_map_bytes=payload, read_ds_map_spans=len(runs))
+                return payload, submitted
+    except _Declined as exc:
+        counters["read_ds_map_fallback_" + str(exc)] += 1
+        if transfer.ds_map_required:
+            raise RuntimeError(f"DS mapped gather required but unavailable ({exc})") from exc
+        return None
+    finally:
+        if transfer.profile:
+            with transfer._lock:
+                transfer._counts.update(counters)
