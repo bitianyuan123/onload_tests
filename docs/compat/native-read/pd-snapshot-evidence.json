@@ -1,0 +1,66 @@
+[
+  {
+    "checkout": "ds-b089",
+    "tests": [
+      "test_hisparse.ImmutablePublicationTest.test_claim_rejects_changed_scope_or_offer_before_acquiring_gate",
+      "test_hisparse.ImmutablePublicationTest.test_handoff_across_settings_and_restart",
+      "test_hisparse.SparseReadTest.test_claimed_scope_and_independent_lease_lifetime",
+      "test_hisparse.HiSparseTest.test_pd_claim_cancel_race_and_explicit_deadline",
+      "test_hisparse.HiSparseTest.test_pd_concurrent_decode_sessions_have_one_winner",
+      "test_hisparse.HiSparseTest.test_pd_snapshot_is_private_and_claimed_once",
+      "test_hisparse.HiSparseTest.test_pd_source_capability_recovery_and_tombstone_gc",
+      "test_hisparse.HiSparseTest.test_pd_uncertain_offer_claim_and_abort",
+      "test_hisparse.HiSparseTest.test_scoped_batch_rejects_handoff_snapshot_and_required_reader",
+      "test_hisparse.HiSparseTest.test_snapshot_batch_checks_all_shards_before_read"
+    ],
+    "probe": {
+      "claim_and_public_retain_read_payload": false,
+      "defined_rows": [
+        64,
+        64,
+        64,
+        22
+      ],
+      "sparse_reads": 128,
+      "interval_bytes": 74752,
+      "get_during_sparse_reads": 0,
+      "size_exist_increase_refs_during_sparse_reads": 0,
+      "active_lease_blocks_ack": true,
+      "finish_before_ack_blocked": true,
+      "read_after_ack_blocked": true,
+      "private_objects_after_finish": 0
+    }
+  },
+  {
+    "checkout": "ds-mainline",
+    "tests": [
+      "test_hisparse.ImmutablePublicationTest.test_claim_rejects_changed_scope_or_offer_before_acquiring_gate",
+      "test_hisparse.ImmutablePublicationTest.test_handoff_across_settings_and_restart",
+      "test_hisparse.SparseReadTest.test_claimed_scope_and_independent_lease_lifetime",
+      "test_hisparse.HiSparseTest.test_pd_claim_cancel_race_and_explicit_deadline",
+      "test_hisparse.HiSparseTest.test_pd_concurrent_decode_sessions_have_one_winner",
+      "test_hisparse.HiSparseTest.test_pd_snapshot_is_private_and_claimed_once",
+      "test_hisparse.HiSparseTest.test_pd_source_capability_recovery_and_tombstone_gc",
+      "test_hisparse.HiSparseTest.test_pd_uncertain_offer_claim_and_abort",
+      "test_hisparse.HiSparseTest.test_scoped_batch_rejects_handoff_snapshot_and_required_reader",
+      "test_hisparse.HiSparseTest.test_snapshot_batch_checks_all_shards_before_read"
+    ],
+    "probe": {
+      "claim_and_public_retain_read_payload": false,
+      "defined_rows": [
+        64,
+        64,
+        64,
+        22
+      ],
+      "sparse_reads": 128,
+      "interval_bytes": 74752,
+      "get_during_sparse_reads": 0,
+      "size_exist_increase_refs_during_sparse_reads": 0,
+      "active_lease_blocks_ack": true,
+      "finish_before_ack_blocked": true,
+      "read_after_ack_blocked": true,
+      "private_objects_after_finish": 0
+    }
+  }
+]

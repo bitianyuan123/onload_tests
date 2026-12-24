@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>现场 Agent 任务 · B089 上的请求交接与原生 READ</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>现场测试仅限 B089</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#field-0">1　固定版本，隔离部署</a><a class="section" href="#field-1">2　配置和首轮验收</a><a class="section" href="#field-2">3　真实框架和故障矩阵</a><a class="section" href="#field-3">4　配对复测与性能归因</a><a class="section" href="#field-4">5　定位、迭代与归档</a></nav><article><section id="field"><h1>现场 Agent 任务 · B089 上的请求交接与原生 READ</h1>
+<p>请独立完成环境核对、正确性、对照测试、瓶颈定位、编码优化、回归和本地归档。<strong>只构建、部署、测试 B089。禁止拉取、构建或复测 DataSystem 主线。</strong> 旧版 NR 已做完。本次使用新分支，先读同目录 请求交接和代码路径、现场基线复核和验收指标，再读两框架各自的 P/D 小节。当前任务优先级高于历史文档中的测试步骤。</p>
+<p>目标是 D 持有可移植的请求逻辑页表，主 KV 按真实缺行精准补齐，P 退役后 D 仍能读。确认原池授权、代理读与直读、批量提交、GPU 映射、尾页 CoW、失败屏蔽和可回收性。使用框架进程内 DS SDK 与 A/B Worker。不得启动 Lab 独立 owner 或 issuer，不使用 RH2D。热读免控制 RPC 仅要求有效授权下的 Client 直读。不能拿适配层回放替代双进程交接或模型端到端证明。</p>
+<h2 id="field-0">1　固定版本，隔离部署</h2>
+<p>先查本机 NR 的脚本、日志、虚拟环境和依赖缓存，不复用旧二进制作为本轮实现。确认现有服务、端口、CPU、NUMA、锁页限制、GPU、UB/EID 与 Worker 归属。仅操作获准的专用实例。不要重启他人服务，不修改系统驱动、固件、全机调度策略或原有环境。未批准整段授权时跳过 Client 并记录原因，继续代理和普通路径。禁止将凭据、配置、ticket、地址或真实业务数据写入交付目录。</p>
+<pre><code class="language-bash">set -euo pipefail
+umask 077
+export WORK=$(mktemp -d "$PWD/hs-pd.XXXXXXXX")
+export ONLOAD="$WORK/onload_tests" VLLM="$WORK/vllm" SGLANG="$WORK/sglang"
+export LAB="$WORK/hisparse-lab" DS_B089="$WORK/ds-b089" RUN="$WORK/run"
+mkdir "$RUN"
+git clone --single-branch --branch codex/hisparse-pd-snapshot \
+  https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
+export GUIDE="$ONLOAD/docs/compat/native-read" PD="$ONLOAD/docs/compat/pd-snapshot"
+git -C "$ONLOAD" rev-parse HEAD
+bash "$PD/checkout.sh" "$WORK"
+</code></pre>
+<p>若任务附有 onload_tests 固定 SHA，先在新检出中核对并切到该 SHA。配套版本由 <code>$PD/checkout.sh</code> 固定。使用 HTTPS。记录五个仓库 SHA、工作树、构建参数、加载模块位置及库哈希。现场新目录不得删除上一轮基线。保留旧软件和旧原始结果供同机交替对照。B089 旧 wheel 不认识新统计字段，A、B 必须统一构建和安装。</p>
+<ul>
+<li>使用现场已验证的 <code>DS_LOCAL_LIBS_DIR/opensource_third_party</code> 离线依赖和 cp311 环境。构建入口 <code>cd "$DS_B089" &amp;&amp; bash build.sh -M on -T on -X off -P on -j 2 -i on</code>。优先沿用已跑通的 B089 构建命令与链接依赖。先看可用内存和磁盘，再决定并发。确认 Worker 可执行文件在对应的 <code>site-packages/yr/datasystem/datasystem_worker</code>。</li>
+<li>A 为 GPU 推理侧，B 为数据侧。沿用批准的隔离目录服务、认证、端口与启动参数，B089 用 <code>--etcd_address</code>。A/B 加 <code>--enable_urma=true --urma_register_whole_arena=true --native_read_pool_mb=1024</code>，容量按资源调整。B 只有在单一专用信任域获批后才启用 <code>--native_read_trusted_client=true</code>。保留一轮关闭授权的拒绝验证。确认 A 允许共享内存，B 真正持有对象。</li>
+<li><strong>两个 Worker 和所有 Client 进程都要显式设置正确的 <code>DS_UB_DEV_NAME</code></strong>。从本机工具查设备，验证实际 EID，避免占位 EBID 与导入超时。先验证真实物理主机间 host→host READ。对齐两端时钟，记录单调时钟与墙钟锚点。多口只在已有可用拓扑上执行，记录每个端口的计数差。</li>
+<li>vLLM 和 SGLang 各自使用干净兼容环境。每次切换框架都重新设置以下变量并检查导入源。SGLang 使用 <code>FRAMEWORK=sglang</code> 和 <code>HS_NATIVE_FRAMEWORK_ROOT="$SGLANG/python"</code>，vLLM 使用源码检出及匹配的本机扩展。清理旧 <code>HISPARSE_LAB_*</code> 覆盖，禁止假成功。</li>
+</ul>
+<pre><code class="language-bash">export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export FRAMEWORK=vllm HS_NATIVE_FRAMEWORK_ROOT="$VLLM"
+export HS_NATIVE_ONLOAD_ROOT="$ONLOAD"
+export HS_NATIVE_SDK_ROOT="$(python -c 'import yr.datasystem as d,pathlib;print(pathlib.Path(d.__file__).resolve().parents[2])')"
+export BUILD="$RUN/build-$FRAMEWORK"
+cmake -S "$ONLOAD/hisparse_onload/native" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
+  -DHISPARSE_WITH_CUDA=ON -DHISPARSE_WITH_INDEXER=ON -DHISPARSE_WITH_LAB_FIXTURES=OFF \
+  -DCMAKE_CUDA_ARCHITECTURES=89 -DPython3_EXECUTABLE="$(command -v python)"
+cmake --build "$BUILD" --parallel 2
+ctest --test-dir "$BUILD" --output-on-failure
+export HISPARSE_OPS_LIBRARY="$BUILD/libhisparse_copy.so"
+export PYTHONPATH="$BUILD:$HS_NATIVE_FRAMEWORK_ROOT:$ONLOAD${PYTHONPATH:+:$PYTHONPATH}"
+python -c 'from yr.datasystem.hisparse import HiSparseStore as S; print(S.publish_request, S.claim_request)'
+python "$GUIDE/test_matrix.py"
+PYTHONPATH="$LAB/scripts:$PYTHONPATH" python "$PD/test_summarize.py"
+</code></pre>
+<p>GPU 架构 89 对应 4090D。根据实际设备调整。若依赖或模型不可用，逐个记录未执行原因，继续独立项目，不可把跳过写成通过。</p>
+<h2 id="field-1">2　配置和首轮验收</h2>
+<p>在现场创建仅本人可读的 <code>$RUN/base.json</code>。按 NR 原认证方式设置连接选项和实际端点，使用独立 namespace。示例不含真实环境信息。</p>
+<pre><code class="language-json">{
+  "backend": "datasystem",
+  "local": {"host": "WORKER_A", "port": 31501},
+  "owner": {"host": "WORKER_B", "port": 31501},
+  "namespace": "dedicated-pd",
+  "window_bytes": 8388608,
+  "client_options": {"fast_transport_mem_size": 268435456},
+  "integrity_mode": "standard",
+  "rh2d_mode": "staged",
+  "durable": false,
+  "packed_intervals": true,
+  "native_read_trusted": false
+}
+</code></pre>
+<pre><code class="language-bash">export CONFIG="$RUN/base.json"
+export HISPARSE_PROFILE=1 HISPARSE_SCOPED_READS=1 HISPARSE_READ_POLICY=exact
+export HISPARSE_PACKED_INTERVALS=1 HISPARSE_PACKED_SINGLETONS=1
+export HISPARSE_DS_MAP_BYTES=0 HISPARSE_DS_MAP_REQUIRED=0 HISPARSE_RANGE_CACHE_BYTES=0
+export HISPARSE_PRIVATE_TAIL_BYTES=0 HISPARSE_ASYNC_SEAL_DEPTH=0
+export DS_NATIVE_READ_WINDOW_KEYS=4096 DS_NATIVE_READ_CHAIN=32
+export DS_NATIVE_READ_PIPELINE=1 DS_NATIVE_READ_GROUP_WAIT=1 DS_NATIVE_READ_DST_SGE=1
+export DS_NATIVE_READ_REQUIRE_REGISTERED=0
+trusted=()
+# 已得到专用环境授权并完成拒绝对照后，设置 trusted=(--trusted-client)
+native_matrix() {
+    local phase="$1" name="$2"
+    shift 2
+    python "$GUIDE/run_matrix.py" "$phase" --lab "$LAB" --config "$CONFIG" \
+      --framework "$FRAMEWORK" --output "$RUN/$FRAMEWORK-$name" "${trusted[@]}" "$@"
+}
+native_matrix probe protocol
+native_matrix smoke strict --requests 4
+python "$PD/probe_pd.py" --config "$CONFIG" --mode worker --output "$RUN/$FRAMEWORK-pd-worker.json"
+if (( ${#trusted[@]} )); then
+    python "$PD/probe_pd.py" --config "$CONFIG" --mode client --trusted-client \
+      --output "$RUN/$FRAMEWORK-pd-client.json"
+fi
+</code></pre>
+<p>每次换配置使用新后缀。先验未授权和禁池的明确拒绝，再在隔离 B 启用授权后重跑完整三组。需要 <code>native_read_trusted=true</code> 的配置仅由脚本为获批 Client 生成。不要让未批准路径悄悄走 off。故障测试不要只调小窗口。至少连续访问超过窗口容量的不同键，确认 rotations 和 releases 增加，再读第一批键并核对重新绑定。检查 probe 热 3 批数据 1,752 B，Client 热提交 0 RPC，worker 共 3 次。双进程探针使用四个独立私有域，P 完成 <code>finish_request</code> 后 D 才开始访问。冷批单列，热 128 批应有 1,024 个区间、299,008 B，授权窗口足够时热 bind=0，worker RPC=128、client=0。每批逐字节校验，完成数与 WR 一致。此探针同机两个 Python 进程连接真实双 Worker，无 GPU。</p>
+<h2 id="field-2">3　真实框架和故障矩阵</h2>
+<p>先生成独立的 Worker 配置，直读获批后用另一文件设置 <code>native_read_mode=client</code> 和 <code>native_read_trusted=true</code>，每次修改 namespace。字段仅保留 SDK 配置，勿混入推理框架专有字段。</p>
+<pre><code class="language-bash">export FIELD_CONFIG="$RUN/$FRAMEWORK-worker.json"
+python - &lt;&lt;'PY'
+import json,os,uuid
+from pathlib import Path
+c=json.loads(Path(os.environ["CONFIG"]).read_text())
+c.update(native_read_mode="worker",native_read_trusted=False,namespace="pd-"+uuid.uuid4().hex)
+with open(os.environ["FIELD_CONFIG"],"x") as f:
+    json.dump(c,f)
+PY
+unset HS_NATIVE_SDK HISPARSE_PD_SDK_ROOT
+if [[ "$FRAMEWORK" = vllm ]]; then
+    (cd "$VLLM" &amp;&amp; HISPARSE_PD_CONFIG="$FIELD_CONFIG" HISPARSE_TEST_DEVICE=cuda \
+      python -m pytest --noconftest -q tests/v1/kv_connector/unit/test_hisparse_pd.py -k connector_request_handoff)
+else
+    (cd "$SGLANG" &amp;&amp; HISPARSE_DS_CONFIG="$FIELD_CONFIG" \
+      python test/manual/mem_cache/test_hisparse_datasystem_cpu.py -k test_pd_adopt_live_workers)
+fi
+</code></pre>
+<ul>
+<li>vLLM 参照 <code>docs/design/hisparse.md</code> 末节。实际调用 Connector、Scheduler、KVCacheManager、Coordinator、PrefixWorker、SourceLayer。以上测试在同一进程打开两个 DS 连接，源页走真实设备。另执行该文件全部 CPU 用例，并复核设备专用的 <code>test_external_prefix_rejects_lazy_mirror_on_startup</code>、<code>test_residency_updates_persist_by_state_row</code>。有合适模型时，P、D 分进程，单 rank 文本 MLA，联合页源、staged、eager mirror、加载失败 fail、<code>hisparse_pd=true</code>。P 用独立票据与 <code>max_tokens=1</code>。D 接收原样回执和已生成首 token，检查无重复、无漏行，生成 128 步，对照单实例确定性输出。</li>
+<li>SGLang 按 <code>test/manual/mem_cache/README.hisparse-native.md</code> 的 disaggregation 配置。上面 live_workers 测试为真实 DS 与 CPU 张量。另在可用的双引擎上对比 <code>copy/adopt</code>，保持既有 NIXL 或 Mooncake 交换辅助信息，单 rank CUDA DSA、不启用 Graph 或 draft。验证页对齐时原生空包、非对齐时至多一页兼容流量。日志只记录角色、字节和匿名样本号。</li>
+<li>两者分别测首尾长度 1、63、64、65、214 及真实页宽前后边界，全部私有、公共加私有、全本地、一页多别名。检查末页有效位、indexer、CoW 首写和持续追加。P 退役后 D 仍可读，D 关闭后私有对象消失、公共仍可复用。无可运行模型时保留适配、交接和双机设备测量，禁止把它命名为真实 TTFT/TPOT。</li>
+<li>测两个 D 竞争、取消与领取竞争、过期代次、跨作用域越权、索引缺片和损坏、ACK 响应丢失、D 失联、部分投递、错序/缺失 CQE、超时和 Worker 重启。危险故障用隔离实例或受控测试替身，明确区分。不能以超时判定可释放。禁止自动清理不确定读者，不能通过关闭校验或吞掉错误提高成绩。</li>
+</ul>
+<h2 id="field-3">4　配对复测与性能归因</h2>
+<p>每个框架单独执行以下矩阵。<code>off</code> 是常规 DS 远端读，不能代表全 HBM 或框架 pinned。先确认各路径 strict 完成，再执行每组 3 次顺序轮换、每次 128 步、前 8 步预热的 light 回放。核对同轨迹、同输出、相同追加数和选中行字节。每个分支单独记录准入、首读、稳态、边界追加和最终回收。两框架间不混算。</p>
+<pre><code class="language-bash">native_matrix paired frozen --writeback frozen --requests 4
+native_matrix paired append --writeback append --requests 4
+native_matrix rollover boundary --requests 2
+(
+    export HISPARSE_DS_MAP_BYTES=67108864 HISPARSE_DS_MAP_REQUIRED=1
+    export HISPARSE_MAX_PINNED_BYTES=134217728
+    native_matrix smoke mapped-strict --native-only
+    native_matrix paired mapped --native-only --writeback frozen --requests 4
+    native_matrix paired mapped-append --native-only --writeback append --requests 4
+    for r in 1 16; do
+        native_matrix paired "mapped-r$r" --native-only --writeback frozen --requests "$r"
+    done
+)
+python "$PD/summarize.py" --lab "$LAB" "$RUN/$FRAMEWORK-frozen" "$RUN/$FRAMEWORK-append" \
+  "$RUN/$FRAMEWORK-mapped" "$RUN/$FRAMEWORK-mapped-append" \
+  "$RUN/$FRAMEWORK-mapped-r1" "$RUN/$FRAMEWORK-mapped-r16" &gt; "$RUN/$FRAMEWORK-summary.jsonl"
+</code></pre>
+<p>比较旧 NR 与本次代码时固定依赖、工作负载、CPU/GPU 亲和性和预热。旧结果只能给出参考量级。保留同机旧版原始对照组，若旧环境不可用，报告同一新版本各开关的配对差值。<code>summarize.py</code> 校验每个目录内的模式、步骤、输出和计时恒等式，跨目录比较仍要检查 trace、warmup、样本签名与环境。未授权直读时只报告已运行路径。若加入 HBM、框架原生 pinned、本机 DS，请先实现同轨迹同边界的计时，另列结果。</p>
+<p>按以下顺序做单变量实验。先短测，筛出潜在收益后重做独立配对。每轮新建目录。<code>DS_NATIVE_READ_*</code> 在实际发起 READ 的进程设置，代理路径切换参数需重新启动获准的独立 A Worker，Client 路径重新启动推理进程。用计数证实开关生效。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>顺序</th>
+<th>对照</th>
+<th>判据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>映射关闭与 64 MiB。固定预算调 <code>HISPARSE_DS_MAP_STRIDE_BYTES=65536 / 1048576</code></td>
+<td>首次与复用分别统计。检查注册、命中、淘汰、CPU 拷贝次数、锁页峰值、是否退回普通路径。不要同时开启 RANGE_CACHE</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>DS_NATIVE_READ_REQUIRE_REGISTERED=0 / 1</code></td>
+<td>先完成常规对照。严格要求下缺注册应明确失败。分别证明 B 源段、A 目标段 URMA 注册与 A CUDA 映射。区分首次注册与热读，不能仅凭一个配置声称全程零复制</td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>DS_NATIVE_READ_GROUP_WAIT=0 / 1</code>，<code>DS_NATIVE_READ_PIPELINE=1 / 2 / 4</code>，<code>DS_NATIVE_READ_CHAIN=8 / 16 / 32</code></td>
+<td>在相同字节数、区间数下比较 posts、WR、完成数、组等待次数、CPU 和尾时延。组等待仍逐条消费 CQE</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>DS_NATIVE_READ_DST_SGE=1 / 2 / 4 / 6</code></td>
+<td>分别构造连续远端源配离散目的、非连续远端源。比较 dst_sges/wrs、字节和输出。不得跨空洞读取，不能把多个不连续源塞进仅消费首源的 provider</td>
+</tr>
+<tr>
+<td>5</td>
+<td>真实追加和批读压力</td>
+<td>append 固定追加频率，单独对比同步与异步封页，检查第 64 行前后、背压和最终排空。改变冷热、同页密度、miss 数、请求数与授权窗口，报告每次新授权的代价</td>
+</tr>
+</tbody>
+</table>
+</div><p>P/D 准入还需测索引大小随页数、层数和 rank 的增长，分别给出发布、领取、构造本地表、ACK、P 退役的耗时和 DS 写入字节。对比 copy 与 adopt，区分主 KV、新写的索引、辅助状态和尾页流量。保留能证实没有重新发布主 KV 的对象身份与字节计数，使用不可逆匿名编号。记录每步请求索引读取次数、bind/hit/rotation、RPC、实际 transfer 字节、区间数、目标行数、WR、posts 与 CQE。读放大以真实唯一缺行区间的并集为分母，所有命中时记录 0 B 并将比率留空。</p>
+<h2 id="field-4">5　定位、迭代与归档</h2>
+<ol>
+<li>用同一进程相对单调时间关联 request、step、layer 和读取批号。分别统计 p50、p95、p99、最大值、样本数、每次配对差值及分布。按 <code>sum(gather_host_ns)/sum(ready_ns)</code> 计算阶段占比。不要把子阶段再加到父阶段。区分写回、计划、查表、bind、RPC、提交、CQ 等待、拆包、注册、GPU 提交与等待、attention 和回收。聚合计数无法给出逐步 p99，必要时在独立诊断版增加有界事件记录。</li>
+<li>将纯计时与采样分开。对最优组和退化组分别用 <code>perf stat</code> 记录 cycles、instructions、context-switches、cpu-migrations、page-faults、cache-misses。用 <code>perf record -g</code>、<code>report</code> 和 <code>annotate</code> 查热点函数与指令。根据现场权限选用 Arm SPE 采样访存、BPF/ftrace 关联 sched_switch、sched_wakeup、futex 和系统调用。分别采集推理进程、A/B Worker 和 CQ 线程的 on/off CPU、运行队列、NUMA、IRQ、CPU 迁移。GPU 用 CUDA Event 或可用时间线核验 copy、等待与计算重叠。标明采样扰动、权限、缺失指标与替代证据。</li>
+<li>至少尝试三轮有证据支持的独立实验，或记录无进一步收益、硬件或时间限制。每轮先写假设、反证指标、控制变量，再在隔离分支改代码和补测试。正确性、丢包/故障、资源释放通过后再用独立样本配对复测。收益超过波动且无显著退化才保留。回退无效修改但保留负结果和补丁。最终在干净基线依次应用入选补丁，以未参与调参的轨迹和请求数复验，比较初始与最终组合。禁止向远端推送。</li>
+<li>仅在现场本地归档。禁止向外传文件、上传日志或补丁，禁止提交 GitHub/GitCode。交付目录不超过 50 个纯文本文件，每个不超过 5,000 行。禁止二进制、压缩或编码包装、perf.data、密钥、内部地址、票据、裸指针和原始业务内容。保留脱敏环境与版本、命令、开关、执行顺序、测试矩阵、逐组样本分母、摘要校验、分位数、分段计数、代表性逐步数据、最慢步骤及邻近窗口、热点原文摘录、负结果、补丁及基线 SHA、应用顺序、干净复测结果和文件摘要清单。原始大文件只留现场受控工作区。记录筛选算法与丢弃数，不能只交平均值或只留最快一组。</li>
+<li>最后给出可复核的结论。哪些流程已经在 B089 真机生效，哪些仅在模拟中通过，哪些未运行。解释剩余 RPC、注册、复制、同步与长尾的具体调用点。给出每项改动对时延、CPU、读放大和内存的净影响，列出继续推进或回退的依据。</li>
+</ol>
+</section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

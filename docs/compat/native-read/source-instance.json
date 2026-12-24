@@ -1,0 +1,167 @@
+{
+  "scheduler_match": [
+    "external_prefix.py:156 PrefixScheduler.match",
+    "external_prefix.py:142 PrefixScheduler._keys",
+    "external_prefix.py:100 PrefixLayout.keys",
+    "external_prefix.py:176 PrefixScheduler.matched_pages",
+    "hisparse.py:1982 HiSparseStore.resolve",
+    "hisparse.py:1946 HiSparseStore._resolve_unique",
+    "hisparse.py:1502 HiSparseStore._read_records",
+    "hisparse.py:1497 HiSparseStore._present",
+    "capture_import.py:48 Trace.query_object_sizes",
+    "capture_import.py:44 Trace.get",
+    "hisparse.py:1850 HiSparseStore._manifest_refs",
+    "hisparse.py:1850 HiSparseStore._manifest_refs",
+    "hisparse.py:1850 HiSparseStore._manifest_refs"
+  ],
+  "scheduler_match_calls": {
+    "size": 1,
+    "size_keys": 3,
+    "get": 1
+  },
+  "match": [
+    192,
+    true
+  ],
+  "worker_load": [
+    "external_prefix.py:437 PrefixWorker._load_request",
+    "hisparse.py:1989 HiSparseStore.resolve_snapshot",
+    "hisparse.py:1946 HiSparseStore._resolve_unique",
+    "hisparse.py:1502 HiSparseStore._read_records",
+    "hisparse.py:1497 HiSparseStore._present",
+    "capture_import.py:48 Trace.query_object_sizes",
+    "capture_import.py:44 Trace.get",
+    "hisparse.py:1850 HiSparseStore._manifest_refs",
+    "hisparse.py:1850 HiSparseStore._manifest_refs",
+    "hisparse.py:1850 HiSparseStore._manifest_refs",
+    "prefix_snapshot.py:27 PrefixLookup.retain",
+    "hisparse.py:1056 _ResolvedPages.retain",
+    "hisparse.py:2017 HiSparseStore._retain_shards",
+    "hisparse.py:2030 HiSparseStore._hold_keys",
+    "hisparse.py:1497 HiSparseStore._present",
+    "capture_import.py:48 Trace.query_object_sizes",
+    "prefix_snapshot.py:27 PrefixLookup.retain",
+    "hisparse.py:1056 _ResolvedPages.retain",
+    "hisparse.py:2017 HiSparseStore._retain_shards",
+    "hisparse.py:2030 HiSparseStore._hold_keys",
+    "hisparse.py:1497 HiSparseStore._present",
+    "capture_import.py:48 Trace.query_object_sizes",
+    "prefix_snapshot.py:27 PrefixLookup.retain",
+    "hisparse.py:1056 _ResolvedPages.retain",
+    "hisparse.py:2017 HiSparseStore._retain_shards",
+    "hisparse.py:2030 HiSparseStore._hold_keys",
+    "hisparse.py:1497 HiSparseStore._present",
+    "capture_import.py:48 Trace.query_object_sizes",
+    "bridge.py:788 PageTransfer.gather_batch",
+    "bridge.py:895 PageTransfer._gather_selected",
+    "sparse_reads.py:264 acquire_staged",
+    "sparse_reads.py:241 _fetch",
+    "hisparse.py:742 _ReadPool.acquire_batch",
+    "hisparse.py:2070 HiSparseStore._native_batch",
+    "capture_import.py:56 Trace.native_read_intervals",
+    "bridge.py:931 PageTransfer._copy_leases",
+    "bridge.py:957 PageTransfer._copy_group",
+    "bridge.py:481 PageTransfer._copy_read",
+    "ops.py:517 gather_rows",
+    "ops.py:345 _submit",
+    "bridge.py:481 PageTransfer._copy_read",
+    "ops.py:517 gather_rows",
+    "ops.py:345 _submit",
+    "bridge.py:481 PageTransfer._copy_read",
+    "ops.py:517 gather_rows",
+    "ops.py:345 _submit",
+    "external_prefix.py:353 PrefixWorker._bind_sources",
+    "external_source.py:272 SourceLayer.bind_public",
+    "external_prefix.py:353 PrefixWorker._bind_sources",
+    "external_source.py:272 SourceLayer.bind_public",
+    "external_prefix.py:353 PrefixWorker._bind_sources",
+    "external_source.py:272 SourceLayer.bind_public"
+  ],
+  "worker_load_calls": {
+    "size": 4,
+    "size_keys": 12,
+    "read": 1,
+    "payload": 1536,
+    "get": 1,
+    "inc": 3
+  },
+  "PrefixPage": {
+    "key": "fb1076092ebe13a39ba302e1a67aa6f65d44bdaa55f70604eddf52606a85cba1",
+    "source_blocks": [
+      17
+    ],
+    "index_blocks": [
+      43
+    ],
+    "request_id": "D",
+    "position": 2,
+    "verify_only": false
+  },
+  "manifest_key": "hs1.30d92700e7bb512573fb6304072f55e29346e65503f4b199e621c2187bbf1b5a.m.manifest.e604ac9ade2bcbc5df1b8bdab1307dee66e14ac040d483f199dee3490762a8aa",
+  "manifest": {
+    "page": "fb1076092ebe13a39ba302e1a67aa6f65d44bdaa55f70604eddf52606a85cba1",
+    "shards": {
+      "index/I/0": {
+        "digest": "14925991e068ac1cd3998ea3acf3df954db780220ba26202f5894905a20cf315",
+        "durable": false,
+        "key": "hs1.30d92700e7bb512573fb6304072f55e29346e65503f4b199e621c2187bbf1b5a.m.data3.0285e7548f8eaa14a9469f573e1a7ddccb8856cf8aba5170acaafa005f9f2da5.512.14925991e068ac1cd3998ea3acf3df954db780220ba26202f5894905a20cf315",
+        "op_id": "prefix-shard/e604ac9ade2bcbc5df1b8bdab1307dee66e14ac040d483f199dee3490762a8aa/e0f61a06e2f94b3cb88299a5024e75e4/dfc531afa403220e4393b3fdbf87563123e4a03211817df8b1eae422d8234a8c",
+        "size": 512
+      },
+      "source/L/0": {
+        "digest": "d42025191cf9e88501b4362dc771b6119a69a934dda2bda630329397db1a91f9",
+        "durable": false,
+        "key": "hs1.30d92700e7bb512573fb6304072f55e29346e65503f4b199e621c2187bbf1b5a.m.data3.ed46a6fcc80b4c456ec9574c88a4f3d5ae950d0807d07a73165506294cbee1bc.37376.d42025191cf9e88501b4362dc771b6119a69a934dda2bda630329397db1a91f9",
+        "op_id": "prefix-shard/e604ac9ade2bcbc5df1b8bdab1307dee66e14ac040d483f199dee3490762a8aa/e0f61a06e2f94b3cb88299a5024e75e4/91a0fc1d5e1a6b9cb4b8bed7b432f28c26fa3c441a79e9cb16a08f8d006ac2e2",
+        "size": 37376
+      }
+    },
+    "type": "manifest"
+  },
+  "ranges": [
+    [
+      25112,
+      584
+    ],
+    [
+      26864,
+      584
+    ],
+    [
+      31536,
+      1168
+    ]
+  ],
+  "offset": 584,
+  "lease_bytes": 2336,
+  "row_digest": "28ad4d63c69790372ea21030c72f8b67379bad8155f2d249e0c01911656bb719",
+  "first_gather": [
+    "external_source.py:326 SourceLayer.gather",
+    "batch_groups.py:31 gather_scoped",
+    "bridge.py:824 PageTransfer._gather_scoped_chunk",
+    "bridge.py:895 PageTransfer._gather_selected",
+    "sparse_reads.py:264 acquire_staged",
+    "sparse_reads.py:241 _fetch",
+    "hisparse.py:2226 HiSparseStore.acquire_scoped_sparse_reads",
+    "hisparse.py:2230 HiSparseStore._acquire_sparse_reads",
+    "hisparse.py:742 _ReadPool.acquire_batch",
+    "hisparse.py:2272 HiSparseStore._load_sparse_batch",
+    "hisparse.py:2292 HiSparseStore._read_intervals",
+    "hisparse.py:2350 HiSparseStore._read_interval_batch",
+    "hisparse.py:2070 HiSparseStore._native_batch",
+    "capture_import.py:56 Trace.native_read_intervals",
+    "bridge.py:931 PageTransfer._copy_leases",
+    "bridge.py:957 PageTransfer._copy_group",
+    "bridge.py:481 PageTransfer._copy_read",
+    "ops.py:517 gather_rows",
+    "ops.py:345 _submit",
+    "bridge.py:481 PageTransfer._copy_read",
+    "ops.py:517 gather_rows",
+    "ops.py:345 _submit",
+    "bridge.py:481 PageTransfer._copy_read",
+    "ops.py:517 gather_rows",
+    "ops.py:345 _submit"
+  ],
+  "valid": "0xffffffffffffffff",
+  "hot_slot": 65
+}

@@ -1,49 +1,40 @@
-# 给现场 Agent 的完整任务
+# 现场 Agent 任务 · B089 上的请求交接与原生 READ
 
-你负责在现场独立验证、剖析和迭代 HiSparse on DataSystem 原生 READ。按下列步骤执行，在现场保留可审计的结果和补丁。优先闭环功能、短测和关键性能差异。不要等待开发机连接，不要上传文件或向任何远端推送。
+请独立完成环境核对、正确性、对照测试、瓶颈定位、编码优化、回归和本地归档。**只构建、部署、测试 B089。禁止拉取、构建或复测 DataSystem 主线。** 旧版 NR 已做完。本次使用新分支，先读同目录 [请求交接和代码路径](pd-runtime.md)、[现场基线复核和验收指标](pd-results.md)，再读两框架各自的 P/D 小节。当前任务优先级高于历史文档中的测试步骤。
 
-## 目标与禁止项
+目标是 D 持有可移植的请求逻辑页表，主 KV 按真实缺行精准补齐，P 退役后 D 仍能读。确认原池授权、代理读与直读、批量提交、GPU 映射、尾页 CoW、失败屏蔽和可回收性。使用框架进程内 DS SDK 与 A/B Worker。不得启动 Lab 独立 owner 或 issuer，不使用 RH2D。热读免控制 RPC 仅要求有效授权下的 Client 直读。不能拿适配层回放替代双进程交接或模型端到端证明。
 
-A 有 CUDA GPU、B 通过 UB/URMA 提供远端 host 池。只使用框架进程内 SDK、现有 DS 目录服务和 A/B 两个 DS Worker。验收 A Worker 代理与 DS Client 直读。两条都先落 A 的 DRAM，最后 CUDA gather。禁止启动独立 owner、issuer、旧 Lab 服务、私有传输插件或源码 overlay。配置的 `owner` 是 B Worker 地址。
+## 1　固定版本，隔离部署
 
-先阅读同目录 `README.md`、`design.md`，再读 Lab 的 `docs/experiments/native-read.md`、DS 的 `docs/source_zh_cn/best_practices/hisparse_host_pool.md`。旧 C4/V9、HS-110、RH2D 结果只作参考。优先 B089，保持现场已有内核、UB、固件、CUDA 和驱动。主线在隔离的第二套安装中复核。禁止跨版本混用 wheel、proto、动态库和 Worker。
-
-**安全前提**。仅在已批准的专用、单一信任域做原生池实验。整段导入没有逐页硬件权限。未获直读授权时只跑 off/worker，保留未测原因，不开启 B 的直读开关。禁止覆盖现有部署、清空共享命名空间、重置公共网卡或对生产 Worker 注入故障。现场只允许通过 HTTPS 拉取代码。不得向外部传输配置、轨迹、日志、二进制、结果或补丁。
-
-## 1. 固定版本与部署
-
-在干净的现场工作根目录中执行。若由本页链接进入，先确认 onload_tests 版本等于交付清单中指定的提交。下列 shell 均使用 Bash。多个阶段复用同一组路径变量。
+先查本机 NR 的脚本、日志、虚拟环境和依赖缓存，不复用旧二进制作为本轮实现。确认现有服务、端口、CPU、NUMA、锁页限制、GPU、UB/EID 与 Worker 归属。仅操作获准的专用实例。不要重启他人服务，不修改系统驱动、固件、全机调度策略或原有环境。未批准整段授权时跳过 Client 并记录原因，继续代理和普通路径。禁止将凭据、配置、ticket、地址或真实业务数据写入交付目录。
 
 ```bash
 set -euo pipefail
 umask 077
-export WORK="$PWD"
-export ONLOAD="$WORK/onload_tests" LAB="$WORK/hisparse-lab"
-export VLLM="$WORK/vllm" SGLANG="$WORK/sglang"
-export DS_B089="$WORK/ds-b089" DS_MAIN="$WORK/ds-mainline"
-export RUN="$WORK/private-$(date +%Y%m%d-%H%M%S)"
-mkdir -m 700 "$RUN"
-test -d "$ONLOAD" || git clone --single-branch -b codex/hisparse-native-read https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
-export GUIDE="$ONLOAD/docs/compat/native-read"
+export WORK=$(mktemp -d "$PWD/hs-pd.XXXXXXXX")
+export ONLOAD="$WORK/onload_tests" VLLM="$WORK/vllm" SGLANG="$WORK/sglang"
+export LAB="$WORK/hisparse-lab" DS_B089="$WORK/ds-b089" RUN="$WORK/run"
+mkdir "$RUN"
+git clone --single-branch --branch codex/hisparse-pd-snapshot \
+  https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
+export GUIDE="$ONLOAD/docs/compat/native-read" PD="$ONLOAD/docs/compat/pd-snapshot"
 git -C "$ONLOAD" rev-parse HEAD
-bash "$GUIDE/checkout.sh" "$WORK"
+bash "$PD/checkout.sh" "$WORK"
 ```
 
-`checkout.sh` 只在不存在的目录克隆。遇到旧 checkout、脏目录或分支前移时保护原目录，用独立工作树检出清单中的提交。若已取得现场指令里的 onload_tests 固定 SHA，在新克隆上逐字核对。保存各仓 HEAD、补丁摘要和实际加载的动态库摘要。
+若任务附有 onload_tests 固定 SHA，先在新检出中核对并切到该 SHA。配套版本由 `$PD/checkout.sh` 固定。使用 HTTPS。记录五个仓库 SHA、工作树、构建参数、加载模块位置及库哈希。现场新目录不得删除上一轮基线。保留旧软件和旧原始结果供同机交替对照。B089 旧 wheel 不认识新统计字段，A、B 必须统一构建和安装。
 
-1. 先在 A/B 记录可用内存、锁页限制、NUMA、进程与线程亲和性、网卡/EID、UB 端口计数、系统时钟偏差、CUDA、GPU PCIe 速率和温度。用现场已经批准的工具确认两端互通和普通的 host→host READ。只记录设备别名，原始配置不进入交付目录。
-2. 分别建立本次专用的 DS 安装前缀和 Python 环境。先保留旧部署，再按现场已验证的 URMA 构建流程重编 Worker 和 wheel。下面给出 CMake 构建入口。依赖镜像、已有构建脚本的现场修复、动态库路径、服务注册和认证参数使用该机已批准的操作方法。不要复制另一版本的源码修复或替换系统驱动。构建不可用时记录具体缺失，仍完成独立层测试。
-3. A/B 使用同一 DS 提交。Worker 增加 `--enable_urma=true --urma_register_whole_arena=true --native_read_pool_mb=1024`。A 必须允许本机 SHM，B 必须物理持有测试页，目录可达。1024 是示例授权预算，按实际资源调整。只有获准直读的 B 增加 `--native_read_trusted_client=true`。先验证不允许直读时请求确实失败，再切换到专用已批准配置。核对实际启动的二进制、Worker 日志和 flag，避免管理脚本丢弃参数。
-4. 两套框架使用各自已验证的环境。安装对应源码，保留匹配的 PyTorch、vLLM 本地扩展与 SGLang 内核。先验证普通导入。不要将 Lab 内历史 integrations 或快照加入 PYTHONPATH。`HS_NATIVE_*_ROOT` 对应实际加载目录的上级目录。运行库在当前框架环境分别编译。
+- 使用现场已验证的 `DS_LOCAL_LIBS_DIR/opensource_third_party` 离线依赖和 cp311 环境。构建入口 `cd "$DS_B089" && bash build.sh -M on -T on -X off -P on -j 2 -i on`。优先沿用已跑通的 B089 构建命令与链接依赖。先看可用内存和磁盘，再决定并发。确认 Worker 可执行文件在对应的 `site-packages/yr/datasystem/datasystem_worker`。
+- A 为 GPU 推理侧，B 为数据侧。沿用批准的隔离目录服务、认证、端口与启动参数，B089 用 `--etcd_address`。A/B 加 `--enable_urma=true --urma_register_whole_arena=true --native_read_pool_mb=1024`，容量按资源调整。B 只有在单一专用信任域获批后才启用 `--native_read_trusted_client=true`。保留一轮关闭授权的拒绝验证。确认 A 允许共享内存，B 真正持有对象。
+- **两个 Worker 和所有 Client 进程都要显式设置正确的 `DS_UB_DEV_NAME`**。从本机工具查设备，验证实际 EID，避免占位 EBID 与导入超时。先验证真实物理主机间 host→host READ。对齐两端时钟，记录单调时钟与墙钟锚点。多口只在已有可用拓扑上执行，记录每个端口的计数差。
+- vLLM 和 SGLang 各自使用干净兼容环境。每次切换框架都重新设置以下变量并检查导入源。SGLang 使用 `FRAMEWORK=sglang` 和 `HS_NATIVE_FRAMEWORK_ROOT="$SGLANG/python"`，vLLM 使用源码检出及匹配的本机扩展。清理旧 `HISPARSE_LAB_*` 覆盖，禁止假成功。
 
 ```bash
-export DS="$DS_B089"
-(cd "$DS" && bash build.sh -M on -T on -X off -P on -j 2 -i on)
-# 将该次构建的 worker 部署到 A/B，并在当前隔离环境安装该次新构建的 wheel。
-export PYTHONNOUSERSITE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-export FRAMEWORK=vllm
-export HS_NATIVE_ONLOAD_ROOT="$ONLOAD" HS_NATIVE_FRAMEWORK_ROOT="$VLLM"
-export HS_NATIVE_SDK_ROOT="$(python -c 'import yr.datasystem as d,pathlib; print(pathlib.Path(d.__file__).resolve().parents[2])')"
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export FRAMEWORK=vllm HS_NATIVE_FRAMEWORK_ROOT="$VLLM"
+export HS_NATIVE_ONLOAD_ROOT="$ONLOAD"
+export HS_NATIVE_SDK_ROOT="$(python -c 'import yr.datasystem as d,pathlib;print(pathlib.Path(d.__file__).resolve().parents[2])')"
 export BUILD="$RUN/build-$FRAMEWORK"
 cmake -S "$ONLOAD/hisparse_onload/native" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
   -DHISPARSE_WITH_CUDA=ON -DHISPARSE_WITH_INDEXER=ON -DHISPARSE_WITH_LAB_FIXTURES=OFF \
@@ -52,22 +43,23 @@ cmake --build "$BUILD" --parallel 2
 ctest --test-dir "$BUILD" --output-on-failure
 export HISPARSE_OPS_LIBRARY="$BUILD/libhisparse_copy.so"
 export PYTHONPATH="$BUILD:$HS_NATIVE_FRAMEWORK_ROOT:$ONLOAD${PYTHONPATH:+:$PYTHONPATH}"
-python -c 'from yr.datasystem.kv_client import KVClient; import hisparse_onload; print(KVClient.__module__, hisparse_onload.__file__); assert hasattr(KVClient, "native_read_intervals")'
+python -c 'from yr.datasystem.hisparse import HiSparseStore as S; print(S.publish_request, S.claim_request)'
 python "$GUIDE/test_matrix.py"
+PYTHONPATH="$LAB/scripts:$PYTHONPATH" python "$PD/test_summarize.py"
 ```
 
-示例 89 对应 4090D，设备不同请按实际架构设置。SGLang 另开干净环境，从 `FRAMEWORK=sglang`、`HS_NATIVE_FRAMEWORK_ROOT="$SGLANG/python"` 开始重建相应环境变量。现场如有经过验证的本地构建命令可沿用，必须实际启用 URMA 并验证新 ABI。此路线不需要 Lab 独立的 liburma 外接提供者。
+GPU 架构 89 对应 4090D。根据实际设备调整。若依赖或模型不可用，逐个记录未执行原因，继续独立项目，不可把跳过写成通过。
 
-## 2. 最小双机实验
+## 2　配置和首轮验收
 
-在现场创建权限 0600 的 `$RUN/base.json`。用实际的 Worker 地址和独立的测试命名空间替换示意值。保留现有认证选项。`client_options_file` 可代替 `client_options`，避免两者并用。禁止把实际配置放进源码目录或结果集。
+在现场创建仅本人可读的 `$RUN/base.json`。按 NR 原认证方式设置连接选项和实际端点，使用独立 namespace。示例不含真实环境信息。
 
 ```json
 {
   "backend": "datasystem",
   "local": {"host": "WORKER_A", "port": 31501},
   "owner": {"host": "WORKER_B", "port": 31501},
-  "namespace": "dedicated-native-read",
+  "namespace": "dedicated-pd",
   "window_bytes": 8388608,
   "client_options": {"fast_transport_mem_size": 268435456},
   "integrity_mode": "standard",
@@ -84,10 +76,11 @@ export HISPARSE_PROFILE=1 HISPARSE_SCOPED_READS=1 HISPARSE_READ_POLICY=exact
 export HISPARSE_PACKED_INTERVALS=1 HISPARSE_PACKED_SINGLETONS=1
 export HISPARSE_DS_MAP_BYTES=0 HISPARSE_DS_MAP_REQUIRED=0 HISPARSE_RANGE_CACHE_BYTES=0
 export HISPARSE_PRIVATE_TAIL_BYTES=0 HISPARSE_ASYNC_SEAL_DEPTH=0
-export DS_NATIVE_READ_WINDOW_KEYS=4096
+export DS_NATIVE_READ_WINDOW_KEYS=4096 DS_NATIVE_READ_CHAIN=32
+export DS_NATIVE_READ_PIPELINE=1 DS_NATIVE_READ_GROUP_WAIT=1 DS_NATIVE_READ_DST_SGE=1
+export DS_NATIVE_READ_REQUIRE_REGISTERED=0
 trusted=()
-# 仅在专用信任域明确获准直读且 B 已启用时，执行下一行。
-# trusted=(--trusted-client)
+# 已得到专用环境授权并完成拒绝对照后，设置 trusted=(--trusted-client)
 native_matrix() {
     local phase="$1" name="$2"
     shift 2
@@ -96,79 +89,85 @@ native_matrix() {
 }
 native_matrix probe protocol
 native_matrix smoke strict --requests 4
+python "$PD/probe_pd.py" --config "$CONFIG" --mode worker --output "$RUN/$FRAMEWORK-pd-worker.json"
+if (( ${#trusted[@]} )); then
+    python "$PD/probe_pd.py" --config "$CONFIG" --mode client --trusted-client \
+      --output "$RUN/$FRAMEWORK-pd-client.json"
+fi
 ```
 
-探针没有框架和 GPU 依赖，可提前在仅装 SDK、NumPy 和运行库的 A 进程运行。它必须在同一页读 1 B 冷数据，再读三次 value 576 B 加 scale 8 B，合计 1,753 B。热读绑定增量 0、命中 3、Worker 的 `rpc_calls` 增量 3、Client 为 0。每种模式 `wrs=completed>0`，关闭后 `resident_keys=0`，窗口为零。用服务日志、A/B 的进程线程和端口计数复核。SDK 计数只代表相应 API，不足以单独证明物理端口或网络流量。发现普通 Get、TCP 兜底、旧服务、字节错误或完成不全，立即判定该路径失败并先修复。
+每次换配置使用新后缀。先验未授权和禁池的明确拒绝，再在隔离 B 启用授权后重跑完整三组。需要 `native_read_trusted=true` 的配置仅由脚本为获批 Client 生成。不要让未批准路径悄悄走 off。故障测试不要只调小窗口。至少连续访问超过窗口容量的不同键，确认 rotations 和 releases 增加，再读第一批键并核对重新绑定。检查 probe 热 3 批数据 1,752 B，Client 热提交 0 RPC，worker 共 3 次。双进程探针使用四个独立私有域，P 完成 `finish_request` 后 D 才开始访问。冷批单列，热 128 批应有 1,024 个区间、299,008 B，授权窗口足够时热 bind=0，worker RPC=128、client=0。每批逐字节校验，完成数与 WR 一致。此探针同机两个 Python 进程连接真实双 Worker，无 GPU。
 
-`smoke` 为 12 步逐步校验。每框架各自比较 off、worker、获准的 client。off 也是远端 DS 原有读取路径。检查所有模块来源、摘要、缺行数、有效字节、各步输出摘要和 `native_after_close`。没有显式授权就不运行直读。只有一种模式失败时先保留现场，确保故障已隔离，再继续独立模式。每次重跑使用新的输出名。
+## 3　真实框架和故障矩阵
 
+先生成独立的 Worker 配置，直读获批后用另一文件设置 `native_read_mode=client` 和 `native_read_trusted=true`，每次修改 namespace。字段仅保留 SDK 配置，勿混入推理框架专有字段。
 
-## 3. 配对测试和验收门槛
+```bash
+export FIELD_CONFIG="$RUN/$FRAMEWORK-worker.json"
+python - <<'PY'
+import json,os,uuid
+from pathlib import Path
+c=json.loads(Path(os.environ["CONFIG"]).read_text())
+c.update(native_read_mode="worker",native_read_trusted=False,namespace="pd-"+uuid.uuid4().hex)
+with open(os.environ["FIELD_CONFIG"],"x") as f:
+    json.dump(c,f)
+PY
+unset HS_NATIVE_SDK HISPARSE_PD_SDK_ROOT
+if [[ "$FRAMEWORK" = vllm ]]; then
+    (cd "$VLLM" && HISPARSE_PD_CONFIG="$FIELD_CONFIG" HISPARSE_TEST_DEVICE=cuda \
+      python -m pytest --noconftest -q tests/v1/kv_connector/unit/test_hisparse_pd.py -k connector_request_handoff)
+else
+    (cd "$SGLANG" && HISPARSE_DS_CONFIG="$FIELD_CONFIG" \
+      python test/manual/mem_cache/test_hisparse_datasystem_cpu.py -k test_pd_adopt_live_workers)
+fi
+```
 
-先在同一 DS 版本、同一框架完成下列短矩阵。脚本会为每次执行生成私有临时配置和新命名空间，用独立进程回放，按轮次轮换执行次序，保留 `order.json` 和两两比较。目录已存在时拒绝覆盖。两台机子的 CPU、内存、URMA 设备、EID、链路、拓扑与进程亲和性保持一致。
+- vLLM 参照 `docs/design/hisparse.md` 末节。实际调用 Connector、Scheduler、KVCacheManager、Coordinator、PrefixWorker、SourceLayer。以上测试在同一进程打开两个 DS 连接，源页走真实设备。另执行该文件全部 CPU 用例，并复核设备专用的 `test_external_prefix_rejects_lazy_mirror_on_startup`、`test_residency_updates_persist_by_state_row`。有合适模型时，P、D 分进程，单 rank 文本 MLA，联合页源、staged、eager mirror、加载失败 fail、`hisparse_pd=true`。P 用独立票据与 `max_tokens=1`。D 接收原样回执和已生成首 token，检查无重复、无漏行，生成 128 步，对照单实例确定性输出。
+- SGLang 按 `test/manual/mem_cache/README.hisparse-native.md` 的 disaggregation 配置。上面 live_workers 测试为真实 DS 与 CPU 张量。另在可用的双引擎上对比 `copy/adopt`，保持既有 NIXL 或 Mooncake 交换辅助信息，单 rank CUDA DSA、不启用 Graph 或 draft。验证页对齐时原生空包、非对齐时至多一页兼容流量。日志只记录角色、字节和匿名样本号。
+- 两者分别测首尾长度 1、63、64、65、214 及真实页宽前后边界，全部私有、公共加私有、全本地、一页多别名。检查末页有效位、indexer、CoW 首写和持续追加。P 退役后 D 仍可读，D 关闭后私有对象消失、公共仍可复用。无可运行模型时保留适配、交接和双机设备测量，禁止把它命名为真实 TTFT/TPOT。
+- 测两个 D 竞争、取消与领取竞争、过期代次、跨作用域越权、索引缺片和损坏、ACK 响应丢失、D 失联、部分投递、错序/缺失 CQE、超时和 Worker 重启。危险故障用隔离实例或受控测试替身，明确区分。不能以超时判定可释放。禁止自动清理不确定读者，不能通过关闭校验或吞掉错误提高成绩。
+
+## 4　配对复测与性能归因
+
+每个框架单独执行以下矩阵。`off` 是常规 DS 远端读，不能代表全 HBM 或框架 pinned。先确认各路径 strict 完成，再执行每组 3 次顺序轮换、每次 128 步、前 8 步预热的 light 回放。核对同轨迹、同输出、相同追加数和选中行字节。每个分支单独记录准入、首读、稳态、边界追加和最终回收。两框架间不混算。
 
 ```bash
 native_matrix paired frozen --writeback frozen --requests 4
 native_matrix paired append --writeback append --requests 4
-native_matrix rollover sync --requests 2
+native_matrix rollover boundary --requests 2
 (
-  export HISPARSE_PRIVATE_TAIL_BYTES=1048576
-  native_matrix rollover tail --requests 2
-  export HISPARSE_ASYNC_SEAL_DEPTH=2
-  native_matrix rollover async --requests 2
+    export HISPARSE_DS_MAP_BYTES=67108864 HISPARSE_DS_MAP_REQUIRED=1
+    export HISPARSE_MAX_PINNED_BYTES=134217728
+    native_matrix smoke mapped-strict --native-only
+    native_matrix paired mapped --native-only --writeback frozen --requests 4
+    native_matrix paired mapped-append --native-only --writeback append --requests 4
+    for r in 1 16; do
+        native_matrix paired "mapped-r$r" --native-only --writeback frozen --requests "$r"
+    done
 )
-(
-  export HISPARSE_DS_MAP_BYTES=67108864 HISPARSE_MAX_PINNED_BYTES=134217728
-  export HISPARSE_DS_MAP_REQUIRED=1
-  native_matrix smoke mapped-check --native-only
-  native_matrix paired mapped --native-only --writeback frozen
-)
-(
-  export HISPARSE_RANGE_CACHE_BYTES=8388608
-  native_matrix smoke cache-check --native-only
-  native_matrix paired cache --native-only --writeback frozen
-)
+python "$PD/summarize.py" --lab "$LAB" "$RUN/$FRAMEWORK-frozen" "$RUN/$FRAMEWORK-append" \
+  "$RUN/$FRAMEWORK-mapped" "$RUN/$FRAMEWORK-mapped-append" \
+  "$RUN/$FRAMEWORK-mapped-r1" "$RUN/$FRAMEWORK-mapped-r16" > "$RUN/$FRAMEWORK-summary.jsonl"
 ```
 
-- `paired` 每组 3 个独立进程，128 步，前 8 步预热。标准配置使用 light，在同条件 strict 已通过后执行。汇总 p50、p99、逐对 p99 差值和符号。合并 360 步仍不能说明生产 p99.9。收益小于运行波动时标注未定，换独立种子和运行时段复测。比较器不会替你核对物理拓扑、实际库、授权预算和所有环境变量，须核对其余条件并保存差异。
-- `rollover` 每 4 步追加一行，第 256 步封满第一页，第 260 步进入下一页。单列这两步、后续首次读取与 `close_ns`。确认尾页和异步封页确实使用了对应实现。比较总时间时要加入关闭排空。回放没有真实 token 计算，不能用这个结果报告 TPOT。
-- `mapped` 严格检查 `read_ds_map_batches/bytes/spans`、映射命中、淘汰、失败、固定页峰值，对比同 mode 的无映射结果。`cache` 检查命中、补取、组装、额外 copy、占用和释放。两者不能同时打开。两帧交替轨迹会放大缓存收益。若本地副本抵消网络收益，保留无缓存组。
-- 单变量比较示例。若只跑 worker，脚本没有自动生成跨模式的报告，此法仍可用于同模式的两个版本。
+比较旧 NR 与本次代码时固定依赖、工作负载、CPU/GPU 亲和性和预热。旧结果只能给出参考量级。保留同机旧版原始对照组，若旧环境不可用，报告同一新版本各开关的配对差值。`summarize.py` 校验每个目录内的模式、步骤、输出和计时恒等式，跨目录比较仍要检查 trace、warmup、样本签名与环境。未授权直读时只报告已运行路径。若加入 HBM、框架原生 pinned、本机 DS，请先实现同轨迹同边界的计时，另列结果。
 
-```bash
-python "$LAB/scripts/native_read_compare.py" \
-  --baseline "$RUN/$FRAMEWORK-frozen"/worker-[123].json \
-  --candidate "$RUN/$FRAMEWORK-mapped"/worker-[123].json
-```
+按以下顺序做单变量实验。先短测，筛出潜在收益后重做独立配对。每轮新建目录。`DS_NATIVE_READ_*` 在实际发起 READ 的进程设置，代理路径切换参数需重新启动获准的独立 A Worker，Client 路径重新启动推理进程。用计数证实开关生效。
 
-**扩展组按证据选择**。最佳候选复测 requests=1/4/16，范围由显存和窗口预算决定。保持 payload 相同时对比 scoped 合批开关、链长 1/8/32、单路与获准的多设备、SGLang 索引队列以及额外的写流水。对照跑在同一框架和同一 DS 下。无法证明实际启用的选项仅记配置。`DS_NATIVE_READ_CHAIN` 和条带阈值在提交进程首次读取，Worker 模式需在 A Worker 启动前设置。多路仅在两端 Worker 配置了匹配的 `DS_HISPARSE_UDMA_RAILS=device0:eidIndex,device1:eidIndex` 且设备真实可达时验证。使用实际设备名，不把 bond 当作两条物理口。Client 主连接单列。用进程、设备和端口计数归因，不能只凭 `rails` 得出有效带宽翻倍。
+| 顺序 | 对照 | 判据 |
+|---|---|---|
+| 1 | 映射关闭与 64 MiB。固定预算调 `HISPARSE_DS_MAP_STRIDE_BYTES=65536 / 1048576` | 首次与复用分别统计。检查注册、命中、淘汰、CPU 拷贝次数、锁页峰值、是否退回普通路径。不要同时开启 RANGE_CACHE |
+| 2 | `DS_NATIVE_READ_REQUIRE_REGISTERED=0 / 1` | 先完成常规对照。严格要求下缺注册应明确失败。分别证明 B 源段、A 目标段 URMA 注册与 A CUDA 映射。区分首次注册与热读，不能仅凭一个配置声称全程零复制 |
+| 3 | `DS_NATIVE_READ_GROUP_WAIT=0 / 1`，`DS_NATIVE_READ_PIPELINE=1 / 2 / 4`，`DS_NATIVE_READ_CHAIN=8 / 16 / 32` | 在相同字节数、区间数下比较 posts、WR、完成数、组等待次数、CPU 和尾时延。组等待仍逐条消费 CQE |
+| 4 | `DS_NATIVE_READ_DST_SGE=1 / 2 / 4 / 6` | 分别构造连续远端源配离散目的、非连续远端源。比较 dst_sges/wrs、字节和输出。不得跨空洞读取，不能把多个不连续源塞进仅消费首源的 provider |
+| 5 | 真实追加和批读压力 | append 固定追加频率，单独对比同步与异步封页，检查第 64 行前后、背压和最终排空。改变冷热、同页密度、miss 数、请求数与授权窗口，报告每次新授权的代价 |
 
-**公平参照**。已安装的原生 vLLM 可以运行时，另外使用同一轨迹、同一有效 payload、相同时钟起止测全 HBM、原生 pinned、本地 DS、远端 DS。前三组用已有框架入口，DS 本机实验用 `native_read_mode=off` 和同节点放置，并证明实际命中。新脚本只对照远端 DS 的三条读路径，没有自带前两种基线。若需新增参照组，在现场单独实现计时入口，锁定计划、输出校验、布局、显存和同步点再比较。无法匹配的历史样本不得混合排序。不要为了完成矩阵恢复旧 owner 服务。真实模型、完整前缀复用和容量压力需额外验收。
+P/D 准入还需测索引大小随页数、层数和 rank 的增长，分别给出发布、领取、构造本地表、ACK、P 退役的耗时和 DS 写入字节。对比 copy 与 adopt，区分主 KV、新写的索引、辅助状态和尾页流量。保留能证实没有重新发布主 KV 的对象身份与字节计数，使用不可逆匿名编号。记录每步请求索引读取次数、bind/hit/rotation、RPC、实际 transfer 字节、区间数、目标行数、WR、posts 与 CQE。读放大以真实唯一缺行区间的并集为分母，所有命中时记录 0 B 并将比率留空。
 
-## 4. 故障、性能拆解与迭代
+## 5　定位、迭代与归档
 
-在专用环境分别验证。优先使用小额度和模拟故障。不要在尚有 DMA 的设备上直接回收内存。
-
-| 检查 | 期望 |
-|---|---|
-| 未授权 Client、禁用池、关闭 SHM 或旧 ABI | 清楚报错，无普通 Get 冒充成功 |
-| 空请求、越界、乱序、错目标、旧版本或已释放 scope | 拒绝危险访问，其他请求的输出哨兵不变 |
-| 授权窗口缩小、固定页超过预算 | 单批超过上限时明确拒绝，跨批出现轮换后能重新绑定。检查请求退场后的 B 常驻字节 |
-| 首次缺连接、第 33 条 WR 命中新段 | 缺段时先零提交，刷新同实例后重试一次。实例变化时终止并使用新授权 |
-| 部分提交、超时、缺 CQE、CUDA 消费异常 | 禁止消费和复用，记录隔离量，确认端点撤销和排空后再回收 |
-| 客户端断连或 Worker 重启 | 检查短窗口锁头、旧授权占用和重新注册拒绝，不能依赖 TTL 自动回收 |
-| 新旧请求同时引用同一页、CoW、部分封页、publish 失败 | 旧读者字节稳定，其他请求看不到未发布页，排空后再释放。回放未覆盖的情况增加针对性测试 |
-
-**归因口径**
-
-- 区分初始化/历史镜像、首绑定、预热、稳定 decode、写满页、排空/回收。按 `after − after_warmup` 计算累计计数增量，峰值和当前值不能相减当流量。记录每步缺行、有效字节、请求数、触页数和最大步序号。
-- `ready_ns = plan_export_ns + gather_host_ns + fence_ns`。`total_ns = mirror_ns + ready_ns`。`gather_host_ns` 含 SDK、提交和内部等待，`fence_ns` 仅为最后剩余流等待。`bind_ns/read_ns` 是其内部或另一进程的嵌套计时，不能把 p99 或重叠区间相加。补充 GPU event 计时应使用独立剖析组。
-- 元数据看 `binds/hits/rotations/resident_keys/peak_keys`、目录和 BIND 实际次数。数据看字节、放大、链长、`wrs/posts/completed/rails`、提交等待比、跨路均衡和带宽。CPU 看 SDK 与 A/B Worker 的独立消耗、线程迁移、每有效 MiB 的 CPU 时间和每步次数。写入看排队、D2H、commit、确认、删除及积压，说明可见性是否相同。
-- 对最佳候选与相邻基线分开采样。使用 `perf stat` 的 task-clock、cycles、instructions、context-switches、cpu-migrations、cache-misses，短时 `perf record -g`、report/annotate 查函数和指令。对 Arm SPE 先查 `perf list` 和设备权限，再定位远端 NUMA 与访存热点。获准时用 BPF 或独立 ftrace instance 观测 sched_switch、sched_wakeup、futex 和系统调用，按进程、线程、时间窗口关联慢步。futex 等待要有调用栈和唤醒方证据。禁止全机长时间追踪。缺工具、权限或样本时写明缺失，不能把不可测当 0。
-- 每轮只改一项，先写出可证伪的预期与回滚条件。优先分析实际占比最高的路径，检查范围规划、授权重查、SHM 分配、URMA 投递和 CQ 等待、CUDA 映射、CPU 队列或尾页确认。允许在现场独立工作树改代码、增加计数器和测试。先跑探针、严格校验和故障回归，再做无剖析配对复测。记录反例和负收益，只保留正确且收益超过波动的候选。若还有明确且可改善的瓶颈继续下一轮。最终在干净的固定版本上重放补丁，并用独立保留组确认，避免只报告最佳一轮。
-
-## 5. 交付
-
-只在现场建立一个独立交付目录。工作目录的全量中间证据不属于交付。交付不超过 **50 个文本文件，每个最多 5000 行**，禁止二进制、压缩包、base64、perf.data、内存转储、原始配置、地址、票据、密钥、用户数据和实际模型 KV。禁止外传、上传 GitHub 或 GitCode。不要把海量记录塞进一行绕过限制。
-
-交付至少包含版本与命令、拓扑别名和计时定义、功能与故障矩阵、逐对结果和完整分母、分段分位数、典型步与全部异常步的精简原始行、两端 CPU 和网络差值、裁剪后的栈与采样范围、各轮假设和结论、可应用的文本补丁、干净重放结果、尚未解决的风险。用 run_id、步骤号、相对时间、样本数量和源摘要串联证据。保持随机正常样本，保留故障、异常和负结果。每项结论都标注已证实、推断或未测。先人工检查脱敏和补丁内容，再核对文件数和行数。
+1. 用同一进程相对单调时间关联 request、step、layer 和读取批号。分别统计 p50、p95、p99、最大值、样本数、每次配对差值及分布。按 `sum(gather_host_ns)/sum(ready_ns)` 计算阶段占比。不要把子阶段再加到父阶段。区分写回、计划、查表、bind、RPC、提交、CQ 等待、拆包、注册、GPU 提交与等待、attention 和回收。聚合计数无法给出逐步 p99，必要时在独立诊断版增加有界事件记录。
+2. 将纯计时与采样分开。对最优组和退化组分别用 `perf stat` 记录 cycles、instructions、context-switches、cpu-migrations、page-faults、cache-misses。用 `perf record -g`、`report` 和 `annotate` 查热点函数与指令。根据现场权限选用 Arm SPE 采样访存、BPF/ftrace 关联 sched_switch、sched_wakeup、futex 和系统调用。分别采集推理进程、A/B Worker 和 CQ 线程的 on/off CPU、运行队列、NUMA、IRQ、CPU 迁移。GPU 用 CUDA Event 或可用时间线核验 copy、等待与计算重叠。标明采样扰动、权限、缺失指标与替代证据。
+3. 至少尝试三轮有证据支持的独立实验，或记录无进一步收益、硬件或时间限制。每轮先写假设、反证指标、控制变量，再在隔离分支改代码和补测试。正确性、丢包/故障、资源释放通过后再用独立样本配对复测。收益超过波动且无显著退化才保留。回退无效修改但保留负结果和补丁。最终在干净基线依次应用入选补丁，以未参与调参的轨迹和请求数复验，比较初始与最终组合。禁止向远端推送。
+4. 仅在现场本地归档。禁止向外传文件、上传日志或补丁，禁止提交 GitHub/GitCode。交付目录不超过 50 个纯文本文件，每个不超过 5,000 行。禁止二进制、压缩或编码包装、perf.data、密钥、内部地址、票据、裸指针和原始业务内容。保留脱敏环境与版本、命令、开关、执行顺序、测试矩阵、逐组样本分母、摘要校验、分位数、分段计数、代表性逐步数据、最慢步骤及邻近窗口、热点原文摘录、负结果、补丁及基线 SHA、应用顺序、干净复测结果和文件摘要清单。原始大文件只留现场受控工作区。记录筛选算法与丢弃数，不能只交平均值或只留最快一组。
+5. 最后给出可复核的结论。哪些流程已经在 B089 真机生效，哪些仅在模拟中通过，哪些未运行。解释剩余 RPC、注册、复制、同步与长尾的具体调用点。给出每项改动对时延、CPU、读放大和内存的净影响，列出继续推进或回退的依据。

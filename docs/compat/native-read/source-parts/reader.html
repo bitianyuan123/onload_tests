@@ -1,0 +1,147 @@
+<!doctype html><html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vLLM HiSparse 从请求到一行 KV 的源码</title>
+<style>
+@@STYLE@@
+*{box-sizing:border-box}
+:root{--ink:#192e42;--green:#00685c;--accent:#1d5689;--line:#d7e3e6;--muted:#536777}
+body{background:white;color:var(--ink);font:16px/1.83 "Noto Sans CJK SC","Microsoft YaHei",sans-serif;margin:0}
+a{color:var(--accent);text-underline-offset:3px;text-decoration-color:#acc9d4}
+button,input{font:inherit;color:inherit;accent-color:var(--green)}
+button,.jumps a{background:white;cursor:pointer;border:1px solid #bdd2d7;padding:4px 10px;color:var(--green);font-size:14px;font-weight:500;border-radius:6px;text-decoration:none}
+button:hover,.jumps a:hover{border-color:var(--green);background:#e7f5ef}
+#shell{display:grid;max-width:1500px;margin:auto;grid-template-columns:285px minmax(0,1fr);align-items:start}
+aside{position:sticky;top:0;max-height:100vh;overflow:auto;background:#f6f9fa;border-right:1px solid var(--line);padding:18px 15px 50px}
+aside b{display:block;color:var(--green);font-size:17px;margin:0 8px 10px}
+#find{padding:6px 9px;border:1px solid #b9ccd4;border-radius:6px;width:100%;font-size:14px}
+nav a{display:block;text-decoration:none;line-height:1.6;font-size:13px;color:var(--muted);border-radius:4px;padding:5px 8px;overflow-wrap:anywhere}
+nav .h2{color:var(--ink);font-weight:700;font-size:14px;margin-top:13px}
+nav .h3{padding-left:18px}
+nav a:hover,nav a.active{background:#dceeea;color:var(--green)}
+nav[hidden],a[hidden]{display:none}
+main{padding:44px clamp(20px,4vw,72px) 110px;min-width:0;overflow-wrap:anywhere}
+h1,h2,h3{line-height:1.45;text-wrap:pretty}
+h1{font-size:clamp(25px,2.8vw,38px);margin:10px 0 15px;letter-spacing:-.03em}
+h2{font-size:26px;margin:64px 0 22px;border-top:2px solid #206e68;padding-top:19px}
+h3{font-size:20px;color:var(--accent);margin:40px 0 13px}
+h2,h3,.snippet{scroll-margin-top:14px}
+p{margin:14px 0}main>p:first-of-type{font-size:17px}
+small{color:var(--muted)}small.label{color:var(--green);font-weight:700;letter-spacing:.04em}
+.jumps{display:flex;flex-wrap:wrap;gap:8px;margin:22px 0}
+.jumps+h2{margin-top:30px}
+code,pre,dd,.snippet header{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+p code,td code,li code{color:#0d535c;background:#f0f5f6;font-size:.94em;padding:.12em .24em;border-radius:3px}
+pre{padding:16px;margin:0;line-height:1.58;background:#f7f9fc;font-size:13.5px;overflow:auto;tab-size:4;color:#1f3345}
+main>pre:not(.code){white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid #92b4cb;margin:18px 0}
+.snippet,figure,#steps{margin:20px 0 24px;border:1px solid #c9dbde;border-radius:9px;overflow:hidden}
+header,figcaption{padding:10px 15px;display:flex;align-items:center;gap:10px;justify-content:space-between;background:#f2f7f7;border-bottom:1px solid var(--line);font-size:13.5px;line-height:1.55}
+header button{white-space:nowrap;font-family:sans-serif}
+.snippet pre{background:#fcfdfe}
+.ln{display:inline-block;min-width:100%}.ln:before{content:attr(data-n);display:inline-block;min-width:4ch;text-align:right;margin-right:1.6em;color:#8092a0;user-select:none}
+.ln:hover{background:#eaf4fb}
+.ln.focus{background:#fcf0c8}
+.ln.found{background:#c6e9de}
+.wide{overflow:auto}main>.wide{margin:18px 0}
+table{border-collapse:collapse;font-size:14.5px;line-height:1.7;width:100%;min-width:635px}
+th,td{padding:10px 12px;text-align:left;vertical-align:top;border:1px solid var(--line)}
+th{background:#eaf3f3;font-size:14px}
+tbody tr:nth-child(even){background:#f9fbfc}
+figure img{display:block;margin:auto;padding:6px;max-width:100%;height:auto}figure.zoomed img{max-width:none;width:max(1024px,125%)}
+#steps{padding:18px;background:#f6faf9}
+.controls{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+input[type=range]{flex:1;min-width:125px}
+dl{display:grid;grid-template-columns:140px minmax(0,1fr);margin:12px 0;font-size:14px}
+dt,dd{margin:0;border-top:1px solid var(--line);padding:5px 8px}
+dt{color:var(--muted)}dd{font-size:15px}
+dialog{padding:0;width:95vw;height:92vh;border:1px solid #719498;border-radius:11px;color:var(--ink)}
+dialog[open]{display:flex;flex-direction:column}
+dialog::backdrop{background:#0d2136a3}
+body:has(dialog[open]){overflow:hidden}
+dialog header{flex-wrap:wrap}#path{overflow-wrap:anywhere}dialog pre{flex:1}
+dialog input{min-width:0;width:min(170px,50vw)}
+#home{position:fixed;right:14px;bottom:15px;background:white;box-shadow:0 1px 12px #0d213624;text-decoration:none;border:1px solid var(--line);padding:4px 11px;border-radius:8px}
+@media(max-width:875px){#shell{display:block}aside{position:relative;max-height:230px;padding:12px 16px}aside b{display:none}nav .h3{display:none}nav .h2{margin:1px 0}main{padding:23px 15px 70px}h2{font-size:22px}h3{font-size:18px}.snippet pre{padding:11px 8px;font-size:12px}.ln:before{margin-right:1em}dl{grid-template-columns:94px minmax(0,1fr)}.snippet header{padding:8px 9px;font-size:12px}}
+@media print{aside,#home,button{display:none}#shell{display:block}main{padding:4mm}pre{white-space:pre-wrap;word-break:break-all;font-size:10px}.ln{display:inline}.snippet{break-inside:avoid}figure img{max-width:100%;height:auto}table{min-width:0}}
+</style>
+<div id="shell">
+ <aside><b>HiSparse　源码阅读</b><input id="find" type="search" aria-label="查找小节或代码" placeholder="查小节或函数，如 retain"><nav>@@NAV@@</nav><nav id="found" hidden></nav></aside>
+ @@MAIN@@
+</div>
+<a id="home" href="#shell">回到目录 ↑</a>
+<dialog><header><strong id="path"></strong><div class="controls"><input id="needle" placeholder="查找源码" aria-label="查找完整文件"><button id="next">下一处</button><button id="origin">回到片段</button><button id="close">关闭</button></div></header><pre id="whole"></pre></dialog>
+<script type="application/json" id="payload">@@DATA@@</script>
+<script>
+const $=s=>document.querySelector(s), all=s=>Array.from(document.querySelectorAll(s))
+const [files,rows]=JSON.parse($('#payload').textContent)
+const showStep=()=>{
+ const r=rows[Number($('#step').value)-1]
+ $('#chosen').textContent=r.step
+ $('#values').replaceChildren()
+ for(const [k,v] of Object.entries({'历史行数':r.length_before,'选中位置':r.selected,'缺行':r.miss||'无','目的行':r.destination||'无','原对象区间':r.spans||'无','缺行读取':r.calls+' 批　'+r.read_bytes+' B','写入位置':r.appended+'　块 '+r.tail_block+'　有效 '+r.valid_after+' 行','写回读基页':r.write_read_bytes+' B','查询清单':r.manifest_lookups+' 次'})){
+  const dt=document.createElement('dt'),dd=document.createElement('dd')
+  dt.textContent=k;dd.textContent=v;$('#values').append(dt,dd)
+ }
+}
+$('#step').oninput=showStep;all('[data-step]').forEach(b=>b.onclick=()=>{$('#step').value=b.dataset.step;showStep()});showStep()
+all('.zoom').forEach(button=>button.onclick=()=>{
+ const big=button.closest('figure').classList.toggle('zoomed');button.textContent=big?'缩回':'放大'
+})
+const modal=$('dialog'), full=$('#whole')
+let origin=0,cur=-1
+function focusLine(i){
+ if(i>=0&&i<full.children.length){
+   const line=full.children[i];full.scrollTop=Math.max(0,line.offsetTop-full.offsetTop-full.clientHeight*.25);full.scrollLeft=0
+ }
+}
+function openFile(el){
+ const {key,lo,hi}=el.dataset;origin=Number(lo)-1;cur=-1
+ $('#path').textContent=key+'　L'+lo+'–'+hi
+ $('#needle').value=''
+ const frag=document.createDocumentFragment(), lines=files[key].split('\n')
+ if(lines.at(-1)==='')lines.pop()
+ lines.forEach((s,i)=>{
+   const line=document.createElement('span');line.className='ln'+(i>=origin&&i<Number(hi)?' focus':'')
+   line.dataset.n=i+1;line.textContent=s;frag.append(line,document.createTextNode('\n'))
+ })
+ full.replaceChildren(frag);modal.showModal();focusLine(origin)
+}
+document.addEventListener('click',e=>{if(e.target.matches('.open'))openFile(e.target.closest('section'))})
+$('#close').onclick=()=>modal.close()
+$('#origin').onclick=()=>focusLine(origin)
+$('#needle').oninput=()=>{cur=-1;$('#next').textContent='下一处'}
+$('#next').onclick=()=>{
+ let q=$('#needle').value.toLowerCase();if(!q)return
+ full.querySelector('.found')?.classList.remove('found')
+ for(let i=1;i<=full.children.length;i++){
+   const j=(cur+i)%full.children.length,line=full.children[j]
+   if(line.textContent.toLowerCase().includes(q)){line.classList.add('found');focusLine(j);cur=j;$('#next').textContent='下一处';return}
+ }
+ $('#next').textContent='未找到'
+}
+$('#needle').onkeydown=e=>{if(e.key==='Enter')$('#next').click()}
+const headings=all('h2,h3'), nav=$('nav'),found=$('#found')
+const blocks=all('h2,h3,section.snippet').map(el=>[el,el.textContent.toLowerCase()])
+$('#find').oninput=()=>{
+ const q=$('#find').value.trim().toLowerCase()
+ nav.hidden=!!q;found.hidden=!q;found.replaceChildren();if(!q)return
+ const matches=blocks.filter(([el,txt])=>txt.includes(q))
+ for(const [el] of matches.slice(0,100)){
+  const a=document.createElement('a');a.href='#'+el.id
+  a.textContent=el.dataset.key?el.dataset.key.split('/').pop()+' · L'+el.dataset.lo+'–'+el.dataset.hi:el.textContent
+  found.append(a)
+ }
+ if(!matches.length)found.textContent='未找到匹配的源码或小节'
+}
+let last=null, pending=false
+function locate(){
+ pending=false
+ const h=headings.filter(h=>h.getBoundingClientRect().top<80).at(-1)||headings[0]
+ if(last===h)return
+ last=h;nav.querySelector('.active')?.classList.remove('active')
+ const a=nav.querySelector('[href="#'+h.id+'"]');a.classList.add('active')
+ const aside=$('aside')
+ if(innerWidth>875&&!nav.hidden&&(a.offsetTop<aside.scrollTop||a.offsetTop>aside.scrollTop+innerHeight-55))
+    aside.scrollTop=Math.max(0,a.offsetTop-innerHeight*.28)
+}
+addEventListener('scroll',()=>{if(!pending){pending=true;requestAnimationFrame(locate)}},{passive:true});locate()
+</script></html>

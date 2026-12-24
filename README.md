@@ -1,6 +1,8 @@
 # HiSparse on DataSystem
 
-**原生 READ 联调**　[版本和验证范围](docs/compat/native-read/README.md) · [架构与实现](docs/compat/native-read/design.md) · [离线阅读版](docs/compat/native-read/index.html) · [现场 Agent 任务](docs/compat/native-read/field.md)
+**P/D 分离与原生 READ**　[请求页表与引用移交](docs/compat/native-read/pd-runtime.md) · [独立设计文档](docs/compat/native-read/pd-runtime.html) · [NR 现场结果与瓶颈](docs/compat/native-read/pd-results.md) · [B089 现场任务](docs/compat/native-read/field.md) · [探针与配套版本](docs/compat/native-read/../pd-snapshot/README.md)
+
+**NR 基线与源码索引**　[源码逐行对照](docs/compat/native-read/source-walk.html) · [源码 Markdown](docs/compat/native-read/source-walk.md) · [离线全文](docs/compat/native-read/index.html) · [4+1 架构](docs/compat/native-read/design.md) · [vLLM 128 步](docs/compat/native-read/request-128.md) · [P/D 交接](docs/compat/native-read/pd-handoff.md) · [元数据与索引](docs/compat/native-read/catalog.md) · [批量 top-k 寻址](docs/compat/native-read/topk.md) · [多轮 decode 调用栈](docs/compat/native-read/decode.md) · [逐行回放](docs/compat/native-read/walkthrough.md) · [性能报告](docs/compat/native-read/performance.md) · [配套版本](docs/compat/native-read/README.md) · [现场指南](docs/compat/native-read/field.md)
 
 当前分支通过 DS Worker 代理或进程内 SDK 直读。独立 owner 的启动入口已移除。下列历史任务仅用于查阅原分支。
 

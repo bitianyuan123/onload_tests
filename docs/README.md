@@ -1,5 +1,11 @@
 # HiSparse on DataSystem 设计文档
 
+**P/D 分离与原生 READ**　[请求页表与引用移交](compat/native-read/pd-runtime.md) · [独立设计文档](compat/native-read/pd-runtime.html) · [NR 现场结果与瓶颈](compat/native-read/pd-results.md) · [B089 现场任务](compat/native-read/field.md) · [探针与配套版本](compat/native-read/../pd-snapshot/README.md)
+
+**NR 基线与源码索引**　[源码逐行对照](compat/native-read/source-walk.html) · [源码 Markdown](compat/native-read/source-walk.md) · [离线全文](compat/native-read/index.html) · [4+1 架构](compat/native-read/design.md) · [vLLM 128 步](compat/native-read/request-128.md) · [P/D 交接](compat/native-read/pd-handoff.md) · [元数据与索引](compat/native-read/catalog.md) · [批量 top-k 寻址](compat/native-read/topk.md) · [多轮 decode 调用栈](compat/native-read/decode.md) · [逐行回放](compat/native-read/walkthrough.md) · [性能报告](compat/native-read/performance.md) · [配套版本](compat/native-read/README.md) · [现场指南](compat/native-read/field.md)
+
+当前设计以 vLLM 和 SGLang 的真实页源、进程内 SDK 与 A/B Worker 为准。下列 C4、V9、R9 及早期方案按各自版本保留。旧版独立服务、RH2D 和专用回放的结果不能作为原生 READ 验收成绩。
+
 **hisparse-lab · V8 复核与下一轮验收**　[现场 Agent 完整任务](compat/lab-v8-next-field.md) · [V8 证据与瓶颈](compat/lab-v8-review.md) · [提前 READ、C++ 线程和私有写回](compat/lab-v8-next.md) · [本地验证](compat/lab-v8-next-validation.json)
 
 **历史方案 · 缺行通知与 CUDA Graph**　[设计及限制](compat/lab-miss-queue.md) · [本地验证](compat/lab-miss-queue-validation.json) · [现场 Agent 任务](compat/lab-miss-queue-field.md)

@@ -2,7 +2,7 @@
 # Only clone missing repositories. Never change an existing checkout.
 set -euo pipefail
 base=$(cd "${1:?provide an existing workspace root}" && pwd)
-branch=codex/hisparse-native-read
+branch=codex/hisparse-pd-snapshot
 github=https://github.com/bitianyuan123
 native_checkout() {
     local name=$1 url=$2 ref=$3 revision=$4
@@ -20,8 +20,7 @@ native_checkout() {
     fi
     printf '%s %s %s\n' "$name" "$ref" "$revision"
 }
-native_checkout ds-b089 "$github/yuanrong-datasystem.git" "$branch-b089" 2833f598de7e4de6fceca2dea36b7fc487af9259
-native_checkout ds-mainline "$github/yuanrong-datasystem.git" "$branch-mainline" 27b504399e37dd788a9b580ed12797e9794f0af2
-native_checkout vllm "$github/vllm.git" "$branch" 2aa0802ddf40ea3012a9863095dcdfa3c8cea907
-native_checkout sglang "$github/sglang.git" "$branch" d520d156edc6d172aed9dba8a5d356c459d8d811
-native_checkout hisparse-lab https://gitcode.com/m0_55516326/hisparse-lab.git "$branch" 73a1a4836210e265cac4cacbdb3c1d0c14d2c05a
+native_checkout ds-b089 "$github/yuanrong-datasystem.git" "$branch-b089" b2881011774ae7eb698bfc3749a9dde3a61cd033
+native_checkout vllm "$github/vllm.git" "$branch" 418b5e52f00643fef422613bdde92b94a6be4a6a
+native_checkout sglang "$github/sglang.git" "$branch" 0dfdf0ff07cc0a234b245dce85d7510e82333e22
+native_checkout hisparse-lab https://gitcode.com/m0_55516326/hisparse-lab.git codex/hisparse-native-read 73a1a4836210e265cac4cacbdb3c1d0c14d2c05a

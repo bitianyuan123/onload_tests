@@ -1,0 +1,358 @@
+"""Build the offline reader with markdown-it-py, lxml, Node.js and Playwright Chromium."""
+
+import base64
+import csv
+import json
+import os
+import subprocess
+from html import escape
+from pathlib import Path
+
+from lxml import etree, html
+from markdown_it import MarkdownIt
+
+ROOT = Path(__file__).resolve().parent
+CHAPTERS = {
+    "pd-runtime": "P/D 请求页表与传输",
+    "pd-results": "NR 现场证据与验收",
+    "field": "B089 现场验证指南",
+    "design": "4+1 架构视图",
+    "request-128": "vLLM 的 128 步 decode",
+    "pd-handoff": "P/D 交接边界与方案",
+    "catalog": "请求入口、页表与副本",
+    "topk": "批量 top-k 寻址",
+    "decode": "多轮 decode 调用栈",
+    "walkthrough": "逐行与逐步实测",
+    "performance": "历史现场性能",
+    "framework": "vLLM 与 SGLang",
+    "metadata": "对象、快照与读租约",
+    "prefix-rpc": "前缀与普通 Get",
+    "directory": "Master 与 Worker",
+    "transport": "布局、URMA 与 GPU",
+    "write-rpc": "写入、引用与回收",
+    "implementation": "组件改动与配置",
+    "README": "版本与复现方法",
+}
+GROUPS = {
+    "pd-runtime": "本次交付",
+    "design": "NR 历史基线",
+    "catalog": "查表与调用栈",
+    "walkthrough": "验证与性能",
+    "framework": "源码附录",
+    "README": "复现与验收",
+}
+APPENDIX = [
+    "checkout.sh",
+    "run_matrix.py",
+    "test_matrix.py",
+    "capture_pd_snapshot.py",
+    "pd-snapshot-evidence.json",
+    "capture_import.py",
+    "import-128.csv",
+    "capture_128.py",
+    "decode-128.csv",
+    "capture_cpu.py",
+    "capture_rows.py",
+    "row-evidence.csv",
+    "capture_scopes.py",
+    "scope-evidence.csv",
+    "audit_results.py",
+    "capture_admission.py",
+    "admission-evidence.csv",
+    "capture_prefix.py",
+    "prefix-evidence.csv",
+    "decode-evidence.csv",
+]
+
+
+def read(name):
+    return (ROOT / name).read_text(encoding="utf-8")
+
+
+def render(sources):
+    result = subprocess.run(
+        [os.environ.get("NODE", "node"), str(ROOT / "render_diagrams.cjs")],
+        check=False,
+        input=json.dumps(sources),
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+    return json.loads(result.stdout)
+
+
+def comparison():
+    rows = list(csv.DictReader(read("decode-evidence.csv").splitlines()))
+    assert len(rows) == 64
+    scopes = list(csv.DictReader(read("scope-evidence.csv").splitlines()))
+    assert len(scopes) == 72
+
+    def describe_calls(framework, step, budget):
+        def matching(mode):
+            return [
+                (r["api"], int(r["scopes"]), int(r["refs"]))
+                for r in scopes
+                if r["framework"] == framework
+                and r["mode"] == mode
+                and int(r["step"]) == step
+                and int(r["tail_budget"]) == budget
+            ]
+
+        calls = matching("worker")
+        assert calls and calls == matching("client")
+        assert len({api for api, _, _ in calls}) == 1
+        return [
+            calls[0][0],
+            " + ".join(f"{n} 域 / {refs} 个引用" for _, n, refs in calls),
+        ]
+
+    fields = [
+        "step",
+        "tail_budget",
+        "calls",
+        "payload",
+        "base",
+        "verify_bytes",
+        "misses",
+        "append",
+    ]
+    observations = []
+    for step in range(1, 9):
+        sample = [r for r in rows if int(r["step"]) == step]
+        assert len({r["sha256"] for r in sample}) == 1
+        for budget in (0, 1 << 20):
+            group = [r for r in sample if int(r["tail_budget"]) == budget]
+            assert len(group) == 4 and len({tuple(r.values())[2:] for r in group}) == 1
+            r = group[0]
+            assert sum(map(int, r["sizes"].split("+"))) == int(r["payload"])
+            observations.append(
+                dict(
+                    sizes=r["sizes"],
+                    vllm=describe_calls("vllm", step, budget),
+                    sglang=describe_calls("sglang", step, budget),
+                    **{k: int(r[k]) for k in fields},
+                )
+            )
+    options = "".join(
+        f'<option value="{i}"{" selected" if i == 8 else ""}>第 {i} 步</option>'
+        for i in range(1, 9)
+    )
+    panel = html.fromstring(f"""<div id="compare">
+    <label>CPU 回放 · 读取与写后校验　<select id="step">{options}</select></label>
+    <p class="legend"><span style="--swatch:#197f80">补行请求</span><span style="--swatch:#ce7930">读取旧页</span><span style="--swatch:#7965a7">写后取回校验</span></p>
+    <div id="bars"></div><p id="detail" aria-live="polite"></p>
+    <div class="table"><table><thead><tr><th>框架</th><th>尾页</th><th>补行 API</th><th>各次调用的私有作用域 / 对象引用</th></tr></thead>
+    <tbody id="scope-calls"></tbody></table></div></div>""")
+    return panel, json.dumps(observations, ensure_ascii=False).replace("<", r"\u003c")
+
+
+def trace_panel():
+    with (ROOT / "import-128.csv").open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [int(r["step"]) for r in rows] == list(range(1, 129))
+    assert all(int(r["read_bytes"]) == 584 * len(r["miss"].split()) for r in rows)
+    btns = "".join(
+        f'<button type="button" value="{i}">{i}</button>'
+        for i in (1, 2, 3, 42, 43, 106, 107, 128)
+    )
+    element = html.fromstring(f"""<div id="trace128">
+      <div class="controls">
+        <label for="trace-step"><output>第 1 步 / 128</output></label>
+        <input type="range" min="1" max="128" value="1" id="trace-step" aria-label="选择解码步数">
+        {btns}
+      </div>
+      <p aria-live="polite"></p>
+      <table><thead><tr><th>逻辑行 p</th><th>驻留</th><th>源块 a</th><th>源行 g</th>
+      <th>页内 i</th><th>区间 x + n</th><th>紧凑 x′</th><th>槽 d</th><th>目标 y</th></tr></thead>
+      <tbody></tbody></table>
+      <small>单层 CPU 示例 · 7 个选择按原列排列。区间和偏移以 B 计。命中行直接沿用原槽。g、x′ 和 y 按本例块表和线性布局从记录计算。</small>
+    </div>""")
+    return element, json.dumps(rows, ensure_ascii=False).replace("<", r"\u003c")
+
+
+def extract_chapter(page, key, samples, trace=None):
+    doc = html.fromstring(page)
+    section = doc.get_element_by_id(key)
+    for other in doc.xpath("//article/section"):
+        if other.get("id") != key:
+            other.drop_tree()
+    for button in section.xpath('./a[@class="next"]'):
+        button.drop_tree()
+    title = section.xpath("./h1")[0].text_content()
+    doc.xpath("//title")[0].text = title
+    doc.xpath("//header/div/strong")[0].text = "HiSparse × DataSystem"
+    if key == "field":
+        doc.xpath("//header/div/small")[0].text = "现场测试仅限 B089"
+    nav = doc.xpath("//nav")[0]
+    nav.clear()
+    nav.set("aria-label", "章节")
+    for heading in section.xpath("./h2"):
+        link = html.Element("a", {"class": "section", "href": "#" + heading.get("id")})
+        link.text = heading.text_content()
+        nav.append(link)
+    for name in samples:
+        heading = html.Element("h2", {"id": name.replace(".", "-")})
+        heading.text = name
+        section.append(heading)
+        code = html.Element("pre")
+        code.text = read(name)
+        section.append(code)
+    ids = set(doc.xpath("//@id"))
+    for link in doc.xpath('//a[starts-with(@href, "#")]'):
+        if link.get("href")[1:] not in ids:
+            link.drop_tag()
+    script = doc.xpath("//body/script")[0]
+    script.text = read("reader.js")
+    if trace is not None:
+        script.text += "\n" + read("journey.js") + f"\nattachTrace({trace})"
+    content = html.tostring(doc, encoding="unicode", doctype="<!DOCTYPE html>")
+    (ROOT / (key + ".html")).write_text(content, encoding="utf-8")
+
+
+def build():
+    md = MarkdownIt("commonmark", {"html": False}).enable("table")
+    docs = {
+        k: html.fragment_fromstring(md.render(read(k + ".md")), create_parent="section")
+        for k in CHAPTERS
+    }
+    sources = [
+        code
+        for node in docs.values()
+        for code in node.xpath('.//code[@class="language-mermaid"]')
+    ]
+    diagrams = render([el.text for el in sources])
+    for index, (block, svg) in enumerate(zip(sources, diagrams, strict=True), 1):
+        root = etree.fromstring(svg.encode())
+        width = round(float(root.get("viewBox").split()[2]))
+        height = round(float(root.get("viewBox").split()[3]))
+        for rect in root.xpath(
+            './/*[local-name()="g" and @class="edgeLabel"]//*[local-name()="rect"]'
+        ):
+            rect.set("style", "opacity:1;fill:#f3f8f7")
+        root.set("width", str(width))
+        root.set("height", str(height))
+        heading = block.xpath("preceding::h2 | preceding::h3")[-1]
+        caption = escape(f"图 {index}　" + heading.text_content(), quote=True)
+        data = base64.b64encode(etree.tostring(root)).decode()
+        tag = "narrow" if width < 680 else "normal"
+        img = html.fromstring(f"""<figure id="figure-{index}">
+          <figcaption>{caption}<button type="button">放大查看</button></figcaption>
+          <div class="diagram"><img alt="{caption}" class="{tag}" width="{width}" src="data:image/svg+xml;base64,{data}"></div></figure>""")
+        parent = block.getparent()
+        parent.getparent().replace(parent, img)
+    panel, trace = trace_panel()
+    docs["request-128"].xpath('.//h3[.="公共前缀加私有后缀"]')[0].addnext(panel)
+    panel, observations = comparison()
+    docs["walkthrough"].xpath('.//h2[.="八步账目"]')[0].addnext(panel)
+    toc, sections = [], []
+    for n, (key, node) in enumerate(docs.items(), 1):
+        node.set("id", key)
+        if key in GROUPS:
+            toc.append(f'<div class="group">{GROUPS[key]}</div>')
+        toc.append(
+            f'<a class="section" href="#{key}">{CHAPTERS[key]}</a><div class="sub">'
+        )
+        for i, heading in enumerate(node.xpath(".//h2")):
+            anchor = f"{key}-{i}"
+            heading.set("id", anchor)
+            toc.append(f'<a href="#{anchor}">{escape(heading.text_content())}</a>')
+        toc.append("</div>")
+        if key == "decode":
+            index = html.Element("div", {"class": "stacklinks"})
+            for i, heading in enumerate(node.xpath(".//h3")):
+                anchor = f"stack-{i}"
+                heading.set("id", anchor)
+                if (
+                    "调用栈" in heading.text_content()
+                    or "完成通知" in heading.text_content()
+                ):
+                    link = html.Element("a", {"href": f"#{anchor}"})
+                    link.text = heading.text_content()
+                    index.append(link)
+            node.xpath("./p")[1].addnext(index)
+        next_key = list(CHAPTERS)[n] if n < len(CHAPTERS) else None
+        if next_key:
+            next_link = html.Element("a", {"href": "#" + next_key, "class": "next"})
+            next_link.text = "下一章　" + CHAPTERS[next_key] + "　→"
+            node.append(next_link)
+        for link in node.xpath(".//a[@href]"):
+            dest = link.get("href")
+            if dest in {"source-walk.html", "source-walk.md"}:
+                link.drop_tag()
+            elif dest == "index.html":
+                link.drop_tree()
+            elif dest.endswith(".md") and dest[:-3] in CHAPTERS:
+                link.set("href", "#" + dest[:-3])
+            elif dest in APPENDIX:
+                link.set("href", "#" + dest.replace(".", "-"))
+            elif not dest.startswith(("https://", "#")):
+                raise ValueError(dest)
+        for table in node.xpath(".//table"):
+            wrap = html.Element("div", {"class": "table"})
+            table.getparent().replace(table, wrap)
+            wrap.append(table)
+        if key == "design":
+            lead = node.xpath("./p")[0]
+            lead.set("class", "lead")
+        if key == "README":
+            summary = html.Element("div", {"class": "summary"})
+            a, b = node.xpath("./p")[1:3]
+            a.addprevious(summary)
+            summary.extend([a, b])
+        sections.append(
+            html.tostring(node, encoding="unicode").replace("<p> · <a", "<p><a")
+        )
+    toc.append('<a class="section" href="#scripts">复现脚本与样本</a>')
+    sections.append(
+        '<section id="scripts"><h1>复现脚本与样本</h1><p>以下内容随本文嵌入，执行时请使用对应检出目录。</p>'
+    )
+    for name in APPENDIX:
+        sections.append(
+            f'<h2 id="{name.replace(".", "-")}">{name}</h2><pre><code>{escape(read(name))}</code></pre>'
+        )
+    sections.append("</section>")
+    page = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HiSparse · P/D 请求页表、原生 READ 与现场证据</title>
+<style>{read("reader.css")}</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse · 一次请求的 128 步 decode 与 P/D 交接</strong></div></header>
+<main><nav aria-label="章节">{"".join(toc)}</nav><article>{"".join(sections)}</article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const observations = {observations}
+{read("reader.js")}
+{read("journey.js")}
+attachTrace({trace})
+</script></body></html>"""
+    doc = html.fromstring(page)
+    ids = doc.xpath("//@id")
+    assert len(set(ids)) == len(ids)
+    assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
+    assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
+    (ROOT / "index.html").write_text(page, encoding="utf-8")
+    for key in ("pd-runtime", "pd-results", "field"):
+        extract_chapter(page, key, [])
+    extract_chapter(
+        page, "pd-handoff", ["capture_pd_snapshot.py", "pd-snapshot-evidence.json"]
+    )
+    extract_chapter(
+        page,
+        "request-128",
+        [
+            "capture_import.py",
+            "import-128.csv",
+            "capture_128.py",
+            "decode-128.csv",
+            "capture_cpu.py",
+            "capture_prefix.py",
+        ],
+        trace=trace,
+    )
+    print(
+        f"{len(docs)} chapters, {len(diagrams)} diagrams, {len(doc.xpath('//table'))} tables"
+    )
+
+
+if __name__ == "__main__":
+    build()

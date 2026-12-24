@@ -1,12 +1,38 @@
-# 原生 READ 联调版本
+# NR 基线的版本、证据与复现方法
 
-[单文件离线阅读](index.html) · [需求、架构与详细设计](design.md) · [现场 Agent 完整任务](field.md) · [固定版本检出](checkout.sh) · [配对矩阵](run_matrix.py)
+[源码逐行对照](source-walk.html) · [源码 Markdown](source-walk.md) · [架构离线版](index.html) · [版本检出](checkout.sh) · [配对矩阵](run_matrix.py) · [现场执行指南](field.md)
 
-**当前状态**　具备进入隔离现场做双机原型验证的条件。尚未完成真实 DS 服务间 RPC、物理 URMA、GPU 数据正确性或整网推理验收。没有新的实机 p99 或收益结论。不要用旧 owner 试验的成绩替代本分支的数据。
+**结论**　新请求用 prompt 查连续前缀，活动请求由框架页表管理。普通路径不能按 `rid` 从 DS 恢复全部私有历史。每步都要判断 HBM 驻留，只有真实缺行才需要查源页。页表和读授权在本地命中时，代理模式每个实际读取批仍要请求 A Worker。直读模式可在推理进程内发起 READ。写入、前缀保留、轮换和回收各有自己的控制操作。
+
+**证据范围**　NR 已返回 B089 现场结果，详见[现场复核](pd-results.md)。本页下表版本仅用于解读原始实验。当前分支请从[本轮设计](pd-runtime.md)和[B089 现场任务](field.md)开始。`checkout.sh` 仅检出本轮 B089 配套代码。复现旧版请使用表中的精确提交。
+
+## 正文阅读顺序
+
+| 顺序 | 章节 | 追踪的内容 |
+|---|---|---|
+| 1 | [4+1 架构视图](design.md) | 类与职责、进程边界、开发依赖、部署、请求场景 |
+| 2 | [vLLM 请求与 128 步 decode](request-128.md) | 从请求必须具备的状态开始，按同一个例子对齐配置、数据结构、字段、调用链、RPC 和真实 CPU 观测 |
+| 3 | [P/D 分离](pd-handoff.md) | 原生组件边界、公开前缀与私有后缀交付的差别、拟议接口和验收 |
+| 4 | [元数据、索引与副本](catalog.md) | 从新请求、已算长度和连续前缀开始，区分本地请求页表、共享清单与交接快照，再查对象位置和物理授权 |
+| 5 | [一批 top-k 的数据寻址](topk.md) | 从 GPU 驻留索引、缺行对到紧凑字节区间、A 端窗口、目标槽与 attention 的输入 |
+| 6 | [一次请求的多轮 decode](decode.md) | 连续前缀、首次与后续 READ、RPC 接收栈、写回换代与释放。逐分支列出访问的表和实际调用条件 |
+
+## 实测记录与源码附录
+
+- [八步 CPU 回放](walkthrough.md)逐行核对两个请求、两个框架的页号、位移、目标摘要和字节。查看[逐行记录](row-evidence.csv)、[逐次合批](scope-evidence.csv)、[逐步汇总](decode-evidence.csv)及[重叠请求的元数据观测](prefix-evidence.csv)。
+- [历史现场性能](performance.md)分开比较稳态、全生命周期和分段时延。[现场验证指南](field.md)仅用于本轮 B089。
+- [推理框架](framework.md) · [对象键、快照与租约](metadata.md) · [准入与普通 Get](prefix-rpc.md) · [Master 与 Worker](directory.md) · [内存布局与传输](transport.md) · [写入、引用与回收](write-rpc.md) · [架构改动与配置](implementation.md)
+
+### 当前需要优先验证的三个边界
+
+1. **提交成功与读位置**　跨 Worker 的 NX 冲突行为在 B089 与主线不同。用目录、目标 Worker 本地持有情况和实际读回内容共同判断。
+2. **目录缺失与路由失败**　准入检查在 B089 使用 `QuerySize`，主线内存对象使用 `Exist`。两版不能只对比 `QuerySize` 的计数。路由失败与缺页需分开验证。
+3. **释放与在途访问**　逻辑引用、物理授权、接收窗口及 CUDA 映射分别释放。失败后仅有超时不能证明 DMA 已经结束。整池导入只适用于获准的专用信任域。
+
 
 ## 版本和依赖
 
-同一轮只选一版 DS，A/B Worker、头文件、协议和 SDK 来自同一提交。B089 是原测试环境的首选，主线用于独立复核。其余仓库各一个版本。当前 onload_tests 文档、运行库和脚本必须来自同一个检出，用 `git rev-parse HEAD` 记录完整 SHA。
+下表固定 NR 旧版运行代码。主线仅用于开发机复核。当前 P/D 提交、验证范围和验收指标见[本轮结果](pd-results.md)。
 
 | 仓库 | 分支 | 固定提交 | 运行职责 |
 |---|---|---|---|
@@ -15,9 +41,15 @@
 | [vLLM](https://github.com/bitianyuan123/vllm/commit/2aa0802ddf40ea3012a9863095dcdfa3c8cea907) | `codex/hisparse-native-read` | `2aa0802ddf40ea3012a9863095dcdfa3c8cea907` | 引擎级 source provider、映射、镜像和排空 |
 | [SGLang](https://github.com/bitianyuan123/sglang/commit/d520d156edc6d172aed9dba8a5d356c459d8d811) | `codex/hisparse-native-read` | `d520d156edc6d172aed9dba8a5d356c459d8d811` | 协调器工厂与请求级页源 |
 | [hisparse-lab](https://gitcode.com/m0_55516326/hisparse-lab) | `codex/hisparse-native-read` | `73a1a4836210e265cac4cacbdb3c1d0c14d2c05a` | 轨迹、协议探针、页适配器回放、校验和比较 |
-| [onload_tests](https://github.com/bitianyuan123/onload_tests/tree/codex/hisparse-native-read) | `codex/hisparse-native-read` | 本文所在提交 | `hisparse_onload` 运行库、共享 CUDA 算子、验证指南 |
+| [onload_tests](https://github.com/bitianyuan123/onload_tests/tree/codex/hisparse-native-read) | `codex/hisparse-native-read` | [93a38cbe3195f072225a81dc834e054d490c72aa](https://github.com/bitianyuan123/onload_tests/tree/93a38cbe3195f072225a81dc834e054d490c72aa) | `hisparse_onload` 运行库、共享 CUDA 算子、验证指南 |
 
 依赖顺序为配套 DS → 运行库 → 任一框架。Lab 是最外层测试依赖。普通部署不需要安装 Lab，也不需要启动独立的授权或投递进程。原始工作树与验收分支保持不动。现场按[操作步骤](field.md)开始。
+
+### 源码入口
+
+- 框架的实际读写入口为 [vLLM SourceLayer](https://github.com/bitianyuan123/vllm/blob/2aa0802ddf40ea3012a9863095dcdfa3c8cea907/vllm/v1/hisparse/external_source.py) 和 [SGLang DataSystemPageSource](https://github.com/bitianyuan123/sglang/blob/d520d156edc6d172aed9dba8a5d356c459d8d811/python/sglang/srt/managers/hisparse_page_source.py)。共享实现从 [PageTransfer](https://github.com/bitianyuan123/onload_tests/blob/93a38cbe3195f072225a81dc834e054d490c72aa/hisparse_onload/bridge.py#L276) 进入。
+- B089 从 [HiSparseStore](https://github.com/bitianyuan123/yuanrong-datasystem/blob/2833f598de7e4de6fceca2dea36b7fc487af9259/python/yr/datasystem/hisparse.py#L1946) 进入 [ObjectClientImpl](https://github.com/bitianyuan123/yuanrong-datasystem/blob/2833f598de7e4de6fceca2dea36b7fc487af9259/src/datasystem/client/object_cache/object_client_impl.cpp#L3109)。对照 [B089 代理](https://github.com/bitianyuan123/yuanrong-datasystem/blob/2833f598de7e4de6fceca2dea36b7fc487af9259/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L286) 与 [主线代理](https://github.com/bitianyuan123/yuanrong-datasystem/blob/27b504399e37dd788a9b580ed12797e9794f0af2/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L492)。
+- 各章提供文件、方法、关键调用顺序和行号。时序图是源码控制流，省去与该分支无关的日志和重试分支。实测表另列执行条件、采样边界和分母。无需联网即可阅读。
 
 ## 已完成的验证
 
@@ -35,9 +67,15 @@
 | vLLM | 110 通过、2 个预期失败 | 以 CPU 平台分组执行外部源、图策略、索引、连接器单测。ruff、格式与拼写检查通过，ty 全量检查限时未完成 |
 | SGLang | 54 通过、1 跳过 | 页源、协调、发布和失败清理 CPU 测试 |
 | Lab | 每版 DS 各 8 项通过 | 含真实页适配器、模拟存储端点、异常拒绝、1 B 探针和 260 步双框架逐步摘要一致。没有真实注意力计算 |
+| [八步逐项复核](walkthrough.md) | 每版 8 组 × 8 步，CSV 逐字节相同 | 真实页适配器与 SDK，最后一跳为模拟端点。见[观测记录](decode-evidence.csv)与[复现脚本](capture_cpu.py) |
+| [P/D 请求逻辑页表](pd-handoff.md) | 两版 SDK 各 10 项交接测试和 128 次区间读 | [脚本](capture_pd_snapshot.py)和[记录](pd-snapshot-evidence.json)检查公共与私有引用、领取竞争、ACK 和回收。内存替身，无跨机 RPC |
+| [公共前缀到私有追加](import-128.csv) | 两版 SDK 和两种模式，128 步结果完全一致 | [脚本](capture_import.py)检查公共导入、私有隔离、无效行、地址、字节、换页与清理。无真实 P/D |
+| [单请求 top-k 回放](decode-128.csv) | 4 组各 128 步 | [脚本](capture_128.py)交替两组 HS-023 选择，核对补行和写旧页的不同读开销 |
+| [请求准入](admission-evidence.csv) | 两版各 10 个用例 | [复现脚本](capture_admission.py)调用 vLLM 的请求、联合前缀匹配和导入计划逻辑，固定本地已算长度和块号，存储端为模拟实现 |
+| [重叠请求计数](prefix-evidence.csv) | 两版各 2 个清单预算，每组跟踪 8 个阶段 | [复现脚本](capture_prefix.py)核对共享角色、活跃清单、逻辑持有与在途读复用 |
 | 控制脚本 | 3 项通过，检出脚本在五个配套仓库核验通过 | 临时配置隔离、顺序轮换、准入限制和停止条件 |
 
-## 开发机复测入口
+## NR 基线开发机复测入口
 
 在分别准备好依赖的隔离环境运行。固定 CPU 线程数，C++ 单任务编译。生产部署使用构建出的 SDK，源码测试才替换设备端点。两版 DS 的仓库上下文元数据校验分别通过 19 和 16 个文件。
 
@@ -51,6 +89,9 @@ ctest --test-dir "$BUILD" --output-on-failure
 export PYTHONPATH="$BUILD:$VLLM:$SGLANG/python:$ONLOAD${PYTHONPATH:+:$PYTHONPATH}"
 python -m unittest onload_tests.test_native_reads onload_tests.test_indexer_queue \
   onload_tests.test_lab_rpc onload_tests.test_lab_leases onload_tests.test_scoped_reads
+export LAB DS_B089 DS_MAIN
+python docs/compat/native-read/capture_admission.py > /tmp/hisparse-admission.csv
+diff -u docs/compat/native-read/admission-evidence.csv /tmp/hisparse-admission.csv
 cd "$LAB"
 for sdk in "$DS_B089" "$DS_MAIN"; do
   HS_NATIVE_SDK="$sdk" python -m unittest discover -s tests -p 'test_native_read*.py'
@@ -65,3 +106,15 @@ VLLM_TARGET_DEVICE=cpu python -m pytest -q --noconftest tests/v1/kv_connector/un
 ```
 
 DS 端在对应版本构建环境执行 `tests/python/test_hisparse.py`、`tests/python/test_kv_cache_client.py` 的适用测试，编译 `tests/ut/worker/object_cache/native_read_session_test.cpp` 和 `tests/ut/common/rdma/native_read_plan_test.cpp`。主线另有 `tests/ut/common/rdma/urma_packed_loopback_test.cpp`。测试名称中的 mock 只说明软件行为。SDK 的 `supports_native_reads()` 仅证明本地接口存在，必须通过现场探针证明远端执行。
+
+## 更新离线文档
+
+以本目录各章 Markdown 和逐步 CSV 为源。安装 Python 的 `markdown-it-py`、`lxml`，以及 Node.js 的 `playwright` 和 Chromium。在本目录执行 `python3 build_book.py`，脚本使用仓库内的 `docs/_shared/js/mermaid.min.js`，生成不依赖外部资源的 `index.html` 以及可独立阅读的 `pd-runtime.html`、`pd-results.html`、`field.html`、`request-128.html` 和 `pd-handoff.html`。可通过 `NODE`、`PLAYWRIGHT_MODULE` 和 `CHROME` 指定已有工具路径。阅读 HTML 无需安装上述工具。
+
+## 源码与运行时对象逐项复核
+
+[源码阅读器](source-walk.html) 内嵌按固定提交抽取的源文件、分段代码和 128 步 CSV。可以按函数查询，在片段处打开完整源码。纯文本见 [Markdown](source-walk.md)。关注真实调用顺序时，先查 `source-instance.json` 中的 `scheduler_match`、`worker_load` 和 `first_gather`。这三项分别记录调度侧匹配、执行侧导入和首批真实缺行的函数进入次序。示例只对 CPU 回放采集了调用轨迹。客户端 RPC、Worker 与 CUDA 的执行情况通过对应版本源码分析。
+
+在 `capture_import.py` 所用环境中运行 `python capture_chain.py > /tmp/source-instance.json`。采集脚本检查清单、绑定、紧凑偏移和目标字节。`source-slices.csv` 记录各段的位置和 SHA-256，摘要输入为原始行按换行符连接后编码为 UTF-8，不额外追加文件末尾换行。
+
+重建阅读器需安装 `markdown-it-py`、`lxml`、`Pygments`，沿用架构文档的 Playwright 与 Chromium 配置。`source-parts/` 为构建输入。令 `HISPARSE_SOURCE_WORKSPACE` 指向同时含 `vllm`、`onload_tests`、`ds-b089`、`ds-mainline` 四个目录的工作区，在本目录运行 `python build_source.py`。脚本会比较 Git 固定版本与工作树目标源码，校验各段的行号和字节，再生成 HTML 和 Markdown。
