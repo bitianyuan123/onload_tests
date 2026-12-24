@@ -67,6 +67,12 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
     backend = config.get("backend", "datasystem")
     pull_config = config.get("read_transport") if not host_only else None
     rows = None if host_only else config.get("row_cache")
+    worker = None if host_only else config.get("worker_read")
+    if worker is not None and (
+            backend != "datasystem" or not isinstance(worker, dict) or config.get("durable")
+            or config.get("rh2d_mode", "staged") != "staged" or config.get("packed_intervals") is False
+            or any(k in config for k in ("read_transport", "rh2d_provider", "rh2d_multirail", "host_cache", "row_cache"))):
+        raise ValueError("worker_read requires a dedicated staged DataSystem session without a provider")
     if rows is not None and (not isinstance(rows, dict) or backend != "datasystem"
                              or "host_cache" in config or config.get("durable", False)):
         raise ValueError("row_cache requires a dedicated volatile DataSystem session")
@@ -98,6 +104,10 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
             getattr(HiSparseStore, "requires_full_verification", None)):
         raise RuntimeError("upgrade the DataSystem SDK to configure integrity")
     options = dict(integrity)
+    if worker is not None:
+        if not callable(getattr(HiSparseStore, "release_worker_reads", None)):
+            raise RuntimeError("upgrade DataSystem for worker_read")
+        options["worker_read"] = worker
     if "packed_intervals" in config:
         options["packed_intervals"] = config["packed_intervals"]
     if "expected_owner_id" in config:
@@ -311,6 +321,9 @@ class PageTransfer:
         if profile is None:
             profile = store._hisparse_host_cache_profile if configured is not None else os.getenv("HISPARSE_PROFILE") == "1"
         self.profile = profile
+        if (read_policy is None and getattr(store, "worker_read_enabled", False) is True
+                and "HISPARSE_READ_POLICY" not in os.environ):
+            read_policy = ReadPolicy(mode="exact")
         self.read_policy = ReadPolicy.from_env() if read_policy is None else read_policy
         if not isinstance(self.read_policy, ReadPolicy):
             raise TypeError("expected ReadPolicy")
@@ -333,7 +346,8 @@ class PageTransfer:
             from .staged_pipeline import StagedPipeline
             self.staged_pipeline = StagedPipeline()
         self.lease_cache = self.staged_cache if isinstance(self.staged_cache, LeaseCache) else None
-        if self.lease_cache is not None:
+        self.worker_read = getattr(store, "worker_read_enabled", False) is True
+        if self.lease_cache is not None or self.worker_read:
             self._binding_users, self._binding_lock = Counter(), Lock()
         self.cache_overlap = (host_cache is not None and os.getenv("HISPARSE_CACHE_OVERLAP") == "1"
                               and not self.group_lookahead)
@@ -544,6 +558,8 @@ class PageTransfer:
             self.staged_cache.clear(self.store, ref)
 
     def prepare_reads(self, refs, *, origin=None):
+        if self.worker_read and origin == "history" and self.store.worker_preauthorize:
+            self.store.prepare_worker_reads(refs)
         if self.pull is not None:
             if origin is None:
                 self.pull.prepare(self.store, refs)
@@ -565,18 +581,28 @@ class PageTransfer:
                     self.host_cache.drain_background(self.store, refs)
                 release_grants()
             return drain_reads
-        if self.lease_cache is None:
+        if self.lease_cache is None and not self.worker_read:
             return None
         keys = tuple(dict.fromkeys((self.store, ref) for ref in refs))
         with self._binding_lock:
+            if self.worker_read and self.store.worker_preauthorize:
+                fresh = [key[1] for key in keys if not self._binding_users[key]]
+                try:
+                    self.store.prepare_worker_reads(fresh)
+                except BaseException:
+                    self.store.release_worker_reads(fresh)
+                    raise
             self._binding_users.update(keys)
 
         def release():
             nonlocal keys
             with self._binding_lock:
-                for key in keys:
-                    if self._binding_users[key] == 1:
-                        self.lease_cache.clear(*key)
+                if self.worker_read:
+                    self.store.release_worker_reads([ref for store, ref in keys if self._binding_users[store, ref] == 1])
+                if self.lease_cache is not None:
+                    for key in keys:
+                        if self._binding_users[key] == 1:
+                            self.lease_cache.clear(*key)
                 for key in keys:
                     self._binding_users[key] -= 1
                     if not self._binding_users[key]:
@@ -610,6 +636,8 @@ class PageTransfer:
             self.host_cache.close()
         if self.pull is not None:
             self.pull.close()
+        if getattr(self.store, "worker_read_enabled", False) is True:
+            self.store.release_worker_reads()
 
     def _observe_cache(self, ref):
         if self.read_policy.mode == "exact" and not self.background:

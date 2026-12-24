@@ -418,6 +418,13 @@ def validate(run, p, phase, arm):
         require(data.get("publish_layers", 1) == opts["env"].get("HISPARSE_PUBLISH_LAYERS", 1),
                 "history publication group differs from plan")
         transfer = data["transfer"]
+        read_replay.validate_worker_stats(data["sdk"], opts["env"], data["issued_shards"])
+        if opts["env"].get("HISPARSE_WORKER_READ"):
+            capability = run.get("read_capabilities", {})
+            require(capability.get("read_authority") == "datasystem-worker"
+                    and capability.get("preauthorize") is bool(opts["env"].get("HISPARSE_WORKER_PREPARE"))
+                    and capability.get("intervals") == "packed" and not data["consumer_replica_pages_after_read"],
+                    "worker READ not negotiated or materialized a complete replica")
         require(transfer.get("read_selected_bytes", 0) == data["selected_onload_bytes"]
                 and transfer.get("read_pages", 0) == data["issued_shards"] and not transfer.get("read_rh2d_fallback_pages"),
                 "unaccounted payload or fallback")
@@ -472,6 +479,11 @@ def validate(run, p, phase, arm):
             result["batch_index_" + name] = data.get("batch_index_" + name, 0)
     if arm in DS_ARMS:
         result.update(counters.metrics(data, opts["env"]))
+        if opts["env"].get("HISPARSE_WORKER_READ"):
+            result.update({k: data["sdk"].get(k, 0) for k in (
+                "worker_read_confirmed", "worker_read_prepared_keys", "worker_read_prepare_ns",
+                "worker_read_data_bytes", "worker_read_ranges", "worker_read_released_keys",
+                "worker_read_releases", "worker_read_peak_bytes", "worker_read_evictions")})
         result.update(read_replay.target_evidence(run, arm, opts["env"]))
         result.update(fusion_policy.audit(data, opts["env"]))
         if arm in read_replay.PULL:

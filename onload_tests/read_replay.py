@@ -6,7 +6,7 @@ from pathlib import Path
 
 PULL = ("pull-host", "pull-gpu")
 DIRECT = ("required", "pull-gpu")
-OPTIONS = ("HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS")
+OPTIONS = ("HISPARSE_WORKER_READ", "HISPARSE_WORKER_PREPARE", "HISPARSE_REPLAY_GPU_POOL", "HISPARSE_PREPARE_BAR1", "HISPARSE_PULL_JOIN", "HISPARSE_PULL_JOIN_REQUESTS")
 MATRICES = {"pull": PULL, "direct": ("staged", "required", "pull-gpu"),
             "full": ("staged", "packed", "pull-host", "required", "pull-gpu")}
 
@@ -48,6 +48,23 @@ def transport_inputs(args, plan):
     return dict(paths=paths, factory=factory)
 
 
+def validate_worker_stats(sdk, env, issued):
+    stats = {k[12:]: v for k, v in sdk.items() if k.startswith("worker_read_")}
+    if not env.get("HISPARSE_WORKER_READ"):
+        check(not stats, "unexpected worker READ path")
+        return
+    check(all(type(v) is int and v >= 0 for v in stats.values())
+          and stats.get("confirmed", 0) == stats.get("calls", 0)
+          and stats.get("first_touches", 0) == stats.get("released_keys", 0)
+          and all(stats.get(k) == 0 for k in ("live_bytes", "live_keys", "retiring", "inflight")),
+          "worker READ failed or inventory not drained")
+    check(bool(stats.get("prepared_keys")) == bool(env.get("HISPARSE_WORKER_PREPARE")),
+          "worker READ preauthorization differs from plan")
+    check(not issued or (stats.get("confirmed", 0) and stats.get("released_keys", 0)
+                         and stats.get("data_bytes", 0) and stats.get("ranges", 0)),
+          "missing worker READ confirmations")
+
+
 def validate_policy(arm, opts, growing):
     env = opts["env"]
     if arm in PULL:
@@ -57,6 +74,12 @@ def validate_policy(arm, opts, growing):
                           "HISPARSE_REQUIRE_OWNER_HANDLES", "HISPARSE_REQUIRE_OWNER_LEASES",
                           "HISPARSE_REQUIRE_OWNER_METADATA", "HISPARSE_STAGED_PIPELINE"))
               and env.get("HISPARSE_REPLAY_GPU_POOL") == 1, "READ requires exact standard, a fixed target and one issuer")
+    check(not env.get("HISPARSE_WORKER_PREPARE") or env.get("HISPARSE_WORKER_READ"),
+          "worker preauthorization requires worker READ")
+    if env.get("HISPARSE_WORKER_READ"):
+        check(arm == "packed" and env.get("HISPARSE_READ_POLICY") == 3 and env.get("HISPARSE_INTEGRITY_MODE") == 1
+              and env.get("HISPARSE_PACKED_SINGLETONS") == 1 and not opts["host_cache_bytes"],
+              "worker READ requires an uncached packed arm with exact standard singleton reads")
     if arm == "packed":
         check(env.get("HISPARSE_PACKED_INTERVALS") == 1, "packed comparison requires packed intervals")
     limit = env.get("HISPARSE_PULL_JOIN_REQUESTS", 0)

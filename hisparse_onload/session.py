@@ -23,14 +23,17 @@ class ReadCapabilities:
     host_fill: str
     window_bytes: int
     version: int = 1
+    read_authority: str = "backend"
+    preauthorize: bool = False
 
 
-def negotiate(transfer, device, *, require_packed=False, require_direct=False, require_durable=False):
+def negotiate(transfer, device, *, require_packed=False, require_direct=False, require_durable=False,
+              require_worker_read=False):
     """Report software capabilities. Device visibility is checked on each actual transfer."""
     store = transfer.store
     if device not in ("cpu", "cuda", "npu"):
         raise ValueError("unknown execution device")
-    if any(type(v) is not bool for v in (require_packed, require_direct, require_durable)):
+    if any(type(v) is not bool for v in (require_packed, require_direct, require_durable, require_worker_read)):
         raise TypeError("requirements must be booleans")
     if not callable(getattr(store, "resolve_snapshot", None)):
         raise NotImplementedError("missing scoped prefix snapshots")
@@ -57,12 +60,22 @@ def negotiate(transfer, device, *, require_packed=False, require_direct=False, r
     if require_packed and intervals != "packed":
         raise NotImplementedError("packed reads not negotiated locally")
     backend = getattr(store, "_hisparse_backend", "custom")
+    authority = "backend"
+    if getattr(transfer, "worker_read", False) is True:
+        if backend != "datasystem" or mode != "staged" or durable or getattr(transfer, "pull", None) is not None:
+            raise ValueError("Worker READ cannot share an external read authority")
+        authority = "datasystem-worker"
+    elif mode != "staged" or getattr(transfer, "pull", None) is not None:
+        authority = "provider"
+    if require_worker_read and authority != "datasystem-worker":
+        raise NotImplementedError("native Worker READ not selected")
     placement = {"datasystem": "fixed-writer", "mooncake": "directory-replica"}.get(backend, "external")
     fill = getattr(store, "_hisparse_host_fill", getattr(transfer.host_cache, "fill_path", "none"))
     if getattr(transfer, "row_cache", None) is not None:
         fill = "rows"
     return ReadCapabilities(backend, device, mode, placement, durable, intervals, transfer.device_gather_limit,
-                            fill, store.window_bytes)
+                            fill, store.window_bytes, read_authority=authority,
+                            preauthorize=authority == "datasystem-worker" and store.worker_preauthorize)
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,7 +239,8 @@ def admit_layers(transfer, layers, prefixes, *, device, group_refs=True, warm_ra
     layers = tuple(layers)
     with ExitStack() as refs:
         keys, held = _retain_layers(refs, transfer.store, [src for src, _ in layers], prefixes, grouped=group_refs)
-        if held and (getattr(transfer, "pull", None) is not None or getattr(transfer, "row_cache", None) is not None):
+        if held and (capabilities.read_authority == "datasystem-worker" or getattr(transfer, "pull", None) is not None
+                     or getattr(transfer, "row_cache", None) is not None):
             release = transfer.retain_read_cache(ref for page in held.values() for ref in page.values())
             refs.callback(release)
         bound = {}

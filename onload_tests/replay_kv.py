@@ -428,7 +428,8 @@ class ReplayKV:
             self._publish_unbatched(state, request_id, n)
         with self._placement_lock:
             self._check_placement(state, state.pages.values(), True)
-        if state.scope is not None and self.transfer.pull is not None:
+        if state.scope is not None and (self.transfer.pull is not None
+                                        or getattr(self.store, "worker_preauthorize", False) is True):
             self.transfer.for_store(state.scope.store).prepare_reads(state.pages.values(), origin="history")
 
     def _publish_unbatched(self, state, request_id, n):
@@ -1164,7 +1165,8 @@ class ReplayKV:
             if self.gpu_targets is not None:
                 self.gpu_targets.close()
             elif (self.transfer is not None and not self.cache_quarantined
-                  and (self.transfer.pull is not None or self.transfer.row_cache is not None)):
+                  and (self.transfer.pull is not None or self.transfer.row_cache is not None
+                       or getattr(self.store, "worker_read_enabled", False) is True)):
                 self.transfer.close_reads()
             elif self.cache is not None and not self.cache_quarantined:
                 self.cache.close()

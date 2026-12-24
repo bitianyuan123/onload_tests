@@ -203,6 +203,8 @@ def execute(a):
                 or (a.owner_id == a.consumer_id) != (arm == "ds-local")):
             raise ValueError("DataSystem replay requires a config and topology-matched owner/consumer IDs")
         config = resolve_client_options(json.loads(a.config.read_text()))
+        if "worker_read" in config:
+            raise ValueError("select Worker READ through the packed trial policy, not the shared config")
         if arm:
             from . import fusion_policy
             config = fusion_policy.configure(arm, shape, read_replay.configure(config, arm, a.read_config))
@@ -231,6 +233,10 @@ def execute(a):
                                         config.get("rh2d_multirail", {}).get("owner_fill"))
         if os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1" or "expected_owner_id" in effective:
             effective = dict(effective, expected_owner_id=a.owner_id)
+        if os.getenv("HISPARSE_WORKER_READ", "0") != "0":
+            if arm != "packed" or mode != "staged" or os.getenv("HISPARSE_WORKER_READ") != "1":
+                raise ValueError("worker READ requires a packed staged trial")
+            effective = dict(effective, worker_read={"preauthorize": os.getenv("HISPARSE_WORKER_PREPARE") == "1"})
         store = open_store(effective)
         if pull:
             channel = getattr(store, "_hisparse_pull", None)
