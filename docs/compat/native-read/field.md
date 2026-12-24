@@ -1,8 +1,22 @@
-# 现场 Agent 任务 · B089 的请求租约、Extent、连续冷读和封页验收
+# 现场 Agent 任务 · 从 NR 到 B089 HSP4 的并发写入、交接与冷读
 
-请独立完成环境核对、正确性、对照测试、瓶颈定位、编码优化、回归和本地归档。**只构建、部署、测试 B089。禁止拉取、构建或复测 DataSystem 主线。** 建议新会话独立执行。旧版 NR 已做完，本轮使用当前 P/D 分支。先读同目录[请求租约与精准读取](pd-extents.md)、[物理授权和紧凑页表](pd-grants.md)、[请求交接和代码路径](pd-runtime.md)、[现场基线复核和验收指标](pd-results.md)，再读两框架各自的 P/D 小节。当前任务优先级高于历史文档中的测试步骤。
+请独立完成环境核对、正确性、对照测试、瓶颈定位、编码优化、回归和本地归档。**只构建、部署、测试 B089。禁止拉取、构建或复测 DataSystem 主线。** 从 `delivery-nr.log` 的已测断点继续。若上一会话仍保有现场路径、隔离实例和构建记录，可直接复用。新会话使用本页即可。此后各轮 P/D、授权、Extent 和 HSP4 均没有现场验收，逐项确认后才能将结果计入基线。先读同目录[请求租约与精准读取](pd-extents.md)、[物理授权和紧凑页表](pd-grants.md)、[请求交接和代码路径](pd-runtime.md)、[现场基线复核和验收指标](pd-results.md)，再读两框架各自的 P/D 小节。当前任务优先级高于历史文档中的测试步骤。
 
 目标是 D 持有可移植的请求逻辑页表，主 KV 按真实缺行精准补齐，P 退役后 D 仍能读。确认原池授权、代理读与直读、批量提交、GPU 映射、尾页 CoW、失败屏蔽和可回收性。使用框架进程内 DS SDK 与 A/B Worker。不得启动 Lab 独立 owner 或 issuer，不使用 RH2D。热读免控制 RPC 仅要求有效授权下的 Client 直读。不能拿适配层回放替代双进程交接或模型端到端证明。
+
+## 0　沿用上轮证据，逐步验收
+
+不要直接从 10 GiB 开始。先整理上轮实际命令、环境和遗留问题，保留旧制品和原始结果。必要时在独立目录重建，禁止复用旧 session、ticket、客户端 so 或混跑不同 Worker 协议。若上轮产物不存在，用本文的版本与表格重建可比基线，明确标出无法重放的组。
+
+| 顺序 | 现场执行项 | 必须回答的问题 |
+|---|---|---|
+| 1 | 第 1、2 节。NR 的 `off / worker / client` 探针及严格回放，再提前执行第 5 节映射对照 | 是否真实发起 URMA，直读能否免本地 RPC，映射收益是否仍在。第 5 节已跑目录不要重复创建 |
+| 2 | 第 2 节 `probe_pd.py`，第 3 节 `run_cold.py`，单页 `lazy → prefetch → all → client-bind` | P 退役后 D 读不读得到，预绑定将多少成本移至 ACK 前，第 64 / 128 步是否重绑 |
+| 3 | 第 3A.1、3B、4 节小容量，HSP2 单页、HSP3 Extent、HSP4 Extent，两个框架 | 先分辨单页和分组成本，再比较相同分组的页摘要成本。验证回收和前缀一致性 |
+| 4 | 第 3A.2 节，固定每请求 10 GiB、固定总量 10 GiB 两个并发系列 | 元数据、写入 CPU、交接与退出是否改善，是否向 D 转移成本。资源不足时保留已通过档 |
+| 5 | 第 5 节其余实验、第 6 节 | 按阶段找瓶颈，独立修改、复测、保留或回滚，最后在干净基线重放保留补丁 |
+
+**上次已测范围。** B089 `2833f598d`、vLLM `2aa0802ddf`、onload_tests `93a38cbe31`、Lab `73a1a48362` 的 vLLM 回放。4 请求 frozen 的 gather_host p50 为 23.42 / 22.18 / 21.63 ms，Worker 映射 64 MiB 后为 10.72 ms。该组 p99 报告值为 38.47 ms，重跑须从样本核对指标。不是 P/D、SGLang 或真实模型结果。沿用 4,096 历史行、每页 64 行、每行 584 B、512 热槽、128 步、前 8 步预热及同轨迹。核对最初的集合和分位数定义。旧版映射增到 128 MiB 无稳定收益，映射与 RANGE_CACHE 互斥，异步封页深度 2 没有降低旧 gather_host。只有指出新瓶颈和反证指标后才重复这些实验。单页策略的当前版本也有新请求租约，不能当成旧二进制。
 
 ## 1　固定版本，隔离部署
 
@@ -11,18 +25,23 @@
 ```bash
 set -euo pipefail
 umask 077
-export WORK=$(mktemp -d "$PWD/hs-pd.XXXXXXXX")
+if [[ -z ${WORK:-} ]]; then export WORK=$(mktemp -d "$PWD/hs-pd.XXXXXXXX"); fi
 export ONLOAD="$WORK/onload_tests" VLLM="$WORK/vllm" SGLANG="$WORK/sglang"
 export LAB="$WORK/hisparse-lab" DS_B089="$WORK/ds-b089" RUN="$WORK/run"
 mkdir "$RUN"
-git clone --single-branch --branch codex/hisparse-extent-lease \
-  https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
+if [[ ! -e "$ONLOAD" ]]; then
+    git clone --single-branch --branch codex/hisparse-extent-lease \
+        https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
+fi
+if [[ -n ${ONLOAD_SHA:-} ]]; then
+    [[ $(git -C "$ONLOAD" rev-parse HEAD) == "$ONLOAD_SHA" ]] || exit 1
+fi
 export GUIDE="$ONLOAD/docs/compat/native-read" PD="$ONLOAD/docs/compat/pd-snapshot"
 git -C "$ONLOAD" rev-parse HEAD
 bash "$PD/checkout.sh" "$WORK"
 ```
 
-若任务附有 onload_tests 固定 SHA，先在新检出中核对并切到该 SHA。配套版本由 `$PD/checkout.sh` 固定。使用 HTTPS。记录五个仓库 SHA、工作树、构建参数、加载模块位置及库哈希。现场新目录不得删除上一轮基线。保留旧软件和旧原始结果供同机交替对照。控制协议新增 session sequence、PREPARE、DROP/TRIM 与 commit_grant。A、B 及全部 Python 和 C++ 客户端必须同时更新。核对实际加载的 so 与 worker 哈希，旧版本混用立即停止。
+若任务附有 onload_tests 固定 SHA，在新检出中先核对并切到该 SHA。仅第一次执行第 1 节。切换框架时复用同一 WORK 和 RUN，容量和配对实验只执行一次。配套版本由 `$PD/checkout.sh` 固定。使用 HTTPS。记录五个仓库 SHA、工作树、构建参数、加载模块位置及库哈希。现场新目录不得删除上一轮基线。保留旧软件和旧原始结果供同机交替对照。控制协议新增 session sequence、PREPARE、DROP/TRIM 与 commit_grant。A、B 及全部 Python 和 C++ 客户端必须同时更新。核对实际加载的 so 与 worker 哈希，旧版本混用立即停止。
 
 - 使用现场已验证的 `DS_LOCAL_LIBS_DIR/opensource_third_party` 离线依赖和 cp311 环境。构建入口 `cd "$DS_B089" && bash build.sh -M on -T on -X off -P on -j 2 -i on`。优先沿用已跑通的 B089 构建命令与链接依赖。先看可用内存和磁盘，再决定并发。确认 Worker 可执行文件在对应的 `site-packages/yr/datasystem/datasystem_worker`。
 - A 为 GPU 推理侧，B 为数据侧。沿用批准的隔离目录服务、认证、端口与启动参数，B089 用 `--etcd_address`。A/B 加 `--enable_urma=true --urma_register_whole_arena=true --native_read_pool_mb=1024`，容量按资源调整。B 只有在单一专用信任域获批后才启用 `--native_read_trusted_client=true`。保留一轮关闭授权的拒绝验证。确认 A 允许共享内存，B 真正持有对象。
@@ -52,13 +71,13 @@ GPU 架构 89 对应 4090D。根据实际设备调整。若依赖或模型不可
 
 ## 2　配置和首轮验收
 
-在现场创建仅本人可读的 `$RUN/base.json`。按 NR 原认证方式设置连接选项和实际端点，使用独立 namespace。示例不含真实环境信息。
+在现场创建仅本人可读的 `$RUN/base.json`。31521 是上轮独立集群示例，使用现场已确认属于本次任务的端口。按 NR 原认证方式设置连接选项和实际端点，使用独立 namespace。示例不含真实环境信息。
 
 ```json
 {
   "backend": "datasystem",
-  "local": {"host": "WORKER_A", "port": 31501},
-  "owner": {"host": "WORKER_B", "port": 31501},
+  "local": {"host": "WORKER_A", "port": 31521},
+  "owner": {"host": "WORKER_B", "port": 31521},
   "namespace": "dedicated-pd",
   "window_bytes": 16777216,
   "client_options": {"fast_transport_mem_size": 268435456},
@@ -137,52 +156,78 @@ python "$PD/run_cold.py" --config "$CONFIG" --steps 128 --rounds 3 \
 - `window_bytes` 至少容纳一组写入，建议专用测试用 16 MiB 以上以覆盖 E=256。A 侧客户端 transport pool、参与进程数、D RSS、可用 pinned DRAM、NUMA、B 最大分配尺寸都要核算。先做 `--policy all`，再做 `prefetch --budget-mib 128` 和 `lazy`。部分预绑定只限制准入，后续冷读仍会消耗额外 pin。
 - 固定请求数据和轨迹比较 `1/16/32/64/128/256`。主对照同一批次每个 rank 的摘要须相同。`adjacent` 测同父多切片，`scatter` 测首尾两端，`mixed` 测一个热点加两个滚动逻辑页，`cold` 以 128 页为步长保证每步首次碰到一个新父对象，仅 E≤128 且至少 128×steps 页。`cold` 与 `mixed` 单列。
 
+### 3A.1　先复现单页，再做 HSP3 / HSP4 配对
+
+`extent_decode.py` 对 A 上的 P 和 D 进程分开建连，B 上保存实际 KV。`--parallel-publish` 为每个请求启动独立 P，全部 P 建连后同时开始，全部发布结束后才启动 D。各 D 建连后同时领取，均 ACK 后才允许 P 退役。最后并发读 128 步、回收并检查残留。这里测的是两台主机上的 DS 存储与交接，没有运行两台主机上的模型引擎。对照组必须使用同样的进程结构。每组使用独立目录，不把未获授权的直读降级成代理。
+
 ```bash
 export DS_NATIVE_READ_WINDOW_KEYS=32768
+python -B "$PD/test_extent_decode.py"
 mkdir -m 700 "$RUN/extent"
-python "$PD/test_extent_decode.py"
-extent_trial() {
-    local mode=$1 extent=$2 mib=$3 n=$4 pattern=$5 policy=$6 trial=$7 cap=$8
-    local opts=()
-    if [[ $mode == client ]]; then
-        if (( ! ${#trusted[@]} )); then echo 'Client not authorized' >&2; return 0; fi
-        opts=(--trusted-client)
-        if [[ ${COMMIT_BIND:-0} == 1 ]]; then opts+=(--commit-bind); fi
-    fi
-    local tag="$mode-e$extent-m$mib-c$n-$pattern-$policy-$trial"
-    python "$PD/extent_decode.py" --config "$CONFIG" --mode "$mode" "${opts[@]}" \
-      --extent-pages "$extent" --concurrency "$n" --steps 128 --pattern "$pattern" \
-      --policy "$policy" --budget-mib 128 --mib "$mib" --max-live-mib "$cap" \
-      --output "$RUN/extent/$tag.json"
-}
-for mode in worker client; do
-    for e in 1 16 32 64 128; do
-        extent_trial "$mode" "$e" 64 2 mixed all smoke 140
-    done
+modes=(worker)
+if (( ${#trusted[@]} )); then modes+=(client); fi
+for mode in "${modes[@]}"; do
+    opts=()
+    if [[ $mode == client ]]; then opts=(--trusted-client); fi
+    python -B "$PD/extent_decode.py" --config "$CONFIG" --mode "$mode" "${opts[@]}" \
+        --parallel-publish --extent-pages 1 --mib 64 --max-live-mib 140 --concurrency 2 \
+        --pattern mixed --policy all --steps 128 --output "$RUN/extent/single-$mode.json"
+    bash "$PD/run_extent_pairs.sh" "$RUN/extent/small-$mode" "$CONFIG" 140 2 \
+        --mode "$mode" "${opts[@]}" --parallel-publish --extent-pages 64 --mib 64 \
+        --concurrency 2 --pattern mixed --policy all --steps 128
 done
-python "$PD/compare_extents.py" "$RUN"/extent/*.json >"$RUN/extent-smoke.jsonl"
+python -B "$PD/compare_extents.py" "$RUN"/extent/single-*.json \
+    "$RUN"/extent/small-*/*.json >"$RUN/extent-small.jsonl"
 ```
 
-继续以实机核定的上限设置 `CAP_MIB`。只有能容纳该档全量对象、既有负载和隔离余量时才运行对应档。未通过的单元保留 incomplete 输出和恢复凭证，先处理回收故障，再隔离失败文件，禁止重跑覆盖。下面实现首轮 10 GiB 对照。按实际内存和 CPU 空间将 `COHORTS` 从 1 逐档扩到 2、4、8、16 或更高。再在固定总历史约 10 GiB 下按 1×10240、2×5120、4×2560、8×1280、16×640 MiB 增加并发，区分容量瓶颈和并发开销。无法完成 10 GiB 时标明最大真实规模及约束。
+确认下列结果，再按第 3B、4 节做故障和框架检查，之后返回这里做真实容量实验。`--index-format hsp4` 映射到 SDK 的 `compact`，`hsp3` 映射到同名兼容格式。单页对照没有切片，实际是 HSP2，不传给 `--require-pairs`。
+
+1. `pd_hsp3_indexes` 或 `pd_hsp4_indexes` 每个 P 应为 1。HSP4 的 `extent_page_hashes / extent_page_hash_bytes / extent_page_hash_ns / pd_index_page_digest_bytes` 均为零。父对象摘要、提交确认和请求根校验必须保留。比较每个 rank 的实际条目、选中行、返回内容、WR/CQE、读窗口和授权释放。
+2. `pd_logical_holds=1`。E 相同时，HSP3 与 HSP4 的对象数、`pd_lease_objects`、全量预绑键数和传输字节应相同。`all` 下持续历史冷读要求无新 BIND 或 refresh。Client 每批读 RPC 为 0，Worker 仍有 A 端提交。第 64、128 步单列新对象首次访问，成功的 `commit_and_bind` 不应再补绑。
+3. `pairs.jsonl` 每一对都要通过 `compare_extents.py --require-pairs`。它检查计数、rank、轨迹摘要、每步字节和完成数，并检查索引减少量等于旧页摘要字节数。HSP4 行包含 `hsp4_minus_hsp3`。`order.txt` 为真实执行次序。任何不等、超时、泄漏或回退先定位，再换独立目录重跑，保留旧结果。
+
+### 3A.2　10 GiB 高并发主实验
+
+先核定 B 的有效数据容量、已锁定字节和键数、A 侧连接和窗口预算。`CAP_MIB` 只填写本轮允许使用的总 KV MiB，已剔除其他业务、对象头、索引、故障隔离与预留。授权窗口按进程，B 导出预算按全局核对。先设 `COHORTS=1`，通过后同一目录下只指定新增档，如 `COHORTS="2 4"`，有余量再扩展到 8、16、32 或更高。每档要复核峰值、健康度和释放。失败保留 `*.private`，停止加压，禁止覆盖输出。若切换到新的一轮须使用新的根目录。
 
 ```bash
-: "${CAP_MIB:?set the authorized KV budget after checking both Workers}"
+: "${CAP_MIB:?set the verified total KV budget in MiB}"
 export DS_NATIVE_READ_WINDOW_KEYS=327680
+pair_extent() {
+    local name=$1 mode=$2 mib=$3 n=$4 width=$5 pattern=$6 rounds=$7
+    shift 7
+    local opts=()
+    if [[ $mode == client ]]; then
+        (( ${#trusted[@]} )) || return 1
+        opts=(--trusted-client)
+    fi
+    local pages=$(( (mib * 1048576 + 37439) / 37440 ))
+    if (( n * (pages + 2) * 37440 > CAP_MIB * 1048576 ||
+          n * ((pages + width - 1) / width + 2) > 1048576 )); then
+        printf 'budget skip %s %s %s %s %s\n' "$name" "$mode" "$mib" "$n" "$width" >>"$RUN/skipped.txt"
+        return 0
+    fi
+    bash "$PD/run_extent_pairs.sh" "$RUN/extent/$name-$mode-m$mib-c$n-e$width-$pattern" \
+        "$CONFIG" "$CAP_MIB" "$rounds" --mode "$mode" "${opts[@]}" --parallel-publish \
+        --mib "$mib" --concurrency "$n" --steps 128 --extent-pages "$width" --pattern "$pattern" "$@"
+}
 for n in ${COHORTS:-1}; do
-    if (( n * 10241 > CAP_MIB )); then continue; fi
-    for e in 64 32 128 16 256 1; do
-        if (( n * ((286791 + e - 1) / e + 2) > 1048576 )); then continue; fi
-        for mode in worker client; do
-            extent_trial "$mode" "$e" 10240 "$n" mixed all first "$CAP_MIB"
-        done
+    for mode in "${modes[@]}"; do
+        pair_extent per-request "$mode" 10240 "$n" 64 mixed 4 --policy all
+        if (( n > 1 && 10240 % n == 0 )); then
+            pair_extent fixed-total "$mode" "$((10240 / n))" "$n" 64 mixed 2 --policy all
+        fi
     done
 done
-python "$PD/compare_extents.py" "$RUN"/extent/*.json >"$RUN/extent-first.jsonl"
 ```
 
-选两个有竞争力的粒度和同容量可行基线，按 AB/BA 轮转至少三次，补 `cold / adjacent / scatter`，再单独比较 `COMMIT_BIND=1`。每次给独立 trial 名称。比较 `generate_ns / write_ns / publish_ns / claim_ns / adopt_ns / reserve_ns / prepare_ns / ack_ns / lookup_ns / read_wall_ns / release_ns / seal_ns / close_ns / retire_ns`。`reserve_ns` 含票据落盘，原生计数放在 samples[].native，原生 read_ns 与 SDK read_wall_ns 不相加。主 READ 计时排除数据生成、校验、采样和释放。`cohort_ns` 包含校验、进程收尾和控制通信。P 顺序装入各请求，D 独立进程在 ACK、P finish 后同时开始持续读。此组验证容量与真实 DS 路径，不代表同一引擎的连续批处理、H2D、TTFT 或 TPOT。另以第 4 节实际页源补齐框架证据。
+- **固定单请求 10 GiB**，先做 E=64。286,791 页、4,482 个历史父对象，余下 7 页仍组成一个 Extent。每个请求 HSP4 应少 9,177,312 B 的页摘要。`measure_extents.py` 采用合成角色和 op_id，实际 `pd_index_bytes` 无需等于合成值 506,437 B。按实际 `pd_index_parts` 计分片，并另测读取 RPC，不能按分片个数推导 RPC 次数。
+- **固定总量约 10 GiB**，增加进程数，观察请求固定成本、CPU 抢占及连接竞争。不要与每请求 10 GiB 的结果合并。单页 10 GiB 用于容量允许时的独立对照。运行时间受限时，优先做同机配对、单请求、并发 2 以及最高可持续档，给出缺失档的具体资源约束。
+- **扩展实验**，选一个稳定的并发档 `C`。用 `pair_extent sweep "$mode" 10240 "$C" "$e" mixed 2 --policy all` 扫 `e=16 32 128 256`；再用 `pair_extent access "$mode" 10240 "$C" 64 "$pattern" 2 --policy all` 扫 `cold adjacent scatter`。用独立 name 分别试 `--policy lazy`、`--policy prefetch --budget-mib 128`。Client 另测 `--policy all --commit-bind`，此脚本只对 D 的新增页打开回授。所有组只在容量允许时执行。
+- **性能归因**，按 `write_ns / write_cpu_ns → publish_request_ns / owner_close_ns → claim_ns / adopt_ns / prepare_ns / ack_ns → retire_ns → lookup_ns / read_wall_ns / release_ns → close_ns / purge_ns` 报告。`write_ns` 含条目装配，扣除了合成数据生成。`handoff_ns` 排除凭证落盘及 RSS 采样，`handoff_cohort_ns` 包含这些以及控制管道。`publish_cohort_ns` 包含生成。不要把合成端到端值称为 TTFT 或 TPOT。
+- **内存归因**，分别记录序列化索引、P 写完和发布后、D adopt 后、预绑后、关闭和释放临时引用后相对各自 start 的 RssAnon 和 VmRSS、峰值、A/B Worker SHM、注册、pin 和对象数。必要时抽样 `smaps_rollup` 的 PSS，避免在多个进程重复计入共享页。索引变小不保证 RSS 同比例下降。分别给出每请求值及同一时刻的集群峰值。
+- 每组给出样本数、p50/p95/p99/max、每请求 CPU 时间及 CPU 秒/GiB。配对按相同 rank、轮次、模式、并发、E、输入和策略进行。小样本的 p99 接近最大值，报告各轮明细。不要平均各轮 p99。将 cold、稳态、封页和首批分开。画两组横轴为并发数的曲线，对比索引与 RSS、P 写入、发布、D 交接、冷读和退出。再固定并发画 E 的影响。
 
-检查 `pd_logical_holds=1`、`pd_lease_objects`、`pd_logical_pages / pd_index_objects / pd_index_bytes`、`read_prebind_keys / bytes`、`extent_read_plans`、`binds / rpc_calls / refreshes / rotations`、`wrs / completed`、`grant_clears / clear_rpc_calls`、`pd_unlink_retries`。分离 Worker 本地 READ RPC 和 BIND。每个所选 C4 行应为 584 B，跨页相邻段可合并。`all` 正常稳态 Client 读批新增 BIND、刷新和 RPC 为零，代理每批一次本地 RPC。没有写回授权时新封页首读另计。结束检查每个进程、A 和 B 的 pin、授权、隔离、引用和窗口都回到预期基线。`clear` 只在单组完全覆盖会话时强制验证，混合组验证最后持有者才撤销。
 
 ### 3B　异常会话和嵌套回收
 
@@ -207,8 +252,11 @@ if (( ${#trusted[@]} )); then
 fi
 for setting in 1-page 16-page 64-page 64-parent 128-parent; do
 export EXTENT="${setting%-*}" HISPARSE_PD_COLD_KIND="${setting#*-}"
+formats=(compact)
+if [[ $EXTENT == 64 ]]; then formats=(hsp3 compact); fi
+for fmt in "${formats[@]}"; do
 for case_name in "${cases[@]}"; do
-    export CASE="$case_name" FIELD_CONFIG="$RUN/$FRAMEWORK-$setting-$case_name.json"
+    export CASE="$case_name" INDEX_FMT="$fmt" FIELD_CONFIG="$RUN/$FRAMEWORK-$setting-$case_name-$fmt.json"
     python - <<'PY'
 import json,os,uuid
 from pathlib import Path
@@ -217,7 +265,7 @@ mode,policy=os.environ["CASE"].split("-")
 c.update(extent_pages=int(os.environ["EXTENT"]), native_read_mode=mode,native_read_trusted=mode=="client",
          native_read_prebind="all" if policy=="bind" else policy,
          native_read_prebind_bytes=max(32,int(os.environ["EXTENT"]))*37376 if policy=="prefetch" else 0,
-         native_commit_bind=policy=="bind",request_index_format="compact",
+         native_commit_bind=policy=="bind",request_index_format=os.environ["INDEX_FMT"],
          profile=True,namespace="pd-"+uuid.uuid4().hex)
 with open(os.environ["FIELD_CONFIG"],"x") as f:
     json.dump(c,f)
@@ -232,12 +280,15 @@ PY
     fi
 done
 done
+done
 )
 ```
 
 两个真实框架定向测试在 `page` 组使用 128 个历史页，每页 64 × 584 B。按 `(37*i)%128` 扫过历史，同时追加当前行。核对 128 批、257 行、两次封页，记录 `admitted / decoded / released`。Client 全量预绑加写回授权组应无新增 READ 或 BIND RPC。核对日志确实加载 B089、没有回退到替身。这组强制排空和逐字节核验只用于正确性。另跑独立计时组，检查 63/64/65、127/128/129 和异步排空前后的时延。比较 `HISPARSE_MERGE_TAILS=0/1`、尾页预算 0/1 MiB、异步深度 0/2，保持其他条件固定，冻结源页与追加场景分开报告。
 
 
+- E=64 的两种格式以 `prefill_sdk.pd_hsp3_indexes / pd_hsp4_indexes` 和页扫描量确认。比较相同的 `publish_pd_snapshot_ns` 和 `accept_pd_snapshot_ns`。vLLM 另给 `mirror_ns` 和 `admission_sdk`，分开列 Indexer 恢复、主 KV 本地重叠比对及首次绑定。SGLang 在真实 Worker 的 CPU 张量测试里记录同名快照耗时，主 KV 与 Indexer 仍要按层核对。异步提交和 GPU 完成分别计时。
+- vLLM 先在独立 CPU 替身测试中运行完整 `test_hisparse_pd.py`，清除 `HISPARSE_PD_CONFIG`、`HISPARSE_TEST_DEVICE`。再在实际框架补测 local_tokens 为 0、部分、全部。有本地重叠时区分同一对象、同父内容同偏移、错位及两个独立对象。记录只有旧页摘要/引用、按需受限读、窗口不足中止的次数和字节。检查 source 和 Indexer 各自的错配不会 ACK 或开放部分映射。两端内容一致但切分不同时，HSP4 可能新增重叠页读取，需报告准入收益反转的条件。若现有实机用例未走这些分支，补充现场用例后再标记通过。
 - `parent` 组使用 `128 × extent_pages` 页，每步进入一个不同的父对象。E=128 时仅主 KV 即 584 MiB，另留索引器、尾页和工作区。检查 `window_bytes >= 37376 × E`，核实 `logical_pages / history_objects / read_prebind_keys`。框架真实页源和容量测试分开报告。vLLM 大私有对象对照需关闭两端前缀缓存，另跑开启缓存的共享、复制和尾页对照。SGLang 用 `adopt`，对照 `copy` 时必须恢复 E=1。
 - vLLM 参照 `docs/design/hisparse.md` 末节。实际调用 Connector、Scheduler、KVCacheManager、Coordinator、PrefixWorker、SourceLayer。以上测试在同一进程打开两个 DS 连接，源页走真实设备。另执行该文件全部 CPU 用例，并复核设备专用的 `test_external_prefix_rejects_lazy_mirror_on_startup`、`test_residency_updates_persist_by_state_row`。有合适模型时，P、D 分进程，单 rank 文本 MLA，联合页源、staged、eager mirror、加载失败 fail、`hisparse_pd=true`。P 用独立票据与 `max_tokens=1`。D 接收原样回执和已生成首 token，检查无重复、无漏行，生成 128 步，对照单实例确定性输出。
 - SGLang 按 `test/manual/mem_cache/README.hisparse-native.md` 的 disaggregation 配置。上面 live_workers 测试为真实 DS 与 CPU 张量。另在可用的双引擎上对比 `copy/adopt`，保持既有 NIXL 或 Mooncake 交换辅助信息，单 rank CUDA DSA、不启用 Graph 或 draft。验证页对齐时原生空包、非对齐时至多一页兼容流量。日志只记录角色、字节和匿名样本号。
@@ -283,8 +334,9 @@ P/D 准入还需测索引大小随页数、层数和 rank 的增长，分别给�
 
 ## 6　定位、迭代与归档
 
-1. 优先检查预绑把多少耗时移入准入、封页回授是否减少读回、目的窗口是否重复注册、Client 发布与 READ 共用会话锁的等待、增量回收是否阻塞下一步。用同一进程相对单调时间关联 request、step、layer 和读取批号。分别统计 p50、p95、p99、最大值、样本数、每次配对差值及分布。按 `sum(gather_host_ns)/sum(ready_ns)` 计算阶段占比。不要把子阶段再加到父阶段。区分写回、计划、查表、bind、RPC、提交、CQ 等待、拆包、注册、GPU 提交与等待、attention 和回收。聚合计数无法给出逐步 p99，必要时在独立诊断版增加有界事件记录。
+1. 优先按同机配对的绝对耗时排序。写入阶段先分离页摘要、父对象摘要、普通确认、窗口拷贝与 Set。交接分离角色装配和排序、索引字节、回执检查、保活、PREPARE、恢复 Indexer 和本地重叠校验。检查压缩后是否仍由 Python entries、Page 对象或物理授权主导。对于稳态读，检查预绑把多少耗时移入准入、封页回授是否减少读回、目的窗口是否重复注册、Client 发布与 READ 共用会话锁的等待、增量回收是否阻塞下一步。用同一进程相对单调时间关联 request、step、layer 和读取批号。分别统计 p50、p95、p99、最大值、样本数、每次配对差值及分布。按 `sum(gather_host_ns)/sum(ready_ns)` 计算阶段占比。不要把子阶段再加到父阶段。区分写回、计划、查表、bind、RPC、提交、CQ 等待、拆包、注册、GPU 提交与等待、attention 和回收。聚合计数无法给出逐步 p99，必要时在独立诊断版增加有界事件记录。
 2. 将纯计时与采样分开。对最优组和退化组分别用 `perf stat` 记录 cycles、instructions、context-switches、cpu-migrations、page-faults、cache-misses。用 `perf record -g`、`report` 和 `annotate` 查热点函数与指令。根据现场权限选用 Arm SPE 采样访存、BPF/ftrace 关联 sched_switch、sched_wakeup、futex 和系统调用。分别采集推理进程、A/B Worker 和 CQ 线程的 on/off CPU、运行队列、NUMA、IRQ、CPU 迁移。GPU 用 CUDA Event 或可用时间线核验 copy、等待与计算重叠。标明采样扰动、权限、缺失指标与替代证据。
 3. 至少尝试三轮有证据支持的独立实验，或记录无进一步收益、硬件或时间限制。每轮先写假设、反证指标、控制变量，再在隔离分支改代码和补测试。正确性、丢包/故障、资源释放通过后再用独立样本配对复测。收益超过波动且无显著退化才保留。回退无效修改但保留负结果和补丁。最终在干净基线依次应用入选补丁，以未参与调参的轨迹和请求数复验，比较初始与最终组合。禁止向远端推送。
 4. 仅在现场本地归档。禁止向外传文件、上传日志或补丁，禁止提交 GitHub/GitCode。交付目录不超过 50 个纯文本文件，每个不超过 5,000 行。禁止二进制、压缩或编码包装、perf.data、密钥、内部地址、票据、裸指针和原始业务内容。不要直接复制运行目录。仅汇总文本，删除配置和原始路径，将多个运行的摘要合并为 JSONL。保留脱敏环境与版本、命令、开关、执行顺序、测试矩阵、逐组样本分母、摘要校验、分位数、分段计数、代表性逐步数据、最慢步骤及邻近窗口、热点原文摘录、负结果、补丁及基线 SHA、应用顺序、干净复测结果和文件摘要清单。原始大文件只留现场受控工作区。记录筛选算法与丢弃数，不能只交平均值或只留最快一组。
-5. 最后给出可复核的结论。哪些流程已经在 B089 真机生效，哪些仅在模拟中通过，哪些未运行。解释剩余 RPC、注册、复制、同步与长尾的具体调用点。给出每项改动对时延、CPU、读放大和内存的净影响，列出继续推进或回退的依据。
+5. 交付一份可读的索引，按“NR 复现、P/D 与授权、HSP3/HSP4、真实框架、故障、优化”标识每项证据、版本、复现命令、未测条件和失败原因。每组保留时间范围、轮次、样本数、关键计数差值、给定分位数附近的代表样本和最慢步骤。分开存放保留与回滚补丁、编译测试命令和复测结果。输出精简后核查文件数、行数、敏感字段和可重放性。
+6. 最后给出可复核的结论。哪些流程已经在 B089 真机生效，哪些仅在模拟中通过，哪些未运行。解释剩余 RPC、注册、复制、同步与长尾的具体调用点。给出每项改动对时延、CPU、读放大和内存的净影响，列出继续推进或回退的依据。

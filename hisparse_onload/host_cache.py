@@ -144,8 +144,15 @@ class HostPageCache:
 
     @staticmethod
     def _identity(scope, ref):
-        if type(ref.size) is not int or ref.size < 1 or not ref.key or not ref.digest:
-            raise ValueError("expected an immutable object key, positive byte size and digest")
+        if type(ref.size) is not int or ref.size < 1:
+            raise ValueError("expected a positive byte size")
+        if ref.digest is None and (parent := getattr(ref, "parent", None)) is not None:
+            if (not parent.key or not parent.digest or type(ref.offset) is not int
+                    or ref.offset % ref.size or not 0 <= ref.offset <= parent.size - ref.size):
+                raise ValueError("invalid immutable extent slice")
+            return id(scope), parent.key, parent.digest, ref.offset, ref.size
+        if not ref.key or not ref.digest:
+            raise ValueError("expected an immutable object key and digest")
         return id(scope), ref.key, ref.size, ref.digest
 
     def _unavailable(self, scope, identity):
@@ -284,6 +291,10 @@ class HostPageCache:
     def _reserve(self, scope, ref, prefetched):
         identity = self._identity(scope, ref)
         if self._unavailable(scope, identity):
+            return None
+        if self.fill_path == "dualreg" and getattr(ref, "parent", None) is not None:
+            # External cache fill accepts a whole object key, never a slice.
+            self._counts["slice_fill_bypasses"] += 1
             return None
         key = identity + (self._version(scope, ref),)
         if key in self._pages:
@@ -617,7 +628,7 @@ class HostPageCache:
                       "prefetch_submitted", "prefetch_completed", "prefetch_fill_bytes", "prefetch_useful_hits",
                       "prefetch_wasted_pages", "prefetch_wasted_bytes", "prefetch_useful_bytes", "prefetch_failures",
                       "prefetch_queue_bypasses", "prefetch_window_bypasses", "prefetch_cancelled",
-                      "capacity_bypasses", "pending_joins", "join_hits", "invalidated_fills",
+                      "capacity_bypasses", "slice_fill_bypasses", "pending_joins", "join_hits", "invalidated_fills",
                       "registered_fill_pages", "registered_fill_bytes", "cpu_copy_bytes", "quarantined_bytes",
                       "pipeline_submitted", "pipeline_failures", "pipeline_peak_active", "pipeline_window_bypasses")
             counts = {k: self._counts[k] for k in fields}

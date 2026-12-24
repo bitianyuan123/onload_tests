@@ -72,24 +72,28 @@ flowchart TB
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `1f9da616a0ac` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `d714d5c9a8b2` | 开发机兼容验证，基于上游 `d880fd19a` |
-| vLLM | `codex/hisparse-extent-lease` | `004e264cd7a0` | 联合页源与调度 |
-| SGLang | `codex/hisparse-extent-lease` | `f4b7e1ff19ec` | DSA disaggregation |
+| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `d13f645082f2` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `4cf2ffaad8cd` | 开发机兼容验证，基于上游 `d880fd19a` |
+| vLLM | `codex/hisparse-extent-lease` | `bd5b020ec476` | 联合页源与调度 |
+| SGLang | `codex/hisparse-extent-lease` | `e04e3d70f923` | DSA disaggregation |
 | hisparse-lab | `codex/hisparse-native-read` | `73a1a4836210` | 沿用既有回放器，无新增生产进程 |
 | onload_tests | `codex/hisparse-extent-lease` | 本文所在提交 | 共享适配、验证和现场任务 |
 
-### Extent 分支开发机验证
+### HSP4 开发机验证和现场断点
 
-| 验证范围 | B089 | 主线 | 证据边界 |
+`delivery-nr.log` 是最后一次现场回传。从请求根交接、预绑定与封页回授，到请求租约、Extent、HSP4，都没有后续 B089 实机数据。第 1 节的映射结果只能用作复现目标。精确比较先在相同版本上逐项开关，再用历史环境复跑验证是否回归。
+
+| 验证范围 | B089 | 主线 | 边界 |
 |---|---:|---:|---|
-| SDK `test_hisparse*.py` | 173 通过 | 172 通过 | 含 9 项切片与精确读取测试、模拟真实嵌套拒删和级联、争用及恢复 |
-| 原生会话 / Python 绑定 | 20 + 8 通过 | 20 + 8 通过 | CPU gtest、绑定替身。两版均对 Client、pybind、Worker Get、Publish、Worker 服务共 5 个编译单元进行 Neoverse N2、USE_URMA 语法检查 |
-| vLLM P/D 和 external_source | 69 通过 | 69 通过 | 每版另有 11 个子测试。真实类与 CPU 张量 |
-| SGLang | 70 通过 | 70 通过 | 每版跳过 1 项真 Worker 测试，Triton 解释执行 |
-| 共享读写、映射、流水和缓存 | 63 通过 | 63 通过 | 各跳过 2 项设备测试。含 C4 三页合并写，选中三行一次批读 1,752 B |
-| P/D 测试工具 / Lab 适配 | 11 + 8 通过 | 11 + 8 通过 | 含并发两个 D 进程、Client 与代理、控制计数替身。另有 3 项矩阵测试 |
-| 10 GiB 等价控制面 | 6 种粒度 | 6 种粒度 | [容量表和复现口径](pd-extents.md)。合成索引和原生会话表，未运行真实 10 GiB 载荷 |
+| SDK 的 `test_hisparse` 与 `test_hisparse_extents` | 177 通过 | 176 通过 | HSP3/HSP4、孔洞、错误步长、角色、生命周期、嵌套回收、异常与内容校验 |
+| `test_commit_and_bind` | 8 通过 | 8 通过 | Python KVClient，底层绑定替身。未重编 C++ 或 wheel |
+| vLLM P/D 和 external_source | 83 通过 | 83 通过 | 各另有 11 子测试。混合格式、重叠页、错位、错内容、Indexer 与窄窗口回滚 |
+| SGLang | 71 通过 | 71 通过 | 各跳过 1 项双 Worker。真实类、CPU 张量、Triton 解释执行 |
+| 缓存和适配层 | 82 通过 | 82 通过 | 各跳过 2 项 CUDA。含作用域、切片身份、映射和普通对象注册 |
+| P/D 工具和矩阵 | 11 + 3 通过 | 11 + 3 通过 | 两个并发请求、串行或并发 P、两条 READ、配对断言和失败样本 |
+| 10 GiB 等价索引 | 506,437 B | 506,437 B | E=64，HSP3 均为 9,683,749 B。另有 [36.56 MiB 字节实测](pd-extents.md)，两种口径不得合并 |
+
+另以两版各自的上一版 Extent SDK 与新 SDK 做跨版本验证。旧 P → 新 D，以及新 P 显式写 HSP3 → 旧 D，均可完成混合切片与独立尾页交接、P 退役后取数及最终回收。旧 D 不接受 HSP4。上一版原生 C++ 编译和会话验证记录沿用原提交，未据此认定本轮真机通过。
 
 从逐键增加逻辑引用改为只持有一个根 GRef。`measure_index.py` 当前 2,048 个物理对象的 adopt 实测为 1 个 retain 键、2,051 个存在性检查键，含 gate、live 和 root。B089 用大小查询，主线用 exist。授权和校验仍按物理对象增长。第 4 节保留旧分支逐页持有的基线数据，不应用于本次回收协议。
 

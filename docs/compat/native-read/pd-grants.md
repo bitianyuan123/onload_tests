@@ -111,7 +111,7 @@ classDiagram
 | 每个 role `>IBQQII32s` | 域序号、data/data2/data3 编号、对象大小、校验块长、role/op 字节数、内容摘要 | 随后读取 UTF-8 role、op_id 和 data2 原始分块摘要。按原来的标识和完整性算法重建键 |
 | 外层分片 | 每片不超过 1 MiB，且每片至多依赖 10,000 个不同对象 | 根核验所有片拼接的摘要。检查长度、类型、重复角色、尾随数据、来源和重新生成的引用 |
 
-`request_index_format="compact"` 为默认写法。若 D 仍是旧版，先用 `"json"`，再升级 D，最后切换 P。元数据使用紧凑格式不改变原来的授权协议，不能用旧 Worker 验证新增预绑定或封页回授。
+`request_index_format="compact"` 为默认写法。无切片时才可使用旧单页 `"json"` 方案。存在切片时默认 HSP4，旧 Extent 读者须让新写端用 `"hsp3"`。先升级 D 及回收端，最后切换 P。元数据使用紧凑格式不改变原来的授权协议，不能用旧 Worker 验证新增预绑定或封页回授。
 
 
 ## 3　实现设计与接口协作
@@ -291,14 +291,14 @@ stateDiagram-v2
 
 | 模块 | 入口 |
 |---|---|
-| 紧凑索引序列化与键重建 | [hisparse.py · L4040](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L4040) |
-| ACK 前按角色选择对象 | [hisparse.py · L3918](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L3918) |
-| 同一私有域的封页与撤销 | [hisparse.py · L3394](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L3394) |
-| NativeReadRequestPb 和 NativeReadGrantPb | [object_posix.proto · L167](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/protos/object_posix.proto#L167) |
-| PrepareNativeReads 与 PullNativeRanges | [object_client_impl.cpp · L3396](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/client/object_cache/object_client_impl.cpp#L3396) |
-| PublishAndBind 确认与补偿 | [object_client_impl.cpp · L4651](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/client/object_cache/object_client_impl.cpp#L4651) |
-| A 代理冷键定位 | [worker_oc_service_get_impl.cpp · L292](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L292) |
-| B 对已提交内容做校验并尝试导出 | [worker_oc_service_publish_impl.cpp · L431](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/worker/object_cache/service/worker_oc_service_publish_impl.cpp#L431) |
-| 原池 pin 与序号复核 | [native_read_exports.h · L50](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/worker/object_cache/native_read_exports.h#L50) |
-| vLLM 过滤本机前缀和已恢复的索引 | [request_handoff.py · L354](https://github.com/bitianyuan123/vllm/blob/004e264cd7a09a700f6661eababa495fac1f23c7/vllm/v1/hisparse/request_handoff.py#L354) |
-| SGLang 按层安装继承页 | [hisparse_datasystem_handoff.py · L468](https://github.com/bitianyuan123/sglang/blob/f4b7e1ff19ecf839d110a275bbb44072e5a3f37e/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L468) |
+| 紧凑索引序列化与键重建 | [hisparse.py · L4074](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L4074) |
+| ACK 前按角色选择对象 | [hisparse.py · L3952](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L3952) |
+| 同一私有域的封页与撤销 | [hisparse.py · L3428](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L3428) |
+| NativeReadRequestPb 和 NativeReadGrantPb | [object_posix.proto · L167](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/protos/object_posix.proto#L167) |
+| PrepareNativeReads 与 PullNativeRanges | [object_client_impl.cpp · L3396](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/client/object_cache/object_client_impl.cpp#L3396) |
+| PublishAndBind 确认与补偿 | [object_client_impl.cpp · L4651](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/client/object_cache/object_client_impl.cpp#L4651) |
+| A 代理冷键定位 | [worker_oc_service_get_impl.cpp · L292](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L292) |
+| B 对已提交内容做校验并尝试导出 | [worker_oc_service_publish_impl.cpp · L431](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/worker/object_cache/service/worker_oc_service_publish_impl.cpp#L431) |
+| 原池 pin 与序号复核 | [native_read_exports.h · L50](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/worker/object_cache/native_read_exports.h#L50) |
+| vLLM 过滤本机前缀和已恢复的索引 | [request_handoff.py · L415](https://github.com/bitianyuan123/vllm/blob/bd5b020ec4763d8e6ee299d4000a66f0d974cf3b/vllm/v1/hisparse/request_handoff.py#L415) |
+| SGLang 按层安装继承页 | [hisparse_datasystem_handoff.py · L472](https://github.com/bitianyuan123/sglang/blob/e04e3d70f92330e53c614b4f0da3801b29819687/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L472) |

@@ -2,137 +2,269 @@
   "ds-b089": [
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp2",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 1,
       "objects": 286791,
       "index_bytes": 25302244,
-      "pack_ns": 493594984,
-      "unpack_ns": 1173273952,
-      "process_peak_kib": 524164
+      "pack_ns": 467917689,
+      "unpack_ns": 1141815677,
+      "process_peak_kib": 529676
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 16,
       "objects": 17925,
       "index_bytes": 11213762,
-      "pack_ns": 449486237,
-      "unpack_ns": 243676300,
-      "process_peak_kib": 183972
+      "pack_ns": 449291976,
+      "unpack_ns": 232488261,
+      "process_peak_kib": 184996
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 16,
+      "objects": 17925,
+      "index_bytes": 2036450,
+      "pack_ns": 398533386,
+      "unpack_ns": 209930846,
+      "process_peak_kib": 152220
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 32,
       "objects": 8963,
       "index_bytes": 10191111,
-      "pack_ns": 387382312,
-      "unpack_ns": 86613878,
-      "process_peak_kib": 163420
+      "pack_ns": 411723309,
+      "unpack_ns": 77626031,
+      "process_peak_kib": 164068
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 32,
+      "objects": 8963,
+      "index_bytes": 1013799,
+      "pack_ns": 349227725,
+      "unpack_ns": 65996186,
+      "process_peak_kib": 144680
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 64,
       "objects": 4482,
       "index_bytes": 9683749,
-      "pack_ns": 537709481,
-      "unpack_ns": 71643934,
-      "process_peak_kib": 152500
+      "pack_ns": 369337086,
+      "unpack_ns": 39301161,
+      "process_peak_kib": 153364
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 64,
+      "objects": 4482,
+      "index_bytes": 506437,
+      "pack_ns": 321704649,
+      "unpack_ns": 32058349,
+      "process_peak_kib": 141288
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 128,
       "objects": 2241,
       "index_bytes": 9430011,
-      "pack_ns": 338731985,
-      "unpack_ns": 23411939,
-      "process_peak_kib": 149324
+      "pack_ns": 349534160,
+      "unpack_ns": 21136327,
+      "process_peak_kib": 148960
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 128,
+      "objects": 2241,
+      "index_bytes": 252699,
+      "pack_ns": 300649610,
+      "unpack_ns": 15528580,
+      "process_peak_kib": 137184
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 256,
       "objects": 1121,
       "index_bytes": 9303199,
-      "pack_ns": 371941599,
-      "unpack_ns": 22300153,
-      "process_peak_kib": 158756
+      "pack_ns": 350156096,
+      "unpack_ns": 11516867,
+      "process_peak_kib": 157276
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 256,
+      "objects": 1121,
+      "index_bytes": 125887,
+      "pack_ns": 304762849,
+      "unpack_ns": 7780440,
+      "process_peak_kib": 136292
     }
   ],
   "ds-mainline": [
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp2",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 1,
       "objects": 286791,
       "index_bytes": 25302244,
-      "pack_ns": 488554414,
-      "unpack_ns": 1215077310,
-      "process_peak_kib": 525156
+      "pack_ns": 525703504,
+      "unpack_ns": 1208376551,
+      "process_peak_kib": 529604
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 16,
       "objects": 17925,
       "index_bytes": 11213762,
-      "pack_ns": 582681497,
-      "unpack_ns": 374316708,
-      "process_peak_kib": 183908
+      "pack_ns": 462549175,
+      "unpack_ns": 239641276,
+      "process_peak_kib": 184976
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 16,
+      "objects": 17925,
+      "index_bytes": 2036450,
+      "pack_ns": 392684744,
+      "unpack_ns": 208249283,
+      "process_peak_kib": 152232
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 32,
       "objects": 8963,
       "index_bytes": 10191111,
-      "pack_ns": 578713685,
-      "unpack_ns": 137689983,
-      "process_peak_kib": 163588
+      "pack_ns": 405880776,
+      "unpack_ns": 79364163,
+      "process_peak_kib": 163996
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 32,
+      "objects": 8963,
+      "index_bytes": 1013799,
+      "pack_ns": 345733082,
+      "unpack_ns": 65542826,
+      "process_peak_kib": 144768
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 64,
       "objects": 4482,
       "index_bytes": 9683749,
-      "pack_ns": 363096172,
-      "unpack_ns": 46883857,
-      "process_peak_kib": 152460
+      "pack_ns": 367434309,
+      "unpack_ns": 41991329,
+      "process_peak_kib": 153256
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 64,
+      "objects": 4482,
+      "index_bytes": 506437,
+      "pack_ns": 331480934,
+      "unpack_ns": 31809074,
+      "process_peak_kib": 141088
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 128,
       "objects": 2241,
       "index_bytes": 9430011,
-      "pack_ns": 515116363,
-      "unpack_ns": 40122175,
-      "process_peak_kib": 149392
+      "pack_ns": 348320576,
+      "unpack_ns": 20242026,
+      "process_peak_kib": 148944
     },
     {
       "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 128,
+      "objects": 2241,
+      "index_bytes": 252699,
+      "pack_ns": 303140025,
+      "unpack_ns": 15625167,
+      "process_peak_kib": 137128
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp3",
       "logical_pages": 286791,
       "logical_bytes": 10737455040,
       "extent_pages": 256,
       "objects": 1121,
       "index_bytes": 9303199,
-      "pack_ns": 318446177,
-      "unpack_ns": 14278368,
-      "process_peak_kib": 158452
+      "pack_ns": 334184455,
+      "unpack_ns": 10939951,
+      "process_peak_kib": 157348
+    },
+    {
+      "source": "cpu-codec-only",
+      "index_format": "hsp4",
+      "logical_pages": 286791,
+      "logical_bytes": 10737455040,
+      "extent_pages": 256,
+      "objects": 1121,
+      "index_bytes": 125887,
+      "pack_ns": 290468063,
+      "unpack_ns": 7668333,
+      "process_peak_kib": 136212
     }
   ]
 }

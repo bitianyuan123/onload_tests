@@ -61,6 +61,14 @@ class TestHostPageCache(unittest.TestCase):
         self.assertEqual(cache.stats()["cold_hint_bypasses"], 1)
         self.assertEqual(scope.reads, 0)
 
+    def test_digestless_identity_requires_an_immutable_parent_and_valid_bounds(self):
+        cache, scope = self.make(), Scope()
+        ordinary = Ref("a", digest=None)
+        for ref in (ordinary, SimpleNamespace(size=4, offset=0, parent=ordinary, digest=None),
+                    SimpleNamespace(size=4, offset=8, parent=Ref("extent", size=8), digest=None)):
+            with self.assertRaises(ValueError):
+                cache.try_acquire(scope, ref)
+
     def test_immutable_page_identity_and_held_slots(self):
         cache = self.make()
         owner, other = Scope(), Scope()

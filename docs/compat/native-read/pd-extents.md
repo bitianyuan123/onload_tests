@@ -52,7 +52,7 @@ classDiagram
     parent
     offset
     size
-    digest
+    digest_optional_HSP3
   }
   class ObjectRef {
     key
@@ -88,16 +88,83 @@ classDiagram
 |---|---|---|
 | B 的 DS 对象和 Master 元数据 | `pd-root(ticket) → {digest, parts, sources}`，`pd-index(ticket,i) → bytes` | P 校验所有对象后以 NX 写入。分片依赖父对象，根依赖分片。分片上限 1 MiB，每条依赖列表最多 10,000 键 |
 | DS 控制记录 | `pd-gate → claimant/session`，`pd-live → gate` 并依赖 root，`pd-end → acked/aborted`，另有 reservation、retired、released、collector、collected | 固定写入端，按原票据和代次确认决定。live 防止客户端掉线、根 GRef 自动撤销时过早级联删除 |
-| P 的私有 SDK | `_extents[parent] → (page_bytes,digests,live_mask)` | 摘要按槽连续存放，位图保护兄弟切片，最后一页才能 discard 父对象。写租约与登记期间持有操作引用 |
-| D 的 SDK | `_SliceTable._axes[(prefix,suffix)] → (starts,runs)`，`_singles[name] → ref` | 二分定位序号所在区间，按需返回 PageSlice。`_SlicePermissions.parents` 验证父引用、起始偏移、步长和摘要。单独导入一页不会给 SDK 用户整段读取权 |
+| P 的私有 SDK | `_extents[parent] → (page_bytes,digests,live_mask)` | HSP4 的 digests 为 None，HSP3 按槽保留摘要。位图保护兄弟切片，最后一页才能 discard 父对象。写租约与登记期间持有操作引用 |
+| D 的 SDK | `_SliceTable._axes[(prefix,suffix)] → (starts,runs)`，`_singles[name] → ref` | 二分定位序号所在区间，按需返回 PageSlice。`_SlicePermissions.parents` 验证父引用、起始及结束偏移、步长和对齐。单独导入一页不会给 SDK 用户整段读取权 |
 | D 的框架 | vLLM `SourceLayer.pages[block] → Page`，SGLang `state.pages` 的层页映射 | 本机安装之后命中普通字典。页引用可为 ObjectRef、PageSlice 或本机尾页。失效、层号、有效行和目标槽由框架控制 |
 | Client / A / B | `bindings[key]`、`proxyKeys`、`sessions_[principal + session][key]` | 哈希查找。原生授权按物理 key 唯一，`GrantSets` 共享稳定的键节点和引用计数。B 记录实例、版本、地址与 pin |
 
-### HSP3 序列化
+### HSP4 索引和升级顺序
 
-无切片时沿用 HSP2 或 JSON。存在切片要求 compact，`HSP3` 头包含内部 HSP2 长度和区间目录长度。HSP2 为每个唯一私有父对象保留一次完整物理引用，单独公开页和尾页仍保留自己的角色。目录中的每个连续区间记录五个大端 32 位整数，依次为父序号、起始角色名长度、父内字节偏移、物理页步长和页数。后跟 UTF-8 角色名与每页 32 B 的 SHA-256，用于本机前缀、索引器内容比对。读取时验证长度、父对象归属、页界限、重复逻辑角色、摘要与根一致性。
+一次请求可以同时引用公共对象、私有尾页和多个私有 Extent。SDK 只为实际存在的切片写目录。P、D 和离线回收端共享编码规则，Worker 继续管理不可变对象和嵌套引用。
 
-例如 `source/L/17` 或 `17/kv2` 各自确定变化的十进制序号。区间首序号为 16，首偏移为 0，步长 37,440 B，查询第 17 页得到 `offset=37440`。不连续角色产生多个区间。`PageSlice.key` 是进程内缓存标识，送往 DataSystem 的始终是 `parent.key`。框架每页仍有页项，P 装配 entries 仍是 O(逻辑页数)，D 的范围目录按区间增长，摘要仍按页增长。该格式缩小了重复物理描述信息，不能消除所有逐页成本。
+| P 的 `request_index_format` | 条件 | 实际写入 | D 的行为 |
+|---|---|---|---|
+| `compact`，默认 | 至少一个切片 | HSP4 | 按角色区间还原 `PageSlice(parent,offset,size)`，`digest=None` |
+| `hsp3` | 至少一个切片 | HSP3 | 区间后保留每页 32 B 摘要，可与上一版 Extent SDK 互通 |
+| `compact` 或 `hsp3` | 没有切片 | HSP2 | 普通 ObjectRef。只配置 `extent_pages` 不保证发生合并 |
+| `json` | 仅 `extent_pages=1` | format 1 | 保留单页兼容性 |
+
+先升级 D、清理进程和适配层，再把 P 切到默认编码。旧 D 不能解析 HSP4。滚动升级期间让新 P 明确写 `hsp3`，旧 P 保持原配置。已有请求的根摘要绑定全部索引字节，不能用同一 ticket 换格式重试。回退时先让新请求写 HSP3，保留能读 HSP4 的进程至旧票据排空。升级 NR 到当前版另涉及原生会话协议，必须一起替换两端 Worker 和 Client。
+
+```text
+header       >4sII    magic, len(parent_index), len(directory)
+parent_index HSP2     metadata, source_scopes[], physical_refs[]
+directory    repeat   >IIIII  parent_no, role_bytes, offset, stride, count
+                     UTF-8   first_role
+                     HSP3    count * 32 bytes
+                     HSP4    next run or end
+```
+
+例如 `source/L/17` 所在区间的起始角色是 `source/L/16`，首偏移 0，步长 37,440 B，页数 16。`_find` 按角色轴二分，计算 `i=17-16`，`offset=0+i*37440`。`__contains__` 和 `parent_for` 只查区间。`__getitem__` 按需构造切片，HSP4 跳过页摘要解码。逻辑角色不得重复，允许多个角色引用同一切片。`PageSlice.key` 仅用于本机，DS 始终接收 `parent.key`。
+
+```mermaid
+flowchart TD
+  R["claim.shards[role]"] -->|"_find · ordinal - first"| S["parent, offset, stride"]
+  S -->|"_check_ref · parent + bounds + stride"| A{"allowed?"}
+  A -->|"false"| F["ValueError"]
+  A -->|"true"| I["_requested_intervals"]
+  I -->|"offset + row_range"| P["_slice_reads · group by scope and parent"]
+  P -->|"_acquire_sparse_reads"| L["ReadLease.view"]
+```
+
+`_SlicePermissions` 对同一父对象可保留多段不连续授权。每段要求 `size == stride`、`offset >= start`、`offset + size <= start + count*stride` 且相对偏移整除步长。禁止从一个区间跨越空洞，禁止将切片升级成整父读取权。HSP3 额外比对已登记摘要。P 还检查 `live_mask`。HSP4 中，另一个已授权的合法偏移代表另一页。调用者必须根据已校验的角色表取引用，范围检查本身无法识别调用者想要哪个角色。框架仍校验层、布局、序号、有效行和目标槽。
+
+### 准入时如何复用 D 已有的数据
+
+```mermaid
+flowchart TD
+  A["HandoffPlan.local_tokens"] -->|"q * rows >= local_tokens"| B["install imported ref"]
+  A -->|"q * rows < local_tokens"| C["check valid, size and layout"]
+  C -->|"source"| D{"same immutable bytes?"}
+  D -->|"same ref or equal parent digest, size and offset"| E["reuse local source"]
+  D -->|"unknown"| F["matches_sources · _content_digests"]
+  C -->|"indexer"| G["_index_batches · pack local bytes"]
+  G -->|"claim.shards[role]"| F
+  F -->|"stored digest or scoped acquire_reads"| H{"equal?"}
+  H -->|"no or read failed"| J["abort and drain"]
+  H -->|"yes"| E
+  B -->|"gather_scoped for missing indexers"| K["prepare_native_reads"]
+  E -->|"all roles verified"| K
+  K -->|"ack"| L["publish SourceLayer.pages"]
+```
+
+- vLLM 的 `_prepare` 先核对布局、长度、有效行。相同引用可以直接复用。两个切片父对象内容摘要、父长度、切片偏移和大小全部相同也可直接复用。只有父摘要相同而偏移不同，仍需比较实际页内容。`None == None` 不构成匹配依据。
+- 无法判定的**重叠页**使用已有页摘要，或在受限作用域内按父对象和读窗口分批 `acquire_reads`，仅为这次比较临时计算内容摘要，释放读租约后再继续。source 每组最多 256 页。Indexer 单独按布局打包 D 的已有字节后与 P 比较。公共前缀的 `_matches_local` 也复用源页比较逻辑。窗口不足以完成要求的整对象校验时安全失败。无重叠的主 KV 无需为比对而取回，未命中的 Indexer 仍需恢复。
+- 对比成本可能随重叠比例上升。若频繁交接两份独立生成且切分不同的长前缀，HSP3 的预存摘要可能更省时间。必须拆开统计 P 端节省和 D 端增加的 CPU、读取字节、首次 BIND 与等待。无需把准入时的比较放到每一步 READ。
+- SGLang 的 adopt 按角色校验页宽，直接向尚未发布的请求状态安装 KV 引用，恢复 Indexer、预绑定后 ACK。公共前缀内容校验继续执行。失败时状态不会交给 attention。
+- `HostPageCache` 使用作用域、父对象身份、偏移、大小和读版本。仅支持完整对象的外置双注册填充遇切片时绕回受限读，记录 `slice_fill_bypasses`。原生直读和代理 READ 的预注册与读租约不变。
+
+### 校验、性能计数和边界
+
+| 阶段 | 保留的检查 | 观察项 |
+|---|---|---|
+| `_seal_extent` | HSP4 省掉逐页扫描。`_payload_ref` 的父摘要、普通提交确认或 Worker `VerifyCommit` 保留 | `extent_page_hashes / extent_page_hash_bytes / extent_page_hash_ns` 分别为次数、扫描的 KV 字节与耗时。父对象另看 `write_checksum_ns / write_confirm_ns` |
+| `publish_request / claim_request` | 不可变回执、索引根摘要、角色唯一、区间和授权。分片每批最多读取 32 个 | `pd_hsp3_indexes / pd_hsp4_indexes` 统计编码次数，`pd_index_page_digest_bytes` 是目录内摘要占用，`pd_index_bytes / pd_index_parts` 是总字节和分片数。按调用前后差值看，重试会再次计入编码 |
+| `standard` 局部 READ | 区间、长度、授权版本和完成。等长错误内容可能无法检出。读满父对象时校验其摘要 | `exact_bytes / verified_bytes`、WR、完成数、授权和 RPC |
+| `strict / sample` | 依旧按块验证或抽中后校验整个父对象 | 单列扩大后的读取字节和窗口需求 |
+
+P 仍要为每个逻辑角色组装 entries，D 的框架仍有逐页映射。HSP4 消除了随页数增长的**摘要列**，目录空间按连续区间和物理对象增长。碎片化角色、跨层与跨分片会增加区间数。物理授权数、原生会话表和 B 的保活字节不会因为更换索引编码而减少。
+
 
 ## 3　首次写入与交接
 
@@ -136,7 +203,7 @@ sequenceDiagram
 |---|---|---|---|
 | `SourceLayer.mirror → _extent_groups` | 源张量、镜像 runs、请求到目标块的关系 | 按请求区分新写满的块。重叠归属、已存在块、部分行退出合并 | 一组完整页。写入原布局，页序由逻辑角色恢复 |
 | `PageTransfer.write_extent` | `op_id, src_tensor, src_layout, dst_layout, page_pairs, page_bytes, stream` | 检查每页目标行完备且无冲突。把第 t 页目标行 i 变成 `t*page_rows+i`，一次 `write_blocks` 直写预留窗口，`wait` 后提交 | `tuple[PageSlice]`。未确认排空时隔离窗口。同步等待和提交仍有开销 |
-| `_PrivateStore.commit_extent` | WriteLease、页步长 | 计算切片摘要，复用现有提交、回执与丢答查询，再登记位图 | 不可变父引用与切片。原始字节已在窗口时无需额外拼接 |
+| `_PrivateStore.commit_extent` | WriteLease、页步长 | 默认只为父对象计算内容摘要，复用提交、回执与丢答查询，再登记位图 | 不可变父引用与切片。原始字节已在窗口时无需额外拼接 |
 | `PrivateRequest.put_extent` | `op_id, pages` | 把已在主机上的等长页拷入连续写窗口，调用同一封存逻辑 | 用于已打包的索引器和容量测试。此路径有主机拷贝 |
 | `publish_request` | `role → (store, ref)` 与 prompt、布局、代次 | `_SliceTable.pack → _RequestIndex.encode`。锁定来源，复核切片，确认父对象，冻结源，先分片后根 | 只发布索引与依赖。已独占且已封存的历史移交时免复制 |
 | `claim_request → adopt` | ticket、claimant、expected_metadata | 校验根和分片，重建目录，竞争 gate，创建 live，持有一个根引用，批量校验物理对象存在性 | D 获受限 reader。单 GRef 仍有一次 O(父对象数) 准入校验 |
@@ -234,24 +301,39 @@ pd-live → pd-root → pd-index[i] → private parent / receipt → intent
 
 ## 6　10 GiB 容量验证和选型
 
-开发机执行两种独立实验。`measure_extents.py` 按 286,791 个 C4 逻辑页生成合成标识，走真实 HSP2/HSP3 编解码，校验边界和抽样页，未分配 10 GiB KV。`extent_memory.cpp` 用真实 Session、GrantSets、protobuf 和合成授权，通过 glibc `mallinfo2` 差值估算 Client 侧控制表堆占用。两个实验的角色名、操作 ID、摘要和作用域取法固定，用于比较不同粒度。以下为单请求单层连续序号、单私有域的合成结果。
+开发机执行两种独立实验。`measure_extents.py` 按 286,791 个 C4 逻辑页生成合成标识，走真实 HSP2/HSP3/HSP4 编解码，校验边界和抽样页，未分配 10 GiB KV。`extent_memory.cpp` 用真实 Session、GrantSets、protobuf 和合成授权，通过 glibc `mallinfo2` 差值估算 Client 侧控制表堆占用。两个实验的角色名、操作 ID、摘要和作用域取法固定，用于比较不同粒度。以下为单请求单层连续序号、单私有域的合成结果。
 
-| 每对象页数 | 物理键 | 索引字节 | B089 Client 两张表 MiB | 模拟 BIND 入参和应答 MiB |
-|---:|---:|---:|---:|---:|
-| 1 | 286,791 | 25,302,244 | 262.18 | 82.320 |
-| 16 | 17,925 | 11,213,762 | 16.44 | 5.162 |
-| 32 | 8,963 | 10,191,111 | 8.19 | 2.590 |
-| 64 | 4,482 | 9,683,749 | 4.10 | 1.299 |
-| 128 | 2,241 | 9,430,011 | 2.06 | 0.650 |
-| 256 | 1,121 | 9,303,199 | 1.06 | 0.325 |
+| 每对象页数 | 物理键 | HSP3 索引 B | HSP4 索引 B | B089 Client 两张表 MiB | 模拟 BIND 入参和应答 MiB |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 286,791 | 25,302,244 | 25,302,244 | 262.18 | 82.320 |
+| 16 | 17,925 | 11,213,762 | 2,036,450 | 16.44 | 5.162 |
+| 32 | 8,963 | 10,191,111 | 1,013,799 | 8.19 | 2.590 |
+| 64 | 4,482 | 9,683,749 | 506,437 | 4.10 | 1.299 |
+| 128 | 2,241 | 9,430,011 | 252,699 | 2.06 | 0.650 |
+| 256 | 1,121 | 9,303,199 | 125,887 | 1.06 | 0.325 |
 
-前一版相同 C++ 探针在每页一键时两表约 332.17 MiB。共享长键节点后降到 262.18 MiB，再按 64 页聚合降到 4.10 MiB。两版 SDK 的索引长度相同。64 页时索引仍有 9,177,312 B 的页摘要，继续加大粒度对索引改善趋缓。框架按层、分片、请求、写入批和作用域分组，还要恢复索引器并处理尾页。工程容量按 `Σ ceil(n_group / E_effective) + singles` 估算，真实值读 `pd_index_objects`、`read_prebind_keys` 及 `resident_keys`。表格没有包含框架 Page、DS 对象头、B 的 pin、注册内存、IPC 和网络协议封装，更没有测量 GPU 延迟。
+单页行两列均为 HSP2。E=64 时，最后一组有 7 页，所有逻辑页都在切片目录中。两版 SDK 实测均从 **9,683,749 B 降至 506,437 B**，恰好减去 `286791 × 32 B`。按当前 1 MiB 和依赖上限计算，示例中分片数由 10 减至 1。同一批 Get 最多读取 32 片，不能据此推导少了 9 次 RPC。若有单页余数，其独立对象仍保存父摘要。实际业务的对象 ID、角色名及布局会影响绝对长度。
+
+前一版相同 C++ 探针在每页一键时两表约 332.17 MiB。共享长键节点后降到 262.18 MiB，再按 64 页聚合降到 4.10 MiB。两版 SDK 的索引长度相同。HSP4 在本例省去 9,177,312 B 页摘要。E=64 的原生控制表仍约 4.10 MiB，不能把索引节省量当作总内存降幅。框架按层、分片、请求、写入批和作用域分组，还要恢复索引器并处理尾页。工程容量按 `Σ ceil(n_group / E_effective) + singles` 估算，真实值读 `pd_index_objects`、`read_prebind_keys` 及 `resident_keys`。表格没有包含框架 Page、DS 对象头、B 的 pin、注册内存、IPC 和网络协议封装，更没有测量 GPU 延迟。
 
 **选择方法。** 先测 32 和 64 页，比较单页、16、128、256 页。每次只取 1 行时，64 页对象的锁定字节可达 2,396,160 B，理想传输仍为 584 B。若准入和撤销主导、前缀很长且连续，提高粒度有利。若预算小、热点离散或频繁取消，优先减小父对象、按局部性排序或采用部分预绑定。`prefetch` 只限制预绑定字节，后续按需绑定仍可增长到会话和 Worker 配额。`all` 不节省远端 KV 容量。在同样字节、命中率和并发下，按准入 p99、持续读 p99、封页 p99、退出 p99 与 B 峰值共同选择。
 
+### 从写入到 ACK 的小样本
+
+`measure_seal.py` 走 SDK 普通提交和内存替身，按相同顺序写入预生成的 1,024 页共 38,338,560 B，E=64。两种格式各预热一次，随后按 AB/BA 顺序共测八对。表中为 x86_64 单线程 CPU 时间中位数，单位 ms。写入包含条目构造，发布和 D 的 claim、adopt、ACK 分开计时。无真实 Worker、预绑定、设备传输或模型计算。
+
+| SDK 与格式 | P 写入 | 其中页摘要 | 父摘要 | 普通确认 | 发布请求 | D 领取至 ACK |
+|---|---:|---:|---:|---:|---:|---:|
+| B089 · HSP3 | 97.77 | 26.01 | 25.32 | 25.32 | 2.122 | 0.443 |
+| B089 · HSP4 | 70.68 | 0 | 25.30 | 25.32 | 1.712 | 0.403 |
+| 主线 · HSP3 | 97.51 | 25.97 | 25.30 | 25.30 | 2.097 | 0.447 |
+| 主线 · HSP4 | 70.74 | 0 | 25.25 | 25.32 | 1.719 | 0.411 |
+
+本次 CPU 替身中 P 写入时间约减少 27%。父摘要与普通确认仍占主要部分。下一步优先测真实 B089 上的 P 写、索引发布、D 恢复 Indexer、物理预绑定及大面积本地重叠的变化。这里没有测量 ARM 吞吐、真实 10 GiB 载荷和持续 decode 收益。在已加载配套 SDK 的环境进入 `docs/compat/pd-snapshot`，执行 `python -B measure_seal.py`。逐次数据在同目录 `seal_cpu.json`，运行方法见 `README.md`。
+
 ### 可复核的实现入口
 
-- B089 的 [PageSlice 与区间目录](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L117)、[合并与裁剪](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L625)、[封存](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L3188)、[请求授权](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L3868)和[依赖回收](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L4365)。
-- B089 的 [撤销决策](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/client/object_cache/object_client_impl.cpp#L3214)、[B 断开隔离](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/worker/object_cache/native_read_exports.h#L50)和[A 代理清理](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L572)。
-- [vLLM 镜像分组](https://github.com/bitianyuan123/vllm/blob/004e264cd7a09a700f6661eababa495fac1f23c7/vllm/v1/hisparse/external_source.py#L174)、[vLLM 交接](https://github.com/bitianyuan123/vllm/blob/004e264cd7a09a700f6661eababa495fac1f23c7/vllm/v1/hisparse/request_handoff.py#L177)、[SGLang 私有页](https://github.com/bitianyuan123/sglang/blob/f4b7e1ff19ecf839d110a275bbb44072e5a3f37e/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L161)和 `hisparse_onload/bridge.py::PageTransfer.write_extent`。
+- B089 的 [PageSlice 与区间目录 · L118](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L118)、[合并与裁剪 · L650](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L650)、[封存 · L3215](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L3215)、[请求授权 · L3902](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L3902)和[依赖回收 · L4403](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L4403)。
+- B089 的 [撤销决策 · L3214](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/client/object_cache/object_client_impl.cpp#L3214)、[B 断开隔离 · L50](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/worker/object_cache/native_read_exports.h#L50)和[A 代理清理 · L572](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/src/datasystem/worker/object_cache/service/worker_oc_service_get_impl.cpp#L572)。
+- [vLLM 镜像分组 · L174](https://github.com/bitianyuan123/vllm/blob/bd5b020ec4763d8e6ee299d4000a66f0d974cf3b/vllm/v1/hisparse/external_source.py#L174)、[vLLM 交接 · L178](https://github.com/bitianyuan123/vllm/blob/bd5b020ec4763d8e6ee299d4000a66f0d974cf3b/vllm/v1/hisparse/request_handoff.py#L178)、[SGLang 私有页 · L161](https://github.com/bitianyuan123/sglang/blob/e04e3d70f92330e53c614b4f0da3801b29819687/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L161)和 `hisparse_onload/bridge.py::PageTransfer.write_extent`。
 - `docs/compat/pd-snapshot/extent_codec.json` 和 `extent_memory.csv` 是开发机原始数据。`extent_decode.py`、`compare_extents.py` 用于真实 Worker 的实际字节验证。[验证记录与版本](pd-results.md)区分每项证据。[现场执行指南](field.md)只部署 B089。

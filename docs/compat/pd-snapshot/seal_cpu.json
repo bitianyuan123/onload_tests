@@ -1,0 +1,390 @@
+{
+  "ds-b089": {
+    "source": "cpu-thread-time-only",
+    "machine": "x86_64",
+    "kv_bytes": 38338560,
+    "extent_pages": 64,
+    "median": {
+      "hsp3": {
+        "write_ns": 97765090.0,
+        "publish_ns": 2122124.0,
+        "claim_adopt_ack_ns": 442543.0,
+        "extent_page_hash_ns": 26007447.5,
+        "extent_page_hash_bytes": 38338560.0,
+        "write_checksum_ns": 25315443.0,
+        "write_confirm_ns": 25317864.5,
+        "pd_index_bytes": 34543.0
+      },
+      "hsp4": {
+        "write_ns": 70677959.5,
+        "publish_ns": 1711991.0,
+        "claim_adopt_ack_ns": 403393.0,
+        "extent_page_hash_ns": 0.0,
+        "extent_page_hash_bytes": 0.0,
+        "write_checksum_ns": 25299333.5,
+        "write_confirm_ns": 25323159.0,
+        "pd_index_bytes": 1775.0
+      }
+    },
+    "samples": {
+      "hsp3": [
+        {
+          "write_ns": 98166530,
+          "publish_ns": 2077714,
+          "claim_adopt_ack_ns": 448741,
+          "extent_page_hash_ns": 26072337,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25300612,
+          "write_confirm_ns": 25385679,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 105293515,
+          "publish_ns": 2166463,
+          "claim_adopt_ack_ns": 458602,
+          "extent_page_hash_ns": 26682823,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25534282,
+          "write_confirm_ns": 25647577,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 98248007,
+          "publish_ns": 2142393,
+          "claim_adopt_ack_ns": 446883,
+          "extent_page_hash_ns": 25941741,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25421637,
+          "write_confirm_ns": 25301097,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97639448,
+          "publish_ns": 2126674,
+          "claim_adopt_ack_ns": 437662,
+          "extent_page_hash_ns": 25953409,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25251314,
+          "write_confirm_ns": 25318346,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97643938,
+          "publish_ns": 2142273,
+          "claim_adopt_ack_ns": 438682,
+          "extent_page_hash_ns": 26028057,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25263100,
+          "write_confirm_ns": 25317383,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97886242,
+          "publish_ns": 2039784,
+          "claim_adopt_ack_ns": 437213,
+          "extent_page_hash_ns": 26132036,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25391723,
+          "write_confirm_ns": 25351232,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97408322,
+          "publish_ns": 2113272,
+          "claim_adopt_ack_ns": 441643,
+          "extent_page_hash_ns": 25986838,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25244883,
+          "write_confirm_ns": 25311597,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97472080,
+          "publish_ns": 2117574,
+          "claim_adopt_ack_ns": 443443,
+          "extent_page_hash_ns": 25932630,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25330274,
+          "write_confirm_ns": 25283423,
+          "pd_index_bytes": 34543
+        }
+      ],
+      "hsp4": [
+        {
+          "write_ns": 70756283,
+          "publish_ns": 1708701,
+          "claim_adopt_ack_ns": 408324,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25283614,
+          "write_confirm_ns": 25278175,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 74678925,
+          "publish_ns": 1716670,
+          "claim_adopt_ack_ns": 404593,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25535597,
+          "write_confirm_ns": 25454693,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70567068,
+          "publish_ns": 1700090,
+          "claim_adopt_ack_ns": 402703,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25249863,
+          "write_confirm_ns": 25339294,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70387119,
+          "publish_ns": 1699440,
+          "claim_adopt_ack_ns": 403193,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25294558,
+          "write_confirm_ns": 25296877,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70921380,
+          "publish_ns": 1715281,
+          "claim_adopt_ack_ns": 400894,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25304109,
+          "write_confirm_ns": 25307024,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 73135011,
+          "publish_ns": 1699281,
+          "claim_adopt_ack_ns": 432412,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25436741,
+          "write_confirm_ns": 26699088,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70599636,
+          "publish_ns": 1737540,
+          "claim_adopt_ack_ns": 401633,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25343474,
+          "write_confirm_ns": 25269375,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70097446,
+          "publish_ns": 1731450,
+          "claim_adopt_ack_ns": 403593,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25255100,
+          "write_confirm_ns": 25376187,
+          "pd_index_bytes": 1775
+        }
+      ]
+    }
+  },
+  "ds-mainline": {
+    "source": "cpu-thread-time-only",
+    "machine": "x86_64",
+    "kv_bytes": 38338560,
+    "extent_pages": 64,
+    "median": {
+      "hsp3": {
+        "write_ns": 97509710.5,
+        "publish_ns": 2096743.0,
+        "claim_adopt_ack_ns": 447107.5,
+        "extent_page_hash_ns": 25973623.5,
+        "extent_page_hash_bytes": 38338560.0,
+        "write_checksum_ns": 25304096.0,
+        "write_confirm_ns": 25302814.5,
+        "pd_index_bytes": 34543.0
+      },
+      "hsp4": {
+        "write_ns": 70744759.0,
+        "publish_ns": 1719065.0,
+        "claim_adopt_ack_ns": 410683.0,
+        "extent_page_hash_ns": 0.0,
+        "extent_page_hash_bytes": 0.0,
+        "write_checksum_ns": 25250722.5,
+        "write_confirm_ns": 25321864.5,
+        "pd_index_bytes": 1775.0
+      }
+    },
+    "samples": {
+      "hsp3": [
+        {
+          "write_ns": 98914135,
+          "publish_ns": 2122344,
+          "claim_adopt_ack_ns": 544471,
+          "extent_page_hash_ns": 26016398,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25376572,
+          "write_confirm_ns": 25357742,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97239853,
+          "publish_ns": 2023676,
+          "claim_adopt_ack_ns": 470423,
+          "extent_page_hash_ns": 25968932,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25270386,
+          "write_confirm_ns": 25306461,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97275914,
+          "publish_ns": 2086083,
+          "claim_adopt_ack_ns": 448632,
+          "extent_page_hash_ns": 25897801,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25306437,
+          "write_confirm_ns": 25252070,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 101259307,
+          "publish_ns": 3160755,
+          "claim_adopt_ack_ns": 626399,
+          "extent_page_hash_ns": 26249395,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25651443,
+          "write_confirm_ns": 26185697,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97710446,
+          "publish_ns": 2107403,
+          "claim_adopt_ack_ns": 445583,
+          "extent_page_hash_ns": 25918996,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25301755,
+          "write_confirm_ns": 25277017,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97464851,
+          "publish_ns": 2084723,
+          "claim_adopt_ack_ns": 440523,
+          "extent_page_hash_ns": 25962481,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25286666,
+          "write_confirm_ns": 25309315,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97445770,
+          "publish_ns": 2115263,
+          "claim_adopt_ack_ns": 436723,
+          "extent_page_hash_ns": 25996868,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25226795,
+          "write_confirm_ns": 25291004,
+          "pd_index_bytes": 34543
+        },
+        {
+          "write_ns": 97554570,
+          "publish_ns": 2062724,
+          "claim_adopt_ack_ns": 437852,
+          "extent_page_hash_ns": 25978315,
+          "extent_page_hash_bytes": 38338560,
+          "write_checksum_ns": 25337032,
+          "write_confirm_ns": 25299168,
+          "pd_index_bytes": 34543
+        }
+      ],
+      "hsp4": [
+        {
+          "write_ns": 70564867,
+          "publish_ns": 1634212,
+          "claim_adopt_ack_ns": 438402,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25221935,
+          "write_confirm_ns": 25349553,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70318591,
+          "publish_ns": 1656471,
+          "claim_adopt_ack_ns": 431252,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25213833,
+          "write_confirm_ns": 25340484,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70094845,
+          "publish_ns": 1744759,
+          "claim_adopt_ack_ns": 413433,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25186330,
+          "write_confirm_ns": 25299795,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 71282184,
+          "publish_ns": 1694620,
+          "claim_adopt_ack_ns": 407933,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25367946,
+          "write_confirm_ns": 25289947,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70924651,
+          "publish_ns": 2491787,
+          "claim_adopt_ack_ns": 430963,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25266056,
+          "write_confirm_ns": 25352681,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 71518461,
+          "publish_ns": 1743510,
+          "claim_adopt_ack_ns": 403253,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25361318,
+          "write_confirm_ns": 25370735,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 70350360,
+          "publish_ns": 1691851,
+          "claim_adopt_ack_ns": 401023,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25303384,
+          "write_confirm_ns": 25218766,
+          "pd_index_bytes": 1775
+        },
+        {
+          "write_ns": 71878455,
+          "publish_ns": 1772059,
+          "claim_adopt_ack_ns": 402162,
+          "extent_page_hash_ns": 0,
+          "extent_page_hash_bytes": 0,
+          "write_checksum_ns": 25235389,
+          "write_confirm_ns": 25303245,
+          "pd_index_bytes": 1775
+        }
+      ]
+    }
+  }
+}

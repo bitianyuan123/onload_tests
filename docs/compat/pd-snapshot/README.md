@@ -5,10 +5,10 @@
 | 文件 | 用途 |
 |---|---|
 | `checkout.sh` | 在已存在的工作目录检出固定的 B089、vLLM、SGLang 与 Lab。已有目录须为相同提交且干净，脚本不会覆盖已有修改 |
-| `extent_decode.py` | 真实 DS 容量、并发与逐字节验收。P 先写入独立历史，每请求一个 D 进程，全部确认并退役后并发 READ。参数及预算见现场任务第 3A 节 |
-| `compare_extents.py` | 核对 workload、rank、摘要、读取字节、完成数和样本数。输出逐组分位数和计数。必须先隔离失败样本并记录原因 |
+| `extent_decode.py` | 真实 DS 容量、并发与逐字节验收。支持串行或并发 P 写入，每请求一个 D 进程，全部确认并退役后并发 READ。参数及预算见现场任务第 3A 节 |
+| `compare_extents.py` | 核对 workload、rank、摘要、读取字节、完成数和样本数。输出逐组分位数和计数。`--require-pairs` 只接受相同负载、模式和并发度的 HSP3/HSP4 成对输入。必须先隔离失败样本并记录原因 |
 | `test_extent_decode.py` | 用共享内存替身覆盖并发进程、两种模式、逐页与 Extent、三类轨迹、两次封页及错误摘要拒绝 |
-| `measure_extents.py`、`extent_codec.json` | 仅合成逻辑索引。已安装本分支 SDK 后执行 `python measure_extents.py --extent-pages 64 --mib 10240`。峰值含 P 和 D 及两端临时对象 |
+| `measure_extents.py`、`extent_codec.json` | 仅合成逻辑索引。加 `--index-format hsp3` 可对照旧格式。已安装本分支 SDK 后执行 `python measure_extents.py --extent-pages 64 --mib 10240`。峰值含 P 和 D 及两端临时对象 |
 | `extent_memory.cpp`、`extent_memory.csv` | 使用 DS 原生会话测试的头文件与链接依赖单独编译合成探针。glibc 的 mallinfo2 口径。执行 `PAGES_PER_OBJECT=64 ./probe 4482`，每个配置用新进程。CSV 的 grain-analysis 是旧单组算法，extent-native-size 是本次结果 |
 | `probe_pd.py` | 两个独立 Python 进程接入真实 DS。P 发布 4 个私有域，D 领取并 ACK，P 退役后 D 逐字节检查冷批和 128 次热读。IPC 只交换控制信号和统计 |
 | `test_probe_pd.py` | 用共享替身复核生命周期和探针断言。仅用于 CPU 回归，不能测量 URMA |
@@ -25,6 +25,27 @@ python -B ../native-read/test_matrix.py
 ```
 
 `probe_pd.py` 的输出与 Lab `adapter-replay` 是不同数据集。前者测分离进程与物理授权，后者测框架适配层耗时。请用现场任务中的真实框架步骤另验模型和设备。
+
+## HSP3 与 HSP4 的配对测量
+
+现场只用本轮 B089。先按[现场执行指南](../native-read/field.md)复核 NR 读通路、配置、容量和权限，再执行下面的 64 MiB 双请求小样本。`CONFIG` 指向已核对的未授权基础配置，`RUN` 位于现场受保护的测试目录。每组创建新文件，失败后的 `*.private` 凭证只留在现场。两个进程组都在 A 侧运行，B Worker 持有真实 KV。
+
+```bash
+mkdir -m 700 "$RUN/paired"
+for fmt in hsp3 hsp4; do
+    python -B extent_decode.py --config "$CONFIG" --mode worker \
+        --index-format "$fmt" --extent-pages 64 --parallel-publish \
+        --mib 64 --max-live-mib 140 --concurrency 2 --steps 128 \
+        --output "$RUN/paired/smoke-$fmt.json"
+done
+python -B compare_extents.py --require-pairs "$RUN"/paired/*.json
+```
+
+- `--index-format hsp4` 是默认项，传给 SDK 的 `request_index_format` 为 `compact`。`hsp3` 计算并保存逐页摘要以做对照。`--extent-pages 1` 总是产生 HSP2 单对象索引，只参加不带 `--require-pairs` 的汇总。现场工具以 SDK 计数确认实际编码，逐页 SHA 输入和摘要字节仅统计包含至少两页的 Extent。
+- `--parallel-publish` 为每个请求启动独立 P 和 D，P 连接全部就绪后一起开始写入，全部发布后 D 才开始连接。D 连接全部就绪后同时 claim，各自 ACK，全部 P 结束交接后才同时读。P 与 D 用管道传控制消息和统计，KV 及页表走 DataSystem。关闭该开关时仍由一个进程顺序写入全部请求。为连接池、P/D 各自的窗口和 SDK 预留内存，`--max-live-mib` 只限制实际 KV 字节。`--commit-bind` 只影响 D 的新增尾页。
+- `write_ns` 含批次封装和条目组装，排除合成数据生成。`publish_ns` 分为 `publish_request_ns` 与 `owner_close_ns`。`handoff_ns` 为 D 单请求 claim、adopt、prepare、ack 的合计，排除凭证落盘和 RSS 采样。对应的 `*_cpu_ns` 使用本进程所有线程 CPU 时间。`publish_cohort_ns` 包含数据生成，`handoff_cohort_ns` 包含凭证落盘，两者均包含进程通信。`cohort_ns` 是并发读、校验、回收和进程退出耗时。`retire_ns` 与 `purge_ns` 分别记录 P 的 finish 和最终离线清理。单条请求的 p99 等于其自身，必须同时给出请求数和重复次数。
+- `publish[].memory`、`decode[].memory` 在阶段边界采样进程 VmRSS、RssAnon 和峰值。比较相同进程相对 start 的变化，区分写完、交接、close 和释放 Python 临时引用后的快照。RSS 包含解释器、共享映射和分配器保留空间，不能直接等同索引大小。`index_bytes` 是单请求序列化索引，`pd_index_parts` 是分片数。`extent_page_hash_ns` 单列逐页 SHA，不包含在 `write_checksum_ns` 内。`publish[].profile` 保留原计数。
+- 严格配对按输入顺序匹配同一负载下的第 i 个 HSP3 与第 i 个 HSP4，先核对每 rank 输出摘要、实际传输字节、WR 完成数，再核对格式和逐页摘要的净字节差。使用带轮次的文件名，保证同组两侧文件排序一致，记录 AB/BA 实际执行次序。`measure_extents.py` 的 10 GiB 只测真实索引编解码，内容摘要来自合成标识，不能代表写入 KV 的 CPU 时间。
 
 ## 物理授权与封页
 
@@ -49,3 +70,9 @@ done
 ```
 
 `PD_BIND_SPLIT_TAIL=1` 关闭混合批合并。`PD_BIND_BOUNDARY=1` 让回放跨越第 256 步。逐步核对 `output_sha256`，在同一轨迹内汇总 `calls / cold_history / cold_new / mirror_bytes / gather_bytes`。不要把初次观察到键的数量替代硬件 BIND 次数。
+
+## 开发机小样本与现场统计
+
+- `python -B measure_seal.py` 使用 SDK 与单进程内存替身，固定 1,024 页、每页 37,440 B，E=64。预生成约 36.56 MiB KV。每种格式预热一次，再交替执行 8 次，以本线程 CPU 时间计量写入、发布和 D 领取。D 在 P 退役后核对首尾和跨段数据。两版原始记录见 `seal_cpu.json`。没有 GPU、URMA、真实进程间传输或模型计算。
+- `compare_extents.py --require-pairs` 在每个 HSP4 输出行增加 `hsp4_minus_hsp3`，保留原单位。负值表示 HSP4 对应分位数更低。内存字段后缀 `_delta` 表示先对同一进程减去 start，再取组内分位数。不同轮次使用原始样本复核，不能对 p99 求均值后视为总 p99。
+- `bash run_extent_pairs.sh OUT_DIR CONFIG MAX_LIVE_MIB ROUNDS --mode worker --parallel-publish --extent-pages 64 --mib 64 --concurrency 2` 自动交替 HSP3/HSP4，保留执行顺序和每对的 `pairs.jsonl`。输出目录必须全新。任一侧失败即停止。先按现场指南核定总预算，未批准时勿运行高负载。

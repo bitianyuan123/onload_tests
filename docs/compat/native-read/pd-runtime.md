@@ -108,13 +108,13 @@ classDiagram
   Page --> Adoption : transfer.store
 ```
 
-图中省略 SDK 内部类名前导下划线。DS 的对象键是字符串。请求根、分片、领取记录都是普通 DS 对象，Master 不维护 Python 页表。D 的 `claim.shards` 是只读映射，`_GrantedStore._allowed` 为整页引用集合或 HSP3 切片权限目录。默认 HSP2 按域编码对象键，支持旧版 JSON。安装后按逻辑编号本地查表，无须再次解析索引。
+图中省略 SDK 内部类名前导下划线。DS 的对象键是字符串。请求根、分片、领取记录都是普通 DS 对象，Master 不维护 Python 页表。D 的 `claim.shards` 是只读映射，`_GrantedStore._allowed` 为整页引用集合或 HSP3/HSP4 切片权限目录。HSP2 按域编码对象键，存在切片时默认加 HSP4 目录。支持旧版 JSON。安装后按逻辑编号本地查表，无须再次解析索引。
 
 | 级别与位置 | 键 | 值、用途及生命周期 |
 |---|---|---|
 | 请求路由 | 推理请求、尝试 | 一次性 ticket。vLLM 用 `kv_transfer_params` 传递，SGLang 从 bootstrap room、prompt、布局和共享 secret 派生。相同 prompt 可对应不同私有进度 |
 | DS 写入端 | `pd-reservation(ticket)` | `{digest,parts,sources}`。一次发布内容约束。同一票据改内容会冲突 |
-| DS 写入端 | `pd-index(hash(ticket)/i)` | 分片上限 1 MiB。拼接后为 HSP2、HSP3 或兼容 JSON。JSON 形式为 `{format:1,metadata,roles}`。`roles[role]=[source_scope或null,ref.to_dict()]`。各分片登记依赖的不可变数据键 |
+| DS 写入端 | `pd-index(hash(ticket)/i)` | 分片上限 1 MiB。拼接后为 HSP2、HSP3、HSP4 或兼容 JSON。JSON 形式为 `{format:1,metadata,roles}`。`roles[role]=[source_scope或null,ref.to_dict()]`。各分片登记依赖的不可变数据键 |
 | DS 写入端 | `pd-root(ticket)` | 摘要和分片数，依赖所有分片。先写数据、冻结私有域、校验索引，再发布这一可见入口 |
 | DS 私有域 | `handoff(source)` | 禁止复用的私有来源，记录票据摘要、该域 op 清单、索引摘要。仍在写、已有其它持有者的域不能直接交付 |
 | DS 写入端 | `pd-gate / pd-end` | 取消与领取共用一个 NX 键。领取者含随机会话与 claimant 摘要。终态绑定同一身份 |
@@ -207,7 +207,7 @@ D  PrefixScheduler.match → update_state_after_alloc
 
 `HandoffPlan.sources/indexers` 存放**当前引擎**的编号，跨机仅发送票据、代次和长度。`source/{name}/{q}` 和 `index/{name}/{q}` 分别按各自组的行数编号。`metadata` 包含 schema、generation、computed_tokens、输入及布局摘要、两组块行数、各层字节和索引形状。不同 generation 或 prompt 在领取前拒绝。允许 D 携带 P 已采样的第一个输出，该 token 尚未生成 KV。重放原 prompt 时 vLLM 会重算末位置，不能将两个请求的输出直接相加。
 
-公共源页和可用的公共索引复用原引用。P 可独占且已封存的私有页转移原引用。本地前缀仍可能引用的私有整页需隔离复制，`PrivateTail` 需首次物化。未公开的索引按窗口分批写回，不满页分别清零 value 和 scale 无效区。D 本机命中的共同单位要比对摘要。错误、过期和缺失角色均不能生成可执行的部分映射。
+公共源页和可用的公共索引复用原引用。P 可独占且已封存的私有页转移原引用。本地前缀仍可能引用的私有整页需隔离复制，`PrivateTail` 需首次物化。未公开的索引按窗口分批写回，不满页分别清零 value 和 scale 无效区。D 对本机重叠页先核对有效行和不可变源身份。无法确认时按需比对内容。Indexer 校验本地打包结果。见 [HSP4 重叠页流程](pd-extents.md)。错误、过期和缺失角色均不能生成可执行的部分映射。
 
 ### SGLang 调用链
 
@@ -304,7 +304,7 @@ P 发布后冻结本代页表。D 的本地副本对这一代只读，后续追�
 
 ### B089 在领取入口检查身份并竞争唯一领取权
 
-[hisparse.py · L4467–4476](https://github.com/bitianyuan123/yuanrong-datasystem/blob/1f9da616a0accaf75b15e1021c30af546d9e5894/python/yr/datasystem/hisparse.py#L4467-L4476)
+[hisparse.py · L4505–4514](https://github.com/bitianyuan123/yuanrong-datasystem/blob/d13f645082f257d4c2467372a55782cf32f54b15/python/yr/datasystem/hisparse.py#L4505-L4514)
 
 ```python
             if self._private is None:
@@ -323,7 +323,7 @@ P 发布后冻结本代页表。D 的本地副本对这一代只读，后续追�
 
 ### vLLM 从 D 的分配结果构造角色到块号的对应关系
 
-[request_handoff.py · L99–114](https://github.com/bitianyuan123/vllm/blob/004e264cd7a09a700f6661eababa495fac1f23c7/vllm/v1/hisparse/request_handoff.py#L99-L114)
+[request_handoff.py · L100–115](https://github.com/bitianyuan123/vllm/blob/bd5b020ec4763d8e6ee299d4000a66f0d974cf3b/vllm/v1/hisparse/request_handoff.py#L100-L115)
 
 ```python
 @dataclass(frozen=True)
@@ -348,7 +348,7 @@ source 与 indexer 的编号属于不同块组。q 是跨引擎一致的顺序�
 
 ### vLLM 确认接管并发布本地映射
 
-[request_handoff.py · L396–408](https://github.com/bitianyuan123/vllm/blob/004e264cd7a09a700f6661eababa495fac1f23c7/vllm/v1/hisparse/request_handoff.py#L396-L408)
+[request_handoff.py · L457–469](https://github.com/bitianyuan123/vllm/blob/bd5b020ec4763d8e6ee299d4000a66f0d974cf3b/vllm/v1/hisparse/request_handoff.py#L457-L469)
 
 ```python
     try:
@@ -370,23 +370,54 @@ source 与 indexer 的编号属于不同块组。q 是跨引擎一致的顺序�
 
 ### SGLang 区分接管引用与物化私有副本
 
-[hisparse_datasystem_handoff.py · L474–487](https://github.com/bitianyuan123/sglang/blob/f4b7e1ff19ecf839d110a275bbb44072e5a3f37e/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L474-L487)
+[hisparse_datasystem_handoff.py · L442–486](https://github.com/bitianyuan123/sglang/blob/e04e3d70f92330e53c614b4f0da3801b29819687/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L442-L486)
 
 ```python
-        for start in range(first, len(logical), c.page_size):
+    def _install_pages(self, receipt, logical, first):
+        if not receipt.claim.shards:
+            return
+        c = self.coord
+        claim, state = receipt.claim, receipt.state
+        if self.mode == "adopt":
+            transfer = state.inherited = c.transfer.for_store(claim.adopt())
+        else:
+            transfer = c.transfer.for_store(claim.store)
+        receipt.cache_transfer = transfer
+        starts = range(first, len(logical), c.page_size)
+        for start in starts:
+            page = start // c.page_size
+            for layer in c.kv_layers:
+                ref = claim.shards[f"{page}/kv{layer}"]
+                if ref.size != c.row_layout.page_bytes:
+                    raise ValueError("incompatible handoff KV page")
+                if state.inherited is not None:
+                    state.pages[layer, page] = transfer, ref
+
+        transfer.gather_batch(
+            self._index_reads(claim, logical, first),
+            request_id=state.request_id,
+        )
+        transfer.discard_host_cache()
+        receipt.cache_transfer = None
+        if state.inherited is not None:
+            if getattr(c.store, "native_read_prebind", "lazy") != "lazy":
+                transfer.store.prepare_native_reads(
+                    f"{start // c.page_size}/kv{layer}"
+                    for start in reversed(starts)
+                    for layer in c.kv_layers
+                )
+            return
+
+        for start in starts:
             page = start // c.page_size
             for layer in c.kv_layers:
                 name = f"{page}/kv{layer}"
-                ref = claim.shards[name]
-                if state.inherited is not None:
-                    state.pages[layer, page] = state.inherited, ref
-                else:
-                    with claim.store.acquire_read(ref) as lease:
-                        payload = bytes(lease.view)
-                    state.pages[layer, page] = (
-                        state.transfer,
-                        state.owner.put(name, payload),
-                    )
+                with claim.store.acquire_read(claim.shards[name]) as lease:
+                    payload = bytes(lease.view)
+                state.pages[layer, page] = (
+                    state.transfer,
+                    state.owner.put(name, payload),
+                )
 ```
 
 SGLang 领取后校验 public、length、sglang_dsa 和本地槽，再调用 _install_pages。adopt 将同一个受限传输器和原引用写入 state.pages。copy 读取并写到当前请求域。此时 state 仍属于 receipt，_confirm 成功后才向调度侧暴露。

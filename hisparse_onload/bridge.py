@@ -119,7 +119,11 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
             raise ValueError("invalid extent_pages")
         options["extent_pages"] = count
     if "request_index_format" in config:
-        options["request_index_format"] = config["request_index_format"]
+        index_format = config["request_index_format"]
+        if (index_format not in ("compact", "hsp3", "json")
+                or (index_format == "json" and options.get("extent_pages", 1) > 1)):
+            raise ValueError("invalid request_index_format for extent_pages")
+        options["request_index_format"] = index_format
     if not host_only:
         for key in ("native_read_prebind", "native_read_prebind_bytes", "native_commit_bind"):
             if key in config:
@@ -129,9 +133,8 @@ def open_store(config, *, require_prefix_candidate=False, host_only=False):
         bind = options.get("native_commit_bind", False)
         if (policy not in ("all", "prefetch", "lazy") or type(budget) is not int or budget < 0
                 or (policy == "prefetch" and not budget) or (policy != "lazy" and read_mode == "off")
-                or type(bind) is not bool or (bind and read_mode != "client")
-                or options.get("request_index_format", "compact") not in ("compact", "json")):
-            raise ValueError("invalid physical grant or request index configuration")
+                or type(bind) is not bool or (bind and read_mode != "client")):
+            raise ValueError("invalid physical grant configuration")
     if "expected_owner_id" in config:
         options["expected_owner_id"] = config["expected_owner_id"]
     mode = _read_mode(config.get("rh2d_mode", "staged"))

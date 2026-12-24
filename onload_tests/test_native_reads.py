@@ -108,6 +108,26 @@ class NativeReads(unittest.TestCase):
                     bridge.open_store(changes)
             kv.KVClient.assert_not_called()
 
+    @unittest.skipUnless(hasattr(load_test_sdk(), "PageSlice"), "requires the extent SDK")
+    def test_extent_format_checked_before_connect_and_forwarded_to_sdk(self):
+        for host_only in (False, True):
+            with patch.object(bridge, "import_module") as connect:
+                for fmt in ("json", "unsupported"):
+                    with self.assertRaisesRegex(ValueError, "request_index_format"):
+                        bridge.open_store(dict(extent_pages=2, request_index_format=fmt), host_only=host_only)
+                connect.assert_not_called()
+            for fmt in ("compact", "hsp3"):
+                client = Client()
+                client.init = Mock()
+                with patch.object(bridge, "import_module", return_value=SimpleNamespace(KVClient=lambda **kw: client)):
+                    store = bridge.open_store(dict(local=dict(host="a", port=1), namespace="fmt", window_bytes=128,
+                                                   extent_pages=2, request_index_format=fmt), host_only=host_only)
+                self.assertEqual(store.request_index_format, fmt)
+                owner = store.private_request()
+                refs = owner.put_extent("history", [b"abcd", b"efgh"])
+                self.assertEqual(refs[0].digest is None, fmt == "compact")
+                owner.close()
+
     def test_range_cache_only_reads_new_bytes_through_native_endpoint(self):
         a, b = Client(), Client()
         a.objects = b.objects

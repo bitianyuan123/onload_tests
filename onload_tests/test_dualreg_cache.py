@@ -95,6 +95,21 @@ class RegisteredCacheTests(unittest.TestCase):
         self.assertEqual(self.provider.closes, 1)
         self.assertEqual(self.cache.stats()["allocated_bytes"], 0)
 
+    @unittest.skipUnless(hasattr(load_test_sdk(), "PageSlice"), "requires the extent SDK")
+    def test_external_whole_object_fill_bypasses_slices(self):
+        self.addCleanup(self.cache.close)
+        store = load_test_sdk().HiSparseStore(self.owner, 32, extent_pages=2, host_cache_provider=self.provider)
+        req = store.private_request()
+        self.addCleanup(req.close)
+        transfer = self.transfer.for_store(req.store)
+        _, ref = req.put_extent("batch", [b"abcd", b"WXYZ"])
+        target = bytearray(4)
+        for _ in range(2):
+            self.gather(ref, target, transfer)
+            self.assertEqual(target[:2], b"YZ")
+        self.assertEqual(self.provider.fills, [])
+        self.assertGreater(self.cache.stats()["slice_fill_bypasses"], 0)
+
     def test_bad_content_is_never_published(self):
         self.addCleanup(self.cache.close)
         ref = self.store.put("a", b"abcd")

@@ -36,6 +36,30 @@ class CachedTransferTests(unittest.TestCase):
         self.assertEqual(self.transfer.stats()["host_cache_miss_selected_bytes"], 2)
         self.assertEqual(self.store.window_used, 0)
 
+    @unittest.skipUnless(hasattr(load_test_sdk(), "PageSlice"), "requires the extent SDK")
+    def test_cached_extent_isolation_and_retirement(self):
+        for fmt in ("compact", "hsp3"):
+            store = load_test_sdk().HiSparseStore(
+                self.client, 128, extent_pages=2, request_index_format=fmt)
+            req = store.private_request()
+            private = self.transfer.for_store(req.store)
+            left, right = req.put_extent("batch", [b"abcd", b"WXYZ"])
+            dst = bytearray(4)
+            for ref in (left, right):
+                private.gather(*self.item(ref, dst))
+            with patch.object(self.client, "get_read_only_buffers", side_effect=AssertionError("cache miss")):
+                for ref, expected in ((right, b"W"), (left, b"a")):
+                    private.gather(*self.item(ref, dst))
+                    self.assertEqual(dst[:1], expected)
+                req.discard(left)
+                with self.assertRaises(ValueError):
+                    private.gather(*self.item(left, dst))
+                private.gather(*self.item(right, dst))
+                self.assertEqual(dst[:1], b"W")
+            private.discard_host_cache()
+            req.close()
+            self.assertFalse(self.cache.stats()["active_leases"])
+
     def test_staged_admission_runs_after_h2d_submission_and_always_drains(self):
         trace = []
         ticket = Mock()
