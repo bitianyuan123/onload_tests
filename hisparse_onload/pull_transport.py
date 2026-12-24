@@ -414,6 +414,13 @@ class PullTransport:
 
     def prepare_scoped(self, items, *, origin=None):
         """Admit newly committed pages together, retaining each private scope's own read guard."""
+        self._admit_scoped(items, origin, retained=False)
+
+    def retain_scoped(self, items):
+        """One admission for the local request table with independently held scopes."""
+        return self._admit_scoped(items, "history", retained=True)
+
+    def _admit_scoped(self, items, origin, retained):
         owners, groups = {}, {}
         for store, ref in items:
             if ref in owners:
@@ -431,7 +438,9 @@ class PullTransport:
                     fresh.append(ref)
             if fresh:
                 self._install(None, fresh, owners=owners, origin=origin)
-                self._auto.update(fresh)
+            if retained:
+                return self._retain_live(tuple(owners))
+            self._auto.update(fresh)
 
     def retain(self, store, refs):
         refs = tuple(dict.fromkeys(refs))
@@ -440,7 +449,10 @@ class PullTransport:
             fresh = [r for r in refs if r not in self._versions]
             if fresh:
                 self._install(store, fresh)
-            self._users.update(refs)
+            return self._retain_live(refs)
+
+    def _retain_live(self, refs):
+        self._users.update(refs)
 
         def release():
             nonlocal refs

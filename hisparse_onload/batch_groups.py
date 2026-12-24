@@ -28,7 +28,30 @@ def _domain(entry):
     return transfer._lock if getattr(transfer, "scoped_reads", False) is True else None
 
 
+def _direct_group(entry):
+    tx = entry[0]
+    if getattr(tx, "join_client_reads", False) is True:
+        return tx._lock, id(entry[2][1])
+    return None
+
+
 def gather_scoped(reads, *, stream=None):
+    """A framework layer writes one destination. Private tails keep their original ordering."""
+    if isinstance(reads, (list, tuple)) and len(reads) > 1 and any(_direct_group(r) for r in reads):
+        for identity, group in groupby(reads, key=_direct_group):
+            if identity is None:
+                _ordered(group, stream)
+            else:
+                first = next(group)
+                tx = first[0]
+                target = first[2][1]
+                engine = tx.row_cache if tx.row_cache is not None else tx.pull
+                engine.gather_scoped(tx, chain((first,), group), target, stream)
+        return
+    _ordered(reads, stream)
+
+
+def _ordered(reads, stream):
     """Keep submission order and only merge staged scopes belonging to the same transfer."""
     reads = iter(reads)
     first = next(reads, None)

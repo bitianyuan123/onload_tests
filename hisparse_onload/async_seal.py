@@ -40,7 +40,7 @@ def _commit(store, lease, op_id, size):
 
 def _commit_scope(tx, lease, op_id, size):
     ref, cost = _commit(tx.store, lease, op_id, size)
-    if getattr(tx, "pull", None) is not None:
+    if getattr(tx, "pull", None) is not None and getattr(tx, "prepare_writes", True):
         start = perf_counter_ns()
         tx.prepare_reads([ref], origin="write")
         if tx.profile:
@@ -89,7 +89,7 @@ def _commit_group(entries, nx_pool, trace, *, defer_reads=False):
             if ref.op_id != lease.op_id or ref.size != tail.size:
                 raise ValueError("mismatched seal receipt")
             tx.store._check_ref(ref)
-            if not defer_reads and getattr(tx, "pull", None) is not None:
+            if not defer_reads and getattr(tx, "pull", None) is not None and getattr(tx, "prepare_writes", True):
                 pulls.setdefault(tx.pull, []).append((tx.store, ref))
     except BaseException:
         _abort_group(entries)

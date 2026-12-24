@@ -300,6 +300,7 @@ class PageTransfer:
                 raise ValueError("configure row_cache once per session")
             row_cache = settings
         self._scope_binding = False
+        self.prepare_writes = True
         self.pull = vars(store).get("_hisparse_pull") if hasattr(store, "__dict__") else None
         self.pull_foreground = self.pull is not None and getattr(store, "_hisparse_pull_foreground", False) is True
         self.background = host_cache is not None and getattr(host_cache, "background_read", None) is not None
@@ -379,6 +380,11 @@ class PageTransfer:
             from .direct_pipeline import configured_pipeline
 
             self.direct_pipeline = configured_pipeline(store)
+        self.join_client_reads = (
+            self.pull_foreground and getattr(self.pull, "_scoped_admission", False) is True
+            and not self.pull.demand_prepare and self.host_cache is None
+            and os.getenv("HISPARSE_PD_JOIN_READS", "1") == "1"
+        )
         self._counts = Counter()
         self._lock = Lock()
         self.row_cache = None
@@ -399,7 +405,7 @@ class PageTransfer:
             raise ValueError("device gather requires required mode, SDK batch support and direct depth 1")
         return limit
 
-    def for_store(self, store):
+    def for_store(self, store, *, prepare_writes=True):
         mode = _read_mode(getattr(store, "rh2d_mode", self.rh2d_mode))
         if self.rh2d_mode != "auto" and mode != self.rh2d_mode:
             raise ValueError(f"{self.rh2d_mode} transfer cannot bind a {mode} store")
@@ -409,6 +415,7 @@ class PageTransfer:
             self.staged_cache.check(store)
         transfer = copy(self)
         transfer.store = store
+        transfer.prepare_writes = prepare_writes
         transfer._scope_binding = self._scope_binding or store is not self.store
         transfer.rh2d_mode = mode
         transfer.sparse_staged = mode == "staged" and transfer.read_policy.mode != "page"
@@ -565,6 +572,49 @@ class PageTransfer:
                 self.pull.prepare(self.store, refs)
             else:
                 self.pull.prepare(self.store, refs, origin=origin)
+
+    def retain_scoped_reads(self, items):
+        """Bind a P/D table once. Drain fills and read grants before releasing logical owners."""
+        grouped, owners, releases = {}, {}, []
+
+        def session(scope):
+            owner = getattr(scope, "_store", scope)
+            return getattr(owner, "_parent", owner)
+
+        root = session(self.store)
+        guard = Lock()
+        for scope, ref in items:
+            if session(scope) is not root:
+                raise ValueError("READ scope belongs to another client session")
+            if owners.setdefault(ref, scope) is not scope:
+                raise ValueError("ambiguous READ scope")
+            grouped.setdefault(scope, {})[ref] = None
+
+        def release():
+            with guard:
+                while releases:
+                    releases[-1]()
+                    releases.pop()
+
+        try:
+            if self.pull is not None and owners:
+                releases.append(self.pull.retain_scoped((s, r) for r, s in owners.items()))
+            for scope, group in grouped.items():
+                refs = tuple(group)
+                if self.pull is None:
+                    if self.worker_read and not getattr(scope, "worker_read_enabled", False):
+                        raise NotImplementedError("Worker READ cannot adopt a snapshot reader")
+                    drop = self.for_store(scope).retain_read_cache(refs)
+                    if drop is not None:
+                        releases.append(drop)
+                elif self.row_cache is not None:
+                    releases.append(self.row_cache.retain(scope, refs, None))
+                if self.background:
+                    releases.append(lambda s=scope, r=refs: self.host_cache.drain_background(s, r))
+        except BaseException:
+            release()
+            raise
+        return release
 
     def retain_read_cache(self, refs):
         """Return a release callback for public versions shared by live prefix bindings."""
@@ -1319,7 +1369,7 @@ class PageTransfer:
         except BaseException:
             self.store.abort(write)
             raise
-        if self.pull is not None and self._scope_binding:
+        if self.pull is not None and self._scope_binding and self.prepare_writes:
             self.prepare_reads([ref], origin="write")
         if self.profile:
             times = {
