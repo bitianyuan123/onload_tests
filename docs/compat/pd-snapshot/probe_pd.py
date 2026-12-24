@@ -110,13 +110,14 @@ def decode(config, ticket, steps, pipe):
     start = perf_counter_ns()
     claim = store.claim_request(ticket, uuid4().hex, expected_metadata=META)
     reader = claim.adopt()
+    reader.prepare_native_reads(ROLES)
     claim.ack()
     admitted = perf_counter_ns() - start
     pipe.send("acked")
     require(recv(pipe) == "retired", "producer did not retire")
     result = read_steps(store, claim, reader, config["native_read_mode"], steps)
-    store.release_native_reads()
     reader.close()
+    store.release_native_reads()
     require(
         not store.window_used and not store.native_read_stats().get("resident_keys"),
         "live grant",

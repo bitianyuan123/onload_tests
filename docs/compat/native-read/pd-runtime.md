@@ -1,6 +1,6 @@
 # P/D 分离下的请求页表与原生 READ
 
-**本版在 Prefill 端发布不可变请求索引，Decode 端一次领取并在本机安装。** 主 KV 的独占已封存页可直接移交清理责任。首次访问冷对象仍需物理授权，后续 Client 直读命中授权时可跳过控制 RPC。A Worker 代理模式每个实际读取批仍有本机 RPC。本文描述 `codex/hisparse-pd-snapshot` 配套代码，旧版未交接私有页的结论仅适用于 NR 基线。
+**本版在 Prefill 端发布不可变请求索引，Decode 端一次领取并在本机安装。** 主 KV 的独占已封存页可直接移交清理责任。D 可在 ACK 前批量预绑定。首次触及已授权冷页也可由受信 Client 直接读取，预算外对象才按需绑定。详见[物理读授权与封页](pd-grants.md)。A Worker 代理模式每个实际读取批仍有本机 RPC。本文描述 `codex/hisparse-pd-snapshot` 配套代码，旧版未交接私有页的结论仅适用于 NR 基线。
 
 ## 1　需求与适用范围
 
@@ -108,7 +108,7 @@ classDiagram
   Page --> Adoption : transfer.store
 ```
 
-图中省略 SDK 内部类名前导下划线。DS 的对象键是字符串。请求根、分片、领取记录都是普通 DS 对象，Master 不维护 Python 页表。D 的 `claim.shards` 是只读映射，`_GrantedStore._allowed` 是授权引用的 frozenset。安装后按逻辑编号本地查表，无须反序列化 JSON。
+图中省略 SDK 内部类名前导下划线。DS 的对象键是字符串。请求根、分片、领取记录都是普通 DS 对象，Master 不维护 Python 页表。D 的 `claim.shards` 是只读映射，`_GrantedStore._allowed` 是授权引用的 frozenset。默认 HSP2 按域编码对象键，支持旧版 JSON。安装后按逻辑编号本地查表，无须再次解析索引。
 
 | 级别与位置 | 键 | 值、用途及生命周期 |
 |---|---|---|
@@ -132,9 +132,10 @@ classDiagram
 | `publish_request(ticket,entries,metadata)` | `role → (store,ref)`、框架描述 | 依作用域固定次序加本地锁，校验回执与对象存在性，NX 预留，批量写 fence，写分片和根。排他的私有域整体冻结 | `_RequestOffer`。成功后原 owner.close 只脱离本机。未确认的写入沿用原输入重试 |
 | `claim_request(ticket,claimant,expected_metadata=...)` | 票据、随机操作身份、可选期望描述 | 读根、分片、摘要及作用域，检查描述，再竞争唯一 gate。失败不安装 | `_RequestClaim.metadata / shards`。同进程活会话可重试，同 nonce 不跨会话继承 |
 | `claim.adopt()` | 已校验的引用集合 | 去重后每 500 键一组增加逻辑引用并重新验证存在性，在 D 创建同一受限 reader | `_Adoption`。合法角色可共享批次，越权引用、跨会话混用均失败 |
+| `adoption.prepare_native_reads(roles)` | 主 KV 角色列表 | 按对象去重并根据预算选择，调用 Client BIND 或 Worker PREPARE | 已准备的键数。all 未就绪时拒绝 ACK |
 | `ack / abort` | 决定和领取身份 | 成功安装所需准备后确认，失败时先排空并撤销。ACK 结果不明重试原决定 | 已 ACK 的 D 可继续读，P 可退役。旧 `claim_handoff.store` 在 ACK 后仍关闭，只有显式 adopt 的独立持有者可继续读 |
 | `finish_request(ticket)` | 已确认终态 | 清理未转移对象、删除索引，取消或 abort 才删除已列私有对象。ACK 后这些对象归 D | P 可重试。仍在领取时拒绝 |
-| `adoption.close()` | 已 ACK 且无本地别名、DMA 和借用 | 关闭入口、减少逻辑引用、批量删除接管的私有载荷与回执、写释放记录 | 不删除公共对象。失败可重试。物理 grant 可继续占用受限窗口，最终由会话释放 |
+| `adoption.close()` | 已 ACK 且无本地别名、DMA 和借用 | 关闭入口、减少逻辑引用、批量删除接管的私有载荷与回执、写释放记录 | 不删除公共对象。失败可重试。显式集合和非共享私有按需绑定增量回收。公共按需绑定可以留在受限窗口 |
 | `purge_requests_offline(tickets)` | 已静默、不会复用的票据 | 核对 P 退役及 D 释放，清除控制记录和原私有域 fence | 不允许在线超时清扫。旧 secret、票据及其命名空间必须从业务路由永久撤销 |
 
 
@@ -156,6 +157,10 @@ sequenceDiagram
     D->>B: SetImmutable(pd-gate)
     D->>A: adopt · increase_refs
     D->>G: gather_scoped(indexer)
+    D->>A: prepare_native_reads(roles)
+    opt all or budgeted
+        A->>B: BIND · install grants
+    end
     D->>B: ack · pd-end
     D->>D: pages[block] = Page
     P->>B: finish_request
@@ -164,7 +169,7 @@ sequenceDiagram
         opt real misses
             G-->>D: source and slot pairs
             D->>A: acquire_scoped_sparse_reads
-            opt cold key
+            opt key without grant
                 A->>B: BIND
             end
             A->>B: URMA READ
@@ -174,6 +179,10 @@ sequenceDiagram
         G->>G: attention
         G-->>D: mirror / backup
         D->>D: CoW · valid · length
+        opt private seal
+            D->>B: Publish(NX, optional commit_grant)
+            B-->>D: result and optional grant
+        end
     end
     D->>B: adoption.close
 ```
@@ -268,7 +277,7 @@ stateDiagram-v2
 
 每步新增行在 D 自有域追加。第一次改写继承的私有尾页时，`base_store` 从受限 reader 获取旧行，`begin_write` 预留窗口，`write_blocks` 写入字节，完成确认后 `commit` 生成新引用。使用本机延迟封页时，追加先进入本机 tail，在封页完成时再替换为对象引用。只有写入成功才更新本机映射与有效位。公共 manifest 只发布完整的联合单位。历史请求根不因本机每次追加而改写。
 
-每个角色有独立的读租约。`Page.users` 和本地绑定计数保护别名，`LogicalRef` 保护跨进程持有，原生读授权保护物理来源，CUDA 映射 guard 保护目标窗口。最后一个别名退出时清理缓存借用、等待完成、释放租约，再关闭接管者。不要为单请求释放整个共享 native session。控制记录消失不等于原池锁页立即减少。会话退出或授权窗口轮换才释放可能仍驻留的物理授权。
+每个角色有独立的读租约。`Page.users` 和本地绑定计数保护别名，`LogicalRef` 保护跨进程持有，原生读授权保护物理来源，CUDA 映射 guard 保护目标窗口。最后一个别名退出时清理缓存借用、等待完成、释放租约，再关闭接管者。不要为单请求释放整个共享 native session。控制记录消失不等于原池锁页立即减少。显式集合退出时仅撤销最后一份持有，未受保护的私有按需键另做 DROP 或 TRIM。公共按需绑定仍可驻留到轮换或会话结束。
 
 ## 5　并发控制与失败语义
 
@@ -293,7 +302,7 @@ P 发布后冻结本代页表。D 的本地副本对这一代只读，后续追�
 
 ### B089 在领取入口检查身份并竞争唯一领取权
 
-[hisparse.py · L3616–3625](https://github.com/bitianyuan123/yuanrong-datasystem/blob/b2881011774ae7eb698bfc3749a9dde3a61cd033/python/yr/datasystem/hisparse.py#L3616-L3625)
+[hisparse.py · L3863–3872](https://github.com/bitianyuan123/yuanrong-datasystem/blob/dd4a812481e787d25b90c482ae1298f6e52544ce/python/yr/datasystem/hisparse.py#L3863-L3872)
 
 ```python
             if self._private is None:
@@ -312,7 +321,7 @@ P 发布后冻结本代页表。D 的本地副本对这一代只读，后续追�
 
 ### vLLM 从 D 的分配结果构造角色到块号的对应关系
 
-[request_handoff.py · L98–114](https://github.com/bitianyuan123/vllm/blob/418b5e52f00643fef422613bdde92b94a6be4a6a/vllm/v1/hisparse/request_handoff.py#L98-L114)
+[request_handoff.py · L98–113](https://github.com/bitianyuan123/vllm/blob/1ffe3592506b5c6ce7833f8b2241c261b75897c9/vllm/v1/hisparse/request_handoff.py#L98-L113)
 
 ```python
 @dataclass(frozen=True)
@@ -337,7 +346,7 @@ source 与 indexer 的编号属于不同块组。q 是跨引擎一致的顺序�
 
 ### vLLM 确认接管并发布本地映射
 
-[request_handoff.py · L354–366](https://github.com/bitianyuan123/vllm/blob/418b5e52f00643fef422613bdde92b94a6be4a6a/vllm/v1/hisparse/request_handoff.py#L354-L366)
+[request_handoff.py · L366–378](https://github.com/bitianyuan123/vllm/blob/1ffe3592506b5c6ce7833f8b2241c261b75897c9/vllm/v1/hisparse/request_handoff.py#L366-L378)
 
 ```python
     try:
@@ -359,7 +368,7 @@ source 与 indexer 的编号属于不同块组。q 是跨引擎一致的顺序�
 
 ### SGLang 区分接管引用与物化私有副本
 
-[hisparse_datasystem_handoff.py · L442–455](https://github.com/bitianyuan123/sglang/blob/0dfdf0ff07cc0a234b245dce85d7510e82333e22/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L442-L455)
+[hisparse_datasystem_handoff.py · L451–464](https://github.com/bitianyuan123/sglang/blob/43a64967e15104bc9b1e8d1cafa3adb8e10f8839/python/sglang/srt/managers/hisparse_datasystem_handoff.py#L451-L464)
 
 ```python
         for start in range(first, len(logical), c.page_size):

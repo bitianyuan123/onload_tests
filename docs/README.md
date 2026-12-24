@@ -1,6 +1,6 @@
 # HiSparse on DataSystem 设计文档
 
-**P/D 分离与原生 READ**　[请求页表与引用移交](compat/native-read/pd-runtime.md) · [独立设计文档](compat/native-read/pd-runtime.html) · [NR 现场结果与瓶颈](compat/native-read/pd-results.md) · [B089 现场任务](compat/native-read/field.md) · [探针与配套版本](compat/native-read/../pd-snapshot/README.md)
+**P/D 分离与原生 READ**　[预绑定和封页设计](compat/native-read/pd-grants.md) · [独立阅读版](compat/native-read/pd-grants.html) ·　[请求页表与引用移交](compat/native-read/pd-runtime.md) · [独立设计文档](compat/native-read/pd-runtime.html) · [NR 现场结果与瓶颈](compat/native-read/pd-results.md) · [B089 现场任务](compat/native-read/field.md) · [探针与配套版本](compat/native-read/../pd-snapshot/README.md)
 
 **NR 基线与源码索引**　[源码逐行对照](compat/native-read/source-walk.html) · [源码 Markdown](compat/native-read/source-walk.md) · [离线全文](compat/native-read/index.html) · [4+1 架构](compat/native-read/design.md) · [vLLM 128 步](compat/native-read/request-128.md) · [P/D 交接](compat/native-read/pd-handoff.md) · [元数据与索引](compat/native-read/catalog.md) · [批量 top-k 寻址](compat/native-read/topk.md) · [多轮 decode 调用栈](compat/native-read/decode.md) · [逐行回放](compat/native-read/walkthrough.md) · [性能报告](compat/native-read/performance.md) · [配套版本](compat/native-read/README.md) · [现场指南](compat/native-read/field.md)
 

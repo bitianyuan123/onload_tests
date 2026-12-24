@@ -20,7 +20,7 @@ native_checkout() {
     fi
     printf '%s %s %s\n' "$name" "$ref" "$revision"
 }
-native_checkout ds-b089 "$github/yuanrong-datasystem.git" "$branch-b089" b2881011774ae7eb698bfc3749a9dde3a61cd033
-native_checkout vllm "$github/vllm.git" "$branch" 418b5e52f00643fef422613bdde92b94a6be4a6a
-native_checkout sglang "$github/sglang.git" "$branch" 0dfdf0ff07cc0a234b245dce85d7510e82333e22
+native_checkout ds-b089 "$github/yuanrong-datasystem.git" "$branch-b089" dd4a812481e787d25b90c482ae1298f6e52544ce
+native_checkout vllm "$github/vllm.git" "$branch" 1ffe3592506b5c6ce7833f8b2241c261b75897c9
+native_checkout sglang "$github/sglang.git" "$branch" 43a64967e15104bc9b1e8d1cafa3adb8e10f8839
 native_checkout hisparse-lab https://gitcode.com/m0_55516326/hisparse-lab.git codex/hisparse-native-read 73a1a4836210e265cac4cacbdb3c1d0c14d2c05a

@@ -1,0 +1,788 @@
+{
+  "evidence": "CPU SDK and framework replay with in-memory endpoints. No measured URMA or GPU timing.",
+  "repos": {
+    "ds-b089": "dd4a812481e787d25b90c482ae1298f6e52544ce",
+    "ds-mainline": "688f4f81d2a9a7b62b98abfdf8c25a962fcca9bd",
+    "vllm": "1ffe3592506b5c6ce7833f8b2241c261b75897c9",
+    "sglang": "43a64967e15104bc9b1e8d1cafa3adb8e10f8839",
+    "hisparse-lab": "73a1a4836210e265cac4cacbdb3c1d0c14d2c05a"
+  },
+  "indexes": {
+    "ds-b089-json": [
+      {
+        "objects": 256,
+        "page_bytes": 37440,
+        "index_parts": [
+          133996
+        ],
+        "index_bytes": 133996,
+        "claim": {
+          "size_calls": 2,
+          "size_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 1,
+          "retain_keys": 256,
+          "size_calls": 1,
+          "size_keys": 256
+        }
+      },
+      {
+        "objects": 1024,
+        "page_bytes": 37440,
+        "index_parts": [
+          536476
+        ],
+        "index_bytes": 536476,
+        "claim": {
+          "size_calls": 2,
+          "size_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 3,
+          "retain_keys": 1024,
+          "size_calls": 3,
+          "size_keys": 1024
+        }
+      },
+      {
+        "objects": 2048,
+        "page_bytes": 37440,
+        "index_parts": [
+          1048576,
+          26525
+        ],
+        "index_bytes": 1075101,
+        "claim": {
+          "size_calls": 2,
+          "size_keys": 5,
+          "get_calls": 4,
+          "get_keys": 6,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 5,
+          "retain_keys": 2048,
+          "size_calls": 5,
+          "size_keys": 2048
+        }
+      }
+    ],
+    "ds-b089-compact": [
+      {
+        "objects": 256,
+        "page_bytes": 37440,
+        "index_parts": [
+          24187
+        ],
+        "index_bytes": 24187,
+        "claim": {
+          "size_calls": 2,
+          "size_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 1,
+          "retain_keys": 256,
+          "size_calls": 1,
+          "size_keys": 256
+        }
+      },
+      {
+        "objects": 1024,
+        "page_bytes": 37440,
+        "index_parts": [
+          97195
+        ],
+        "index_bytes": 97195,
+        "claim": {
+          "size_calls": 2,
+          "size_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 3,
+          "retain_keys": 1024,
+          "size_calls": 3,
+          "size_keys": 1024
+        }
+      },
+      {
+        "objects": 2048,
+        "page_bytes": 37440,
+        "index_parts": [
+          196524
+        ],
+        "index_bytes": 196524,
+        "claim": {
+          "size_calls": 2,
+          "size_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 5,
+          "retain_keys": 2048,
+          "size_calls": 5,
+          "size_keys": 2048
+        }
+      }
+    ],
+    "ds-mainline-json": [
+      {
+        "objects": 256,
+        "page_bytes": 37440,
+        "index_parts": [
+          133996
+        ],
+        "index_bytes": 133996,
+        "claim": {
+          "exist_calls": 2,
+          "exist_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 1,
+          "retain_keys": 256,
+          "exist_calls": 1,
+          "exist_keys": 256
+        }
+      },
+      {
+        "objects": 1024,
+        "page_bytes": 37440,
+        "index_parts": [
+          536476
+        ],
+        "index_bytes": 536476,
+        "claim": {
+          "exist_calls": 2,
+          "exist_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 3,
+          "retain_keys": 1024,
+          "exist_calls": 3,
+          "exist_keys": 1024
+        }
+      },
+      {
+        "objects": 2048,
+        "page_bytes": 37440,
+        "index_parts": [
+          1048576,
+          26525
+        ],
+        "index_bytes": 1075101,
+        "claim": {
+          "exist_calls": 2,
+          "exist_keys": 5,
+          "get_calls": 4,
+          "get_keys": 6,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 5,
+          "retain_keys": 2048,
+          "exist_calls": 5,
+          "exist_keys": 2048
+        }
+      }
+    ],
+    "ds-mainline-compact": [
+      {
+        "objects": 256,
+        "page_bytes": 37440,
+        "index_parts": [
+          24187
+        ],
+        "index_bytes": 24187,
+        "claim": {
+          "exist_calls": 2,
+          "exist_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 1,
+          "retain_keys": 256,
+          "exist_calls": 1,
+          "exist_keys": 256
+        }
+      },
+      {
+        "objects": 1024,
+        "page_bytes": 37440,
+        "index_parts": [
+          97195
+        ],
+        "index_bytes": 97195,
+        "claim": {
+          "exist_calls": 2,
+          "exist_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 3,
+          "retain_keys": 1024,
+          "exist_calls": 3,
+          "exist_keys": 1024
+        }
+      },
+      {
+        "objects": 2048,
+        "page_bytes": 37440,
+        "index_parts": [
+          196524
+        ],
+        "index_bytes": 196524,
+        "claim": {
+          "exist_calls": 2,
+          "exist_keys": 5,
+          "get_calls": 4,
+          "get_keys": 5,
+          "set_calls": 1
+        },
+        "adopt": {
+          "retain_calls": 5,
+          "retain_keys": 2048,
+          "exist_calls": 5,
+          "exist_keys": 2048
+        }
+      }
+    ]
+  },
+  "traces": [
+    {
+      "sdk": "ds-b089",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "frozen",
+      "tail_bytes": 0,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "c25177588f0742dbac1b2715e1f22ff6cb2153c4c86be96d6db36f46c4a5c0bd",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 0,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 252,
+      "cold_history": 120,
+      "cold_new": 128,
+      "cold_batches": 33,
+      "mirror_bytes": 4634624,
+      "gather_bytes": 33017024
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "frozen",
+      "tail_bytes": 0,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "c25177588f0742dbac1b2715e1f22ff6cb2153c4c86be96d6db36f46c4a5c0bd",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 0,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 252,
+      "cold_history": 120,
+      "cold_new": 128,
+      "cold_batches": 33,
+      "mirror_bytes": 4634624,
+      "gather_bytes": 33017024
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "frozen",
+      "tail_bytes": 0,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "c25177588f0742dbac1b2715e1f22ff6cb2153c4c86be96d6db36f46c4a5c0bd",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 0,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 252,
+      "cold_history": 120,
+      "cold_new": 128,
+      "cold_batches": 33,
+      "mirror_bytes": 4634624,
+      "gather_bytes": 33017024
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 224,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "frozen",
+      "tail_bytes": 0,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "c25177588f0742dbac1b2715e1f22ff6cb2153c4c86be96d6db36f46c4a5c0bd",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 0,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 252,
+      "cold_history": 120,
+      "cold_new": 128,
+      "cold_batches": 33,
+      "mirror_bytes": 4634624,
+      "gather_bytes": 33017024
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 224,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "vllm",
+      "steps": 260,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": true,
+      "csv_sha256": "c6a4868e78c668614c54178fb54ffdb4a7f19538cb6cd41b1af26ab8f4955c1d",
+      "step_signature": "1b76cee21a2954c4b32647ba275da92443e086d2d2d709f44f93e7169fcadbc4",
+      "calls": 260,
+      "cold_history": 120,
+      "cold_new": 4,
+      "cold_batches": 2,
+      "mirror_bytes": 0,
+      "gather_bytes": 65938272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "sglang",
+      "steps": 260,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": true,
+      "csv_sha256": "c6a4868e78c668614c54178fb54ffdb4a7f19538cb6cd41b1af26ab8f4955c1d",
+      "step_signature": "1b76cee21a2954c4b32647ba275da92443e086d2d2d709f44f93e7169fcadbc4",
+      "calls": 260,
+      "cold_history": 120,
+      "cold_new": 4,
+      "cold_batches": 2,
+      "mirror_bytes": 0,
+      "gather_bytes": 65938272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "vllm",
+      "steps": 260,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": false,
+      "csv_sha256": "2bd852020750211c86c4b388ca6f6b7de925839e4d114e1bd438e4974cf1261a",
+      "step_signature": "1b76cee21a2954c4b32647ba275da92443e086d2d2d709f44f93e7169fcadbc4",
+      "calls": 452,
+      "cold_history": 120,
+      "cold_new": 4,
+      "cold_batches": 2,
+      "mirror_bytes": 0,
+      "gather_bytes": 65938272
+    },
+    {
+      "sdk": "ds-b089",
+      "framework": "sglang",
+      "steps": 260,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": false,
+      "csv_sha256": "2bd852020750211c86c4b388ca6f6b7de925839e4d114e1bd438e4974cf1261a",
+      "step_signature": "1b76cee21a2954c4b32647ba275da92443e086d2d2d709f44f93e7169fcadbc4",
+      "calls": 452,
+      "cold_history": 120,
+      "cold_new": 4,
+      "cold_batches": 2,
+      "mirror_bytes": 0,
+      "gather_bytes": 65938272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "frozen",
+      "tail_bytes": 0,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "c25177588f0742dbac1b2715e1f22ff6cb2153c4c86be96d6db36f46c4a5c0bd",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 0,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 252,
+      "cold_history": 120,
+      "cold_new": 128,
+      "cold_batches": 33,
+      "mirror_bytes": 4634624,
+      "gather_bytes": 33017024
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "frozen",
+      "tail_bytes": 0,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "c25177588f0742dbac1b2715e1f22ff6cb2153c4c86be96d6db36f46c4a5c0bd",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 0,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 252,
+      "cold_history": 120,
+      "cold_new": 128,
+      "cold_batches": 33,
+      "mirror_bytes": 4634624,
+      "gather_bytes": 33017024
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": true,
+      "csv_sha256": "bf87ebac549432a41f8189785ee57f188710325ef23e5cd64b31b27030676cc8",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "frozen",
+      "tail_bytes": 0,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "c25177588f0742dbac1b2715e1f22ff6cb2153c4c86be96d6db36f46c4a5c0bd",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 0,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 252,
+      "cold_history": 120,
+      "cold_new": 128,
+      "cold_batches": 33,
+      "mirror_bytes": 4634624,
+      "gather_bytes": 33017024
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "vllm",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 224,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "frozen",
+      "tail_bytes": 0,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "c25177588f0742dbac1b2715e1f22ff6cb2153c4c86be96d6db36f46c4a5c0bd",
+      "calls": 128,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 0,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 252,
+      "cold_history": 120,
+      "cold_new": 128,
+      "cold_batches": 33,
+      "mirror_bytes": 4634624,
+      "gather_bytes": 33017024
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "sglang",
+      "steps": 128,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": false,
+      "csv_sha256": "75c3c69d3cf6fccc35bbc81f7057008e47b2589828ac7a62fd64886a549720b2",
+      "step_signature": "587fabfd37e9b9b1f72bda2b62e45d7a6f024b62cc2fa88c608a0384469a8a6d",
+      "calls": 224,
+      "cold_history": 120,
+      "cold_new": 0,
+      "cold_batches": 1,
+      "mirror_bytes": 0,
+      "gather_bytes": 32942272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "vllm",
+      "steps": 260,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": true,
+      "csv_sha256": "c6a4868e78c668614c54178fb54ffdb4a7f19538cb6cd41b1af26ab8f4955c1d",
+      "step_signature": "1b76cee21a2954c4b32647ba275da92443e086d2d2d709f44f93e7169fcadbc4",
+      "calls": 260,
+      "cold_history": 120,
+      "cold_new": 4,
+      "cold_batches": 2,
+      "mirror_bytes": 0,
+      "gather_bytes": 65938272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "sglang",
+      "steps": 260,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": true,
+      "csv_sha256": "c6a4868e78c668614c54178fb54ffdb4a7f19538cb6cd41b1af26ab8f4955c1d",
+      "step_signature": "1b76cee21a2954c4b32647ba275da92443e086d2d2d709f44f93e7169fcadbc4",
+      "calls": 260,
+      "cold_history": 120,
+      "cold_new": 4,
+      "cold_batches": 2,
+      "mirror_bytes": 0,
+      "gather_bytes": 65938272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "vllm",
+      "steps": 260,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": false,
+      "csv_sha256": "2bd852020750211c86c4b388ca6f6b7de925839e4d114e1bd438e4974cf1261a",
+      "step_signature": "1b76cee21a2954c4b32647ba275da92443e086d2d2d709f44f93e7169fcadbc4",
+      "calls": 452,
+      "cold_history": 120,
+      "cold_new": 4,
+      "cold_batches": 2,
+      "mirror_bytes": 0,
+      "gather_bytes": 65938272
+    },
+    {
+      "sdk": "ds-mainline",
+      "framework": "sglang",
+      "steps": 260,
+      "workload": "append",
+      "tail_bytes": 1048576,
+      "merge_tails": false,
+      "csv_sha256": "2bd852020750211c86c4b388ca6f6b7de925839e4d114e1bd438e4974cf1261a",
+      "step_signature": "1b76cee21a2954c4b32647ba275da92443e086d2d2d709f44f93e7169fcadbc4",
+      "calls": 452,
+      "cold_history": 120,
+      "cold_new": 4,
+      "cold_batches": 2,
+      "mirror_bytes": 0,
+      "gather_bytes": 65938272
+    }
+  ]
+}
