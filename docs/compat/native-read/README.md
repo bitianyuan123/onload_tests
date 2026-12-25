@@ -1,6 +1,6 @@
 # NR 基线的版本、证据与复现方法
 
-[源码逐行对照](source-walk.html) · [源码 Markdown](source-walk.md) · [架构离线版](index.html) · [版本检出](checkout.sh) · [配对矩阵](run_matrix.py) · [现场执行指南](field.md)
+[单线程 decode 与自适应 READ](pd-adaptive.md) · [源码逐行对照](source-walk.html) · [源码 Markdown](source-walk.md) · [架构离线版](index.html) · [版本检出](checkout.sh) · [配对矩阵](run_matrix.py) · [现场执行指南](field.md)
 
 **结论**　新请求用 prompt 查连续前缀，活动请求由框架页表管理。普通路径不能按 `rid` 从 DS 恢复全部私有历史。每步都要判断 HBM 驻留，只有真实缺行才需要查源页。页表和读授权在本地命中时，代理模式每个实际读取批仍要请求 A Worker。直读模式可在推理进程内发起 READ。写入、前缀保留、轮换和回收各有自己的控制操作。
 

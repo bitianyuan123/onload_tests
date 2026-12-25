@@ -5,6 +5,8 @@
 | 文件 | 用途 |
 |---|---|
 | `checkout.sh` | 在已存在的工作目录检出固定的 B089、vLLM、SGLang 与 Lab。已有目录须为相同提交且干净，脚本不会覆盖已有修改 |
+| `adaptive_decode.py`、`run_adaptive.sh` | 一个 forward 调用者，同一会话交替 6 种负载。按 [B089 指南](../native-read/field.md) 对比旧接口、按键分组、固定深流水、原生自适应 |
+| `test_adaptive_decode.py`、`measure_plan_cpu.py`、`plan_cpu.jsonl` | 单线程与错误输入测试、主机计划处理成本及两版逐步 CPU 样本。没有真实硬件时延 |
 | `shared_decode.py`、`run_shared.sh`、`compare_shared.py` | 单进程共用 D 的原生读会话，分别测顺序、多线程串行、多线程并发、一次合批和并行分片。见[配置与验收](../native-read/pd-concurrency.md) |
 | `test_shared_decode.py`、`measure_shared_cpu.py`、`shared_cpu.json` | 屏障强制重叠验证与两请求 CPU 对照。注入的固定等待只用于区分并发收益和 Python 开销 |
 | `probe_creation.py` | 独立 Worker 冒烟，确认新建、重复、冲突和读回。要求已升级的 B089 |

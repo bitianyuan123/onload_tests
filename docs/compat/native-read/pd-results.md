@@ -72,14 +72,47 @@ flowchart TB
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `8e7c7e36de15` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `bdee4b636916` | 开发机兼容验证，基于上游 `d880fd19a` |
-| vLLM | `codex/hisparse-extent-lease` | `8bc8479159cc` | 联合页源与调度 |
-| SGLang | `codex/hisparse-extent-lease` | `8b82d47b83f7` | DSA disaggregation |
+| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `8d94ed285e26` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `aac490492a1d` | 开发机兼容验证，基于上游 `d880fd19a` |
+| vLLM | `codex/hisparse-extent-lease` | `6c9176f8579d` | 联合页源与调度 |
+| SGLang | `codex/hisparse-extent-lease` | `ac15145e677a` | DSA disaggregation |
 | hisparse-lab | `codex/hisparse-native-read` | `73a1a4836210` | 沿用既有回放器，无新增生产进程 |
 | onload_tests | `codex/hisparse-extent-lease` | 本文所在提交 | 共享适配、验证和现场任务 |
 
-### 本次新增的共用会话实验
+### 本次单线程 decode 和按批调度
+
+`delivery-nr.log` 是上一轮现场断点。下表均为开发机结果。新旧框架版本、合成传输与实机时延不得拼成一条收益曲线。
+
+| 验证项 | B089 | 主线 | 结论边界 |
+|---|---|---|---|
+| 真实 SDK 的 hisparse / extents / creation | 195 通过 | 194 通过 | 含非连续切片、混合裸对象、越界、摘要损坏、异常不重试、旧绑定 |
+| 分组绑定 | 20 通过 | 20 通过 | 另在 CPython 3.11 编译绑定函数，替换底层 ObjectClient，核对释放 GIL、映射寿命、64 位边界 |
+| NativeReadPlan | 21 通过 | 19 通过 | 随机顺序重复 20 次。真实 C++ 计划器和模拟提交、完成回调 |
+| NativeReadSession | 25 通过 | 25 通过 | 会话准入、控制竞争、失败排空和各 peer 计数聚合 |
+| AArch64 USE_URMA | 5 个编译单元 | 5 个编译单元 | N2 语法检查。Client、Worker、传输封装、UrmaManager、pybind。没有链接部署完整 SDK |
+| protobuf 兼容 | 通过 | 通过 | 新旧 NativeReadReplyPb 和 GetRspPb 往返，旧字段不变，未知字段可忽略。旧 Worker 不能证明新策略已触发 |
+| P/D 测试工具 | 15 通过 | 15 通过 | 两模式四策略交替请求数和缺行数、错误策略与完成数拒绝，计数由测试端注入 |
+| 适配层两组 | 45 + 67 通过，3 跳过 | 45 + 67 通过，3 跳过 | 两组有重叠，不相加为独立用例。含 C4 两请求、两父对象、8 个区间、4 行、拷贝后逐字节比较 |
+| vLLM | 98 通过及 11 子测试 | 98 通过及 11 子测试 | 入口到真实 SDK，CPU 驻留核和传输替身。另测导出器 7 项。源码检出缺少生成的 _version，有警告 |
+| SGLang | 75 通过，1 跳过 | 75 通过，1 跳过 | 真实 coordinator 的 CPU 测试，现场配置条件不满足的用例未执行 |
+
+**同一 forward 线程。** vLLM 的 `test_decode_group_submits_only_misses_on_forward_thread` 经过 index group、runtime、外部页源与适配层，覆盖 client 和 worker。SGLang 的 `test_two_requests_and_shared_layers_use_one_read` 和 `test_auto_separates_large_group_then_combines_partial_miss` 经过 coordinator 和页源，使用 worker 替身。两组都按两请求两层冷、全热、单请求冷回放。合层为 1 / 0 / 1 次调用，按小预算自动分层为 2 / 0 / 1。vLLM 关闭合层为 2 / 0 / 2。回调检查线程身份。vLLM 三步合计 96 B，SGLang 为 12 / 0 / 6 B。越过自动预算不会丢失请求对应关系。此处统计入口调用，实际 GIL 释放和传输计划分别由其他测试覆盖。
+
+**主机开销对照。** 在 x86_64 开发机以 Python 3.13.5 固定一个核，使用 E64、两请求、128 步另加 8 步预热。对照上轮 B089 与本轮 SDK，均关闭新分组绑定，使用同一个无等待内存端点。每步一次调用，两轮按旧、新、新、旧顺序。表内为同一步全部请求的进程 CPU 时间，单位 µs。计时从批调用到租约就绪，含模拟端点，排除请求准备、构造预期数据、比对与释放。
+
+| 每请求缺行 | 原 p50 两轮 | 新 p50 两轮 | 两轮 p50 均值下降 | 原 p99 两轮 | 新 p99 两轮 |
+|---|---|---|---:|---|---|
+| 1 | 104.8 / 104.4 | 93.6 / 95.6 | 9.5% | 188.7 / 141.4 | 112.3 / 131.0 |
+| 16 | 422.2 / 421.8 | 279.2 / 282.2 | 33.5% | 460.5 / 461.3 | 473.3 / 308.6 |
+| 64 | 1389.5 / 1394.5 | 862.9 / 871.4 | 37.7% | 1807.5 / 1430.9 | 992.6 / 904.2 |
+
+各组输出摘要一致。主要变化为普通整数快速检查、切片只验证一次再转父区间。16 行有一轮 p99 反而增大，短样本不足以证明长尾改善。原始数据在 `docs/compat/pd-snapshot/plan_cpu.jsonl`。用两版 SDK 分别运行 `taskset -c 1 python3 -B measure_plan_cpu.py`，PYTHONPATH 依次包含相应 yr 源码、onload_tests、Lab scripts。先核对输出 sdk_sha256 对应文件，避免误用本机已安装的 wheel。数据中没有 GPU、RPC 或真实 URMA。
+
+**单次提交。** `AutoKeepsShortRowsWholeAcrossRotatingRails` 对 33 个离散 576 B 源段，固定四口硬切为 36 WR，自适应两口为 33 WR，均读 19,008 B。该例只证明减少跨口切分。高离散小载荷的测试也验证同口可有 1 至 4 条链待收回。不能由此推断双口吞吐、最优阈值或实际 DMA 并行程度。
+
+**复核入口。** 两版 SDK 在 tests/python 执行 `python3 -B -m unittest test_hisparse test_hisparse_extents test_hisparse_creation`。P/D 目录执行 `python3 -B -m unittest discover -p 'test_*.py'`。原生计划单测可用 `g++ -std=c++17 -pthread -Isrc tests/ut/common/rdma/native_read_plan_test.cpp -lgtest_main -lgtest -o /tmp/hs-plan-test`，再执行 `/tmp/hs-plan-test --gtest_shuffle --gtest_repeat=20`。会话测试需匹配重生的 protobuf 及 DS 链接依赖。框架入口命令见[现场指南](field.md)。本地没有可用 GPU 或 UB 软件栈，尚无本轮真实模型 TTFT、TPOT、p99 或吞吐数据。
+
+### 上轮共用会话实验
 
 `delivery-nr.log` 之后仍无新现场结果。原 `extent_decode.py` 的 D 进程彼此独立。本轮建立同一读会话的五组对照，详细原理见[多请求并发设计](pd-concurrency.md)。以下为两请求、每请求一个 64 页 Extent，A Worker 代理接口的 **Python SDK + 内存替身** 实验。每组先预热 8 步，再采样 128 步，正反序各一次。表中是合并 256 步的墙钟中位数，单位 µs。测试替身用信号量模拟 1 或 2 个并发名额，500 µs 为每次调用主动 sleep 的参数。真实线程调度会改变等待时间。未启动 DS 服务、网络、GPU 或模型。
 

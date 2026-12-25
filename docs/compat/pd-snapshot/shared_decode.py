@@ -154,6 +154,17 @@ def run(p, d, args, journal):
                 output.update(b"".join(raw))
                 samples.append(dict(measured, trace_setup_ns=setup_ns, native={k: v for k, v in counts.items() if v}))
     require(0 < end["peak_inflight"] <= args.limit, "invalid native in-flight peak")
+    retire(p, d, sources)
+    wall = [s["wall_ns"] for s in samples]
+    return dict(mode=args.mode, schedule=args.schedule, limit=args.limit, minimum=args.minimum, requests=args.requests,
+                pages=args.pages, rows=args.rows, warmup=args.warmup, steps=args.steps, peak=end["peak_inflight"],
+                wall_ns=quantiles(wall), cpu_ns=quantiles([s["cpu_ns"] for s in samples]),
+                service_ns=quantiles([n for s in samples for n in s["service_ns"]]),
+                logical_bytes_per_second=sum(s["bytes"] for s in samples) * 1e9 / sum(wall),
+                digest=output.hexdigest(), samples=samples, status="pass")
+
+
+def retire(p, d, sources):
     for reader, _, _ in sources:
         reader.close()
     d.release_native_reads()
@@ -162,13 +173,32 @@ def run(p, d, args, journal):
             and not d.window_used and not p.window_used, "outstanding grants or receive windows")
     p.purge_requests_offline([ticket for _, _, ticket in sources])
     p.release_native_reads()
-    wall = [s["wall_ns"] for s in samples]
-    return dict(mode=args.mode, schedule=args.schedule, limit=args.limit, minimum=args.minimum, requests=args.requests,
-                pages=args.pages, rows=args.rows, warmup=args.warmup, steps=args.steps, peak=end["peak_inflight"],
-                wall_ns=quantiles(wall), cpu_ns=quantiles([s["cpu_ns"] for s in samples]),
-                service_ns=quantiles([n for s in samples for n in s["service_ns"]]),
-                logical_bytes_per_second=sum(s["bytes"] for s in samples) * 1e9 / sum(wall),
-                digest=output.hexdigest(), samples=samples, status="pass")
+
+
+def run_config(args, execute):
+    cfg = json.loads(args.config.read_text())
+    require(cfg["owner"] != cfg["local"] and cfg["integrity_mode"] == "standard"
+            and cfg["native_read_trusted"] is False and not cfg.get("durable")
+            and cfg["window_bytes"] >= 64 * PAGE, "invalid B089 config")
+    require(args.requests * args.pages // 64 <= int(os.getenv("DS_NATIVE_READ_WINDOW_KEYS", "32768")),
+            "increase DS_NATIVE_READ_WINDOW_KEYS")
+    cfg.update(namespace="shared-" + uuid4().hex, extent_pages=64, request_index_format="compact",
+               native_read_mode=args.mode, native_read_trusted=args.trusted_client, native_commit_bind=False,
+               native_read_prebind="all", native_read_prebind_bytes=0, profile=True)
+    recovery = args.output.with_suffix(".private")
+    with args.output.open("x") as dst, os.fdopen(os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as log:
+        def journal(kind, value):
+            log.write(json.dumps([kind, value]) + "\n")
+            log.flush()
+            os.fsync(log.fileno())
+
+        journal("namespace", cfg["namespace"])
+        p = open_store(dict(cfg, native_read_prebind="lazy"))
+        d = open_store(cfg)
+        result = execute(p, d, args, journal)
+        json.dump(result, dst, separators=(",", ":"))
+    recovery.unlink()
+    return result
 
 
 def main():
@@ -192,28 +222,7 @@ def main():
             "invalid workload")
     require((args.schedule == "sharded") == (args.minimum > 0) and args.minimum >= 0,
             "use a positive shard threshold only for the sharded schedule")
-    cfg = json.loads(args.config.read_text())
-    require(cfg["owner"] != cfg["local"] and cfg["integrity_mode"] == "standard"
-            and cfg["native_read_trusted"] is False and not cfg.get("durable")
-            and cfg["window_bytes"] >= 64 * PAGE, "invalid B089 config")
-    require(args.requests * args.pages // 64 <= int(os.getenv("DS_NATIVE_READ_WINDOW_KEYS", "32768")),
-            "increase DS_NATIVE_READ_WINDOW_KEYS")
-    cfg.update(namespace="shared-" + uuid4().hex, extent_pages=64, request_index_format="compact",
-               native_read_mode=args.mode, native_read_trusted=args.trusted_client, native_commit_bind=False,
-               native_read_prebind="all", native_read_prebind_bytes=0, profile=True)
-    recovery = args.output.with_suffix(".private")
-    with args.output.open("x") as dst, os.fdopen(os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as log:
-        def journal(kind, value):
-            log.write(json.dumps([kind, value]) + "\n")
-            log.flush()
-            os.fsync(log.fileno())
-
-        journal("namespace", cfg["namespace"])
-        p = open_store(dict(cfg, native_read_prebind="lazy"))
-        d = open_store(cfg)
-        result = run(p, d, args, journal)
-        json.dump(result, dst, separators=(",", ":"))
-    recovery.unlink()
+    result = run_config(args, run)
     print(args.schedule, args.limit, result["peak"], result["wall_ns"])
 
 

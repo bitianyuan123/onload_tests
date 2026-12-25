@@ -97,6 +97,48 @@ class NativeReads(unittest.TestCase):
         owner.close()
 
 
+    @unittest.skipUnless(hasattr(load_test_sdk(), "PageSlice"), "requires the extent SDK")
+    @patch.dict(os.environ, HISPARSE_READ_POLICY="exact", HISPARSE_DS_MAP_BYTES="0", HISPARSE_SCOPED_READS="1",
+                HISPARSE_NATIVE_READ_GROUPS="1", HISPARSE_NATIVE_READ_SHARD_BYTES="0")
+    def test_c4_two_requests_grouped_extent_views_reach_the_copy_operator(self):
+        class Endpoint(Client):
+            def release_native_reads(self):
+                self.calls.clear()
+
+            def supports_native_read_groups(self):
+                return True
+
+            def native_read_groups(self, mode, groups, *, trusted):
+                self.calls.append((mode, groups, trusted))
+                return [Buffer(b"".join(self.objects[k][s:s+n] for s, n in ranges)) for k, ranges in groups]
+
+        layout = RowLayout(64, 37440, (Segment(0, 576, 576), Segment(36864, 8, 8)))
+        for mode in ("worker", "client"):
+            kv = Endpoint()
+            store = load_test_sdk().HiSparseStore(kv, 4 * layout.page_bytes, integrity_mode="standard",
+                                                  extent_pages=2, profile=True, native_read_mode=mode,
+                                                  native_read_trusted=mode == "client")
+            self.addCleanup(store.release_native_reads)
+            tx = PageTransfer(store, profile=True)
+            dst = bytearray([211] * layout.page_bytes)
+            expected, reads = dst.copy(), []
+            for slot in (1, 0):
+                req = store.private_request()
+                self.addCleanup(req.close)
+                src = [bytes([slot + 3 + i]) * 36864 + bytes([17 + i]) * 512 + bytes(64) for i in range(2)]
+                refs = req.put_extent("prefill", src)
+                reader = tx.for_store(req.store)
+                for i in (1, 0):
+                    pairs = [(63 - slot, 2 * slot + i)]
+                    reads.append((reader, str(slot), (refs[i], dst, layout, layout, pairs)))
+                    ops.gather_rows(src[i], expected, layout, layout, pairs).wait()
+            gather_scoped(reads, disjoint=True)
+            self.assertEqual(dst, expected)
+            self.assertEqual(len(kv.calls), 1)
+            self.assertEqual((kv.calls[0][0], len(kv.calls[0][1]), kv.calls[0][2]), (mode, 2, mode == "client"))
+            self.assertEqual(store.profile_snapshot()["read_native_group_ranges"], 8)
+            self.assertEqual(store.window_used, 0)
+
     def test_grant_config_rejected_before_connect(self):
         kv = SimpleNamespace(KVClient=Mock())
         with patch.object(bridge, "import_module", return_value=kv):

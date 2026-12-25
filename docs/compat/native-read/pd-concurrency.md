@@ -1,12 +1,14 @@
 # 多请求 HiSparse 读取与封页并发
 
+常规 forward 的调用线程、跨层分组条件与单批在途并发详见[单线程 decode 与自适应 READ](pd-adaptive.md)。本章的多个调用者试验用于验证共享会话的竞争和隔离。
+
 ## 1　同一批请求在哪里等待
 
 `delivery-nr.log` 的请求数反映回放负载。`extent_decode.py --concurrency N` 使用 N 个 D 进程，每个进程各有自己的原生会话。二者都不能据此证明一个 D 的同一 KVClient 能并行提交多个 READ。新增 `shared_decode.py` 固定同一 D、同一 SDK 窗口和同一原生会话，每个请求独立 ticket、PageSlice、授权集合和可核对的 C4 内容。两个 SDK 实例在同一进程内分别执行 P 和 D 逻辑，P 退役后才计时。跨主机 P/D 交接仍由原矩阵验证。
 
 | 范围 | 原因和影响 | 处理 |
 |---|---|---|
-| 请求和层 | 同层多请求已有 gather_scoped。共享一个 top-k 的后继层仍逐层取数 | 同一索引组内可合并读取，目标布局和有效行分别校验。普通层不提前读取 |
+| 请求和层 | 同层多请求已有 gather_scoped。共享一个 top-k 的后继层默认逐层取数 | 同一索引组内可合并读取，目标布局和有效行分别校验。普通层不提前读取 |
 | SDK | 同一父对象重复选中同一页时可能拆成两个计划。合法的大批或多次 packed 调用由一个线程顺序处理 | 同一作用域内完全相同的切片请求复用一次取数。按阈值选择跨父对象并行，保留小批合并 |
 | Client | ReadNativeIntervals 原来持有 session.mutex 直至 CQE 或 A 端 RPC 返回 | 已绑定的键允许并发。SessionAccess 在锁内准入，在锁外执行 I/O |
 | A Worker | HandleNativeRead 原先持锁到代理 READ 完成 | 授权表稳定期间，目的 SHM 分配与传输可重叠。冷绑定和授权修改独占 |
@@ -23,7 +25,7 @@ flowchart TB
   S -->|"_slice_reads"| P["父对象区间计划"]
   P -->|"_ReadPool.reserve"| W["窗口与读引用"]
   W -->|"_read_intervals"| B["packed batches"]
-  B -->|"单批或分片"| D["KVClient.ReadNativeIntervals"]
+  B -->|"native_read_groups / native_read_intervals"| D["ObjectClientImpl.ReadNativeIntervals"]
   D -->|"client"| U["UrmaReadRanges"]
   D -->|"worker RPC"| A["A.HandleNativeRead"]
   A -->|"ReadNativeWindow"| U

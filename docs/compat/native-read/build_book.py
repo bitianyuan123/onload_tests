@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
     "pd-extents": "请求租约与 Extent 精准读取",
     "pd-write": "首次创建确认与私有封页",
+    "pd-adaptive": "单线程 decode 与自适应 READ",
     "pd-concurrency": "多请求合批与同会话并发",
     "pd-grants": "物理授权与紧凑页表",
     "pd-runtime": "P/D 请求页表与传输",
@@ -335,7 +336,7 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("pd-extents", "pd-write", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         extract_chapter(page, key, [])
     extract_chapter(
         page, "pd-handoff", ["capture_pd_snapshot.py", "pd-snapshot-evidence.json"]
