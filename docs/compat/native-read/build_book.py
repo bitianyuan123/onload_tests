@@ -13,6 +13,7 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
+    "pd-index": "P/D 常驻页表与切片授权",
     "pd-rows": "原生行计划与批量读取",
     "pd-extents": "请求租约与 Extent 精准读取",
     "pd-write": "首次创建确认与私有封页",
@@ -40,7 +41,7 @@ CHAPTERS = {
     "README": "版本与复现方法",
 }
 GROUPS = {
-    "pd-rows": "本次交付",
+    "pd-index": "本次交付",
     "design": "NR 历史基线",
     "catalog": "查表与调用栈",
     "walkthrough": "验证与性能",
@@ -337,7 +338,7 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         extract_chapter(page, key, [])
     extract_chapter(
         page, "pd-handoff", ["capture_pd_snapshot.py", "pd-snapshot-evidence.json"]

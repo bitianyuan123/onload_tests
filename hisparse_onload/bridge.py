@@ -400,6 +400,13 @@ class PageTransfer:
                             and self.range_history is None and getattr(store, "supports_native_rows", lambda: False)() is True)
         if setting == "required" and not self.native_rows:
             raise ValueError("native rows require the updated SDK, scoped exact READ and no secondary cache")
+        indexing = os.getenv("HISPARSE_NATIVE_INDEX", "0")
+        if indexing not in ("0", "1", "required"):
+            raise ValueError("invalid native index setting")
+        self.native_index = (indexing != "0" and self.native_rows
+                             and getattr(store, "supports_native_index", lambda: False)() is True)
+        if indexing == "required" and not self.native_index:
+            raise ValueError("native index requires native rows and the updated SDK and bindings")
         tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))
         self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
         self.merge_tails = bool(tail_bytes and self.scoped_reads and os.getenv("HISPARSE_MERGE_TAILS", "1") == "1")
@@ -465,12 +472,19 @@ class PageTransfer:
                           tail_peak_bytes=self.tail_pool.peak)
         return result
 
-    def try_native_rows(self, rows, targets, lookup, stream=None, *, layout):
+    def new_row_index(self, layout):
+        if not self.native_index or not self.scoped_reads or not 1 <= layout.page_rows <= 64:
+            return None
+        from .row_batch import RowIndex
+
+        return RowIndex(self, layout)
+
+    def try_native_rows(self, rows, targets, lookup, stream=None, *, layout, indexes=None):
         if not self.native_rows or not self.scoped_reads or len(rows) < self.native_rows_min:
             return False
         from .row_batch import gather
 
-        return gather(self, rows, targets, lookup, stream, layout)
+        return gather(self, rows, targets, lookup, stream, layout, indexes)
 
     def _record(self, direction, started, bound, copied, path, times, pages=1):
         with self._lock:

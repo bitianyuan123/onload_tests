@@ -1,5 +1,8 @@
 #include <cstring>
 #include "datasystem/common/object_cache/native_row_plan.h"
+#if __has_include("datasystem/common/object_cache/native_row_index.h")
+#include "datasystem/common/object_cache/native_row_index.h"
+#endif
 using namespace datasystem;
 
 #include <limits>

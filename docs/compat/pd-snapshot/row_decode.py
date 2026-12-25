@@ -1,6 +1,7 @@
 """Compare B089 grouped reads with compact native row plans on the same C4 miss stream."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -17,7 +18,8 @@ from compare_extents import quantiles
 from probe_pd import PAGE, delta, require
 from shared_decode import check_step, marker, prepare, retire, run_config
 
-ARMS = ("grouped", "native_rows")
+ARMS = ("grouped", "native_rows", "indexed")
+PAIRS = {"grouped": ("grouped", "native_rows"), "indexed": ("native_rows", "indexed")}
 TABLES = ("local", "compact")
 SOURCE = (64, PAGE, [(0, 576, 576), (36864, 8, 8)])
 DESTINATION = (1, 584, [(0, 576, 576), (576, 8, 8)])
@@ -51,6 +53,39 @@ def materialize(sources, pages, table):
                        materialized_shallow_bytes=shallow)
 
 
+@contextmanager
+def row_indexes(d, arm, sources):
+    stats = dict(indexed_pages=0, index_slots=0, index_chunk_bytes=0, index_build_ns=0, index_build_cpu_ns=0,
+                 index_clear_ns=0, index_clear_cpu_ns=0)
+    if arm != "indexed":
+        yield None, stats
+        return
+    require(callable(getattr(d, "new_row_index", None)) and callable(getattr(d, "acquire_indexed_rows", None)),
+            "updated B089 row index bindings required")
+    slots = {}
+    started_cpu, started = cpu(), now()
+    try:
+        full = (1 << SOURCE[0]) - 1
+        for slot, (owner, refs, _) in enumerate(sources):
+            require(isinstance(refs, tuple) and refs, "indexed reads require local page tables")
+            index = slots[slot] = d.new_row_index(SOURCE[0])
+            for page, ref in enumerate(refs):
+                require(index.set(page, owner, ref, full) is True, "index rejected a committed page")
+            if callable(getattr(index, "flush", None)):
+                index.flush()
+            stats["indexed_pages"] += len(refs)
+        stats.update(index_slots=len(slots), index_build_ns=now() - started, index_build_cpu_ns=cpu() - started_cpu)
+        stats["index_chunk_bytes"] = sum(index.storage_bytes for index in slots.values())
+        require(stats["index_chunk_bytes"] > 0, "empty index storage")
+        yield [slots], stats
+    finally:
+        started_cpu, started = cpu(), now()
+        for index in slots.values():
+            index.clear()
+        slots.clear()
+        stats.update(index_clear_ns=now() - started, index_clear_cpu_ns=cpu() - started_cpu)
+
+
 def grouped_plan(sources, rows, local):
     plan = [None] * len(rows)
     for slot, logical, dst in rows.tolist():
@@ -75,7 +110,7 @@ def packed_bytes(lease, size):
     return result
 
 
-def measure(d, arm, sources, rows, local):
+def measure(d, arm, sources, rows, local, indexes=None):
     n = len(rows)
     leases = ()
     try:
@@ -84,6 +119,11 @@ def measure(d, arm, sources, rows, local):
             plan = grouped_plan(sources, rows, local)
             ready = now()
             leases, _ = d.acquire_scoped_sparse_reads(plan)
+        elif arm == "indexed":
+            ready = start
+            lease = d.acquire_indexed_rows(rows, indexes, SOURCE, DESTINATION, [584 * n], n)
+            require(lease is not None, "indexed row plan declined before transport")
+            leases = (lease,)
         else:
             selection = d.select_native_rows(rows, 64, n)
             pages = [(sources[slot][0], sources[slot][1][page if local else role(page)])
@@ -108,6 +148,27 @@ def measure(d, arm, sources, rows, local):
                 cpu_plus_release_ns=spent + released_cpu), raw
 
 
+def check_sdk(arm, mode, requests, misses, sdk):
+    count = requests * misses
+    indexed = arm == "indexed"
+    packed = arm != "grouped"
+    require(sdk.get("read_native_group_calls", 0) == int(not packed)
+            and sdk.get("read_native_row_batches", 0) == int(packed)
+            and sdk.get("read_index_batches", 0) == int(indexed), "grouped, row or indexed path fell back")
+    if indexed:
+        require(sdk.get("read_index_pages") == count and sdk.get("read_index_bytes") == count * 584
+                and sdk.get("read_index_intervals") == count * 2 and sdk.get("read_index_misses") == count
+                and sdk.get("read_index_scopes") == requests
+                and 0 < sdk.get("read_index_keys", 0) <= 2 * requests, "wrong indexed plan")
+    elif packed:
+        require(sdk.get("read_native_row_pages") == count and sdk.get("read_native_row_bytes") == count * 584
+                and sdk.get("read_native_row_intervals") == count * 2, "wrong compact plan")
+    else:
+        require(sdk.get("read_native_group_ranges") == count * 2, "wrong grouped plan")
+    require(sdk.get(f"read_native_{mode}_calls") == 1 and sdk.get("read_native_ns", 0) > 0,
+            "missing SDK profile or wrong initiator")
+
+
 def check(args, sample):
     n, misses = SHAPES[sample["step"] % len(SHAPES)]
     require((n, misses) == (sample["requests"], sample["rows"]), "changed trace")
@@ -115,17 +176,7 @@ def check(args, sample):
     sdk, native = sample["sdk"], sample["native"]
     check_step(SimpleNamespace(mode=args.mode, schedule="batch", requests=n, rows=misses, limit=1),
                sample, native)
-    count = n * misses
-    packed = args.arm == "native_rows"
-    require(sdk.get("read_native_group_calls", 0) == int(not packed)
-            and sdk.get("read_native_row_batches", 0) == int(packed), "row or grouped path fell back")
-    if packed:
-        require(sdk.get("read_native_row_pages") == count and sdk.get("read_native_row_bytes") == count * 584
-                and sdk.get("read_native_row_intervals") == count * 2, "wrong compact plan")
-    else:
-        require(sdk.get("read_native_group_ranges") == count * 2, "wrong grouped plan")
-    require(sdk.get(f"read_native_{args.mode}_calls") == 1 and sdk.get("read_native_ns", 0) > 0,
-            "missing SDK profile or wrong initiator")
+    check_sdk(args.arm, args.mode, n, misses, sdk)
     require(sample["cap"] == 4 and sample["chain"] == 16 and not native.get("auto_batches")
             and 0 < sample["peak_chains"] <= 4 * sample["peak_rails"], "expected fixed deep READ policy")
     require(native.get("profile_batches", 0) == int(args.profile), "wrong DS_NATIVE_READ_PROFILE")
@@ -146,35 +197,40 @@ def run(p, d, args, journal):
     sources = prepare(p, d, args, journal)
     require(d.native_read_stats()["held_keys"] == args.requests * args.pages // 64, "incomplete admission")
     tables, admission = materialize(sources, args.pages, args.table)
-    inputs, payloads, raw = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
-    with args.output.with_suffix(".jsonl").open("xb") as dst:
-        for step in range(-args.warmup, args.steps):
-            n, misses = SHAPES[step % len(SHAPES)]
-            rows, expected = trace(args.pages, n, misses, step + args.warmup)
-            before, snapshot = d.native_read_stats(), d.profile_snapshot()
-            sample, actual = measure(d, args.arm, tables, rows, args.table == "local")
-            end = d.native_read_stats()
-            sdk, native = delta(snapshot, d.profile_snapshot()), delta(before, end)
-            require(expected == actual and not d.window_used, "wrong C4 bytes, order or outstanding lease")
-            require(end["peak_inflight"] == end["concurrency_limit"] == 1 and not end["inflight"],
-                    "unexpected host concurrency")
-            sample.update(step=step, requests=n, rows=misses, table=args.table, bytes=len(actual),
-                          calls=sdk.get("read_native_calls", 0),
-                          cap=end.get("pipeline_cap"), chain=end.get("chain_limit"), peak_chains=end["peak_chains"],
-                          peak_rails=end["rails"], sdk={k: v for k, v in sdk.items() if v},
-                          native={k: v for k, v in native.items() if v})
-            check(args, sample)
-            if step >= 0:
-                inputs.update(rows.tobytes())
-                payloads.update(actual)
-                line = (json.dumps(sample, separators=(",", ":")) + "\n").encode()
-                dst.write(line)
-                raw.update(line)
+    admitted = d.native_read_stats()
+    with row_indexes(d, args.arm, tables) as (indexes, setup):
+        built = delta(admitted, d.native_read_stats())
+        require(not any(built.get(k) for k in ("bytes", "binds", "batches", "wrs", "rpc_calls", "held_keys")),
+                "index installation changed grants or transferred data")
+        inputs, payloads, raw = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
+        with args.output.with_suffix(".jsonl").open("xb") as dst:
+            for step in range(-args.warmup, args.steps):
+                n, misses = SHAPES[step % len(SHAPES)]
+                rows, expected = trace(args.pages, n, misses, step + args.warmup)
+                before, snapshot = d.native_read_stats(), d.profile_snapshot()
+                sample, actual = measure(d, args.arm, tables, rows, args.table == "local", indexes)
+                end = d.native_read_stats()
+                sdk, native = delta(snapshot, d.profile_snapshot()), delta(before, end)
+                require(expected == actual and not d.window_used, "wrong C4 bytes, order or outstanding lease")
+                require(end["peak_inflight"] == end["concurrency_limit"] == 1 and not end["inflight"],
+                        "unexpected host concurrency")
+                sample.update(step=step, requests=n, rows=misses, table=args.table, bytes=len(actual),
+                              calls=sdk.get("read_native_calls", 0),
+                              cap=end.get("pipeline_cap"), chain=end.get("chain_limit"), peak_chains=end["peak_chains"],
+                              peak_rails=end["rails"], sdk={k: v for k, v in sdk.items() if v},
+                              native={k: v for k, v in native.items() if v})
+                check(args, sample)
+                if step >= 0:
+                    inputs.update(rows.tobytes())
+                    payloads.update(actual)
+                    line = (json.dumps(sample, separators=(",", ":")) + "\n").encode()
+                    dst.write(line)
+                    raw.update(line)
     retire(p, d, sources)
     require(end["peak_chains"] > end["rails"], "no evidence for multiple chains per rail")
     return dict(status="pass", arm=args.arm, mode=args.mode, profile=args.profile, pages=args.pages,
                 warmup=args.warmup, steps=args.steps, inputs=inputs.hexdigest(), digest=payloads.hexdigest(),
-                raw_sha256=raw.hexdigest(), requests=args.requests, table=args.table, **admission)
+                raw_sha256=raw.hexdigest(), requests=args.requests, table=args.table, **admission, **setup)
 
 
 def counters(group, key):
@@ -191,9 +247,10 @@ def check_pair(reference, candidate):
             "unpaired run")
 
 
-def compare(directory):
+def compare(directory, pair="grouped"):
     records, samples = {}, {}
-    for arm in ARMS:
+    baseline, candidate = PAIRS[pair]
+    for arm in (baseline, candidate):
         info = json.loads((directory / f"{arm}.json").read_text())
         raw = (directory / f"{arm}.jsonl").read_bytes()
         group = [json.loads(line) for line in raw.splitlines()]
@@ -205,12 +262,18 @@ def compare(directory):
         require(args.table in TABLES and args.materialized_pages == expected
                 and (args.materialize_ns > 0) == (expected > 0)
                 and (args.materialized_shallow_bytes > 0) == (expected > 0), "invalid materialization record")
+        if arm == "indexed":
+            require(args.table == "local" and args.index_slots == args.requests
+                    and args.indexed_pages == expected and args.index_chunk_bytes > 0
+                    and args.index_build_ns > 0 and args.index_clear_ns > 0,
+                    "invalid index lifetime")
         for step, sample in enumerate(group):
             require(step == sample["step"], "missing sample")
             check(args, sample)
         records[arm], samples[arm] = info, group
-    reference = records["grouped"]
-    check_pair(reference, records["native_rows"])
+    reference = records[baseline]
+    check_pair(reference, records[candidate])
+    delta_key = "paired_indexed_minus_native_ns" if pair == "indexed" else "paired_native_minus_grouped_ns"
     result = {}
     for index, (n, rows) in enumerate(SHAPES):
         by_arm = {a: group[index::len(SHAPES)] for a, group in samples.items()}
@@ -218,10 +281,16 @@ def compare(directory):
         for arm, group in by_arm.items():
             timings = {k: quantiles([s[k] for s in group]) for k in TIMINGS}
             entry[arm] = dict(n=len(group), **timings, sdk=counters(group, "sdk"), native=counters(group, "native"))
-        pairs = list(zip(by_arm["native_rows"], by_arm["grouped"]))
-        entry["paired_native_minus_grouped_ns"] = {k: quantiles([a[k] - b[k] for a, b in pairs]) for k in TIMINGS}
+        pairs = list(zip(by_arm[candidate], by_arm[baseline], strict=True))
+        entry[delta_key] = {k: quantiles([a[k] - b[k] for a, b in pairs]) for k in TIMINGS}
         result[f"{n}x{rows}"] = entry
-    return dict(table=reference["table"], runs=records, by_shape=result)
+    for arm, info in records.items():
+        active = sum(s["wall_plus_release_ns"] for s in samples[arm])
+        info["read_release_sum_ns"] = active
+        info["with_setup_sum_ns"] = (active + info["materialize_ns"] + info.get("index_build_ns", 0)
+                                     + info.get("index_clear_ns", 0))
+    return dict(table=reference["table"], baseline=baseline, candidate=candidate, delta_key=delta_key,
+                runs=records, by_shape=result)
 
 
 def main():
@@ -229,6 +298,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     pair = sub.add_parser("compare")
     pair.add_argument("directory", type=Path)
+    pair.add_argument("--pair", choices=PAIRS, default="grouped")
     one = sub.add_parser("run")
     one.add_argument("--arm", choices=ARMS, required=True)
     one.add_argument("--mode", choices=("worker", "client"), required=True)
@@ -238,7 +308,7 @@ def main():
     one.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "compare":
-        print(json.dumps(compare(args.directory), separators=(",", ":")))
+        print(json.dumps(compare(args.directory, args.pair), separators=(",", ":")))
         return
     require((args.mode == "client") == args.trusted_client, "wrong trust mode")
     require(1 <= args.cycles <= 512 and args.output.name == f"{args.arm}.json", "invalid cycles or filename")
@@ -247,6 +317,7 @@ def main():
             and os.getenv("DS_NATIVE_READ_PROFILE", "0") in ("0", "1"), "wrong sharding or profile mode")
     args.table = os.getenv("HISPARSE_ROWS_TABLE", "local")
     require(args.table in TABLES, "HISPARSE_ROWS_TABLE must be local or compact")
+    require(args.arm != "indexed" or args.table == "local", "indexed requires HISPARSE_ROWS_TABLE=local")
     args.requests, args.pages = 4, 128
     args.warmup, args.steps = 2 * len(SHAPES), args.cycles * len(SHAPES)
     args.profile = os.getenv("DS_NATIVE_READ_PROFILE", "0") == "1"

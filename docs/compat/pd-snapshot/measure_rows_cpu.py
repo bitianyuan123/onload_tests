@@ -47,6 +47,8 @@ def load_client(ds, binding):
     api.StateValueBuffer = type("Buffer", (), {"GetSize": None, "ImmutableData": None})
     api.NativeReadPage = binding.NativeReadPage
     api.KVClient = binding.KVClient
+    if hasattr(binding, "NativeRowIndex"):
+        api.NativeRowIndex = binding.NativeRowIndex
     stub("yr.datasystem.lib", libds_client_py=api)
     stub("yr.datasystem.object_client", WriteMode=MagicMock(), CacheType=MagicMock(), ObjectClient=object)
     stub("yr.datasystem.service_discovery", ServiceDiscovery=object, CoordinatorServiceDiscovery=object)
@@ -58,8 +60,10 @@ def load_client(ds, binding):
     return client
 
 
-def measure(sdk, mode, client, cycles, out):
-    from row_decode import TIMINGS, trace, materialize, measure as acquire
+def measure(sdk, mode, client, cycles, out, indexed=False):
+    from row_decode import PAIRS, TIMINGS, check_sdk, counters, materialize, measure as acquire, row_indexes, trace
+    from compare_extents import quantiles
+    from probe_pd import delta, require
     from shared_decode import prepare, retire
     from test_adaptive_decode import Endpoint, LocalEndpoint
 
@@ -68,6 +72,8 @@ def measure(sdk, mode, client, cycles, out):
     for method in ("native_read_groups", "native_read_intervals", "select_native_rows",
                    "plan_native_rows", "native_read_rows", "supports_native_rows"):
         setattr(endpoint, method, getattr(client, method))
+    if indexed:
+        endpoint.native_row_backend = client.native_row_backend
     opts = dict(integrity_mode="standard", native_read_mode=mode, native_read_trusted=mode == "client",
                 extent_pages=64, request_index_format="compact", profile=True)
     p = sdk.HiSparseStore(LocalEndpoint(objects), 8 << 20, **opts)
@@ -75,21 +81,34 @@ def measure(sdk, mode, client, cycles, out):
     sources = prepare(p, d, SimpleNamespace(requests=4, pages=128, mode=mode), lambda *_: None)
     for key, data in objects.items():
         client._client.Save(key, data)
-    for table in ("local", "compact"):
+    arms = PAIRS["indexed" if indexed else "grouped"]
+    for table in (("local",) if indexed else ("local", "compact")):
         pages, initial = materialize(sources, 128, table)
         for n, misses in ((1, 1), (2, 16), (2, 64), (4, 64)):
-            for arm in ("grouped", "native_rows", "native_rows", "grouped"):
-                runs, digest = [], hashlib.sha256()
-                for i in range(8 + cycles):
-                    rows, expected = trace(128, n, misses, i)
-                    sample, raw = acquire(d, arm, pages, rows, table == "local")
-                    if raw != expected or d.window_used:
-                        raise RuntimeError("incorrect payload or live lease")
-                    if i >= 8:
-                        digest.update(raw)
-                        runs.append([sample[k] for k in TIMINGS])
-                record = dict(mode=mode, table=table, requests=n, rows=misses, arm=arm,
-                              **initial, digest=digest.hexdigest(), samples=runs)
+            reference = None
+            for pos, arm in enumerate(arms + arms[::-1]):
+                runs, profiles, digest = [], [], hashlib.sha256()
+                with row_indexes(d, arm, pages) as (indexes, setup):
+                    for i in range(8 + cycles):
+                        rows, expected = trace(128, n, misses, i)
+                        before = d.profile_snapshot()
+                        sample, raw = acquire(d, arm, pages, rows, table == "local", indexes)
+                        profile = delta(before, d.profile_snapshot())
+                        require(raw == expected and not d.window_used, "incorrect payload or live lease")
+                        check_sdk(arm, mode, n, misses, profile)
+                        if i >= 8:
+                            digest.update(raw)
+                            runs.append([sample[k] for k in TIMINGS])
+                            profiles.append({"sdk": {k: v for k, v in profile.items() if v}})
+                if reference is None:
+                    reference = digest.hexdigest()
+                require(digest.hexdigest() == reference, "unpaired CPU replay")
+                names = sorted({key for profile in profiles for key in profile["sdk"] if key.endswith("_ns")})
+                details = [[profile["sdk"].get(key, 0) for key in names] for profile in profiles]
+                record = dict(mode=mode, table=table, requests=n, rows=misses, arm=arm, order="ab" if pos < 2 else "ba",
+                              **initial, **setup, digest=digest.hexdigest(), samples=runs,
+                              latency={name: quantiles(list(series)) for name, series in zip(TIMINGS, zip(*runs))},
+                              sdk=counters(profiles, "sdk"), profile_columns=names, profile_samples=details)
                 print(json.dumps(record, separators=(",", ":")), file=out, flush=True)
     retire(p, d, sources)
     if objects:
@@ -102,7 +121,10 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--includes", type=Path, help="directory containing pybind11/pybind11.h")
     parser.add_argument("--cycles", type=int, default=128)
+    parser.add_argument("--indexed", action="store_true", help="compare native_rows and indexed on local tables")
     args = parser.parse_args()
+    if not 1 <= args.cycles <= 512:
+        parser.error("expected 1 to 512 cycles")
     if args.includes is None:
         import pybind11
         args.includes = Path(pybind11.get_include())
@@ -115,6 +137,7 @@ if __name__ == "__main__":
         with args.output.open("x") as out:
             print(json.dumps(dict(machine=platform.machine(), python=platform.python_version(),
                                   columns=TIMINGS, transport="CPU memory, no RPC, URMA or GPU",
+                                  pair="indexed" if args.indexed else "grouped", warmup=8, cycles=args.cycles,
                                   sdk=hashlib.sha256(Path(hisparse.__file__).read_bytes()).hexdigest())), file=out)
             for mode in ("worker", "client"):
-                measure(hisparse, mode, client, args.cycles, out)
+                measure(hisparse, mode, client, args.cycles, out, args.indexed)

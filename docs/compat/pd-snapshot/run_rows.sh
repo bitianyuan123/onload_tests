@@ -9,7 +9,7 @@ arm=${4:?}
 cycles=${5:?}
 shift 5
 [[ ($mode == worker && $# == 0) || ($mode == client && $# == 1 && ${1:-} == --trusted-client) ]] || exit 2
-[[ $arm == grouped || $arm == native_rows ]] || exit 2
+[[ $arm == grouped || $arm == native_rows || $arm == indexed ]] || exit 2
 [[ $cycles =~ ^[1-9][0-9]*$ ]] && ((cycles <= 512)) || exit 2
 dir=$(cd "$(dirname "$0")" && pwd)
 export DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_CONCURRENCY=1 DS_NATIVE_READ_REFILL=1 DS_NATIVE_READ_AUTO=0
@@ -17,6 +17,7 @@ export DS_NATIVE_READ_GROUP_WAIT=1 DS_NATIVE_READ_STRIPE_BYTES=16384 DS_NATIVE_R
 export HISPARSE_NATIVE_READ_SHARD_BYTES=0 HISPARSE_NATIVE_READ_GROUPS=1 DS_NATIVE_READ_PROFILE=${DS_NATIVE_READ_PROFILE:-1}
 export HISPARSE_ROWS_TABLE=${HISPARSE_ROWS_TABLE:-local}
 [[ $HISPARSE_ROWS_TABLE == local || $HISPARSE_ROWS_TABLE == compact ]] || exit 2
+[[ $arm != indexed || $HISPARSE_ROWS_TABLE == local ]] || exit 2
 mkdir -p -m 700 "$out"
 printf '%s %s %s %s %s %s\n' "$(date -u +%FT%TZ)" "$mode" "$arm" "$cycles" "$DS_NATIVE_READ_PROFILE" "$HISPARSE_ROWS_TABLE" >> "$out/order.txt"
 "${PYTHON:-python}" -B "$dir/row_decode.py" run --arm "$arm" --mode "$mode" --config "$config" --cycles "$cycles" \

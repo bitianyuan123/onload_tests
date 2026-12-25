@@ -323,6 +323,53 @@ class NativeRowAdapterTest(unittest.TestCase):
 
         return self.tx.try_native_rows([(3, 0), (0, 1)], [(self.dst, layout)], lookup, layout=layout)
 
+    @unittest.skipUnless(hasattr(load_test_sdk().HiSparseStore, "new_row_index"), "requires DS row index")
+    def test_indexed_mixed_reads_never_resolve_history_in_python(self):
+        import numpy as np
+
+        backend = Mock()
+        self.kv.native_row_backend = lambda: backend
+        self.tx.native_index = True
+        layout = RowLayout.linear(2, 2)
+        index = self.tx.new_row_index(layout)
+        self.assertTrue(index.set(0, self.owner, self.ref, 3))
+        self.assertTrue(index.set(1, self.owner, self.tail, 3))
+        plan = type("Plan", (), dict(size=2, copied=2, intervals=1,
+                                     spans=np.array([[0, 2, 2]], np.int64).tobytes()))()
+        batch = backend.PlanIndexedRows.return_value
+        batch.plan, batch.tails = plan, [(0, 1, [(1, 0)])]
+        batch.count = batch.pages = batch.keys = batch.scopes = 1
+        backend.ReadIndexedRows.return_value = SimpleNamespace(is_error=lambda: False), b"01"
+        lookup = Mock(side_effect=AssertionError("per-page lookup"))
+
+        def gather():
+            return self.tx.try_native_rows([(3, 0), (0, 1)], [(self.dst, layout)], lookup,
+                                           layout=layout, indexes=[{0: index}])
+
+        self.assertTrue(gather())
+        self.assertEqual(self.dst, b"6701")
+        self.assertEqual(self.tx.stats()["read_index_batches"], 1)
+        batch.release.assert_called_once()
+        backend.ReadIndexedRows.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            gather()
+        self.assertEqual(batch.release.call_count, 2)
+        self.assertEqual(self.store.window_used, 0)
+        lookup.assert_not_called()
+        backend.PlanIndexedRows.return_value = None
+        with self.assertRaisesRegex(AssertionError, "per-page lookup"):
+            gather()
+        self.assertEqual(backend.ReadIndexedRows.call_count, 2)
+        index.erase(1)
+        self.assertFalse(index.tails)
+        index.clear()
+
+    def test_required_index_rejects_legacy_bindings(self):
+        with patch.dict(os.environ, HISPARSE_NATIVE_ROWS="required", HISPARSE_NATIVE_INDEX="required",
+                        HISPARSE_SCOPED_READS="1", HISPARSE_DS_MAP_BYTES="0"):
+            with self.assertRaisesRegex(ValueError, "native index requires"):
+                PageTransfer(self.store)
+
     def test_mixed_reads_without_host_lease_for_tail(self):
         self.assertTrue(self.gather())
         self.assertEqual(self.dst, b"6701")

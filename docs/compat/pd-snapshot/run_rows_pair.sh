@@ -9,14 +9,22 @@ mode=${3:?worker or client}
 cycles=${4:?cycles}
 shift 4
 [[ $mode == worker && $# == 0 || $mode == client && $# == 1 && ${1:-} == --trusted-client ]] || exit 2
+pair=${HISPARSE_ROWS_PAIR:-grouped}
+case "$pair" in
+    grouped) a=grouped; b=native_rows ;;
+    indexed)
+        [[ ${HISPARSE_ROWS_TABLE:-local} == local ]] || exit 2
+        a=native_rows; b=indexed ;;
+    *) exit 2 ;;
+esac
 mkdir -m 700 "$out"
 for order in ab ba; do
-    arms=(grouped native_rows)
-    if [[ $order == ba ]]; then arms=(native_rows grouped); fi
+    arms=("$a" "$b")
+    if [[ $order == ba ]]; then arms=("$b" "$a"); fi
     for arm in "${arms[@]}"; do
         bash "$dir/run_rows.sh" "$out/$order" "$config" "$mode" "$arm" "$cycles" "$@"
     done
-    "${PYTHON:-python}" -B "$dir/row_decode.py" compare "$out/$order" > "$out/$order/compare.json"
+    "${PYTHON:-python}" -B "$dir/row_decode.py" compare "$out/$order" --pair "$pair" > "$out/$order/compare.json"
 done
 "${PYTHON:-python}" -B - "$out" <<'PY'
 import json
@@ -28,10 +36,14 @@ runs = [r for pair in data for r in pair["runs"].values()]
 for key in ("table", "mode", "inputs", "digest", "warmup", "steps", "profile"):
     if len({r[key] for r in runs}) != 1:
         raise RuntimeError(f"mismatched {key}")
+for order, pair in zip(("ab", "ba"), data):
+    for arm, record in pair["runs"].items():
+        print(order, arm, "wall+release", record["read_release_sum_ns"], "with setup", record["with_setup_sum_ns"])
 for shape in data[0]["by_shape"]:
     for order, result in zip(("ab", "ba"), data):
         row = result["by_shape"][shape]
         for metric in ("wall_ns", "cpu_ns", "wall_plus_release_ns"):
-            print(order, shape, metric, "grouped", row["grouped"][metric], "native", row["native_rows"][metric],
-                  "delta", row["paired_native_minus_grouped_ns"][metric])
+            a, b = result["baseline"], result["candidate"]
+            print(order, shape, metric, a, row[a][metric], b, row[b][metric],
+                  "delta", row[result["delta_key"]][metric])
 PY

@@ -21,7 +21,63 @@ def _decline(tx, reason):
     return False
 
 
-def gather(tx, rows, targets, lookup, stream, layout):
+class RowIndex:
+    def __init__(self, tx, layout):
+        self._lock = tx._lock
+        self._layout = layout
+        self.sdk = tx.store.new_row_index(layout.page_rows)
+        self.tails = {}
+
+    def set(self, page_id, owner, ref, valid_mask):
+        self.tails.pop(page_id, None)
+        if (getattr(owner, "_lock", None) is not self._lock or not owner.scoped_reads
+                or not valid_mask):
+            self.sdk.erase(page_id)
+            return False
+        if isinstance(ref, PrivateTail):
+            if not owner.merge_tails or valid_mask & ~ref.mask:
+                self.sdk.erase(page_id)
+                return False
+            self.sdk.set_local(page_id, valid_mask)
+            self.tails[page_id] = ref
+            return True
+        if getattr(ref, "size", None) != self._layout.page_bytes:
+            self.sdk.erase(page_id)
+            return False
+        return self.sdk.set(page_id, owner.store, ref, valid_mask)
+
+    def erase(self, page_id):
+        self.tails.pop(page_id, None)
+        self.sdk.erase(page_id)
+
+    def clear(self):
+        self.tails.clear()
+        self.sdk.clear()
+
+
+def _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_reads):
+    tables = []
+    for layer in indexes:
+        if any(not isinstance(t, RowIndex) or t._layout != layout or t._lock is not tx._lock
+               for t in layer.values()):
+            return None
+        tables.append({slot: t.sdk for slot, t in layer.items()})
+
+    def prepare_local(selected):
+        for layer, (tensor, _) in zip(indexes, targets, strict=True):
+            for slot, page, pairs in selected:
+                tail = layer[slot].tails.get(page)
+                if tail is None or any(not (tail.mask >> row) & 1 for row, _ in pairs):
+                    raise ValueError("missing or unwritten indexed tail")
+                tail.transfer.store.check_local_access()
+                tail_reads.append((tail, tensor, layout, dst, pairs))
+        return True
+
+    return tx.store.acquire_indexed_rows(slots, tables, _layout(layout), _layout(dst), bounds, capacity,
+                                         prepare_local=prepare_local)
+
+
+def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
     clock = perf_counter_ns if tx.profile else None
     start = clock() if clock else 0
     if not targets or len(rows) > 10000 or any(t != targets[0][1] for _, t in targets):
@@ -39,45 +95,61 @@ def gather(tx, rows, targets, lookup, stream, layout):
         slots[:, 1:] = rows
     else:
         slots = np.ascontiguousarray(rows, dtype=np.int64)
-    selection = tx.store.select_native_rows(slots, layout.page_rows, capacity)
-    keys = selection.pages
-    selected = clock() if clock else 0
-    pages, local = [], []
-    unique = selection.count
-    for layer in range(len(targets)):
-        tails = {}
-        for index, key in enumerate(keys):
-            item = lookup(layer, *key)
-            if item is None:
-                return _decline(tx, "page")
-            owner, ref = item
-            if getattr(owner, "_lock", None) is not tx._lock or not owner.scoped_reads:
-                return _decline(tx, "scope")
-            if isinstance(ref, PrivateTail):
-                tails[index] = ref
-            else:
-                pages.append((owner.store, ref))
-        if local and tails.keys() != local[0].keys():
-            return _decline(tx, "mixed_layers")
-        local.append(tails)
+    lease = None
     tail_reads = []
-    if local[0]:
-        if not pages or not tx.merge_tails or not hasattr(selection, "split"):
-            return _decline(tx, "tail")
-        selection, pairs = selection.split(list(local[0]))
-        for (tensor, _), tails in zip(targets, local):
-            for tail, selected_rows in zip(tails.values(), pairs, strict=True):
-                if any(not (tail.mask >> row) & 1 for row, _ in selected_rows):
-                    raise ValueError("invalid or unwritten private tail row")
-                tail.transfer.store.check_local_access()
-                tail_reads.append((tail, tensor, layout, dst, selected_rows))
-    resolved = clock() if clock else 0
-    lease = tx.store.acquire_native_rows(selection, pages, _layout(layout), _layout(dst), bounds)
-    if lease is None:
-        return _decline(tx, "sdk")
+    attempted = tx.native_index and indexes is not None and len(indexes) == len(targets)
+    if attempted:
+        selected = resolved = clock() if clock else 0
+        lease = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_reads)
+    indexed = lease is not None
+    if indexed:
+        count = lease.indexed_count
+        page_count = lease.indexed_pages
+        unique = count + sum(len(t[-1]) for t in tail_reads) // len(targets)
+    else:
+        if attempted:
+            _decline(tx, "index")
+        selection = tx.store.select_native_rows(slots, layout.page_rows, capacity)
+        keys = selection.pages
+        selected = clock() if clock else 0
+        pages, local = [], []
+        unique = selection.count
+        for layer in range(len(targets)):
+            tails = {}
+            for index, key in enumerate(keys):
+                item = lookup(layer, *key)
+                if item is None:
+                    return _decline(tx, "page")
+                owner, ref = item
+                if getattr(owner, "_lock", None) is not tx._lock or not owner.scoped_reads:
+                    return _decline(tx, "scope")
+                if isinstance(ref, PrivateTail):
+                    tails[index] = ref
+                else:
+                    pages.append((owner.store, ref))
+            if local and tails.keys() != local[0].keys():
+                return _decline(tx, "mixed_layers")
+            local.append(tails)
+        tail_reads = []
+        if local[0]:
+            if not pages or not tx.merge_tails or not hasattr(selection, "split"):
+                return _decline(tx, "tail")
+            selection, pairs = selection.split(list(local[0]))
+            for (tensor, _), tails in zip(targets, local):
+                for tail, selected_rows in zip(tails.values(), pairs, strict=True):
+                    if any(not (tail.mask >> row) & 1 for row, _ in selected_rows):
+                        raise ValueError("invalid or unwritten private tail row")
+                    tail.transfer.store.check_local_access()
+                    tail_reads.append((tail, tensor, layout, dst, selected_rows))
+        resolved = clock() if clock else 0
+        lease = tx.store.acquire_native_rows(selection, pages, _layout(layout), _layout(dst), bounds)
+        if lease is None:
+            return _decline(tx, "sdk")
+        count = selection.count
+        page_count = len(pages)
     received = clock() if clock else 0
     try:
-        spans = np.frombuffer(lease.spans, dtype=np.int64).reshape(len(targets), selection.count * len(layout.segments), 3)
+        spans = np.frombuffer(lease.spans, dtype=np.int64).reshape(len(targets), count * len(layout.segments), 3)
         mapping = SimpleNamespace(packed_size=len(lease.view))
         mapped = 0
         copied = lease.copied
@@ -101,12 +173,12 @@ def gather(tx, rows, targets, lookup, stream, layout):
         if lease is not None:
             tx._release_read(lease)
     if clock:
-        times = dict(read_row_batches=1, read_row_misses=len(slots), read_row_unique=unique,
+        times = dict(read_row_batches=1, read_index_batches=int(indexed), read_row_misses=len(slots), read_row_unique=unique,
                      read_row_tails=len(tail_reads),
                      read_row_layers=len(targets), read_row_mapped_layers=mapped, read_row_select_ns=selected - start,
                      read_row_lookup_ns=resolved - selected, acquire_ns=received - resolved,
                      read_row_gather_ns=drained - received, read_row_release_ns=clock() - drained)
-        tx._record("read", start, layout.page_bytes * len(pages), copied, "native_rows", times, pages=len(pages))
+        tx._record("read", start, layout.page_bytes * page_count, copied, "native_rows", times, pages=page_count)
     for item in tail_reads:
         item[0].gather_batch([item], stream=stream)
     return True
