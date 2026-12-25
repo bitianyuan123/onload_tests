@@ -139,6 +139,7 @@ class RequestTests(TestCase):
         self.assertFalse(self.kv.objects)
         self.assertFalse(any(self.kv.refcounts.values()))
 
+    @patch.dict(os.environ, HISPARSE_PD_BATCH_SCOPES='0')
     def test_recover_lost_child_gate_response(self):
         sender = self.offer()
         original = self.receiver.claim_handoff
@@ -181,6 +182,7 @@ class RequestTests(TestCase):
         claim.release()
         self.drain(sender)
 
+    @patch.dict(os.environ, HISPARSE_PD_BATCH_SCOPES='0')
     def test_abort_after_child_adoption(self):
         sender = self.offer()
         claim = claim_request(self.receiver, "ticket", "D")
@@ -229,6 +231,7 @@ class RequestTests(TestCase):
         claim.release()
         self.drain(sender)
 
+    @patch.dict(os.environ, HISPARSE_PD_BATCH_SCOPES='0')
     def test_abort_unconfirmed_child_receive(self):
         sender = self.offer()
         original = self.receiver.claim_handoff

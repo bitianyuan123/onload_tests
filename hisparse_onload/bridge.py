@@ -380,6 +380,11 @@ class PageTransfer:
             from .direct_pipeline import configured_pipeline
 
             self.direct_pipeline = configured_pipeline(store)
+        self.pd_pipeline = (
+            self.pull_foreground and getattr(self.pull, "_scoped_admission", False) is True
+            and not self.pull.demand_prepare and self.host_cache is None
+            and os.getenv("HISPARSE_PD_PIPELINE", "0") == "1"
+        )
         self.join_client_reads = (
             self.pull_foreground and getattr(self.pull, "_scoped_admission", False) is True
             and not self.pull.demand_prepare and self.host_cache is None
@@ -573,48 +578,25 @@ class PageTransfer:
             else:
                 self.pull.prepare(self.store, refs, origin=origin)
 
+    def begin_read_groups(self, groups):
+        from .admission import ReadAdmission
+        return ReadAdmission(self, groups, pipeline=self.pd_pipeline)
+
+    def retain_read_groups(self, groups):
+        from .admission import retain_groups
+        return retain_groups(self, groups)
+
     def retain_scoped_reads(self, items):
-        """Bind a P/D table once. Drain fills and read grants before releasing logical owners."""
-        grouped, owners, releases = {}, {}, []
+        return self.retain_read_groups([items])[0]
 
-        def session(scope):
-            owner = getattr(scope, "_store", scope)
-            return getattr(owner, "_parent", owner)
-
-        root = session(self.store)
-        guard = Lock()
-        for scope, ref in items:
-            if session(scope) is not root:
-                raise ValueError("READ scope belongs to another client session")
-            if owners.setdefault(ref, scope) is not scope:
-                raise ValueError("ambiguous READ scope")
-            grouped.setdefault(scope, {})[ref] = None
-
-        def release():
-            with guard:
-                while releases:
-                    releases[-1]()
-                    releases.pop()
-
-        try:
-            if self.pull is not None and owners:
-                releases.append(self.pull.retain_scoped((s, r) for r, s in owners.items()))
-            for scope, group in grouped.items():
-                refs = tuple(group)
-                if self.pull is None:
-                    if self.worker_read and not getattr(scope, "worker_read_enabled", False):
-                        raise NotImplementedError("Worker READ cannot adopt a snapshot reader")
-                    drop = self.for_store(scope).retain_read_cache(refs)
-                    if drop is not None:
-                        releases.append(drop)
-                elif self.row_cache is not None:
-                    releases.append(self.row_cache.retain(scope, refs, None))
-                if self.background:
-                    releases.append(lambda s=scope, r=refs: self.host_cache.drain_background(s, r))
-        except BaseException:
-            release()
-            raise
-        return release
+    def discard_scoped_reads(self, items):
+        from .admission import scoped_groups
+        owners, _ = scoped_groups(self.store, [items])
+        if self.pull is not None and self.row_cache is self.staged_cache is self.host_cache is None:
+            self.pull.discard_scoped(owners)
+        else:
+            for scope in dict.fromkeys(owners.values()):
+                self.for_store(scope).discard_host_cache()
 
     def retain_read_cache(self, refs):
         """Return a release callback for public versions shared by live prefix bindings."""

@@ -198,15 +198,22 @@ class DirectControl:
                     self._counts["release_retries"] += 1
             self._counts.update(released=len(keys), sdk_release_ns=perf_counter_ns() - started)
 
-    def prepare_scoped(self, items):
+    @property
+    def batch_size(self):
+        return self._batch_size
+
+    def prepare_scoped(self, items, *, batch_size=None):
         if self.closed or self._pending or os.getpid() != self._pid:
             raise PermissionError("client READ admission unavailable")
+        limit = self._batch_size if batch_size is None else batch_size
+        if type(limit) is not int or not 1 <= limit <= 1024:
+            raise ValueError("invalid direct READ batch limit")
         refs = tuple(ref for _, ref in items)
         self.imports.preflight(refs)
         grants = []
         try:
-            for start in range(0, len(refs), self._batch_size):
-                batch = refs[start:start + self._batch_size]
+            for start in range(0, len(refs), limit):
+                batch = refs[start:start + limit]
                 if self._issuing is None or not self._group_retire:
                     self._issuing = token_hex(16)
                     self._counts["sessions"] += 1

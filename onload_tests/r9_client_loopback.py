@@ -22,7 +22,7 @@ class ClientFixture(PoolKV):
     def __init__(self, source="snapshot"):
         self.source = source
         super().__init__()
-        self.regions, self.imported = {}, set()
+        self.regions, self.imported, self._by_base = {}, set(), {}
         self.events = []
         self.serial = self.fail = 0
         self.live = True
@@ -44,6 +44,7 @@ class ClientFixture(PoolKV):
             base = self.serial << 24
             partition = self.source != "snapshot"
             self.regions[session, key] = (base, value if partition else memoryview(value).tobytes())
+            self._by_base[base] = self.regions[session, key][1]
             rows = []
             for i in range(rails):
                 eid = bytes([1 + i]) * 16
@@ -60,13 +61,15 @@ class ClientFixture(PoolKV):
         for key in keys:
             region = self.regions.pop((session, key), None)
             assert not region or region[0] not in self.imported
+            if region:
+                del self._by_base[region[0]]
 
     def connect(self, rails):
         assert len(rails) == self.rail_count
 
     def import_region(self, descriptor, n):
         base = _WIRE.unpack_from(descriptor)[3]
-        data = next(v for p, v in self.regions.values() if p == base)
+        data = self._by_base[base]
         self.imported.add(base)
         return SimpleNamespace(read_only=True, isolated=True, registered_bytes=self.rail_count * n,
                                array=np.frombuffer(data, dtype=np.uint8),
@@ -77,20 +80,21 @@ class ClientFixture(PoolKV):
             raise PermissionError("closed fixture")
 
     def shutdown(self):
-        assert not self.regions and not self.imported
+        assert not self.regions and not self.imported and not self._by_base
         self.live = False
 
     bind = Loopback.bind
 
 
-def setup(mode, *, bound=False, entries=4096, batch=128, group_retire=True, source="snapshot"):
+def setup(mode, *, bound=False, entries=4096, batch=128, group_retire=True, source="snapshot",
+          max_bytes=4 << 20, registered=32 << 20):
     sdk, kv = load_test_sdk(), ClientFixture(source)
     opts = dict(namespace="ds-client-loopback", profile=True, integrity_mode="standard")
     if bound:
         opts["expected_owner_id"] = "B"
     store = sdk.HiSparseStore(kv, 4 << 20, rh2d_mode=mode, **opts)
     store._hisparse_backend = "datasystem"
-    imports = DirectImports(kv, max_bytes=4 << 20, max_registered_bytes=32 << 20,
+    imports = DirectImports(kv, max_bytes=max_bytes, max_registered_bytes=registered,
                             max_entries=entries, max_segments=entries)
     control = DirectControl(kv, kv, imports, batch_size=batch, group_retire=group_retire,
                             read_source="partition" if source != "snapshot" else "snapshot")

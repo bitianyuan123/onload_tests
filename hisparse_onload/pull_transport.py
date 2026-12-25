@@ -223,6 +223,7 @@ class PullTransport:
         self._pins = {} if self._scoped_admission or callable(getattr(type(control), "prepare_private", None)) else None
         self._users, self._counts = Counter(), Counter()
         self._lock, self._control = Lock(), Lock()
+        self._admission_executor = self._admission_job = None
         self.poisoned = self.closed = False
 
     def _add(self, **values):
@@ -333,7 +334,7 @@ class PullTransport:
                 raise ops.DrainError("short row READ")
             self._check_versions(refs)
 
-    def _install(self, store, fresh, *, owners=None, origin=None):
+    def _install(self, store, fresh, *, owners=None, origin=None, batch_size=None):
         if not fresh:
             return
         if origin not in (None, "history", "write"):
@@ -363,7 +364,7 @@ class PullTransport:
         try:
             posted = perf_counter_ns()
             if self._scoped_admission:
-                manifest = self.control.prepare_scoped([(versions[r][0], r) for r in fresh])
+                manifest = self.control.prepare_scoped(((versions[r][0], r) for r in fresh), batch_size=batch_size)
             elif self._pins is not None:
                 manifest = self.control.prepare_private([(versions[r][0], r) for r in fresh])
             else:
@@ -442,6 +443,53 @@ class PullTransport:
                 return self._retain_live(tuple(owners))
             self._auto.update(fresh)
 
+    def submit_admission(self, callback):
+        from concurrent.futures import ThreadPoolExecutor
+        with self._control, self._safe():
+            if self._admission_job is not None and not self._admission_job.done():
+                return None
+            if self._admission_executor is None:
+                self._admission_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-read")
+            self._admission_job = self._admission_executor.submit(callback)
+            return self._admission_job
+
+    def hold_admission(self, owners, refs, batch_size, *, preflight=False):
+        with self._control, self._safe():
+            if preflight:
+                new = tuple(r for r in owners if r not in self._versions)
+                if new:
+                    self.imports.preflight(new)
+            fresh = []
+            for ref in refs:
+                if ref in self._versions:
+                    self._check_versions((ref,), owners[ref])
+                else:
+                    fresh.append(ref)
+            if fresh:
+                self._install(None, fresh, owners=owners, origin="history", batch_size=batch_size)
+            self._users.update(refs)
+            self._add(pd_chunks=1, pd_reused_refs=len(refs) - len(fresh))
+
+    def split_admission(self, groups, extra):
+        with self._control, self._safe():
+            drops = [self._release_callback(group) for group in groups]
+            self._users.update(extra)
+            return drops
+
+    def drop_admission(self, refs):
+        self._release_callback(refs)()
+
+    def discard_scoped(self, owners):
+        with self._control, self._safe():
+            refs = []
+            for ref, scope in owners.items():
+                if ref in self._versions:
+                    if ref not in self._auto or self._users[ref]:
+                        raise BufferError("cannot retire a shared READ grant")
+                    self._check_versions((ref,), scope)
+                    refs.append(ref)
+            self._retire(refs)
+
     def retain(self, store, refs):
         refs = tuple(dict.fromkeys(refs))
         with self._control, self._safe(), self._guards(store, refs):
@@ -453,7 +501,9 @@ class PullTransport:
 
     def _retain_live(self, refs):
         self._users.update(refs)
+        return self._release_callback(refs)
 
+    def _release_callback(self, refs):
         def release():
             nonlocal refs
             with self._control, self._safe():
@@ -514,6 +564,9 @@ class PullTransport:
         with self._control, self._safe():
             if self._users:
                 raise BufferError("READ admissions still live")
+            if self._admission_executor is not None:
+                self._admission_executor.shutdown(wait=True)
+                self._admission_executor = self._admission_job = None
             self._retire(list(self._auto))
             with self.foreground.lock, self.background.lock:
                 self.foreground.close()

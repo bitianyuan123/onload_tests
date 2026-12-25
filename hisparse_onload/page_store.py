@@ -21,6 +21,7 @@ from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import islice
 from numbers import Integral
 from pathlib import Path
 from time import perf_counter_ns
@@ -36,6 +37,7 @@ _MAX_CHUNK_BYTES = (1 << 63) - 1
 _DIGEST_BYTES = hashlib.sha256().digest_size
 _STAGED_ID = re.compile(r"prefix-shard/([0-9a-f]{64}/[0-9a-f]{32})/[0-9a-f]{64}")
 _logger = logging.getLogger(__name__)
+_HANDOFF_MAX_SCOPES = 256
 _PACKED_PER_KEY = 256
 _PACKED_BYTES = 64 * 1024 * 1024
 _NATIVE_GET_LIMIT = 10000  # OBJECT_KEYS_MAX_SIZE_LIMIT in common/util/validator.h
@@ -1494,6 +1496,8 @@ class HiSparseStore:
         self.durable = durable
         self._native_nx_batch = os.getenv("HISPARSE_NATIVE_NX_BATCH") == "1"
         self._seal_multi_publish = os.getenv("HISPARSE_SEAL_MULTI_PUBLISH") == "1"
+        reuse = mode == "standard" and expected_owner_id is not None and os.getenv("HISPARSE_PD_REUSE_COMMIT") == "1"
+        self._pd_reuse_pid = os.getpid() if reuse else None
         self._private_data_receipts = not durable and os.getenv("HISPARSE_PRIVATE_DATA_RECEIPT") == "1"
         self._data_receipt = False
         self._claim_registry = None
@@ -1949,6 +1953,13 @@ class HiSparseStore:
             self._write_group(payloads, executor, "data", samples, sealed=sealed)
             if self.integrity_mode != "strict":
                 self._verify_memory_commit(refs, samples)
+                if self._data_receipt and self._pd_reuse_pid is not None and self._pd_reuse_pid == os.getpid():
+                    for (store, op, _), ref in zip(entries, refs):
+                        if store._fresh_writer:
+                            with store._lock:
+                                if store._verified_writes is None:
+                                    store._verified_writes = {}
+                                store._verified_writes[op] = weakref.ref(ref)
             received = perf_counter_ns() if profile else 0
             if not self._data_receipt:
                 self._write_group(receipts, executor, "receipt", samples, sealed=sealed)
@@ -2172,6 +2183,9 @@ class HiSparseStore:
         refs = list(refs)
         for ref in refs:
             self._check_ref(ref)
+        return self._locations(refs)
+
+    def _locations(self, refs):
         result = []
         for start in range(0, len(refs), 64):
             batch = refs[start:start + 64]
@@ -2732,10 +2746,184 @@ class HiSparseStore:
         exists, = self._present(self._writer, [self._key("handoff-offer", ticket)])
         return "offered" if exists else "missing"
 
+    def _confirm_handoff_sources(self, offers):
+        items = ((o.store, ref) for o in offers for ref in o.refs)
+        while chunk := list(islice(items, 1000)):
+            receipts, d1 = [], []
+            for store, ref in chunk:
+                if store._data_receipt:
+                    d1.append((store, ref))
+                bound = store.bound_ref(ref.op_id)
+                if bound is None:
+                    kind = "intent" if store._data_receipt else "receipt"
+                    receipts.append((store._key(kind, ref.op_id), ref))
+                elif bound != ref:
+                    raise ValueError("handoff contains an unconfirmed bound shard")
+            records = self._owner_records(*(key for key, _ in receipts))
+            for (_, ref), record in zip(receipts, records, strict=True):
+                if record != {"type": "object", "ref": ref.to_dict()}:
+                    raise ValueError("handoff contains an unconfirmed private shard")
+            if d1:
+                memory = []
+                reused = 0
+                locations = self._locations([ref for _, ref in d1])
+                can_reuse = self._pd_reuse_pid is not None and self._pd_reuse_pid == os.getpid()
+                for (store, ref), (size, workers) in zip(d1, locations, strict=True):
+                    if not size or not workers:
+                        raise ValueError("handoff contains an unconfirmed private payload")
+                    if size != ref.size:
+                        raise CommitConflict("private payload length differs from immutable intent")
+                    if self._expected_owner_id is not None and self._expected_owner_id not in workers:
+                        raise RuntimeError("private payload is missing from the fixed owner")
+                    if ".m.data3." in ref.key:
+                        prior = store._verified_writes and store._verified_writes.get(ref.op_id)
+                        if can_reuse and prior and prior() is ref:
+                            reused += ref.size
+                        else:
+                            memory.append(ref)
+                if memory:
+                    self._verify_memory_commit(memory)
+                if self._profile:
+                    self._profile.add(handoff_reused_commit_bytes=reused,
+                                      handoff_reverified_bytes=sum(ref.size for ref in memory))
+
+    def seal_handoffs(self, entries, *, parent_ticket=None, executor=None):
+        """Seal {ticket: (source, shards, metadata)} before publishing the parent. Retry exact inputs."""
+        if not isinstance(entries, Mapping):
+            raise TypeError("expected a ticket to source mapping")
+        owners = {t: item[0] for t, item in entries.items()}
+        stores = self._handoff_sources(owners)
+        if len(stores) > 1 and parent_ticket is None:
+            raise ValueError("batch sealing requires a parent ticket")
+        with ExitStack() as locks:
+            for store in sorted(stores, key=id):
+                locks.enter_context(store._lock)
+            offers = [_HandoffOffer(t, *item, parent_ticket) for t, item in entries.items()]
+            records = self._owner_records(*(o.owner_key for o in offers))
+            for offer, existing in zip(offers, records, strict=True):
+                if existing is not None and existing != offer.reservation:
+                    raise CommitConflict("ticket already reserved for different snapshot bytes")
+            self._confirm_handoff_sources(offers)
+            for offer in offers:
+                offer.store._sealed_ticket = offer.fence["ticket"]
+                offer.store._pending_fence = offer.fence
+            try:
+                self._handoff_write([(o.store._fence_key, _encode(o.fence)) for o in offers])
+            except CommitConflict:
+                if len(offers) == 1:
+                    offers[0].restore()
+                else:
+                    actual = self._owner_records(*(o.store._fence_key for o in offers))
+                    for offer, fence in zip(offers, actual, strict=True):
+                        if fence is not None and fence != offer.fence:
+                            offer.restore()
+                raise
+            self._handoff_write([(o.owner_key, _encode(o.reservation)) for o in offers])
+            for offer in offers:
+                offer.store._pending_fence = None
+            records = self._owner_records(*(self._key(role, o.ticket) for o in offers
+                                            for role in ("handoff-end", "handoff-gate")))
+            ready = []
+            for i, offer in enumerate(offers):
+                end, gate = records[2 * i:2 * i + 2]
+                if end is not None:
+                    continue
+                if gate is not None and gate["state"] == "cancelled":
+                    raise CommitConflict("handoff was cancelled")
+                ready.append(offer)
+            if executor is None or len(ready) < 2:
+                written = [offer.write() for offer in ready]
+            else:
+                tasks = []
+                with ExitStack() as drain:
+                    for offer in ready:
+                        task = executor.submit(offer.write)
+                        drain.callback(task.result)
+                        tasks.append(task)
+                written = [task.result() for task in tasks]
+            if written:
+                self._handoff_readback(written)
+            if self._profile:
+                self._profile.add(handoff_seal_batches=1, handoff_seal_scopes=len(offers),
+                                  handoff_offer_sets=len(written))
+
+    def _handoff_links(self, ticket, count):
+        if type(count) is not int or not 0 <= count <= _NATIVE_GET_LIMIT:
+            raise ValueError("invalid handoff dependency count")
+        return [self._key("handoff-link", f"{_identifier(ticket)}.{i}") for i in range(count)]
+
+    def _delete_offer(self, ticket, count):
+        self._delete_existing([self._key("handoff-offer", ticket)])
+        if count:
+            self._delete_existing(self._handoff_links(ticket, count))
+
+    def _handoff_write(self, entries):
+        if not entries:
+            return
+        writer = self._writer
+        if len(entries) > 1 and not self.durable and getattr(writer, "supports_immutable_group", False) is True:
+            try:
+                writer.set_immutable_group(entries, durable=False)
+            except RuntimeError:
+                # Some multi-publish implementations reject a replay with existing NX keys.
+                found = self._owner_records(*(key for key, _ in entries))
+                if all(record is None for record in found):
+                    raise
+                missing = []
+                for (key, data), record in zip(entries, found, strict=True):
+                    if record is None:
+                        missing.append((key, data))
+                    elif _encode(record) != data:
+                        raise CommitConflict("conflicting handoff replay")
+                for key, data in missing:
+                    writer.set_immutable(key, data, durable=False)
+                if self._profile:
+                    self._profile.add(handoff_group_reconciliations=1, handoff_repair_sets=len(missing))
+            stage = "group"
+        elif len(entries) > 1 and getattr(writer, "supports_immutable_batch", False) is True:
+            writer.set_immutable_batch(entries, durable=self.durable)
+            stage = "batch"
+        else:
+            for key, data in entries:
+                writer.set_immutable(key, data, durable=self.durable)
+            stage = "single"
+        self._handoff_readback(entries)
+        if self._profile:
+            self._profile.add(**{"handoff_" + stage + "_sets": len(entries) if stage == "single" else 1,
+                                "handoff_record_keys": len(entries)})
+
+    def _handoff_readback(self, entries):
+        values = self._writer.get([key for key, _ in entries])
+        if len(values) != len(entries) or any(value is None for value in values):
+            raise RuntimeError("incomplete handoff write confirmation")
+        if any(value != data for value, (_, data) in zip(values, entries)):
+            raise CommitConflict("immutable handoff record differs")
+
+    @staticmethod
+    def _handoff_tickets(tickets):
+        if isinstance(tickets, (str, bytes)):
+            raise TypeError("expected a collection of tickets")
+        result = []
+        for ticket in tickets:
+            if len(result) == _HANDOFF_MAX_SCOPES:
+                raise ValueError("handoff batch exceeds 256 scopes")
+            _identifier(ticket)
+            result.append(ticket)
+        if not result or len(set(result)) != len(result):
+            raise ValueError("expected nonempty, distinct handoff tickets")
+        return result
+
     def claim_handoff(self, ticket, claimant, *, parent_ticket=None):
         """Claim one snapshot in this session. Bound children require a matching live root."""
+        return self.claim_handoffs([ticket], claimant, parent_ticket=parent_ticket)[ticket]
+
+    def claim_handoffs(self, tickets, claimant, *, parent_ticket=None):
+        """Open up to 256 children of a live root. Retry the same tickets and claimant on uncertainty."""
         _identifier(claimant)
+        tickets = self._handoff_tickets(tickets)
         parent_id = _identifier(parent_ticket) if parent_ticket is not None else None
+        if len(tickets) > 1 and parent_id is None:
+            raise ValueError("batch claim requires a request root")
         with self._window.lock:
             if self._claim_registry is None:
                 self._claim_registry = _Claims()
@@ -2744,45 +2932,238 @@ class HiSparseStore:
         with registry.lock:
             root = registry.claims.get(parent_ticket) if parent_id is not None else None
             if parent_id is not None and (root is None or root.claimant != claimant or root._parent_id is not None
-                                          or ticket == parent_ticket):
+                                          or parent_ticket in tickets):
                 raise CommitConflict("claim the matching request root first")
-            claim = registry.claims.get(ticket)
-            if claim is None:
-                claim = ClaimedHandoff(self, ticket, claimant, registry, parent_id)
-                registry.claims[ticket] = claim
-            if claim.claimant != claimant or claim._parent_id != parent_id:
-                raise CommitConflict("ticket belongs to another claimant or request")
-        try:
-            if root is None:
-                return claim._open()
-            with root._lock:
-                if root.store is None or root._verdict is not None:
+            claims = {}
+            for ticket in tickets:
+                claim = registry.claims.get(ticket)
+                if claim is None:
+                    claim = ClaimedHandoff(self, ticket, claimant, registry, parent_id)
+                if claim.claimant != claimant or claim._parent_id != parent_id:
+                    raise CommitConflict("ticket belongs to another claimant or request")
+                claims[ticket] = claim
+            registry.claims.update(claims)
+        with ExitStack() as locks:
+            if root is not None:
+                locks.enter_context(root._lock)
+            for claim in sorted(claims.values(), key=id):
+                locks.enter_context(claim._lock)
+            pending = [c for c in claims.values() if c.store is None]
+            try:
+                if root is not None and (root.store is None or root._verdict is not None):
                     raise CommitConflict("request root is not open for child admission")
-                return claim._open()
-        except (KeyError, ValueError, CommitConflict):
-            if claim.store is None:
-                registry.remove(claim)
-            raise
+                with registry.lock:
+                    if any(registry.claims.get(c.ticket) is not c for c in claims.values()):
+                        raise CommitConflict("handoff session changed during claim")
+                if pending:
+                    roles = ("handoff-offer", "handoff-end", "handoff-owner")
+                    records = self._owner_records(*(self._key(r, c.ticket) for c in pending for r in roles))
+                    for i, claim in enumerate(pending):
+                        claim._parse(*records[3 * i:3 * i + 3])
+                    self._handoff_write([(self._key("handoff-gate", c.ticket), _encode(c._gate)) for c in pending])
+                    for claim in pending:
+                        claim.store = _SnapshotReader(claim._source, claim.shards.values())
+            except (KeyError, ValueError, CommitConflict):
+                for claim in pending:
+                    registry.remove(claim)
+                raise
+            return claims
+
+    def adopt_handoffs(self, claims):
+        """Adopt a group without copying KV. Receipt failure keeps the holds for the same-session retry."""
+        selected = {}
+        for claim in claims:
+            if not isinstance(claim, ClaimedHandoff) or claim._parent is not self:
+                raise ValueError("foreign handoff claim")
+            if len(selected) == _HANDOFF_MAX_SCOPES or claim.ticket in selected:
+                raise ValueError("expected at most 256 distinct handoff claims")
+            selected[claim.ticket] = claim
+        if not selected or len({(c._parent_id, c.claimant) for c in selected.values()}) != 1:
+            raise ValueError("expected claims from one request")
+        claims = list(selected.values())
+        if len(claims) > 1 and claims[0]._parent_id is None:
+            raise ValueError("batch adoption requires a request root")
+        claims[0]._registry.check_process()
+        with ExitStack() as locks:
+            for claim in sorted(claims, key=id):
+                locks.enter_context(claim._lock)
+                if claim.store is None or claim._verdict not in (None, "adopted"):
+                    raise CommitConflict("receiver already selected another handoff outcome")
+                if claim._adoption is None:
+                    claim._adoption = AdoptedHandoff(claim)
+            fresh = [c._adoption for c in claims if c._verdict is None]
+            if fresh:
+                AdoptedHandoff._retain_many(self, fresh)
+                for held in fresh:
+                    held._claim._verdict = "adopted"
+            pending = [c for c in claims if not c._adoption._confirmed]
+            self._handoff_write([(self._key("handoff-end", c.ticket), _encode({
+                "state": "adopted", "claimant": c._gate["claimant"], "source": c._source._source_scope
+            })) for c in pending])
+            for claim in pending:
+                claim._adoption._confirmed = True
+            return {c.ticket: c._adoption for c in claims}
+
+    def _handoff_sources(self, owners):
+        if not isinstance(owners, Mapping):
+            raise TypeError("expected handoff owners by ticket")
+        self._handoff_tickets(owners)
+        stores = [owner.store for owner in owners.values()]
+        if any(s._parent is not self for s in stores) or len({s._source_scope for s in stores}) != len(stores):
+            raise ValueError("expected distinct source scopes on the same producer session")
+        return stores
+
+    def finish_adopted_handoffs(self, owners):
+        """Drop P responsibility only after verifying every receiver's ownership decision."""
+        stores = self._handoff_sources(owners)
+        with ExitStack() as locks:
+            for store in sorted(stores, key=id):
+                locks.enter_context(store._lock)
+            todo = []
+            for ticket, owner in owners.items():
+                owner._check_ticket(ticket)
+                store = owner.store
+                if store._pending_fence or store._active:
+                    raise BufferError("handoff still busy")
+                if not store._retired:
+                    todo.append((ticket, store))
+            records = self._owner_records(*(self._key(r, t) for t, _ in todo
+                                            for r in ("handoff-owner", "handoff-end")))
+            for i, (_, store) in enumerate(todo):
+                reservation, end = records[2 * i:2 * i + 2]
+                if not reservation or reservation.get("source") != store._source_scope:
+                    raise CommitConflict("source reservation changed")
+                if not end or end.get("state") != "adopted" or end.get("source") != store._source_scope:
+                    raise BufferError("handoff has no adoption receipt")
+            for _, store in todo:
+                store._finish_adopted()
+
+    def release_adopted_handoffs(self, holders):
+        """Retire drained sources from one request. Retry incomplete phases on the original handles."""
+        selected = {}
+        for held in holders:
+            if not isinstance(held, AdoptedHandoff) or held._claim._parent is not self:
+                raise ValueError("foreign handoff holder")
+            if len(selected) == _HANDOFF_MAX_SCOPES or held.ticket in selected:
+                raise ValueError("expected at most 256 distinct handoff holders")
+            selected[held.ticket] = held
+        claims = [h._claim for h in selected.values()]
+        if not claims or len({(c._parent_id, c.claimant) for c in claims}) != 1:
+            raise ValueError("expected holders from one request")
+        if len(claims) > 1 and claims[0]._parent_id is None:
+            raise ValueError("batch retirement requires a request root")
+        claims[0]._registry.check_process()
+        with ExitStack() as locks:
+            for claim in sorted(claims, key=id):
+                locks.enter_context(claim._lock)
+            pending = [h for h in selected.values() if not h._released]
+            if not pending:
+                return
+            if any(not h._confirmed or h._claim._adoption is not h for h in pending):
+                raise RuntimeError("unconfirmed handoff adoption")
+            sources = [h._claim._source for h in pending]
+            with ExitStack() as guards:
+                for source in sorted(sources, key=id):
+                    guards.enter_context(source._lock)
+                    if source._active:
+                        raise BufferError("drain adopted reads and DMA before release")
+                for source in sources:
+                    source._closed = True
+            if self._worker_reads is not None:
+                keys = (ref.key for h in pending for ref in h.shards.values())
+                while batch := list(islice(keys, _NATIVE_GET_LIMIT)):
+                    self._worker_reads.release(batch)
+            AdoptedHandoff._drop_many(self, pending)
+            self._delete_existing([self._key("handoff-offer", h.ticket) for h in pending])
+            links = (k for h in pending for k in self._handoff_links(h.ticket, h._claim._links))
+            while batch := list(islice(links, _NATIVE_GET_LIMIT)):
+                self._delete_existing(batch)
+            self._discard_adopted(sources)
+            self._handoff_write([(h._claim._source._retired_key, _encode({"ticket": _identifier(h.ticket)}))
+                                 for h in pending])
+            self._delete_existing([source._fence_key for source in sources])
+            for held in pending:
+                held._released = True
+                claim = held._claim
+                claim._verdict = "released"
+                claim._adoption = None
+                claim._registry.remove(claim)
+            if self._profile:
+                self._profile.add(handoff_release_batches=1, handoff_release_scopes=len(pending))
+
+    def _discard_adopted(self, sources):
+        ops = ((source, op) for source in sources for op in tuple(source._ops))
+        while batch := list(islice(ops, PrivateRequest.max_close_batch_size)):
+            grouped, intents = {}, []
+            for source, op in batch:
+                grouped.setdefault(source, []).append(op)
+                if not op.startswith(_BOUND_PREFIX):
+                    intents.append(source._key("intent", op))
+            lookup = dict(zip(intents, self._owner_records(*intents), strict=True))
+            targets, live = [], []
+            for source, ids in grouped.items():
+                payloads, records = source._retire_keys(ids, lookup=lookup)
+                targets.extend(payloads)
+                live.extend(records)
+            self._delete_existing(targets)
+            self._delete_known(live)
+            for source, ids in grouped.items():
+                source._ops.difference_update(ids)
+            if self._profile:
+                self._profile.add(close_batch_groups=1, close_batch_ops=len(batch))
 
     def purge_handoffs_offline(self, tickets):
         """Reclaim retired control records in a quiesced namespace; tickets cannot be reused."""
-        for ticket in dict.fromkeys(tickets):
-            owner = self._key("handoff-owner", ticket)
-            journal = self._key("handoff-gc", ticket)
-            reservation, cleanup = self._owner_records(owner, journal)
-            if cleanup is None:
-                if reservation is None:
-                    continue
+        pending = iter(dict.fromkeys(tickets))
+        while batch := list(islice(pending, _HANDOFF_MAX_SCOPES)):
+            self._purge_handoff_batch(batch)
+
+    def _purge_handoff_batch(self, tickets):
+        keys = [(self._key("handoff-owner", t), self._key("handoff-gc", t)) for t in tickets]
+        records = iter(self._owner_records(*(key for pair in keys for key in pair)))
+        active, pending = {}, []
+        for ticket, (owner, journal) in zip(tickets, keys, strict=True):
+            reservation, cleanup = next(records), next(records)
+            if reservation is None and cleanup is None:
+                continue
+            if reservation is not None:
                 scope = _PrivateStore(self, reservation["source"])
-                retired, = self._owner_records(scope._retired_key)
-                if retired != {"ticket": _identifier(ticket)}:
-                    raise BufferError("source has not finished retiring the handoff")
-                cleanup = {"retired": scope._retired_key, "fence": scope._fence_key}
-                self._checked_record(journal, cleanup)
-            self._delete_existing([owner, self._key("handoff-offer", ticket),
-                                   self._key("handoff-gate", ticket), self._key("handoff-end", ticket),
-                                   cleanup["retired"], cleanup["fence"]])
-            self._delete_existing([journal])
+                expected = {"retired": scope._retired_key, "fence": scope._fence_key}
+                if cleanup is None:
+                    pending.append((journal, _encode(expected)))
+                    cleanup = expected
+                elif cleanup != expected:
+                    raise CommitConflict("handoff cleanup journal does not match the owner")
+            else:
+                self._check_orphan_journal(cleanup)
+            active[ticket] = owner, journal, cleanup
+        if not active:
+            return
+        markers = self._owner_records(*(c["retired"] for _, _, c in active.values()))
+        prepared = {key for key, _ in pending}
+        controls, journals = [], []
+        for (ticket, (owner, journal, cleanup)), retired in zip(active.items(), markers, strict=True):
+            if (retired is not None or journal in prepared) and retired != {"ticket": _identifier(ticket)}:
+                raise BufferError("source has not finished retiring the handoff")
+            controls.extend((owner, self._key("handoff-offer", ticket), self._key("handoff-gate", ticket),
+                             self._key("handoff-end", ticket), cleanup["retired"], cleanup["fence"]))
+            journals.append(journal)
+        self._handoff_write(pending)
+        self._delete_existing(controls)
+        self._delete_existing(journals)
+        if self._profile:
+            self._profile.add(handoff_purge_batches=1, handoff_purge_scopes=len(active))
+
+    def _check_orphan_journal(self, cleanup):
+        # A previous delete may already have removed both the owner and the retirement marker.
+        retired = cleanup.get("retired") if isinstance(cleanup, dict) else None
+        if not isinstance(retired, str):
+            raise CommitConflict("invalid handoff cleanup journal")
+        scope, _, suffix = retired.rpartition(".handoff.")
+        mode = "p" if self.durable else "m"
+        if (not re.fullmatch(r"hs1\.[0-9a-f]{64}\." + mode, scope) or suffix != _identifier("retired")
+                or cleanup.get("fence") != scope + ".handoff." + _identifier("source")):
+            raise CommitConflict("invalid handoff cleanup targets")
 
     def private_request(self, request_secret=None):
         restoring = request_secret is not None
@@ -2969,25 +3350,35 @@ class _PrivateStore(HiSparseStore):
         if (not _DIGEST.fullmatch(suffix) or (data_receipt and parent.durable)
                 or (not data_receipt and prefix != parent._scope + ".private")):
             raise ValueError("handoff references a different namespace or unsupported private format")
-        super().__init__(parent._reader, parent.window_bytes, owner_client=parent._writer,
-                         namespace=scope, durable=parent.durable, rh2d_mode=parent.rh2d_mode,
-                         device_read_provider=parent._device_read_provider,
-                         host_cache_provider=parent._host_cache_provider, expected_owner_id=parent._expected_owner_id,
-                         sparse_chunk_bytes=parent.sparse_chunk_bytes,
-                         sparse_index_max_bps=parent.sparse_index_max_bps, live_manifest_bytes=0,
-                         packed_intervals=parent.packed_intervals, integrity_mode=parent.integrity_mode,
-                         integrity_sample_bps=parent.integrity_sample_bps)
+        # Reuse the validated client and read services without building a throwaway window per source.
+        self._scope = "hs1." + _identifier(scope) + (".p" if parent.durable else ".m")
+        self._parent = parent
+        self._reader, self._writer = parent._reader, parent._writer
+        self.durable = parent.durable
+        self.rh2d_mode = parent.rh2d_mode
+        self._expected_owner_id = parent._expected_owner_id
+        self._host_cache_provider = parent._host_cache_provider
+        self._device_read_provider = parent._device_read_provider
+        self._device_gather_fault = parent._device_gather_fault
         self._worker_reads = parent._worker_reads
+        self._ds_packed = parent._ds_packed
         self._packed_singletons = parent._packed_singletons
+        self._packed_reorder = parent._packed_reorder
         self._window = parent._window
         self._reads = parent._reads
-        self._device_gather_fault = parent._device_gather_fault
         self._profile = parent._profile
+        self.sparse_chunk_bytes = parent.sparse_chunk_bytes
+        self.sparse_index_max_bps = parent.sparse_index_max_bps
+        self.integrity_mode = parent.integrity_mode
+        self.integrity_sample_bps = parent.integrity_sample_bps
         self._data_receipt = data_receipt
+        self._private_data_receipts = parent._private_data_receipts
+        self._pd_reuse_pid = parent._pd_reuse_pid
         self._native_nx_batch = parent._native_nx_batch
         self._seal_multi_publish = parent._seal_multi_publish
-        self._packed_reorder = parent._packed_reorder
-        self._parent = parent
+        self._scope_write_profile = self._live_manifests = self._journal = None
+        self._claim_registry = self._verified_writes = None
+        self._cached_read_epoch = 0
         self._source_scope = scope
         self._bound_scope = self._scope.split(".")[1]
         self._sealed_ticket = None
@@ -3009,6 +3400,12 @@ class _PrivateStore(HiSparseStore):
     @property
     def _retired_key(self):
         return self._key("handoff", "retired")
+
+    def _finish_adopted(self):
+        self._closed = self._retired = True
+        self._ops.clear()
+        self._verified_writes = None
+        self._bindings = None
 
     def _require_mutable(self):
         if self._sealed_ticket is not None:
@@ -3045,6 +3442,9 @@ class _PrivateStore(HiSparseStore):
                 self._delete_existing(bound[offset:offset + 1000])
             self._delete_existing([self._fence_key])
             self._ops.difference_update(ops)
+            if self._verified_writes is not None:
+                for op_id in ops:
+                    self._verified_writes.pop(op_id, None)
             for op in ops:
                 self._retiring.pop(op, None)
 
@@ -3360,25 +3760,6 @@ class _PrivateStore(HiSparseStore):
     def query_commit(self, op_id):
         return self.query_commits([op_id])[0]
 
-    def _confirm_handoff(self, refs):
-        kind = "intent" if self._data_receipt else "receipt"
-        for offset in range(0, len(refs), 1000):
-            chunk = refs[offset:offset + 1000]
-            ordinary = []
-            for ref in chunk:
-                bound = self.bound_ref(ref.op_id)
-                if bound is None:
-                    ordinary.append(ref)
-                elif bound != ref:
-                    raise ValueError("handoff contains an unconfirmed bound shard")
-            keys = [self._key(kind, ref.op_id) for ref in ordinary]
-            records = self._owner_records(*keys) if self._data_receipt else self._read_records(keys)
-            for ref, record in zip(ordinary, records):
-                if record != {"type": "object", "ref": ref.to_dict()}:
-                    raise ValueError("handoff contains an unconfirmed private shard")
-            if self._data_receipt and not all(self._confirmed_payloads(chunk)):
-                raise ValueError("handoff contains an unconfirmed private payload")
-
     def _discard(self, op_id):
         if op_id in self._active:
             raise BufferError("private object still has active accesses")
@@ -3388,11 +3769,13 @@ class _PrivateStore(HiSparseStore):
         self._delete_existing(targets)
         self._delete_known(intents)
         self._ops.discard(op_id)
+        if self._verified_writes is not None:
+            self._verified_writes.pop(op_id, None)
 
     def discard(self, ref):
         self.discard_batch([ref])
 
-    def _retire_keys(self, op_ids, expected=None, *, known=False):
+    def _retire_keys(self, op_ids, expected=None, *, known=False, lookup=None):
         targets, live_intents, ordinary, missing = [], [], [], []
         for op_id in op_ids:
             bound = self.bound_ref(op_id)
@@ -3408,6 +3791,8 @@ class _PrivateStore(HiSparseStore):
             if len(values) != len(intents) or any(value is None for value in values):
                 raise CommitConflict("missing private retirement intent")
             records = [json.loads(value) for value in values]
+        elif lookup is not None:
+            records = [lookup[key] for key in intents]
         else:
             records = self._owner_records(*intents)
         for op_id, intent, record in zip(ordinary, intents, records):
@@ -3473,6 +3858,8 @@ class _PrivateStore(HiSparseStore):
                     del self._active[op_id]
                     if success or (not submitted and op_id not in pending):
                         del self._retiring[op_id]
+                    if submitted and self._verified_writes is not None:
+                        self._verified_writes.pop(op_id, None)
                     if submitted and self._cached_versions is not None:
                         self._cached_versions.pop(op_id, None)
                     if success and self._bindings is not None and op_id.startswith(_BOUND_PREFIX):
@@ -3492,6 +3879,9 @@ class _PrivateStore(HiSparseStore):
             self._delete_existing(targets)
             self._delete_known(live_intents)
         self._ops.difference_update(op_ids)
+        if self._verified_writes is not None:
+            for op_id in op_ids:
+                self._verified_writes.pop(op_id, None)
         if self._profile:
             self._profile.add(close_batch_groups=1, close_batch_ops=len(op_ids))
 
@@ -3516,6 +3906,65 @@ class _PrivateStore(HiSparseStore):
                     self._discard_group(ops[offset:offset + batch_size])
             self._retiring.clear()
             self._bindings = None
+
+
+def _handoff_reservation(source, fence):
+    reservation = {"source": source, "digest": fence["offer_digest"]}
+    if fence.get("links"):
+        reservation["links"] = fence["links"]
+    return reservation
+
+
+class _HandoffOffer:
+    def __init__(self, ticket, owner, shards, metadata, parent_ticket):
+        store = self.store = owner.store
+        self.ticket = ticket
+        ticket_hash = _identifier(ticket)
+        self.owner_key = store._parent._key("handoff-owner", ticket)
+        if store._closed or store._sealed_ticket not in (None, ticket_hash):
+            raise CommitConflict("source already retired or sealed for a different ticket")
+        if store._active or store._retiring:
+            raise BufferError("drain source accesses before sealing")
+        if not isinstance(metadata, dict) or not isinstance(shards, Mapping):
+            raise TypeError("handoff requires JSON metadata and a shard mapping")
+        roles = {}
+        for role, ref in shards.items():
+            _identifier(role)
+            store._check_ref(ref)
+            roles[role] = ref.to_dict()
+        self.refs = list(dict.fromkeys(shards.values()))
+        record = {"source": store._source_scope, "shards": roles, "metadata": metadata}
+        if parent_ticket is not None:
+            if parent_ticket == ticket:
+                raise ValueError("request root cannot be its own child")
+            record["parent_ticket"] = _identifier(parent_ticket)
+        self.payload = _encode(record)
+        self.previous = store._sealed_ticket, store._pending_fence
+        self.fence = {"state": "sealed", "ticket": ticket_hash, "ops": sorted(store._ops),
+                      "offer_digest": _digest(self.payload)}
+        if len(self.refs) > _NATIVE_GET_LIMIT:
+            self.fence["links"] = (len(self.refs) + _NATIVE_GET_LIMIT - 1) // _NATIVE_GET_LIMIT
+        self.reservation = _handoff_reservation(store._source_scope, self.fence)
+        if store._pending_fence is not None and store._pending_fence != self.fence:
+            raise CommitConflict("retry the original handoff bytes")
+
+    def restore(self):
+        self.store._sealed_ticket, self.store._pending_fence = self.previous
+
+    def write(self):
+        parent = self.store._parent
+        keys = sorted(r.key for r in self.refs)
+        if self.fence.get("links"):
+            links = parent._handoff_links(self.ticket, self.fence["links"])
+            for i, link in enumerate(links):
+                chunk = keys[i * _NATIVE_GET_LIMIT:(i + 1) * _NATIVE_GET_LIMIT]
+                value = _encode({"digest": _digest(_encode(chunk))})
+                parent._writer.set_immutable(link, value, durable=parent.durable, dependencies=chunk)
+                parent._handoff_readback([(link, value)])
+            keys = links
+        key = parent._key("handoff-offer", self.ticket)
+        parent._writer.set_immutable(key, self.payload, durable=parent.durable, dependencies=keys)
+        return key, self.payload
 
 
 class PrivateRequest:
@@ -3544,56 +3993,7 @@ class PrivateRequest:
 
     def seal_handoff(self, ticket, shards, metadata, *, parent_ticket=None):
         """Freeze the source owner and publish an immutable private snapshot."""
-        ticket_hash = _identifier(ticket)
-        store = self.store
-        parent = store._parent
-        if not isinstance(metadata, dict) or not isinstance(shards, Mapping):
-            raise TypeError("handoff requires JSON metadata and a shard mapping")
-        refs = {}
-        for role, ref in shards.items():
-            _identifier(role)
-            store._check_ref(ref)
-            refs[role] = ref.to_dict()
-        record = {"source": store._source_scope, "shards": refs, "metadata": metadata}
-        if parent_ticket is not None:
-            if parent_ticket == ticket:
-                raise ValueError("request root cannot be its own child")
-            record["parent_ticket"] = _identifier(parent_ticket)
-        payload = _encode(record)
-        reservation = {"source": store._source_scope, "digest": _digest(payload)}
-        with store._lock:
-            if store._closed or store._sealed_ticket not in (None, ticket_hash):
-                raise CommitConflict("source already retired or sealed for a different ticket")
-            if store._active or store._retiring:
-                raise BufferError("drain source accesses before sealing")
-            existing, = parent._owner_records(parent._key("handoff-owner", ticket))
-            if existing is not None and existing != reservation:
-                raise CommitConflict("ticket already reserved for different snapshot bytes")
-            unique = list(dict.fromkeys(shards.values()))
-            store._confirm_handoff(unique)
-            previous = store._sealed_ticket, store._pending_fence
-            fence = {"state": "sealed", "ticket": ticket_hash, "ops": sorted(store._ops),
-                     "offer_digest": reservation["digest"]}
-            if store._pending_fence is not None and store._pending_fence != fence:
-                raise CommitConflict("retry the original handoff bytes")
-            store._sealed_ticket, store._pending_fence = ticket_hash, fence
-            try:
-                store._checked_record(store._fence_key, fence)
-            except CommitConflict:
-                store._sealed_ticket, store._pending_fence = previous
-                raise
-            parent._checked_record(parent._key("handoff-owner", ticket), reservation)
-            store._pending_fence = None
-            status = parent.handoff_status(ticket)
-            if status in ("acked", "aborted", "adopted", "released"):
-                return
-            if status == "cancelled":
-                raise CommitConflict("handoff was cancelled")
-            key = parent._key("handoff-offer", ticket)
-            parent._writer.set_immutable(key, payload, durable=store.durable,
-                                         dependencies=sorted({r.key for r in shards.values()}))
-            if parent._writer.get([key])[0] != payload:
-                raise CommitConflict("handoff snapshot already differs")
+        self.store._parent.seal_handoffs({ticket: (self, shards, metadata)}, parent_ticket=parent_ticket)
 
     def cancel_handoff(self, ticket):
         """Return false if decode already won the claim/cancel race."""
@@ -3604,7 +4004,7 @@ class PrivateRequest:
             fence, reservation = parent._owner_records(self.store._fence_key, owner_key)
             pending = self.store._pending_fence
             if pending is not None:
-                expected = {"source": self.store._source_scope, "digest": pending["offer_digest"]}
+                expected = _handoff_reservation(self.store._source_scope, pending)
                 if (fence is not None and fence != pending) or (reservation is not None and reservation != expected):
                     raise CommitConflict("source ownership changed during sealing")
                 if fence is None:
@@ -3620,7 +4020,7 @@ class PrivateRequest:
             if fence is not None:
                 if fence.get("state") != "sealed" or fence.get("ticket") != self.store._sealed_ticket:
                     raise CommitConflict("conflicting handoff fence")
-                expected = {"source": self.store._source_scope, "digest": fence["offer_digest"]}
+                expected = _handoff_reservation(self.store._source_scope, fence)
                 if reservation is None:
                     parent._checked_record(owner_key, expected)
                     reservation = expected
@@ -3660,14 +4060,13 @@ class PrivateRequest:
                 raise BufferError("source has active readers")
             store._closed = True
             if status in ("adopted", "released"):
-                store._ops.clear()
-                store._bindings = None
-                store._retired = True
+                store._finish_adopted()
                 return
             if owns_ticket:
-                parent._delete_existing([parent._key("handoff-offer", ticket)])
-            for op_id in tuple(store._ops):
-                store._discard(op_id)
+                parent._delete_offer(ticket, reservation.get("links", 0))
+            ops = tuple(store._ops)
+            for start in range(0, len(ops), self.max_close_batch_size):
+                store._discard_group(ops[start:start + self.max_close_batch_size])
             store._checked_record(store._retired_key, {"ticket": _identifier(ticket)})
             store._delete_existing([store._fence_key])
             store._bindings = None
@@ -3835,35 +4234,37 @@ class ClaimedHandoff:
         self._adoption = None
         self.store = None
 
-    def _open(self):
+    def _parse(self, offer, end, reservation):
+        p = self._parent
+        if end is not None:
+            raise CommitConflict("handoff already concluded")
+        if offer is None:
+            raise KeyError("handoff has no live offer")
+        if offer.get("parent_ticket") != self._parent_id:
+            raise CommitConflict("handoff belongs to a different request root")
+        source = offer["source"]
+        self._source = _PrivateStore(p, source)
+        self._links = reservation.get("links", 0) if reservation else 0
+        expected = _handoff_reservation(source, {"offer_digest": _digest(_encode(offer)), "links": self._links})
+        if reservation != expected:
+            raise CommitConflict("handoff offer differs from the owner's reservation")
+        shards = {role: ObjectRef.from_dict(record) for role, record in offer["shards"].items()}
+        for ref in shards.values():
+            self._source._check_ref(ref)
+        count = len({ref.key for ref in shards.values()})
+        if self._links != (0 if count <= _NATIVE_GET_LIMIT else (count + _NATIVE_GET_LIMIT - 1) // _NATIVE_GET_LIMIT):
+            raise CommitConflict("handoff dependencies do not match the offered snapshot")
+        if not isinstance(offer["metadata"], dict):
+            raise ValueError("invalid handoff metadata")
+        self._digest = reservation["digest"]
+        self.shards = MappingProxyType(shards)
+        self.metadata = offer["metadata"]
+
+    @property
+    def adoption_started(self):
+        """A missing local result may still require adopt() and release() instead of abort()."""
         with self._lock:
-            if self.store is not None:
-                return self
-            p = self._parent
-            offer, end, reservation = p._owner_records(
-                p._key("handoff-offer", self.ticket), p._key("handoff-end", self.ticket),
-                p._key("handoff-owner", self.ticket))
-            if end is not None:
-                raise CommitConflict("handoff already concluded")
-            if offer is None:
-                raise KeyError("handoff has no live offer")
-            if offer.get("parent_ticket") != self._parent_id:
-                raise CommitConflict("handoff belongs to a different request root")
-            source = offer["source"]
-            self._source = _PrivateStore(p, source)
-            if reservation != {"source": source, "digest": _digest(_encode(offer))}:
-                raise CommitConflict("handoff offer differs from the owner's reservation")
-            shards = {role: ObjectRef.from_dict(record) for role, record in offer["shards"].items()}
-            for ref in shards.values():
-                self._source._check_ref(ref)
-            if not isinstance(offer["metadata"], dict):
-                raise ValueError("invalid handoff metadata")
-            p._checked_record(p._key("handoff-gate", self.ticket), self._gate)
-            self._digest = reservation["digest"]
-            self.shards = MappingProxyType(shards)
-            self.metadata = offer["metadata"]
-            self.store = _SnapshotReader(self._source, shards.values())
-            return self
+            return self._verdict == "adopted"
 
     @property
     def adoption_pending(self):
@@ -3873,21 +4274,7 @@ class ClaimedHandoff:
 
     def adopt(self):
         """Transfer cleanup to this live receiver, preserving its existing read guards."""
-        self._registry.check_process()
-        with self._lock:
-            if self._verdict not in (None, "adopted"):
-                raise CommitConflict("receiver already selected another handoff outcome")
-            if self._adoption is None:
-                self._adoption = AdoptedHandoff(self)
-            if self._verdict is None:
-                self._adoption._retain()
-                self._verdict = "adopted"
-            if not self._adoption._confirmed:
-                self._parent._checked_record(self._parent._key("handoff-end", self.ticket),
-                                             {"state": "adopted", "claimant": self._gate["claimant"],
-                                              "source": self._source._source_scope})
-                self._adoption._confirmed = True
-            return self._adoption
+        return self._parent.adopt_handoffs([self])[self.ticket]
 
     def _finish(self, verdict):
         self._registry.check_process()
@@ -3932,58 +4319,78 @@ class AdoptedHandoff:
             self._holds[-1].release()
             self._holds.pop()
 
-    def _retain(self):
-        self._drop_refs()
-        claim = self._claim
-        source, parent = claim._source, claim._parent
-        fence, = parent._owner_records(source._fence_key)
+    def _check_fence(self, fence):
         if (not fence or fence.get("state") != "sealed" or fence.get("ticket") != _identifier(self.ticket)
-                or fence.get("offer_digest") != claim._digest or not isinstance(fence.get("ops"), list)):
+                or fence.get("links", 0) != self._claim._links
+                or fence.get("offer_digest") != self._claim._digest or not isinstance(fence.get("ops"), list)):
             raise CommitConflict("source fence does not match the offered snapshot")
         ops = set(fence["ops"])
         if (any(type(op) is not str or not op for op in ops)
                 or any(ref.op_id not in ops for ref in self.shards.values())):
             raise CommitConflict("incomplete sealed source inventory")
-        keys = list(dict.fromkeys(ref.key for ref in self.shards.values()))
-        controls = [parent._key("handoff-offer", self.ticket), source._fence_key]
+        self._claim._source._ops = ops
+
+    @staticmethod
+    def _retain_many(parent, holders):
+        fences = parent._owner_records(*(h._claim._source._fence_key for h in holders))
+        owners, controls = {}, []
+        for held, fence in zip(holders, fences, strict=True):
+            held._drop_refs()
+            held._check_fence(fence)
+            controls.extend((parent._key("handoff-offer", held.ticket), held._claim._source._fence_key))
+            controls.extend(parent._handoff_links(held.ticket, held._claim._links))
+            for ref in held.shards.values():
+                if owners.setdefault(ref.key, held) is not held:
+                    raise CommitConflict("private payload belongs to two scopes")
+        keys = list(owners)
         try:
             for offset in range(0, len(keys), _NATIVE_GET_LIMIT):
                 batch = keys[offset:offset + _NATIVE_GET_LIMIT]
-                try:
-                    self._holds.append(parent._hold_keys(self.ticket, {}, batch))
-                except IncompleteRelease as error:
-                    self._holds.append(error.logical_ref)
-                    raise
-            parent._validate_retained(self.ticket, keys + controls)
+                failed = set(parent._reader.increase_refs(batch))
+                groups = {}
+                for key in batch:
+                    if key not in failed:
+                        groups.setdefault(owners[key], []).append(key)
+                for held, group in groups.items():
+                    held._holds.append(LogicalRef(parent._reader, {}, group))
+                if failed:
+                    if failed < set(batch):
+                        raise PrefixUnavailableError(holders[0].ticket)
+                    raise RuntimeError("incomplete logical reference acquisition")
+            parent._validate_retained(holders[0].ticket, keys + controls)
         except BaseException:
-            self._drop_refs()
+            with ExitStack() as rollback:
+                for held in holders:
+                    rollback.callback(held._drop_refs)
             raise
-        source._ops = ops
+
+    @staticmethod
+    def _drop_many(parent, holders):
+        refs = [ref for h in holders for ref in h._holds]
+        with ExitStack() as locks:
+            for ref in sorted(refs, key=id):
+                locks.enter_context(ref._lock)
+            entries = ((key, ref) for ref in refs for key in ref._keys)
+            while chunk := list(islice(entries, _NATIVE_GET_LIMIT)):
+                batch = [key for key, _ in chunk]
+                if len(set(batch)) != len(batch):
+                    raise CommitConflict("private payload belongs to two scopes")
+                try:
+                    failed = set(parent._reader.decrease_refs(batch))
+                    if not failed.issubset(batch):
+                        raise RuntimeError("unexpected reference release response")
+                except Exception as exc:
+                    raise IncompleteRelease(chunk[0][1]) from exc
+                dropped = set(batch) - failed
+                for ref in {id(ref): ref for _, ref in chunk}.values():
+                    ref._keys = [k for k in ref._keys if k not in dropped]
+                if parent._profile:
+                    parent._profile.add(handoff_decrease_calls=1, handoff_decrease_keys=len(batch))
+                if failed:
+                    raise IncompleteRelease(next(ref for key, ref in chunk if key in failed))
+        for held in holders:
+            held._holds.clear()
 
     def release(self):
         """Retry on this handle after any uncertain retirement. Never infer a drain from time."""
-        claim = self._claim
-        claim._registry.check_process()
-        with claim._lock:
-            if self._released:
-                return
-            if not self._confirmed:
-                raise RuntimeError("unconfirmed handoff adoption")
-            source, parent = claim._source, claim._parent
-            with source._lock:
-                if source._active:
-                    raise BufferError("drain adopted reads and DMA before release")
-                source._closed = True
-            self.store.release_worker_reads()
-            self._drop_refs()
-            parent._delete_existing([parent._key("handoff-offer", self.ticket)])
-            ops = tuple(source._ops)
-            width = PrivateRequest.max_close_batch_size
-            for start in range(0, len(ops), width):
-                source._discard_group(ops[start:start + width])
-            source._checked_record(source._retired_key, {"ticket": _identifier(self.ticket)})
-            source._delete_existing([source._fence_key])
-            self._released = True
-            claim._verdict = "released"
-            claim._adoption = None
-            claim._registry.remove(claim)
+        self._claim._parent.release_adopted_handoffs([self])
