@@ -105,3 +105,67 @@ PYTHONPATH="$ONLOAD${PYTHONPATH:+:$PYTHONPATH}" OPENBLAS_NUM_THREADS=1 \
 ```
 
 程序从指定源码提取 SDK、原生计划和绑定方法，使用 `-O1` 构建临时模块。两种路由均用本进程内存替代数据传输。每种形状和顺序预热 8 步，统计快照、校验和输出均在计时外。首行记录 CPU、版本和采样列，其余行含 `samples`、`profile_columns`、`profile_samples`、分位数及内容摘要。这里能比较本地计划开销，无 RPC、URMA、CUDA 和模型推理，不能当作现场性能。
+
+## 区分计划开销与 Python 循环垃圾回收
+
+现场 B089 的 `adaptive_decode` 在 auto、4 请求 × 64 行、每形状 512 步时，正逆序 wall p99 分别为 10,061 和 9,527 µs，两轮各有 16 步 `wall − sdk_native > 5 ms`。一次同时执行 `collect`、`freeze` 和提高阈值后，p99 为 3,034 µs，超过 5 ms 的残差降到零。这组观测支持进一步验证 GC 与长尾的关系。它没有隔离冻结、阈值、预先清理三项变化，也没有记录每次回收的时段。报告中 `gc-tail-diagnosis.jsonl` 的部分分位数字与汇总表的单位相差约 1,000 倍，上述数字取自现场报告 §4 的微秒表。不能把它们当作本轮 indexed 或固定深度的成绩。
+
+### 现场分组
+
+保持 A Worker 的 deep 配置。单独开新进程比较，先核实 C++ 计划提交，再选相同策略做 GC 对照。两套表上的 C++ 紧凑提交、进程内常驻索引和 Python GC 是三个独立变量。
+
+```bash
+set -euo pipefail
+root=$(mktemp -d)
+export HISPARSE_ROWS_TABLE=local HISPARSE_ROWS_PAIR=indexed HISPARSE_CHECK_COMPACT_PLAN=1
+export DS_NATIVE_READ_PROFILE=0
+unset HISPARSE_GC_THRESHOLDS HISPARSE_GC_TRACE
+for compact in 0 1; do
+  DS_NATIVE_READ_COMPACT_PLAN=$compact bash run_rows_pair.sh "$root/plan-$compact" "$CONFIG" worker 128
+done
+export DS_NATIVE_READ_COMPACT_PLAN=1
+for trace in 1 0; do
+  HISPARSE_GC_TRACE=$trace bash run_rows_pair.sh "$root/default-$trace" "$CONFIG" worker 512
+  HISPARSE_GC_TRACE=$trace HISPARSE_GC_THRESHOLDS=1000000,1000,1000 \
+    bash run_rows_pair.sh "$root/high-$trace" "$CONFIG" worker 512
+done
+```
+
+- 在受信环境中独立替换为 `"$TRUSTED_CONFIG" client 512 --trusted-client`，更换输出目录。复核历史 Python 组装开销时设 `HISPARSE_ROWS_PAIR=grouped`。每个目录为同一配置下的 AB、BA。首次短测 8 周期只校验接口和字节。若有新的长尾结论，交换默认和高阈值两组的执行顺序再复核。
+- `DS_NATIVE_READ_COMPACT_PLAN` 默认 1，进程首次调用后固定。`HISPARSE_CHECK_COMPACT_PLAN` 默认 0，现场新构建设为 1。输出 `compact_plan`、`check_compact_plan` 为请求配置。开启强校验后，native_rows、indexed 开紧凑提交时每步必须有 `native.compact_plan_batches=1`、正数 `compact_plan_keys` 和 `compact_plan_ranges=2×请求数×行数`。关闭时及 grouped 组这三项都必须为零。计数器差分中未列出的键按零解释。
+- `HISPARSE_GC_TRACE=1` 只在预热结束后到采样结束安装进程级 `gc.callbacks`。默认关闭。`HISPARSE_GC_THRESHOLDS` 为空时沿用解释器阈值。显式填写三个正整数只影响这一段回放，结束或异常时恢复。两种开关独立，脚本不主动回收、冻结或关闭 GC。只能在独立的测试进程里运行。高阈值用于反证，长期运行可能积累循环引用。
+- `gc_policy` 保存 Python 版本、阈值、是否覆盖、启用、已有冻结对象和采样状态。配置不匹配则拒绝配对。旧结果可按原分组复算。无 GC 采样的纯测比较 wall 和 CPU，开启采样的输出只用于解释现象。采样回调本身也会造成开销。
+
+### 判读观测值
+
+| 字段 | 时间边界与用途 |
+|---|---|
+| 每步 `gc` | 关闭观测时无此字段。开启后，null 表示没有 GC 与计时阶段重叠。列表逐项记录代号、回调起止间隔 `pause_ns`、已回收和不可回收对象数、各段重叠 `phase_ns`。按已有计时点区分 `plan`、`acquire`、`release`，内容校验不计入三者 |
+| `gc_summary.by_generation[0..2]` | 按代合计 `collections/pause_ns/timed_ns/collected/uncollectable`。`phase_ns` 是各阶段重叠总和。`outside_ns` 是采样期间发生在所有计时段外的回收时长，例如生成输入、验证或记录结果 |
+| `by_shape["4x64"].<arm>.gc_coincidence` | 按 `plan` 或 `acquire` 有无重叠分组，各列步数、wall p99、`wall_ns − sdk.read_native_ns > 5 ms` 的步数。仅 release 发生 GC 不算 wall 命中。原生读只有累计时间，不能断定 GC 就发生在原生读之外。回调间隔还可能包含抢占，不应直接从 wall 中减去 |
+| `gc_summary.memory` 和 `growth` | 在计时外记录初值、每 128 步和末值。Linux 当前 RSS 来自 `/proc/self/statm`，单位 B。`allocated_blocks` 为解释器已分配块数。报告末值减初值和采样最大值。进程 RSS 包含映射、内存分配器和诊断记录，不能直接认作泄漏或 KV 驻留量 |
+
+同程观察 GC 代际与慢步重合度，再用关闭观测的独立进程比较 p50、p99 和 CPU。高阈值只有在多轮样本可复现、内存无持续增长、关闭与回收正常时才有继续评估的价值。若非重叠步依然有较多尖峰，单独打开 `DS_NATIVE_READ_PROFILE=1` 做客户端分段和调度分析。
+
+## 常驻索引上的单变量复测
+
+固定 `DS_NATIVE_READ_AUTO=0 DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_PIPELINE=4 DS_NATIVE_READ_CONCURRENCY=1`。代理在 A Worker 启动前设置。先跑 `run_rows_pair.sh` 的 indexed 对照确认两种 SDK 路径均实际生效。以下每行是四个独立进程，正序 A/B 后反序 B/A。默认关闭回收和完成时间观测，输出原始 JSONL 与每轮比较，重跑须用新目录。
+
+```bash
+export DS_NATIVE_READ_PROFILE=0 DS_NATIVE_READ_TRACE=0 HISPARSE_GC_TRACE=0
+bash run_indexed_pair.sh "$RUN/compact-worker" "$CONFIG" worker 512 compact
+bash run_indexed_pair.sh "$RUN/threshold-worker" "$CONFIG" worker 512 gc
+HISPARSE_GC_TRACE=1 bash run_indexed_pair.sh "$RUN/gc-worker" "$CONFIG" worker 512 gc
+```
+
+`compact` 仅切换提交表示，`gc` 仅调整回放进程的回收阈值。已授权的隔离环境可以把模式改成 `client` 并在最后加 `--trusted-client`。`diagnose_reads.py` 校验摘要、计数、时序和唯一自变量。需要完成计时时，真实发起端和上述命令同时打开 `DS_NATIVE_READ_TRACE=1`。用 `python -B diagnose_reads.py shared "$SHARED_DIR"` 检查打开计时的同会话多批读取。报告中区分 `trace_overlap_batches` 和 `peak_inflight`，其含义见[设计与实测](../native-read/pd-adaptive-results.md)。
+
+## 开发机内存对照
+
+仅从源码提取 Python、行计划和 pybind，窗口由进程内存替身提供。旧版与新版运行同一个回放脚本，源码分别取两份独立检出。B089 旧索引为 `b6999cb4d`。设定本机可用的 CPU 和 Python，依赖 numpy 及 pybind11 头文件。若头文件不在默认路径，导出 `PYBIND11_INCLUDE_DIR`。用于开发机主线对照时，末尾的 B 改成 M，使用主线对应的旧 SDK。现场无需运行内存对照。
+
+```bash
+taskset -c 1 bash run_compact_cpu.sh "$PREVIOUS_SDK" "$CURRENT_SDK" "$NEW_OUTPUT" B
+```
+
+每形状预热 8 步，默认正式 512 步。`old` 为旧常驻索引，`expanded` 为新索引和旧提交方式，`compact` 为新索引与紧凑提交。每个计时样本在退出计时后校验完整字节、释放窗口，另保留归还耗时。生成的 `report.csv` 分版本、模式、形状、顺序和实现列出分位值，单位 ns。双版本汇总见 [compact_cpu.csv](compact_cpu.csv)。性能计数原始汇总见 [compact_perf_stat.csv](compact_perf_stat.csv)。这些数据不能用于估算真实代理 RPC 或直读延迟。

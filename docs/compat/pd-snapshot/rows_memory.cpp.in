@@ -44,6 +44,20 @@ struct ObjectClientImpl {
 
     Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadParam> &params,
                                object_cache::native_read::Window &window) {
+        return Read(mode, params, window, [](const auto &r) -> const auto & { return r.key; },
+                    [](const auto &r) { return r.size; });
+    }
+
+    Status ReadNativePlan(const std::string &mode, const native_rows::Plan &plan, object_cache::native_read::Window &window)
+    {
+        return Read(mode, plan.ranges, window, [&](const auto &r) -> const auto & { return plan.keys.at(r.key); },
+                    [](const auto &r) { return r.length; });
+    }
+
+    template <class Ranges, class Key, class Size>
+    Status Read(const std::string &mode, const Ranges &params, object_cache::native_read::Window &window,
+                Key keyOf, Size sizeOf)
+    {
         if (PyGILState_Check()) {
             throw std::runtime_error("GIL held during transport");
         }
@@ -54,16 +68,18 @@ struct ObjectClientImpl {
 
         auto bytes = std::make_shared<std::vector<uint8_t>>();
         for (const auto &p : params) {
-            if (!prev || *prev != p.key) {
-                prev = &p.key;
+            const auto &key = keyOf(p);
+            const auto size = sizeOf(p);
+            if (!prev || *prev != key) {
+                prev = &key;
                 window.sizes.push_back(0);
             }
-            window.sizes.back() += p.size;
+            window.sizes.back() += size;
             {
-                auto &src = objects.at(p.key);
-                if (p.offset + p.size > src.size())
+                auto &src = objects.at(key);
+                if (p.offset + size > src.size())
                     throw std::runtime_error("bound");
-                bytes->insert(bytes->end(), src.begin() + p.offset, src.begin() + p.offset + p.size);
+                bytes->insert(bytes->end(), src.begin() + p.offset, src.begin() + p.offset + size);
             }
         }
         window.data = bytes->data();

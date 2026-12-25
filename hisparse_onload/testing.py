@@ -4,6 +4,25 @@ import os
 import threading
 
 
+def fail_native_rows(endpoint, pages, size):
+    """Fail at the transport boundary after the SDK has reserved the read window."""
+    from unittest.mock import Mock
+
+    backend = Mock()
+    batch = backend.PlanIndexedRows.return_value
+    batch.tails = ()
+    batch.plan.size = size
+    backend.ReadIndexedRows.side_effect = TimeoutError("indexed READ timed out")
+    endpoint.native_row_backend = lambda: backend
+    endpoint.supports_native_rows = lambda: True
+    endpoint.select_native_rows = Mock()
+    selection = endpoint.select_native_rows.return_value
+    selection.pages, selection.count = pages, len(pages)
+    endpoint.plan_native_rows = Mock(return_value=batch.plan)
+    endpoint.native_read_rows = Mock(side_effect=TimeoutError("native READ timed out"))
+    return backend
+
+
 class NativeKVFixture:
     def __init__(self):
         self.objects = {}

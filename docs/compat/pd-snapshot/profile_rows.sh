@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 pid=${1:?PID}
 seconds=${2:?seconds}
-mode=${3:?stat|cpu|wait|spe}
+mode=${3:?stat|cpu|wait|sched|spe}
 root=${4:?private scratch parent}
 [[ $pid =~ ^[1-9][0-9]*$ && $seconds =~ ^[1-9][0-9]*$ && $seconds -le 300 ]] || exit 2
 [[ -r /proc/$pid/status && -d $root ]] || exit 2
@@ -28,6 +28,11 @@ wait)
     status=0
     timeout --signal=INT --kill-after=5s "${seconds}s" bpftrace "$here/rows_wait.bt" "$pid" > waits.txt 2>wait-errors || status=$?
     [[ $status == 0 || $status == 124 ]] && grep -q '@syscalls' waits.txt || exit 1
+    ;;
+sched)
+    perf record -o sched.data -p "$pid" -e sched:sched_switch -e syscalls:sys_enter_futex \
+        -e syscalls:sys_exit_futex -e syscalls:sys_enter_sched_yield -- sleep "$seconds"
+    perf script -i sched.data --ns -F trace:tid,time,event,trace > scheduler.txt
     ;;
 spe)
     [[ -d /sys/bus/event_source/devices/arm_spe_0 ]] || { echo "No arm_spe_0" >&2; exit 2; }

@@ -1,7 +1,7 @@
 """Compare B089 grouped reads with compact native row plans on the same C4 miss stream."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -16,6 +16,7 @@ from adaptive_decode import SHAPES
 from cold_decode import role
 from compare_extents import quantiles
 from probe_pd import PAGE, delta, require
+from replay_gc import ReplayGC, coincidence, policy
 from shared_decode import check_step, marker, prepare, retire, run_config
 
 ARMS = ("grouped", "native_rows", "indexed")
@@ -110,7 +111,7 @@ def packed_bytes(lease, size):
     return result
 
 
-def measure(d, arm, sources, rows, local, indexes=None):
+def measure(d, arm, sources, rows, local, indexes=None, observer=None):
     n = len(rows)
     leases = ()
     try:
@@ -143,9 +144,12 @@ def measure(d, arm, sources, rows, local, indexes=None):
         for lease in leases:
             lease.release()
         released, released_cpu = now() - releasing, cpu() - releasing_cpu
-    return dict(wall_ns=stop - start, cpu_ns=spent, plan_ns=ready - start, acquire_ns=stop - ready,
-                release_ns=released, release_cpu_ns=released_cpu, wall_plus_release_ns=stop - start + released,
-                cpu_plus_release_ns=spent + released_cpu), raw
+    sample = dict(wall_ns=stop - start, cpu_ns=spent, plan_ns=ready - start, acquire_ns=stop - ready,
+                  release_ns=released, release_cpu_ns=released_cpu, wall_plus_release_ns=stop - start + released,
+                  cpu_plus_release_ns=spent + released_cpu)
+    if observer is not None:
+        observer.record(sample, start, ready, stop, releasing, releasing + released)
+    return sample, raw
 
 
 def check_sdk(arm, mode, requests, misses, sdk):
@@ -177,6 +181,12 @@ def check(args, sample):
     check_step(SimpleNamespace(mode=args.mode, schedule="batch", requests=n, rows=misses, limit=1),
                sample, native)
     check_sdk(args.arm, args.mode, n, misses, sdk)
+    if getattr(args, "check_compact_plan", False):
+        expected = int(args.compact_plan and args.arm != "grouped")
+        require(native.get("compact_plan_batches", 0) == expected
+                and native.get("compact_plan_ranges", 0) == 2 * n * misses * expected
+                and bool(native.get("compact_plan_keys", 0)) == bool(expected),
+                "compact plan counters differ from requested mode")
     require(sample["cap"] == 4 and sample["chain"] == 16 and not native.get("auto_batches")
             and 0 < sample["peak_chains"] <= 4 * sample["peak_rails"], "expected fixed deep READ policy")
     require(native.get("profile_batches", 0) == int(args.profile), "wrong DS_NATIVE_READ_PROFILE")
@@ -194,6 +204,8 @@ def check(args, sample):
 def run(p, d, args, journal):
     require(callable(getattr(d, "supports_native_rows", None)) and d.supports_native_rows(),
             "native rows unavailable in this B089 wheel or configuration")
+    config = policy()
+    observer = None
     sources = prepare(p, d, args, journal)
     require(d.native_read_stats()["held_keys"] == args.requests * args.pages // 64, "incomplete admission")
     tables, admission = materialize(sources, args.pages, args.table)
@@ -203,12 +215,16 @@ def run(p, d, args, journal):
         require(not any(built.get(k) for k in ("bytes", "binds", "batches", "wrs", "rpc_calls", "held_keys")),
                 "index installation changed grants or transferred data")
         inputs, payloads, raw = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
-        with args.output.with_suffix(".jsonl").open("xb") as dst:
+        with args.output.with_suffix(".jsonl").open("xb") as dst, ExitStack() as sampling:
             for step in range(-args.warmup, args.steps):
+                if step == 0 and (config["trace"] or config["override"]):
+                    probe = sampling.enter_context(ReplayGC(config, ("plan", "acquire", None, "release")))
+                    if config["trace"]:
+                        observer = probe
                 n, misses = SHAPES[step % len(SHAPES)]
                 rows, expected = trace(args.pages, n, misses, step + args.warmup)
                 before, snapshot = d.native_read_stats(), d.profile_snapshot()
-                sample, actual = measure(d, args.arm, tables, rows, args.table == "local", indexes)
+                sample, actual = measure(d, args.arm, tables, rows, args.table == "local", indexes, observer)
                 end = d.native_read_stats()
                 sdk, native = delta(snapshot, d.profile_snapshot()), delta(before, end)
                 require(expected == actual and not d.window_used, "wrong C4 bytes, order or outstanding lease")
@@ -229,6 +245,8 @@ def run(p, d, args, journal):
     retire(p, d, sources)
     require(end["peak_chains"] > end["rails"], "no evidence for multiple chains per rail")
     return dict(status="pass", arm=args.arm, mode=args.mode, profile=args.profile, pages=args.pages,
+                gc_policy=config, gc_summary=observer.summary() if observer else None,
+                compact_plan=args.compact_plan, check_compact_plan=args.check_compact_plan,
                 warmup=args.warmup, steps=args.steps, inputs=inputs.hexdigest(), digest=payloads.hexdigest(),
                 raw_sha256=raw.hexdigest(), requests=args.requests, table=args.table, **admission, **setup)
 
@@ -242,6 +260,9 @@ def counters(group, key):
 
 def check_pair(reference, candidate):
     require(reference["table"] == candidate["table"], "different page table modes")
+    require(reference.get("gc_policy") == candidate.get("gc_policy"), "different GC settings")
+    require(all(candidate.get(k) == reference.get(k) for k in ("compact_plan", "check_compact_plan")),
+            "different compact plan settings")
     require(all(candidate[k] == reference[k]
                 for k in ("mode", "profile", "steps", "warmup", "requests", "pages", "inputs", "digest")),
             "unpaired run")
@@ -267,8 +288,13 @@ def compare(directory, pair="grouped"):
                     and args.indexed_pages == expected and args.index_chunk_bytes > 0
                     and args.index_build_ns > 0 and args.index_clear_ns > 0,
                     "invalid index lifetime")
+        traced = info.get("gc_policy", {}).get("trace", False)
+        require(traced == bool(info.get("gc_summary")), "missing GC summary")
+        if traced:
+            require(info["gc_summary"]["steps"] == len(group), "partial GC coverage")
         for step, sample in enumerate(group):
             require(step == sample["step"], "missing sample")
+            require(traced == ("gc" in sample), "inconsistent per-step GC coverage")
             check(args, sample)
         records[arm], samples[arm] = info, group
     reference = records[baseline]
@@ -281,6 +307,8 @@ def compare(directory, pair="grouped"):
         for arm, group in by_arm.items():
             timings = {k: quantiles([s[k] for s in group]) for k in TIMINGS}
             entry[arm] = dict(n=len(group), **timings, sdk=counters(group, "sdk"), native=counters(group, "native"))
+            if "gc" in group[0]:
+                entry[arm]["gc_coincidence"] = coincidence(group, "wall_ns")
         pairs = list(zip(by_arm[candidate], by_arm[baseline], strict=True))
         entry[delta_key] = {k: quantiles([a[k] - b[k] for a, b in pairs]) for k in TIMINGS}
         result[f"{n}x{rows}"] = entry
@@ -315,6 +343,11 @@ def main():
     require(not args.output.with_suffix(".jsonl").exists(), "use a fresh output directory")
     require(os.getenv("HISPARSE_NATIVE_READ_SHARD_BYTES", "0") == "0"
             and os.getenv("DS_NATIVE_READ_PROFILE", "0") in ("0", "1"), "wrong sharding or profile mode")
+    compact = os.getenv("DS_NATIVE_READ_COMPACT_PLAN", "1")
+    verify_compact = os.getenv("HISPARSE_CHECK_COMPACT_PLAN", "0")
+    require(compact in ("0", "1") and verify_compact in ("0", "1"), "expected 0 or 1 for compact plan settings")
+    args.compact_plan = compact == "1"
+    args.check_compact_plan = verify_compact == "1"
     args.table = os.getenv("HISPARSE_ROWS_TABLE", "local")
     require(args.table in TABLES, "HISPARSE_ROWS_TABLE must be local or compact")
     require(args.arm != "indexed" or args.table == "local", "indexed requires HISPARSE_ROWS_TABLE=local")

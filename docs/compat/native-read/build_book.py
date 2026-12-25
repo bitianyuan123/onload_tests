@@ -13,6 +13,7 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
+    "pd-adaptive-results": "512 周期实测与紧凑提交",
     "pd-index": "P/D 常驻页表与切片授权",
     "pd-rows": "原生行计划与批量读取",
     "pd-extents": "请求租约与 Extent 精准读取",
@@ -41,7 +42,7 @@ CHAPTERS = {
     "README": "版本与复现方法",
 }
 GROUPS = {
-    "pd-index": "本次交付",
+    "pd-adaptive-results": "本次交付",
     "design": "NR 历史基线",
     "catalog": "查表与调用栈",
     "walkthrough": "验证与性能",
@@ -49,6 +50,8 @@ GROUPS = {
     "README": "复现与验收",
 }
 APPENDIX = [
+    "audit_adaptive.py",
+    "adaptive-formal.csv",
     "checkout.sh",
     "run_matrix.py",
     "test_matrix.py",
@@ -178,6 +181,12 @@ def trace_panel():
     return element, json.dumps(rows, ensure_ascii=False).replace("<", r"\u003c")
 
 
+def adaptive_script():
+    rows = list(csv.DictReader(read("adaptive-formal.csv").splitlines()))
+    assert len({(r["trial"], r["shape"], r["arm"]) for r in rows}) == len(rows) == 48
+    return read("adaptive_chart.js") + "\nrenderAdaptive(" + json.dumps(rows).replace("<", r"\u003c") + ")"
+
+
 def extract_chapter(page, key, samples, trace=None):
     doc = html.fromstring(page)
     section = doc.get_element_by_id(key)
@@ -211,6 +220,8 @@ def extract_chapter(page, key, samples, trace=None):
             link.drop_tag()
     script = doc.xpath("//body/script")[0]
     script.text = read("reader.js")
+    if key == "pd-adaptive-results":
+        script.text += "\n" + adaptive_script()
     if trace is not None:
         script.text += "\n" + read("journey.js") + f"\nattachTrace({trace})"
     content = html.tostring(doc, encoding="unicode", doctype="<!DOCTYPE html>")
@@ -331,6 +342,7 @@ def build():
 {read("reader.js")}
 {read("journey.js")}
 attachTrace({trace})
+{adaptive_script()}
 </script></body></html>"""
     doc = html.fromstring(page)
     ids = doc.xpath("//@id")
@@ -338,8 +350,9 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
-        extract_chapter(page, key, [])
+    for key in ("pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+        samples = ["adaptive-formal.csv", "audit_adaptive.py"] if key == "pd-adaptive-results" else []
+        extract_chapter(page, key, samples)
     extract_chapter(
         page, "pd-handoff", ["capture_pd_snapshot.py", "pd-snapshot-evidence.json"]
     )

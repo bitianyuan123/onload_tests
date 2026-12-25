@@ -29,6 +29,9 @@ TRANSFER = [
 ]
 NATIVE = [
     "batches",
+    "compact_plan_batches",
+    "compact_plan_ranges",
+    "compact_plan_keys",
     "intervals",
     "bytes",
     "binds",
@@ -109,6 +112,10 @@ def summarize(directory, compare):
             "order": position,
             "source_sha256": digest,
             "conditions": {k: run[k] for k in compare.CONDITIONS},
+            "compact_plan": run.get("settings", {}).get("DS_NATIVE_READ_COMPACT_PLAN"),
+            "gc_policy": run.get("gc_policy"),
+            "gc_summary": run.get("gc_summary"),
+            "gc_coincidence": run.get("gc_coincidence"),
             "n": len(rows),
             "prefill_ns": run["prefill_ns"],
             "close_ns": run["close_ns"],

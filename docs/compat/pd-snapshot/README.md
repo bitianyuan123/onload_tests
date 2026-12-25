@@ -1,6 +1,6 @@
 # P/D 交接的验证工具
 
-当前版本先看[常驻页表设计](../native-read/pd-index.md)和[按批配对步骤](ROWS.md)。真实链路只验收 B089。
+当前版本先看[512 周期结论与紧凑 READ](../native-read/pd-adaptive-results.md)、[常驻页表设计](../native-read/pd-index.md)和[按批配对步骤](ROWS.md)。真实链路只验收 B089。
 
 [请求租约、Extent 与精准读取](../native-read/pd-extents.md) · [请求页表、API 和并发设计](../native-read/pd-runtime.md) · [NR 实测与本轮边界](../native-read/pd-results.md) · [B089 现场任务](../native-read/field.md)
 

@@ -1,14 +1,18 @@
-# 现场 Agent 任务 · B089 常驻 C++ 页表、原生行计划与持续 decode
+# 现场 Agent 任务 · B089 紧凑提交、完成延迟与持续 decode
 
 请独立完成部署核对、正确性验收、配对复测、瓶颈定位、现场编码优化、多轮回归和本地归档。**只拉取、构建、测试 B089，禁止拉取或测试 DataSystem 主线。禁止向外发送文件、日志、补丁或向远端推送。** 优先复用上一轮会话中的机器、环境、隔离集群和构建经验，始终另建本轮工作目录。新会话也可以按本文执行。所有测试均使用合成 KV 和独立授权的实例。
 
 ## 0　从 delivery-b089-adaptive 继续
 
-先执行第 1、2 节，再执行 **第 2A 节的 indexed 对照和第 4 节的 128 步冷读强校验**。优先完成 SDK 同输入配对、两框架回放、测量和优化，之后用第 3、4、5 节的边界条件反证结论。第 6 节归档约束始终有效。若无法跑 Client，继续 Worker。若缺少模型和显存，继续真实源码适配器和双端 URMA，不得将回放命名为模型 TTFT / TPOT。
+本次接续更新版 `delivery-b089-adaptive.log`。先阅读 [实测与设计](pd-adaptive-results.md)、[常驻页表](pd-index.md) 和检出后的 `$PD/ROWS.md`。优先执行第 1、2、2A 节和第 4 节的真实页源冷读。按第 6 节完成优化复测和本地归档。时间紧时保留正确性、紧凑提交 ABBA、默认 GC 的 512 周期、真实框架和一次硬件完成诊断，减少重复的旧矩阵。现场禁止下载或构建主线，不需要另部署 owner、issuer。
 
-本轮新增 [常驻索引](pd-index.md)。检验以下假设。P/D 交接后先登记历史页和授权，后续只更新尾页、别名、CoW 和封页，能减少同一 forward 的主机处理时间并降低 HBM ready p99。开发机内存替身的 4×64 进程 CPU p50 从 666–672 µs 降到 312–317 µs。占比最大的剩余项含模拟器复制，现场必须重新定位。请先完成新旧行计划同输入对照，再复查历史 grouped、compact、deep。窗口紧张时优先第 2A 节、第 4 节强校验、第 6 节。
+上轮 B089 `8d94ed285e` 的 Worker 代理单线程 4×64 每步 149,504 B。legacy 和 auto 的 wall p50 分别为 4758/5180 与 2974/3083 µs，auto p99 为 10061/9527 µs。深度 4 是主要收益来源，分组在正式轮也有收益。不要再用 8 步的结果排名。旧版先清理、冻结并调高 GC 阈值后 p99 为 3034 µs。此结果只是线索。不能在服务进程全局关闭或冻结 GC。新一轮验证三个独立问题。
 
-前次 B089 已测代理和受信直读探针、映射 64 MiB、单页 P/D 交接和封页授权、Worker 单线程四组及同会话五组。4×64 deep 代理读 3.939 ms，旧路径 5.110 ms，均为 8 个样本的 p50。每步 149,504 B、512 WR、32 次 post、1 次代理 RPC。每请求 64 个 miss 时的 867 µs 来自更早的两请求开发机内存模拟。以上只用于检查量级。新版本是否更快必须同机同输入复测。请读 [批量行读取设计](pd-rows.md)、[现场复核和版本表](pd-results.md) 和检出后的 `$PD/ROWS.md`。遇到部署问题回看上轮 runbook、failures-and-fixes 和本机 UB 软件栈记录。先确认真实 EID、设备和端口、有效路由、导入 Jetty、etcd leader、双 Worker 注册以及跨机探针。LISTEN、启动命令、变量存在均不足以证明成功。未授权整池导入时跳过可信 Client，保留拒绝证据。
+1. P/D 准入后，是否只做一次历史表安装，每步只改尾页、CoW 和封页。核对首次冷读和封页授权，热读 Client 零 RPC，Worker 每批一次本机 RPC。
+2. `native_rows → indexed` 能否消除 Python 逐页处理，`DS_NATIVE_READ_COMPACT_PLAN=0 → 1` 能否进一步消除每区间重复父键。两版 SDK 共享接口。开发机 B089 内存回放 4×64 进程 CPU p50 为 314/317 → 243/239 µs，不能当作双机时延目标。
+3. 分别量化回收、原生提交、poll、通知、线程唤醒到运行以及 CUDA 依赖。旧版同会话分片在 4×64 快约 21%，4×1 反而慢。不要凭峰值在途数宣布硬件重叠。不要跨不同 pipeline、接口、缓存、计时范围对比速度。
+
+启动后交叉核实 etcd leader、Worker 实际注册、有效 EID 和路由、Jetty 导入、GPU 符号与跨机探针。等待就绪后探活，不能仅凭 LISTEN 或固定休眠判断成功。上轮 vLLM 缺 pydantic，SGLang 旧测试替身绕开 scoped 路径，已提供轻量和定向回归。先检查离线依赖与本机软件栈，禁止伪造 `_version.py` 或改共享解释器。报告运行的是完整入口、Worker 快照、内存替身还是实际算子。
 
 目标是 P 退役后 D 持有正确页表，实际缺失才发 READ，热命中无提交。SDK 和物理授权仍由 DS 管理。仅测试 staged，不启动独立 owner、issuer 或 RH2D。回放器只生成数据、调用真实页源和核对结果。
 
@@ -94,6 +98,9 @@ GPU 架构 89 对应 4090D。根据实际设备调整。若依赖或模型不可
 
 ```bash
 export CONFIG="$RUN/base.json"
+unset HISPARSE_GC_THRESHOLDS
+export HISPARSE_GC_TRACE=0 HISPARSE_GC_PROBE_DIR="$PD"
+export DS_NATIVE_READ_COMPACT_PLAN=1 DS_NATIVE_READ_TRACE=0 HISPARSE_CHECK_COMPACT_PLAN=1
 export HISPARSE_NATIVE_ROWS=0 HISPARSE_NATIVE_INDEX=0 HISPARSE_NATIVE_ROWS_MIN=8 DS_NATIVE_READ_PROFILE=0
 export HISPARSE_PROFILE=1 HISPARSE_SCOPED_READS=1 HISPARSE_READ_POLICY=exact
 export HISPARSE_PACKED_INTERVALS=1 HISPARSE_PACKED_SINGLETONS=1
@@ -165,7 +172,7 @@ rows_round() {
 }
 export HISPARSE_ROWS_PAIR=indexed
 rows_round local 1 8 index-check
-rows_round local 0 128 index-timing
+rows_round local 0 512 index-timing
 rows_round local 1 128 index-profile
 export HISPARSE_ROWS_PAIR=grouped
 rows_round local 1 8 local-check
@@ -180,6 +187,42 @@ rows_round compact 0 128 compact-timing
 每步核对实际字节、源范围、目标行序、完成数、窗口归还和绑定变化。每个周期六个形状，要求每形状至少 128 个正式样本。比较同一步差值、整组 p50/p95/p99 和两轮独立方向。发现慢步周期性或 p99 模糊，选代表组再做 512 周期和独立种子留出验证。将 local 一次展开的时间、页数、浅大小、RSS 增量和复用步数一起报告。compact 只解析本地 HSP4，无新增元数据 RPC。严禁把 SDK 的 lease ready 标成 HBM ready。
 
 统计 `wall_ns=plan_ns+acquire_ns`，释放单列。旧 SDK 臂内分 scope、plan、reserve、native、result。新臂外层 `plan_ns=0`，内部用 `read_index_plan_ns / reserve_ns / native_ns / result_ns`（完整字段均有 read_index_ 前缀）。新计划已包含旧臂外层查表和授权。`read_native_ns` 与原生调用时间重合。原生 9 段之和应等于 client_total_ns，分别比较 proxy_rpc、proxy_map 和 direct_lookup、direct_alloc、direct_execute。read、post、wait、queue_wait 是子项。用逐步差分并核对计时父子关系，不能重复相加或用不同层的 p50 相减。代理每批允许一次本地 READ RPC，可信直读预绑定生效后应为零。不把新封页 BIND、会话恢复、P/D 或回收算入热读。
+
+### 2A.1 补充　一次只改一个因素
+
+先在 A 代理和 D 直读进程均关闭 `DS_NATIVE_READ_TRACE`，固定单线程、深度 4、chain 16、AUTO=0、GROUP_WAIT=1、REFILL=1。必须在 A 启动前设置，D 新开进程。用以下脚本做本轮正式 ABBA。`compact` 的 A 臂展开父键，B 臂使用紧凑计划，均为常驻索引。`gc` 固定紧凑提交，A 臂保持阈值，B 臂仅在预热结束后设为 1000000,1000,1000。每臂起新进程。脚本校验输入摘要、逐步计数、计划键数和回收条件，输出 `summary.jsonl`，每顺序一行，`paired_b_minus_a_ns` 为逐步差值分位数。
+
+```bash
+indexed_trial() {
+    local axis="$1" cycles="$2" tag="$3"
+    bash "$PD/run_indexed_pair.sh" "$RUN/$tag-worker" "$CONFIG" worker "$cycles" "$axis"
+    if (( ${#trusted[@]} )); then
+        bash "$PD/run_indexed_pair.sh" "$RUN/$tag-client" "$CONFIG" client "$cycles" "$axis" --trusted-client
+    fi
+}
+(
+    unset HISPARSE_GC_THRESHOLDS
+    export DS_NATIVE_READ_PROFILE=0 DS_NATIVE_READ_TRACE=0 HISPARSE_GC_TRACE=0
+    indexed_trial compact 8 compact-smoke
+    indexed_trial compact 512 compact-time
+    indexed_trial gc 512 gc-time
+    export HISPARSE_GC_TRACE=1
+    indexed_trial gc 512 gc-observe
+)
+```
+
+正式轮与 GC 观测轮分开看。在 `gc_summary` 查看每代回收次数、阶段相交、RSS、allocated_blocks 和未回收量的增长。`gc_coincidence` 的 >5 ms 以逐步 wall 减本步 read_native 为准。相交发生在 plan 或 acquire 内，并不证明停顿发生在原生段外。单列每个形状默认和调参组的 p50/p95/p99、最大值、超 5 ms 次数，列出原生段外残差、异常步前后各 2 步。若新路径消除了大部分分配或内存持续增长，保留默认阈值。独立重放更长生命周期和反复准入/退役，确认没有把回收推迟到下一批请求。
+
+另启硬件诊断轮。在已排空的专用 A 用同一配置外加 `DS_NATIVE_READ_TRACE=1` 重启并验明实际进程，直读在 D 启动前设置。下列检查若失败，先核对 SDK、协议和实际 issuer。不得删断言。完成后把隔离 A 恢复为 TRACE=0 后再测纯计时。
+
+```bash
+(
+    export DS_NATIVE_READ_TRACE=1 DS_NATIVE_READ_PROFILE=1 HISPARSE_GC_TRACE=0
+    indexed_trial compact 128 compact-cq
+)
+```
+
+只在 `trace_chains == posts` 且 `trace_pending_ns + trace_notify_to_return_ns == wait_ns` 时拆等待。查看 `trace_wait_ready/pending`、`trace_ready_backlog_ns`、`trace_post_call_ns`、`trace_post_to_poll_ns`、`trace_poll_to_notify_ns`、`trace_credit_wait_ns`。单调用者同会话不可有跨批 overlap。不能把链时间简单累加成 wall，也不能把 pending 链数当 futex 睡眠次数。
 
 ### 2A.2　真实页源到 HBM
 
@@ -236,6 +279,8 @@ scratch=$(mktemp -d "$RUN/private-profile.XXXXXXXX")
 : "${TARGET_PID:?set the authorized long-running replay or Worker PID}"
 bash "$PD/profile_rows.sh" "$TARGET_PID" 15 stat "$scratch"
 bash "$PD/profile_rows.sh" "$TARGET_PID" 15 cpu "$scratch"
+# 在有 tracepoint 权限的独立回放中执行，确保 TARGET_PID 仍为获准实例
+bash "$PD/profile_rows.sh" "$TARGET_PID" 15 sched "$scratch"
 ```
 
 - 按每步、有效行和字节归一化 cycles、instructions、IPC、上下文切换、迁核、缺页、cache-misses。按 `perf list` 补充本机 L1D/LLC refill、TLB、stall、远端 NUMA 指标。使用 `perf report`、`perf annotate --stdio` 定位函数与指令，记录 build-id、DSO、相对符号偏移、样本数与代表调用栈。检查 frame pointer 或另跑低频 DWARF。区分 Python 分配、GC、授权、排序、protobuf、锁、doorbell、CQ 线程与 CUDA 等待。
@@ -473,6 +518,31 @@ adaptive_compare worker 02
 7. 发现传输占主导后，按请求 2/4/8/16、每请求 1/16/64/128 行、上限 2/4/8 选代表组合。让 A 上限与并行臂一致。先固定 PIPELINE=2 比 REFILL=0/1，再试 (上限,CHAIN,PIPELINE)=(8,16,1)、(4,16,2)、(8,32,2)。最后一组有意施加额度压力，先核对内存池和复原能力，禁止忽略超时。只在可控环境中测试请求退出与 READ 并发、单链失败、延迟 CQE、授权过期、A 断开。核对失败屏蔽与隔离，故障后不可直接复用旧 session 或删除 .private。
 8. 脚本默认把阈值设为有效载荷除以上限，确保实际触发分片。它是验证参数，不能直接作为生产默认值。可用 `SHARD_BYTES=16384` 等值固定阈值，确保总载荷至少为阈值两倍。小批继续一次合并。若同一时间只存在单一小批，不为追求并发数增加请求。按第 6 节独立修改，重复交替测试和留出集复测。测试后排空并恢复 A 的基线设置，再继续容量和其他对照。
 
+#### 同一会话的完成证据
+
+以上纯计时完成后排空，在 A 代理或 D 直读发起端开 `DS_NATIVE_READ_TRACE=1`，A 仍为 CONCURRENCY=4、PIPELINE=2、CHAIN=16，另跑诊断。A 和 D 并发上限配套，出现 Stale native proxy control 先核实设备和环境，禁止放宽序号或身份检查。
+
+```bash
+(
+    export DS_NATIVE_READ_TRACE=1 DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_PIPELINE=2
+    export DS_NATIVE_READ_AUTO=0 DS_NATIVE_READ_GROUP_WAIT=1 DS_NATIVE_READ_REFILL=1
+    export HISPARSE_NATIVE_READ_GROUPS=1 HISPARSE_CONFIRM_CREATED=1
+    unset SHARD_BYTES
+    for rows in 1 64; do
+        out="$RUN/shared-trace-w4-r$rows"
+        bash "$PD/run_shared.sh" "$out" "$CONFIG" worker 2 4 "$rows" 4 128
+        python -B "$PD/diagnose_reads.py" shared "$out" >"$out/completion.jsonl"
+        if (( ${#trusted[@]} )); then
+            out="$RUN/shared-trace-c4-r$rows"
+            bash "$PD/run_shared.sh" "$out" "$CONFIG" client 2 4 "$rows" 4 128 --trusted-client
+            python -B "$PD/diagnose_reads.py" shared "$out" >"$out/completion.jsonl"
+        fi
+    done
+)
+```
+
+记录 `trace_overlap_batches / trace_batches` 与 `trace_windows`。只比较同会话最近 8 个成功批次，每批最多 16 个时间窗。0 不排除漏采，正数只证明两个 post 返回至最终 CQE 所在 poll 入口之间的时间区间相交。以请求完成、A/D CPU、p99 和回收选型，不能据此声称多端口或物理 DMA 并发。测完排空并恢复 A 原配置。
+
 ### 3A.2　10 GiB 高并发主实验
 
 先记录并恢复固定基线，再用通过单线程验收的候选同负载配对。显式记录两端 AUTO、PIPELINE、CHAIN、GROUPS、STRIPE_BYTES、REFILL 与并发上限。单独建目录，不能沿用前面代理压力测试遗留的启动参数。
@@ -535,6 +605,8 @@ done
 
 ## 4　真实框架和故障矩阵
 
+完整 vLLM 环境优先。若离线依赖不足，`export VLLM_WORKER_ONLY=1` 选择 `test_pd_worker_cold_and_seal`，并单独运行 `tests/v1/kv_connector/unit/test_hisparse_plan_export.py`。记录 `entry=worker_snapshot`，它覆盖 PrefixWorker、SourceLayer 和 SDK，不覆盖完整 Request、Scheduler 或模型。完整环境用 `test_failed_group_read_blocks_attention_and_retries_next_forward` 检查 leader 失败、follower 不重读和下一 forward 重新判 miss。SGLang 用 `test_failed_native_read_blocks_attention_and_shared_follower` 注入读失败，检查 attention 屏蔽、共享 follower 和回收。先在独立环境以 `HISPARSE_SCOPED_READS=0/1` 和 `TRITON_INTERPRET=1` 跑 CPU 回归，再取消解释器开关跑真实 CUDA。单列 CPU 和 GPU 结果。等长有效 miss 记录 `uniform_miss_plans`，再以变长、空、越界、重排和重复目的对照，不允许丢行。
+
 每个框架都在自己的环境运行以下命令。先确定 `$FRAMEWORK`、`$PYTHONPATH`、SDK、`trusted` 来自本轮的正确配置。只往 store JSON 写 SDK 参数。独立的 P/D 服务配置中让 P 关闭写回授权，D 启用所测策略。脚本中的真实端点测试会在 P 侧关闭回授。
 
 ```bash
@@ -568,9 +640,11 @@ with open(os.environ["FIELD_CONFIG"],"x") as f:
     json.dump(c,f)
 PY
     if [[ "$FRAMEWORK" = vllm ]]; then
-        (cd "$VLLM" && HISPARSE_PD_CONFIG="$FIELD_CONFIG" HISPARSE_TEST_DEVICE=cuda \
+        selector='connector_request_handoff or pd_grants_cold_and_seal'
+        if [[ ${VLLM_WORKER_ONLY:-0} = 1 ]]; then selector='pd_worker_cold_and_seal'; fi
+        (cd "$VLLM" && HISPARSE_PD_CONFIG="$FIELD_CONFIG" HISPARSE_TEST_DEVICE=cuda PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
           python -m pytest --noconftest -q -s tests/v1/kv_connector/unit/test_hisparse_pd.py \
-          -k 'connector_request_handoff or pd_grants_cold_and_seal')
+          -k "$selector")
     else
         (cd "$SGLANG" && HISPARSE_DS_CONFIG="$FIELD_CONFIG" \
           python test/manual/mem_cache/test_hisparse_datasystem_cpu.py -k test_pd_adopt_live_workers)
@@ -606,8 +680,10 @@ with open(os.environ["FIELD_CONFIG"], "x") as out:
     json.dump(cfg, out)
 CONFIG
     if [[ "$FRAMEWORK" = vllm ]]; then
-      (cd "$VLLM" && HISPARSE_PD_CONFIG="$FIELD_CONFIG" HISPARSE_TEST_DEVICE=cuda \
-        python -m pytest --noconftest -q -s tests/v1/kv_connector/unit/test_hisparse_pd.py::test_pd_grants_cold_and_seal)
+      entry=test_pd_grants_cold_and_seal
+      if [[ ${VLLM_WORKER_ONLY:-0} = 1 ]]; then entry=test_pd_worker_cold_and_seal; fi
+      (cd "$VLLM" && HISPARSE_PD_CONFIG="$FIELD_CONFIG" HISPARSE_TEST_DEVICE=cuda PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+        python -m pytest --noconftest -q -rs -s "tests/v1/kv_connector/unit/test_hisparse_pd.py::$entry")
     else
       (cd "$SGLANG" && HISPARSE_DS_CONFIG="$FIELD_CONFIG" \
         python test/manual/mem_cache/test_hisparse_datasystem_cpu.py TestHostOnload.test_pd_adopt_live_workers_cold_and_seal)
@@ -652,9 +728,10 @@ for case_name in "${cases[@]}"; do
             export HISPARSE_DECODE_IDENTITY=${switches:2:1}
             log="$RUN/$FRAMEWORK-$case_name-round$round-$switches.log"
             if [[ "$FRAMEWORK" = vllm ]]; then
-                (cd "$VLLM" && HISPARSE_PD_CONFIG="$cfg" HISPARSE_TEST_DEVICE=cuda \
-                    python -m pytest --noconftest -q -s tests/v1/kv_connector/unit/test_hisparse_pd.py \
-                    -k pd_grants_cold_and_seal) >"$log" 2>&1
+                entry=test_pd_grants_cold_and_seal
+                if [[ ${VLLM_WORKER_ONLY:-0} = 1 ]]; then entry=test_pd_worker_cold_and_seal; fi
+                (cd "$VLLM" && HISPARSE_PD_CONFIG="$cfg" HISPARSE_TEST_DEVICE=cuda PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+                    python -m pytest --noconftest -q -rs -s "tests/v1/kv_connector/unit/test_hisparse_pd.py::$entry") >"$log" 2>&1
             else
                 (cd "$SGLANG" && HISPARSE_DS_CONFIG="$cfg" \
                     python test/manual/mem_cache/test_hisparse_datasystem_cpu.py -k test_pd_adopt_live_workers) >"$log" 2>&1
@@ -736,6 +813,10 @@ python "$PD/summarize.py" --lab "$LAB" "$RUN/$FRAMEWORK-frozen" "$RUN/$FRAMEWORK
 P/D 准入还需测索引大小随页数、层数和 rank 的增长，分别给出发布、领取、构造本地表、ACK、P 退役的耗时和 DS 写入字节。对比 copy 与 adopt，区分主 KV、新写的索引、辅助状态和尾页流量。保留能证实没有重新发布主 KV 的对象身份与字节计数，使用不可逆匿名编号。记录每步请求索引读取次数、bind/hit/rotation、RPC、实际 transfer 字节、区间数、目标行数、WR、posts 与 CQE。读放大以真实唯一缺行区间的并集为分母，所有命中时记录 0 B 并将比率留空。
 
 ## 6　定位、迭代与归档
+
+**上轮报告里有两处计数口径需要本轮纠正。** 逐步原始列统一用整数 ns，转成摘要时注明单位，禁止把已换算为 ms 的数字标成微秒。按 step 和 shape 验证代理 `rpc_calls`、热态 `binds`、`wrs==completed`。矩阵六个形状，不使用手工推断的 `8×cycles`。只用全量样本计算分位数，单列每一顺序、每形状分母和失败数。交付本机目录内附聚合脚本或最短可执行复算方法。
+
+逐轮按证据排序。先找 D 端 `read_index_plan_ns`、窗口准入、GC 或回收的剩余成本，再对照 A 端 post、poll 和完成通知，最后检查真实 GPU 等待和封页竞争。普通步、触冷、新封页、写入回授、首次 P/D 和最终 drain 分列。记录相同 trace 下未改版、每个独立改动和累积最佳组合，不能用新旧不同输入或接口切换充当代码提升。保留失败和无效改动的反例。对最佳组合从干净检出顺序应用纯文本补丁，重跑故障与留出组，核对无额外 RPC、授权扩大、错误发布或回收泄漏。
 
 本轮先定量区分三个问题。第一，真实约 512 个区间下的跨语言调用、键复制、排序与物理 BIND 分别占多少。第二，若 `client_total_ns` 占主导，代理排队、映射、直读提交与 CQ 等待哪项在关键路径。第三，初始化、CoW 和封页增量维护是否抵消稳态收益。至少做两轮独立定位，按当轮证据选择一个主要变量。优先考虑按父键复用区间描述、减少临时分配、已排序输入少排序、减少门锁内工作量，或按实际 WR/链深调整在途批次。禁止为了改善数据改写内存替身、放宽授权或取消排空。若没有可信收益，保留负结果与复现步骤并回滚现场试验。
 

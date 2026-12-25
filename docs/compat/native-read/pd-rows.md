@@ -1,5 +1,7 @@
 # 持续 decode 的批量行读取与客户端开销
 
+[最新双机 512 周期、紧凑提交与实测范围](pd-adaptive-results.md) · [B089 复测步骤](field.md)
+
 本章描述 `HISPARSE_NATIVE_INDEX=0` 的原生行计划和安全回退。启用常驻页表后的查表、引用和回收路径见 [P/D 常驻页表与切片授权](pd-index.md)。
 
 ## 1　优化对象和成本边界

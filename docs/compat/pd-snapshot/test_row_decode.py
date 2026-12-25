@@ -1,5 +1,7 @@
 """Trace, offset, release, timing and counter checks. No transport or hardware is required."""
 
+import gc
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,6 +12,7 @@ from row_decode import (
     SHAPES, check, check_pair, check_sdk, grouped_plan, materialize, measure, packed_bytes, row_indexes, trace,
 )
 from shared_decode import plan_step, role
+from replay_gc import ReplayGC, coincidence, policy
 
 
 class Rows(unittest.TestCase):
@@ -112,9 +115,54 @@ class Rows(unittest.TestCase):
             with patch.dict(sdk, {name: 0}), self.assertRaises(RuntimeError):
                 check_sdk("indexed", "worker", 1, 1, sdk)
 
+    def test_gc_thresholds_scope_and_error_cleanup(self):
+        callbacks, thresholds = list(gc.callbacks), gc.get_threshold()
+        with patch.dict(os.environ, HISPARSE_GC_THRESHOLDS="1000000,1000,1000", HISPARSE_GC_TRACE="1"):
+            with self.assertRaisesRegex(RuntimeError, "test failure"):
+                with ReplayGC(policy(), ("plan", "read")):
+                    self.assertEqual(gc.get_threshold(), (1000000, 1000, 1000))
+                    self.assertEqual(len(gc.callbacks), len(callbacks) + 1)
+                    raise RuntimeError("test failure")
+        self.assertEqual((gc.callbacks, gc.get_threshold()), (callbacks, thresholds))
+        with patch.dict(os.environ, HISPARSE_GC_THRESHOLDS="0,0,0"):
+            with self.assertRaisesRegex(ValueError, "positive"):
+                policy()
+        with patch.dict(os.environ, HISPARSE_GC_THRESHOLDS="7000,100,100", HISPARSE_GC_TRACE="0"):
+            with ReplayGC(policy(), ("read",)):
+                self.assertEqual(gc.callbacks, callbacks)
+        self.assertEqual(gc.get_threshold(), thresholds)
+
+    def test_gc_excludes_verification_and_separates_release(self):
+        probe = ReplayGC(dict(trace=True), ("plan", "read", None, "release"))
+        probe.pending.extend([(2, 8, 12, 3, 0), (1, 20, 28, 4, 1), (0, 31, 33, 1, 0)])
+        sample = dict(wall_ns=6_000_000, sdk=dict(read_native_ns=100))
+        probe.record(sample, 0, 10, 20, 30, 40)
+        self.assertEqual(sample["gc"][0]["phase_ns"], dict(plan=2, read=2))
+        self.assertEqual(sample["gc"][1]["phase_ns"], dict(release=2))
+        self.assertEqual(probe.by_generation[1]["timed_ns"], 0)
+        self.assertEqual(probe.by_generation[1]["pause_ns"], 8)
+        other = dict(sample, gc=sample["gc"][1:])
+        result = coincidence([sample, other], "wall_ns")
+        self.assertEqual(result["generations"], [0, 0, 1])
+        self.assertEqual(result["with_gc"]["over_5ms"], 1)
+        self.assertEqual(result["without_gc"]["over_5ms"], 1)
+
+    def test_gc_snapshot_outside_timed_regions(self):
+        with patch.dict(os.environ, HISPARSE_GC_THRESHOLDS="", HISPARSE_GC_TRACE="1"):
+            with ReplayGC(policy(), ("read",)) as probe:
+                for _ in range(130):
+                    probe.record({}, 0, 1)
+        summary = probe.summary()
+        self.assertEqual([p["step"] for p in summary["memory"]], [0, 128, 130])
+        self.assertEqual(summary["steps"], 130)
+        with self.assertRaisesRegex(RuntimeError, "different GC"):
+            check_pair(dict(table="local", gc_policy=dict(trace=True)), dict(table="local"))
+
     def test_pair_requires_same_table(self):
         with self.assertRaisesRegex(RuntimeError, "different page table"):
             check_pair(dict(table="local"), dict(table="compact"))
+        with self.assertRaisesRegex(RuntimeError, "different compact"):
+            check_pair(dict(table="local", compact_plan=True), dict(table="local", compact_plan=False))
         with self.assertRaisesRegex(RuntimeError, "invalid page table"):
             materialize([], 1, "stale")
 
@@ -170,6 +218,17 @@ class Rows(unittest.TestCase):
         sample = dict(step=0, rows=1, requests=1, table="local", bytes=584, calls=1, cap=4, chain=16, peak_chains=1,
                       peak_rails=1, sdk=sdk, native=native, wall_ns=7, cpu_ns=4, plan_ns=2, acquire_ns=5,
                       release_ns=3, release_cpu_ns=1, wall_plus_release_ns=10, cpu_plus_release_ns=5)
+        check(args, sample)
+        args.check_compact_plan = args.compact_plan = True
+        with self.assertRaisesRegex(RuntimeError, "compact plan"):
+            check(args, sample)
+        with patch.dict(native, compact_plan_batches=1, compact_plan_ranges=2, compact_plan_keys=1):
+            check(args, sample)
+            with patch.dict(native, compact_plan_ranges=3), self.assertRaisesRegex(RuntimeError, "compact plan"):
+                check(args, sample)
+            args.compact_plan = False
+            with self.assertRaisesRegex(RuntimeError, "compact plan"):
+                check(args, sample)
         check(args, sample)
         for target, values in ((sample, dict(cap=1, chain=32, table="compact")), (sdk, dict(read_native_row_batches=0)),
                                (native, dict(bytes=585, binds=1, rpc_calls=2, wrs=3, auto_batches=1,
