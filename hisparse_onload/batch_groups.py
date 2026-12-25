@@ -1,5 +1,38 @@
+import os
 from itertools import chain, groupby
 from operator import itemgetter
+
+
+class SharedLayerBatch:
+    """Bound fan-in using the miss list already exported by the index-producing layer."""
+
+    def __init__(self, transfer, layout):
+        mode = os.getenv("HISPARSE_BATCH_SHARED_LAYERS", "0")
+        if mode not in ("0", "1", "auto"):
+            raise ValueError("HISPARSE_BATCH_SHARED_LAYERS must be 0, 1 or auto")
+        self.transfer = transfer
+        self.enabled = (mode != "0" and transfer.scoped_reads and transfer.host_cache is None
+                        and transfer.staged_cache is None)
+        self.limit = None
+        if self.enabled and mode == "auto":
+            budget = int(os.getenv("HISPARSE_LAYER_BATCH_BYTES", "262144"))
+            if budget <= 0:
+                raise ValueError("HISPARSE_LAYER_BATCH_BYTES must be positive")
+            self.row_bytes = sum(s.length for s in layout.segments)
+            self.limit = min(min(transfer.store.window_bytes, budget, 64 << 20) // self.row_bytes,
+                             10000 // len(layout.segments))
+
+    def allows(self, misses, layers):
+        if not self.enabled or self.limit is None or not misses:
+            return self.enabled
+        rows = misses * layers
+        allow = rows <= self.limit
+        if self.transfer.profile:
+            with self.transfer._lock:
+                stats = self.transfer._counts
+                stats["read_layer_auto_join" if allow else "read_layer_auto_separate"] += 1
+                stats["read_layer_estimated_bytes"] += rows * self.row_bytes
+        return allow
 
 
 def _hinted_groups(first, rest):

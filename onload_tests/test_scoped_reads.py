@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from hisparse_onload import DrainError, PageTransfer, RowLayout, bridge
-from hisparse_onload.batch_groups import gather_scoped
+from hisparse_onload.batch_groups import SharedLayerBatch, gather_scoped
 from hisparse_onload.testing import NativeKVFixture, load_test_sdk
 
 
@@ -28,6 +28,21 @@ class ScopedReads(unittest.TestCase):
     def entries(self, transfer):
         return [(transfer.for_store(req.store), str(i), (self.refs[i], self.dst, self.layout, self.layout, [(1, i)]))
                 for i, req in enumerate(self.scopes)]
+
+    def test_adaptive_shared_layer_budget(self):
+        tx = self.transfer()
+        with patch.dict(os.environ, HISPARSE_BATCH_SHARED_LAYERS="auto", HISPARSE_LAYER_BATCH_BYTES="8"):
+            policy = SharedLayerBatch(tx, self.layout)
+            self.assertTrue(policy.allows(4, 2))
+            self.assertFalse(policy.allows(3, 3))
+            self.assertTrue(policy.allows(0, 3))
+            self.assertFalse(SharedLayerBatch(self.transfer(False), self.layout).allows(1, 2))
+            self.assertEqual(tx.stats()["read_layer_estimated_bytes"], 17)
+        with patch.dict(os.environ, HISPARSE_BATCH_SHARED_LAYERS="auto", HISPARSE_LAYER_BATCH_BYTES="128"):
+            self.assertFalse(SharedLayerBatch(tx, self.layout).allows(33, 2))
+        with patch.dict(os.environ, HISPARSE_BATCH_SHARED_LAYERS="auto", HISPARSE_LAYER_BATCH_BYTES="0"):
+            with self.assertRaises(ValueError):
+                SharedLayerBatch(tx, self.layout)
 
     def test_mixed_private_scopes_preserve_write_order_and_shared_budget(self):
         tx = self.transfer()
