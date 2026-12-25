@@ -1,27 +1,22 @@
-# 现场 Agent 任务 · 从 delivery-nr 复现到 B089 单线程批读和自适应调度验收
+# 现场 Agent 任务 · B089 原生行计划与持续 decode
 
-请独立完成环境核对、正确性、对照测试、瓶颈定位、编码优化、回归和本地归档。**只构建、部署、测试 B089。禁止拉取、构建或复测 DataSystem 主线。** 从 `delivery-nr.log` 的已测断点继续。若上一会话仍保有现场路径、隔离实例和构建记录，可直接复用。新会话使用本页即可。此后各轮 P/D、授权、Extent 和 HSP4 均没有现场验收，逐项确认后才能将结果计入基线。本轮先验证同一 forward 的一次调用，优先完成第 3A.1 单线程首测和第 4.2 节。多线程共用会话留作独立的压力对照。先读同目录[单线程 decode 与自适应 READ](pd-adaptive.md)、[多请求与同会话并发](pd-concurrency.md)、[创建回执与私有封页](pd-write.md)、[请求租约与精准读取](pd-extents.md)、[物理授权和紧凑页表](pd-grants.md)、[请求交接和代码路径](pd-runtime.md)、[现场基线复核和验收指标](pd-results.md)，再读两框架各自的 P/D 小节。当前任务优先级高于历史文档中的测试步骤。
+请独立完成部署核对、正确性验收、配对复测、瓶颈定位、现场编码优化、多轮回归和本地归档。**只拉取、构建、测试 B089，禁止拉取或测试 DataSystem 主线。禁止向外发送文件、日志、补丁或向远端推送。** 优先复用上一轮会话中的机器、环境、隔离集群和构建经验，始终另建本轮工作目录。新会话也可以按本文执行。所有测试均使用合成 KV 和独立授权的实例。
 
-目标是 D 持有可移植的请求逻辑页表，主 KV 按真实缺行精准补齐，P 退役后 D 仍能读。确认原池授权、代理读与直读、批量提交、GPU 映射、尾页 CoW、失败屏蔽和可回收性。使用框架进程内 DS SDK 与 A/B Worker。不得启动 Lab 独立 owner 或 issuer，不使用 RH2D。热读免控制 RPC 仅要求有效授权下的 Client 直读。不能拿适配层回放替代双进程交接或模型端到端证明。
+## 0　从 delivery-b089-adaptive 继续
 
-## 0　沿用上轮证据，逐步验收
+先执行第 1、2 节，再执行 **第 2A 节**。优先完成 SDK 同输入配对、两框架回放、测量和优化，之后用第 3、4、5 节的边界条件反证结论。第 6 节归档约束始终有效。若无法跑 Client，继续 Worker。若缺少模型和显存，继续真实源码适配器和双端 URMA，不得将回放命名为模型 TTFT / TPOT。
 
-不要直接从 10 GiB 开始。先整理上轮实际命令、环境和遗留问题，保留旧制品和原始结果。必要时在独立目录重建，禁止复用旧 session、ticket、客户端 so 或混跑不同 Worker 协议。若上轮产物不存在，用本文的版本与表格重建可比基线，明确标出无法重放的组。
+前次 B089 已测代理和受信直读探针、映射 64 MiB、单页 P/D 交接和封页授权、Worker 单线程四组及同会话五组。4×64 deep 代理读 3.939 ms，旧路径 5.110 ms，均为 8 个样本的 p50。每步 149,504 B、512 WR、32 次 post、1 次代理 RPC。每请求 64 个 miss 时的 867 µs 来自更早的两请求开发机内存模拟。以上只用于检查量级。新版本是否更快必须同机同输入复测。请读 [批量行读取设计](pd-rows.md)、[现场复核和版本表](pd-results.md) 和检出后的 `$PD/ROWS.md`。遇到部署问题回看上轮 runbook、failures-and-fixes 和本机 UB 软件栈记录。先确认真实 EID、设备和端口、有效路由、导入 Jetty、etcd leader、双 Worker 注册以及跨机探针。LISTEN、启动命令、变量存在均不足以证明成功。未授权整池导入时跳过可信 Client，保留拒绝证据。
 
-| 顺序 | 现场执行项 | 必须回答的问题 |
+目标是 P 退役后 D 持有正确页表，实际缺失才发 READ，热命中无提交。SDK 和物理授权仍由 DS 管理。仅测试 staged，不启动独立 owner、issuer 或 RH2D。回放器只生成数据、调用真实页源和核对结果。
+
+| 顺序 | 必做 | 扩展条件 |
 |---|---|---|
-| 1 | 第 1、2 节。NR 的 `off / worker / client` 探针及严格回放，再提前执行第 5 节映射对照 | 是否真实发起 URMA，直读能否免本地 RPC，映射收益是否仍在。第 5 节已跑目录不要重复创建 |
-| 2 | 第 2 节 `probe_pd.py`，第 3 节 `run_cold.py`，单页 `lazy → prefetch → all → client-bind` | P 退役后 D 读不读得到，预绑定将多少成本移至 ACK 前，第 64 / 128 步是否重绑 |
-| 3 | 第 3A.1、3B、4 节小容量，HSP2 单页、HSP3 Extent、HSP4 Extent，两个框架 | 先分辨单页和分组成本，再比较相同分组的页摘要成本。验证回收和前缀一致性 |
-| 4 | 第 3A.1 后的创建试验与第 4 节变量分离 | 是否真的省掉数据和元数据 Get、第二次 SHA、额外快照与私有尾页首次 SHA |
-| 4a | 第 3A.1 单线程首测、第 4.2 节 | 同一进程变负载下能否降低主机开销，动态合层、按口分片、链深度有没有真实收益 |
-| 4b | 第 3A.1 并发补测 | 同一会话内并发是否真实发生，分片与合批谁更快，无关请求退出会否被封页阻塞 |
-| 5 | 第 3A.2 节，固定每请求 10 GiB、固定总量 10 GiB 两个并发系列 | 元数据、写入 CPU、交接与退出是否改善，是否向 D 转移成本。资源不足时保留已通过档 |
-| 6 | 第 5 节其余实验、第 6 节 | 按阶段找瓶颈，独立修改、复测、保留或回滚，最后在干净基线重放保留补丁 |
-
-**上次已测范围。** B089 `2833f598d`、vLLM `2aa0802ddf`、onload_tests `93a38cbe31`、Lab `73a1a48362` 的 vLLM 回放。4 请求 frozen 的 gather_host p50 为 23.42 / 22.18 / 21.63 ms，Worker 映射 64 MiB 后为 10.72 ms。该组 p99 报告值为 38.47 ms，重跑须从样本核对指标。不是 P/D、SGLang 或真实模型结果。沿用 4,096 历史行、每页 64 行、每行 584 B、512 热槽、128 步、前 8 步预热及同轨迹。核对最初的集合和分位数定义。旧版映射增到 128 MiB 无稳定收益，映射与 RANGE_CACHE 互斥，异步封页深度 2 没有降低旧 gather_host。只有指出新瓶颈和反证指标后才重复这些实验。单页策略的当前版本也有新请求租约，不能当成旧二进制。
-
-**本轮主问题。** 使用同一 B089 构建先关闭新建、借用、终态身份，完成历史断点后的各个正确性检查。然后用同一轨迹逐项启用。现场无需重建每一个历史开发提交。历史二进制和新构建关开关组分开记录。时间有限优先保住 NR 复现、P/D 基本功能、HSP3/HSP4 小样本、首次创建三组、单线程四组、共享层与请求退出、同一会话压力对照、两个框架 128 步、可容纳的 10 GiB 并发组和保留集复测。容量不足就降低并发并报告已验证边界。
+| 1 | 核对检出、加载的 so、协议、P/D 探针与错误输入。运行上一轮 deep 短对照 | 有异常先保留失败样本，排查错误版本、软件回退和服务就绪 |
+| 2 | 2A 的 local 与 compact、grouped 与 native_rows，两个提交位置，先短后长 | 追加分散与同页、连续与热点、共享和尾页混合 |
+| 3 | vLLM 和 SGLang 分别跑 frozen、append、单层和共享层 | 真实可用时再跑模型。双进程导入、封页与回收独立验证 |
+| 4 | 使用纯计时选出最佳组和显著退化组，另起进程做逐步打点和系统采样 | 候选优化逐项提交到现场本地分支，反向顺序复测，在干净树重放 |
+| 5 | 继续前轮缺少的 HSP3/HSP4、创建确认、异常回收、固定总量和每请求 10 GiB 的可容纳组 | 不得让压力测试挤掉真实行计划验收。记录容量不足和所有跳过项 |
 
 ## 1　固定版本，隔离部署
 
@@ -97,6 +92,7 @@ GPU 架构 89 对应 4090D。根据实际设备调整。若依赖或模型不可
 
 ```bash
 export CONFIG="$RUN/base.json"
+export HISPARSE_NATIVE_ROWS=0 HISPARSE_NATIVE_ROWS_MIN=8 DS_NATIVE_READ_PROFILE=0
 export HISPARSE_PROFILE=1 HISPARSE_SCOPED_READS=1 HISPARSE_READ_POLICY=exact
 export HISPARSE_PACKED_INTERVALS=1 HISPARSE_PACKED_SINGLETONS=1
 export HISPARSE_DS_MAP_BYTES=0 HISPARSE_DS_MAP_REQUIRED=0 HISPARSE_RANGE_CACHE_BYTES=0
@@ -127,6 +123,115 @@ fi
 ```
 
 每次换配置使用新后缀。先验未授权和禁池的明确拒绝，再在隔离 B 启用授权后重跑完整三组。需要 `native_read_trusted=true` 的配置仅由脚本为获批 Client 生成。不要让未批准路径悄悄走 off。故障测试不要只调小窗口。至少连续访问超过窗口容量的不同键，确认 rotations 和 releases 增加，再读第一批键并核对重新绑定。检查 probe 热 3 批数据 1,752 B，Client 热提交 0 RPC，worker 共 3 次。双进程探针使用四个独立私有域，P 完成 `finish_request` 后 D 才开始访问。冷批单列，热 128 批应有 1,024 个区间、299,008 B，授权窗口足够时热 bind=0，worker RPC=128、client=0。每批逐字节校验，完成数与 WR 一致。此探针同机两个 Python 进程连接真实双 Worker，无 GPU。
+
+## 2A　本轮优先执行的配对和优化
+
+所有步骤都在隔离环境内完成。切换框架后重新激活对应解释器并重做第 1 节框架编译和模块检查，不复用另一框架的 Python 路径。SDK 两臂对照在同一套环境做一次。先确认已加载的 wheel 同时有新 Python 和 C++ 绑定。若失败，先修复加载路径和构建，不能退回普通 Get 后继续报数。
+
+```bash
+python - <<'PY'
+from yr.datasystem.lib import libds_client_py as lib
+from yr.datasystem.hisparse import HiSparseStore
+print(lib.__file__)
+assert all(hasattr(lib.KVClient, m) for m in ("SelectNativeRows", "PlanNativeRows", "ReadNativeRows"))
+assert hasattr(HiSparseStore, "acquire_native_rows")
+PY
+PYTHONPATH="$LAB/scripts:$PYTHONPATH" python -B "$PD/test_row_decode.py"
+export DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_PIPELINE=4 DS_NATIVE_READ_AUTO=0
+export DS_NATIVE_READ_CONCURRENCY=1 DS_NATIVE_READ_REFILL=1 DS_NATIVE_READ_GROUP_WAIT=1
+export DS_NATIVE_READ_STRIPE_BYTES=16384 DS_NATIVE_READ_DST_SGE=1
+export HISPARSE_NATIVE_READ_GROUPS=1 HISPARSE_NATIVE_READ_SHARD_BYTES=0
+export HISPARSE_SCOPED_READS=1 HISPARSE_READ_POLICY=exact HISPARSE_PROFILE=1
+export PYTHON="$(command -v python)"
+```
+
+以上 DS 调度变量必须在代理的 **A Worker 启动前** 生效。先排空受控实例并核对授权，再按上一轮已验证的方式切换，确认 chain_limit=16、pipeline_cap=4、无自动调度。保持相同 EID、端口、A/B NUMA、缓存预算和系统背景负载。参考 3A.1 节的四组定义。若要复现旧四组，单独运行，不能混入本轮配对。
+
+### 2A.1　矩阵到租约
+
+```bash
+rows_round() {
+    local table="$1" profile="$2" cycles="$3" tag="$4"
+    local base="$RUN/rows-$tag"
+    HISPARSE_ROWS_TABLE="$table" DS_NATIVE_READ_PROFILE="$profile" \
+        bash "$PD/run_rows_pair.sh" "$base-worker" "$CONFIG" worker "$cycles"
+    if (( ${#trusted[@]} )); then
+        HISPARSE_ROWS_TABLE="$table" DS_NATIVE_READ_PROFILE="$profile" \
+            bash "$PD/run_rows_pair.sh" "$base-client" "$CONFIG" client "$cycles" --trusted-client
+    fi
+}
+rows_round local 1 8 local-check
+rows_round compact 1 8 compact-check
+rows_round local 0 128 local-timing
+rows_round local 1 128 local-profile
+rows_round compact 0 128 compact-timing
+```
+
+每次按 grouped、native_rows、native_rows、grouped 顺序启动独立进程。每步核对实际字节、源范围、目标行序、完成数、窗口归还和绑定变化。每个周期六个形状，要求每形状至少 128 个正式样本。比较同一步差值、整组 p50/p95/p99 和两轮独立方向。发现慢步周期性或 p99 模糊，选代表组再做 512 周期和独立种子留出验证。将 local 一次展开的时间、页数、浅大小、RSS 增量和复用步数一起报告。compact 只解析本地 HSP4，无新增元数据 RPC。严禁把 SDK 的 lease ready 标成 HBM ready。
+
+统计 `wall_ns=plan_ns+acquire_ns`，释放单列。SDK 内分 scope、plan、reserve、native、result。原生 9 段之和应等于 client_total_ns，分别比较 proxy_rpc、proxy_map 和 direct_lookup、direct_alloc、direct_execute。read、post、wait、queue_wait 是子项。用逐步差分并核对计时父子关系，不能重复相加或用不同层的 p50 相减。代理每批允许一次本地 READ RPC，可信直读预绑定生效后应为零。不把新封页 BIND、会话恢复、P/D 或回收算入热读。
+
+### 2A.2　真实页源到 HBM
+
+在两个框架分别执行。使用第 2 节的 native_matrix 函数、受信参数和新命名目录。先逐步采样确认代码生效，再独立运行纯计时。矩阵启动器默认运行三轮 paired，每轮 128 步、8 步预热。老组和新组保持一致的映射与注册设置。绝对基线另保留第 2 节的 off。
+
+```bash
+export HISPARSE_NATIVE_ROWS_MIN=8 HISPARSE_BATCH_SHARED_LAYERS=0
+export HISPARSE_DS_MAP_BYTES=67108864 HISPARSE_DS_MAP_STRIDE_BYTES=65536
+export HISPARSE_DS_MAP_REQUIRED=1 HISPARSE_RANGE_CACHE_BYTES=0
+export HISPARSE_PRIVATE_TAIL_BYTES=1048576 HISPARSE_MERGE_TAILS=1
+export HISPARSE_INDEXER_QUEUE=0
+for write in frozen append; do
+    for policy in 0 required; do
+        export HISPARSE_NATIVE_ROWS="$policy" DS_NATIVE_READ_PROFILE=1
+        native_matrix smoke "rows-$write-$policy-diag" --native-only --requests 4 \
+            --writeback "$write" --capture-steps
+    done
+    export DS_NATIVE_READ_PROFILE=0
+    for round in ab ba; do
+        policies=(0 required)
+        if [[ $round == ba ]]; then policies=(required 0); fi
+        for policy in "${policies[@]}"; do
+            export HISPARSE_NATIVE_ROWS="$policy"
+            native_matrix paired "rows-$write-$policy-$round" --native-only --requests 4 --writeback "$write"
+        done
+        modes=(worker)
+        if (( ${#trusted[@]} )); then modes+=(client); fi
+        for mode in "${modes[@]}"; do
+            python "$LAB/scripts/native_read_compare.py" \
+              --baseline "$RUN/$FRAMEWORK-rows-$write-0-$round"/"$mode"-[123].json \
+              --candidate "$RUN/$FRAMEWORK-rows-$write-required-$round"/"$mode"-[123].json \
+              > "$RUN/$FRAMEWORK-$write-$mode-$round-compare.json"
+        done
+    done
+done
+export HISPARSE_NATIVE_ROWS=required DS_NATIVE_READ_PROFILE=1
+native_matrix rollover rows-seals --native-only --requests 4 --writeback append --capture-steps
+unset HISPARSE_NATIVE_ROWS HISPARSE_NATIVE_ROWS_MIN DS_NATIVE_READ_PROFILE HISPARSE_DS_MAP_REQUIRED
+unset HISPARSE_DS_MAP_BYTES HISPARSE_DS_MAP_STRIDE_BYTES HISPARSE_PRIVATE_TAIL_BYTES
+```
+
+若当前映射能力不足，先保留失败证据。另起两组同时关掉映射与强制映射，用不同目录名，明确标记 staging。检查 row_evidence、delta、read_row_batches、read_native_row_batches、read_row_decline_*、read_row_tails、read_row_mapped_layers、read_ds_map_vector_batches、注册命中、实际链深和 WR 完成。全热 0 READ，只有私有尾页时不强制远读，混合批次仅远读已封存的选中行。输入小于阈值时走旧路。若所有合格批都被跳过，停止该组并定位原因。比较 plan_export、gather_host、fence、ready、mirror、total 与 process_cpu。Lab 单层回放不证明共享层，使用第 4 节两框架真实入口覆盖多层。需要单独的同层热点、不同目标共享同一源、重复目的冲突、越界、权限空洞、过期作用域、窗口不足、乱序、超时及不确定完成测试。失败不允许消费错误槽或提前释放。
+
+共享层验证使用 `HISPARSE_NATIVE_ROWS=1` 和第 4 节的合层开关，保留旧 SDK 兼容用例的默认环境。至少单独选一次实际可用的 worker 和 client 的两请求两层路径，在同一 forward 线程验证全冷、全热、部分冷分别走一次、零次、一次提交。合层预算不足时确认拆分原因。额外做集中缺行试验，保持 N 和发送方不变，将每个请求的 64 个不同逻辑页改成 1、4、16 个页，按每页相邻或间隔行分布。单独命名变体，先用逐字节参考计算合并区间并集、源字节、目标散布、WR 和 digest，切勿删除原分散轨迹的 2N 断言。按布局分别算 C4 双段与线性 584 B，记录跨请求共享时的去重收益和每个 scope 都有效的证据。
+
+### 2A.3　系统采样与现场优化
+
+只采集获准的专用测试进程，D、A Worker、B Worker 分开测。重跑足够长的输入，让采样跨过预热覆盖同一阶段。先为每个角色建立 PID、线程职责、有效 CPU 集合、NUMA 内存归属、GPU 与 URMA 端口拓扑表，另存脱敏时间线。下列目录为只留在机内的临时诊断区，**不得直接用作交付目录**。每种采样独立复跑。记录采样开销，检查进程生存期、PMU 有效时间与丢样，不允许修改全机 perf 权限或清空他人跟踪实例。
+
+```bash
+scratch=$(mktemp -d "$RUN/private-profile.XXXXXXXX")
+: "${TARGET_PID:?set the authorized long-running replay or Worker PID}"
+bash "$PD/profile_rows.sh" "$TARGET_PID" 15 stat "$scratch"
+bash "$PD/profile_rows.sh" "$TARGET_PID" 15 cpu "$scratch"
+```
+
+- 按每步、有效行和字节归一化 cycles、instructions、IPC、上下文切换、迁核、缺页、cache-misses。按 `perf list` 补充本机 L1D/LLC refill、TLB、stall、远端 NUMA 指标。使用 `perf report`、`perf annotate --stdio` 定位函数与指令，记录 build-id、DSO、相对符号偏移、样本数与代表调用栈。检查 frame pointer 或另跑低频 DWARF。区分 Python 分配、GC、授权、排序、protobuf、锁、doorbell、CQ 线程与 CUDA 等待。
+- 允许 BPF 时用 `bash "$PD/profile_rows.sh" "$TARGET_PID" 15 wait "$scratch"`，先核对本机 tracepoint 字段。按 TID 和 syscall id 分析 futex 操作、返回码和时延直方图，结合 off-CPU 调用栈确定等待对象。off-CPU 时长包含睡眠与排队。用专用 ftrace instance 或 perf sched 按目标 TID 过滤 sched_wakeup、sched_switch、sched_migrate_task，区分阻塞、唤醒后排队和被抢占。交叉线程唤醒按目标 PID 字段过滤。禁止输出原始地址，结束恢复本次创建的实例。
+- 允许 SPE 时用 `bash "$PD/profile_rows.sh" "$TARGET_PID" 15 spe "$scratch"`。按本机 PMU 调整 ROW_SPE_EVENT，核对采样 CPU、访存层次、load latency、热点指令和页表、对象键、描述符、窗口的相对工作集。若不可用，记录实际错误并退到 PMU 计数和符号采样。GPU 另用事件拆出 D2H、复制核、stream wait，和 CPU launch、同步点对齐。
+- 按证据选优化。若查表贵，比较 local 与 compact 和一次性展开摊销，检查重复 Python 解码。若授权贵，验证不可变切片的批量准入，禁止跨 scope 扩权。若 proxy_rpc 贵，以预绑定直读反证，区分 A 服务时间、调度与序列化。若 post/wait 贵，固定字节和离散度，调 chain、depth、SGE、CQ 和端口。若复制贵，比较映射跨度、命中率与跨层完成等待。亲和性、独立队列、批量提交只在记录实际资源竞争后逐项尝试。
+- 每轮记录假设与反证指标、改动和回退条件，先测正确性和故障，再交替配对。至少尝试三轮有依据的不同改动，或给出停止证据。比较每轮 p50/p95/p99、CPU/步、吞吐和内存峰值，额外核对小批和封页边界。两轮方向相反、超出噪声的退化或依赖降低一致性时回滚并保留失败记录。对最佳组合在干净基线重放补丁，以留出轨迹复验。不得把失败或未运行项记为通过。
+- 交付目录最多 50 份纯文本文件，每份不超过 5,000 行。禁止包含二进制、凭据、内存地址、票据、实际配置或原始业务数据，禁止向外传输。按实验 ID 记录 SHA、依赖、命令、开关、顺序、时间和补丁，保留按步原始差分、各组极慢样本及相邻步、固定种子普通样本、压缩直方图、PMU 原始计数和符号热点。记录全量本机材料的摘要、样本分母、抽样公式及省略范围。不能用只保留异常样本的方法复算全局 p99。最终按第 6 节核对。
 
 ## 3　连续首次触页与封页回授
 
@@ -248,7 +353,7 @@ done
 
 每个目录的 `order.txt` 记录运行顺序。`compare_writes.py DIR 0001` 复核第一组，`pairs.jsonl` 中的差值为新组减原组。SDK 测试统一使用冻结输入页，绕过框架的异步队列，不能测量框架借用收益。报告 P 的 write_cpu_ns、write_ns、write_data_set_ns、write_checksum_ns、write_confirm_ns、publish_ns，D 的 handoff_ns、seal_cpu_ns、seal_ns、read_steady_ns、read_seal_ns 以及两端 CPU。再用同样工作量单独运行采样。计数未生效时先定位协议、授权和内存路径，不允许把回退组当作优化组。
 
-### 3A.1 本轮首测　同一线程的一批缺行
+### 3A.1 前次基线复核　同一线程的一批缺行
 
 按第 0 节通过小容量 P/D 与 E64/HSP4 准入后，优先运行本节和 4.2。目标是在一个 D 进程、一个 KVClient、一个调用线程中观测单次 READ 的提交、排空和切换。配对回放四请求各 128 页，E64，切换 (参与请求数, 每请求缺行) 为 (1,1)、(4,1)、(4,8)、(4,64)、(1,32)、(4,16)。每行读 576 B value 和 8 B scale，最大 149,504 B。分别预绑，P 退出对票据的持有后才开始计时。此脚本没有 attention、GPU 复制或模型。另用第 4 节框架验证补齐调用链。禁止用线程压测结果代替这组。
 

@@ -391,6 +391,15 @@ class PageTransfer:
                              and callable(getattr(store, "acquire_scoped_reads", None))
                              and callable(getattr(store, "shares_read_session", None))
                              and store.shares_read_session(store) is True)
+        setting = os.getenv("HISPARSE_NATIVE_ROWS", "0")
+        self.native_rows_min = int(os.getenv("HISPARSE_NATIVE_ROWS_MIN", "8"))
+        if setting not in ("0", "1", "required") or self.native_rows_min < 1:
+            raise ValueError("invalid native row settings")
+        self.native_rows = (setting != "0" and native and self.scoped_reads and self.read_policy.mode == "exact"
+                            and not self.request_affinity and self.staged_cache is None and self.host_cache is None
+                            and self.range_history is None and getattr(store, "supports_native_rows", lambda: False)() is True)
+        if setting == "required" and not self.native_rows:
+            raise ValueError("native rows require the updated SDK, scoped exact READ and no secondary cache")
         tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))
         self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
         self.merge_tails = bool(tail_bytes and self.scoped_reads and os.getenv("HISPARSE_MERGE_TAILS", "1") == "1")
@@ -455,6 +464,13 @@ class PageTransfer:
             result.update(tail_capacity_bytes=self.tail_pool.capacity, tail_used_bytes=self.tail_pool.used,
                           tail_peak_bytes=self.tail_pool.peak)
         return result
+
+    def try_native_rows(self, rows, targets, lookup, stream=None, *, layout):
+        if not self.native_rows or not self.scoped_reads or len(rows) < self.native_rows_min:
+            return False
+        from .row_batch import gather
+
+        return gather(self, rows, targets, lookup, stream, layout)
 
     def _record(self, direction, started, bound, copied, path, times, pages=1):
         with self._lock:

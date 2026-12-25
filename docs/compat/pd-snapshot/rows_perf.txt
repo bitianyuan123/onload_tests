@@ -1,0 +1,120 @@
+B089 x86_64 CPU fixture, taskset CPU 1, local table, 4x64, 32 warmup, 1024 batches including release.
+old = grouped, new = native_rows. Memory transport with GIL assertion. No URMA, CUDA or model.
+perf stat attached to D during the measured loop only. Values are per run except cpu_us per batch.
+old stat 1024
+Events disabled
+Events enabled
+cpu_us 3107.3
+Events disabled
+9694100489,,cycles:u,3183569867,100.00,,
+22192207309,,instructions:u,3183569867,100.00,2.29,insn per cycle
+726156598,,cache-references,3183569867,100.00,,
+90358219,,cache-misses,3183569867,100.00,12.44,of all cache refs
+38,,context-switches,3183569867,100.00,,
+0,,cpu-migrations,3183569867,100.00,,
+5286,,page-faults,3183569867,100.00,,
+new stat 1024
+Events disabled
+Events enabled
+cpu_us 699.9
+Events disabled
+2183511974,,cycles:u,717228409,100.00,,
+5250733172,,instructions:u,717228409,100.00,2.40,insn per cycle
+140715113,,cache-references,717228409,100.00,,
+24009414,,cache-misses,717228409,100.00,17.06,of all cache refs
+10,,context-switches,717228409,100.00,,
+0,,cpu-migrations,717228409,100.00,,
+585,,page-faults,717228409,100.00,,
+new stat 1024
+Events disabled
+Events enabled
+cpu_us 687.7
+Events disabled
+2141807710,,cycles:u,704818236,100.00,,
+5191578248,,instructions:u,704818236,100.00,2.42,insn per cycle
+140229950,,cache-references,704818236,100.00,,
+23783110,,cache-misses,704818236,100.00,16.96,of all cache refs
+14,,context-switches,704818236,100.00,,
+0,,cpu-migrations,704818236,100.00,,
+669,,page-faults,704818236,100.00,,
+old stat 1024
+Events disabled
+Events enabled
+cpu_us 3398.1
+Events disabled
+10601956681,,cycles:u,3481426996,100.00,,
+22605644964,,instructions:u,3481426996,100.00,2.13,insn per cycle
+743963464,,cache-references,3481426996,100.00,,
+95863309,,cache-misses,3481426996,100.00,12.89,of all cache refs
+42,,context-switches,3481426996,100.00,,
+0,,cpu-migrations,3481426996,100.00,,
+5437,,page-faults,3481426996,100.00,,
+
+perf record -e cycles:u -F 399 per arm for 3s. Independent steady runs, not part of stat.
+perf report --stdio --no-children. Top 12 symbols, simplified template names.
+old (1202 samples)
+36.93% python3 python3.11 _PyEval_EvalFrameDefault
+11.94% python3 python3.11 gc_collect_main
+4.67% python3 python3.11 visit_reachable
+4.25% python3 python3.11 visit_decref
+4.00% python3 grouped.so void std::vector<unsigned char, std::allocator<unsigned char> >::_M_range_insert<__gnu_cxx::__normal_iterator<char*, std::__cxx11::basic_str
+3.50% python3 python3.11 _PyObject_Malloc
+2.89% python3 python3.11 tupledealloc
+2.09% python3 python3.11 _PyObject_Free
+2.00% python3 python3.11 tupletraverse
+1.50% python3 python3.11 subtype_traverse
+1.08% python3 python3.11 _PyFunction_Vectorcall
+0.92% python3 python3.11 listiter_next
+new (1202 samples)
+33.85% python3 python3.11 _PyEval_EvalFrameDefault
+16.02% python3 grouped.so void std::vector<unsigned char, std::allocator<unsigned char> >::_M_range_insert<__gnu_cxx::__normal_iterator<char*, std::__cxx11::basic_str
+2.84% python3 python3.11 tupledealloc
+2.76% python3 python3.11 _PyObject_Malloc
+1.94% python3 grouped.so void std::__introsort_loop<__gnu_cxx::__normal_iterator<datasystem::native_rows::Piece*, std::vector<datasystem::native_rows::Piece, std::al
+1.67% python3 grouped.so std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::pair<std::__cxx11::basic_string<char, st
+1.33% python3 grouped.so std::pair<std::_Rb_tree_iterator<std::pair<std::pair<unsigned long, unsigned long> const, unsigned long> >, bool> std::_Rb_tree<std::pair<un
+1.25% python3 python3.11 _PyObject_Free
+1.25% python3 libc.so.6 cfree
+1.09% python3 python3.11 gc_collect_main
+1.08% python3 python3.11 slot_tp_hash
+1.08% python3 grouped.so datasystem::native_rows::Build(datasystem::native_rows::Selection const&, std::vector<unsigned long, std::allocator<unsigned long> > const&,
+
+BPF, dedicated CPU fixture D, grouped, 3s sample (counts per run, separate wall-clock window)
+@off_us:
+[2, 4)                 1
+[4, 8)                13
+[8, 16)                9
+[16, 32)              30
+[32, 64)              14
+[64, 128)              5
+[128, 256)             3
+@runnable_us:
+[2, 4)                 1
+[4, 8)                14
+[8, 16)                8
+[16, 32)              30
+[32, 64)              14
+[64, 128)              5
+[128, 256)             3
+@syscalls[61]: 13
+@syscalls[9]: 18
+
+BPF, dedicated CPU fixture D, native_rows, 3s sample (counts per run, separate wall-clock window)
+@off_us:
+[2, 4)                 1
+[4, 8)                12
+[8, 16)               11
+[16, 32)              29
+[32, 64)              17
+[64, 128)              5
+[128, 256)             2
+@runnable_us:
+[2, 4)                 1
+[4, 8)                10
+[8, 16)               13
+[16, 32)              29
+[32, 64)              17
+[64, 128)              5
+[128, 256)             2
+@syscalls[9]: 10
+@syscalls[61]: 62

@@ -5,6 +5,9 @@
 | 文件 | 用途 |
 |---|---|
 | `checkout.sh` | 在已存在的工作目录检出固定的 B089、vLLM、SGLang 与 Lab。已有目录须为相同提交且干净，脚本不会覆盖已有修改 |
+| [行计划对照](ROWS.md)、`row_decode.py`、`run_rows.sh` | B089 单线程代理和直读，同一输入分别对比常驻页表、紧凑目录和两种行计划 |
+| `profile_rows.sh`、`rows_wait.bt` | 指定进程的性能计数、用户态周期、Futex 和调度延迟、可选 ARM SPE |
+| `measure_rows_cpu.py`、`rows_memory.cpp.in`、`rows_cpu.jsonl`、`rows_perf.txt` | 开发机重放真实 SDK 与行绑定，内存替身不测网络 |
 | `adaptive_decode.py`、`run_adaptive.sh` | 一个 forward 调用者，同一会话交替 6 种负载。按 [B089 指南](../native-read/field.md) 对比旧接口、按键分组、固定深流水、原生自适应 |
 | `test_adaptive_decode.py`、`measure_plan_cpu.py`、`plan_cpu.jsonl` | 单线程与错误输入测试、主机计划处理成本及两版逐步 CPU 样本。没有真实硬件时延 |
 | `shared_decode.py`、`run_shared.sh`、`compare_shared.py` | 单进程共用 D 的原生读会话，分别测顺序、多线程串行、多线程并发、一次合批和并行分片。见[配置与验收](../native-read/pd-concurrency.md) |

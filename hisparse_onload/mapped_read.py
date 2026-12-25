@@ -105,6 +105,40 @@ class ReadMappings:
         region.users += 1
         return region
 
+    def _window(self, spans, base, size, offset, guard, counters, held):
+        starts = spans[:, 0] + offset
+        order = spans[:, 1].argsort()
+        if np.any(spans[order[:-1], 1] + spans[order[:-1], 2] > spans[order[1:], 1]):
+            raise _Declined("overlap")
+        counts = (starts + spans[:, 2] - 1) // self.stride - starts // self.stride + 1
+        if np.any(counts > 1):
+            indices = np.repeat(np.arange(len(spans)), counts)
+            distances = np.arange(len(indices)) - np.repeat(np.cumsum(counts) - counts, counts)
+            first = starts[indices]
+            pos = np.maximum(first, (first // self.stride + distances) * self.stride)
+            ranges = spans[indices]
+            ranges[:, 1] += pos - first
+            ranges[:, 2] = np.minimum(ranges[:, 2] - (pos - first), self.stride - pos % self.stride)
+        else:
+            pos = starts
+            ranges = spans
+        blocks, idx = np.unique(pos // self.stride, return_inverse=True)
+        aliases = np.empty(len(blocks), dtype=np.uint64)
+        for i, number in enumerate(blocks):
+            block = int(number) * self.stride
+            address = base + block
+            with self.lock:
+                if self.faulted:
+                    raise ops.DrainError("DS registration cache quarantined")
+                region = held[address] = self._acquire(address, min(self.stride, size - block), guard, counters)
+            if region.size < min(self.stride, size - block):
+                raise ValueError("incomplete DS mapping")
+            aliases[i] = region.alias
+        runs = ranges.astype(np.uint64)
+        runs[:, 0] = aliases[idx] + (pos % self.stride).astype(np.uint64)
+        counters["read_ds_map_vector_batches"] += 1
+        return runs, int(spans[:, 2].sum())
+
     @contextmanager
     def plan(self, leases, items, bound, counters):
         rows, held = [], {}
@@ -126,6 +160,9 @@ class ReadMappings:
                     raise ValueError("invalid DS read mapping")
                 if base % PAGESIZE:
                     raise _Declined("alignment")
+                if len(leases) == len(items) == 1 and len(spans) >= 32:
+                    yield self._window(spans, base, size, offset, guard, counters, held)
+                    return
                 for src, dest, length in spans.tolist():
                     pos = offset + src
                     payload += length

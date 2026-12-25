@@ -138,6 +138,12 @@ class CompactSource:
     mapping: object
     _prepared: tuple = field(default=(), init=False, compare=False, repr=False)
 
+    @classmethod
+    def _native(cls, layout, mapping, dst, pairs, dst_size, spans):
+        result = cls(layout, mapping)
+        object.__setattr__(result, "_prepared", (dst, pairs, dst_size, spans))
+        return result
+
     def _bind(self, dst, pairs, dst_size, spans):
         # A single submission owns this snapshot, including the validated destination offsets.
         for span in spans:

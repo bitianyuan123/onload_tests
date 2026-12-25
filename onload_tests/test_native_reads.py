@@ -271,6 +271,81 @@ class NativeReads(unittest.TestCase):
                 bridge.open_store(options)
 
 
+@unittest.skipUnless(hasattr(load_test_sdk().HiSparseStore, "acquire_native_rows"), "requires DS row SDK")
+class NativeRowAdapterTest(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        from hisparse_onload.private_tail import PrivateTail
+
+        class Rows(Client):
+            def release_native_reads(self):
+                self.releases = True
+
+            def supports_native_rows(self):
+                return True
+
+            def select_native_rows(self, rows, page_rows, capacity):
+                if rows.tolist() != [[0, 3, 0], [0, 0, 1]] or (page_rows, capacity) != (2, 2):
+                    raise ValueError("incorrect normalization")
+                cold = SimpleNamespace(count=1)
+                return SimpleNamespace(count=2, pages=[(0, 1, 2, 1), (0, 0, 1, 0)],
+                                       split=lambda ids: (cold, [[(1, 0)]]) if ids == [0] else None)
+
+            def plan_native_rows(self, selection, keys, slices, source, target, bounds):
+                if selection.count != 1 or slices != [(0, 0)] or bounds != [4]:
+                    raise ValueError("invalid compact source")
+                return type("Plan", (), dict(size=2, copied=2, intervals=1,
+                                              spans=np.array([[0, 2, 2]], np.int64).tobytes()))()
+
+            def native_read_rows(self, mode, keys, plan, *, trusted):
+                self.calls.append(keys)
+                return Buffer(self.objects[keys[0]][:2])
+
+        self.kv = Rows()
+        self.store = load_test_sdk().HiSparseStore(self.kv, 256, integrity_mode="standard", native_read_mode="worker",
+                                                    profile=True)
+        with patch.dict(os.environ, HISPARSE_NATIVE_ROWS="required", HISPARSE_NATIVE_ROWS_MIN="1",
+                        HISPARSE_SCOPED_READS="1", HISPARSE_PRIVATE_TAIL_BYTES="64",
+                        HISPARSE_MERGE_TAILS="1", HISPARSE_DS_MAP_BYTES="0"):
+            self.tx = PageTransfer(self.store, profile=True)
+        self.req = self.store.private_request()
+        self.addCleanup(self.req.close)
+        self.owner = self.tx.for_store(self.req.store)
+        self.ref = self.req.put("data", b"0123")
+        self.tail = PrivateTail(self.owner, bytearray(b"4567"), 3)
+        self.dst = bytearray(4)
+
+    def gather(self):
+        layout = RowLayout.linear(2, 2)
+
+        def lookup(layer, slot, page, mask, highest):
+            return self.owner, self.tail if page else self.ref
+
+        return self.tx.try_native_rows([(3, 0), (0, 1)], [(self.dst, layout)], lookup, layout=layout)
+
+    def test_mixed_reads_without_host_lease_for_tail(self):
+        self.assertTrue(self.gather())
+        self.assertEqual(self.dst, b"6701")
+        self.assertEqual(self.kv.calls, [(self.ref.key,)])
+        self.assertEqual(self.tx.stats()["read_row_tails"], 1)
+        self.assertFalse(self.store.window_used)
+        self.tail.mask = 1
+        with self.assertRaisesRegex(ValueError, "unwritten"):
+            self.gather()
+        self.assertEqual(len(self.kv.calls), 1)
+
+    def test_uncertain_copy_quarantines_single_lease(self):
+        with patch.object(ops, "_quarantined", []) as held, patch.object(
+                ops, "gather_rows", side_effect=ops.DrainError("unconfirmed")):
+            with self.assertRaises(ops.DrainError):
+                self.gather()
+            self.assertEqual((len(held), self.store.window_used), (1, 2))
+            with self.assertRaises(BufferError):
+                self.store.release_native_reads()
+            held[0].release()
+            self.assertFalse(self.store.window_used)
+
+
 class MappingTests(unittest.TestCase):
     def setUp(self):
         self.data = mmap(-1, 4 * PAGESIZE)
@@ -340,6 +415,30 @@ class MappingTests(unittest.TestCase):
             self.assertEqual(payload, 4)
         lease.shm_region = lambda: (self.base, len(self.data), 0, self.data)
         with self.assertRaises(ValueError), pool.plan([lease], [self.item], 8, self.counters):
+            pass
+        pool.close()
+
+    def test_vectorized_mapping_splits_and_holds_each_registration_once(self):
+        pool = ReadMappings(4 * PAGESIZE, "device", self.lib, self.quota)
+        pool.stride = PAGESIZE
+        start = PAGESIZE - 10
+        view = memoryview(self.data)[start:start + 160].toreadonly()
+        self.addCleanup(view.release)
+        lease = SimpleNamespace(view=view, shm_region=lambda: (self.base, len(self.data), start, self.data))
+        pairs = [(i, 39 - i) for i in range(40)]
+        item = (None, None, self.layout, self.layout, pairs)
+        with pool.plan([lease], [item], 160, self.counters) as (runs, payload):
+            self.assertEqual((len(runs), payload), (41, 160))
+            self.assertEqual(self.counters["read_ds_map_vector_batches"], 1)
+            self.assertEqual([r.users for r in pool.regions.values()], [1, 1])
+            out = bytearray(160)
+            self.data[start:start + 160] = bytes(range(160))
+            for addr, dest, length in runs.tolist():
+                off = addr - self.base - 4096
+                out[dest:dest + length] = self.data[off:off + length]
+            self.assertEqual(out, b"".join(bytes(range(4*i, 4*i+4)) for i in reversed(range(40))))
+        pairs[-1] = (39, 39)
+        with self.assertRaisesRegex(ValueError, "same destination"), pool.plan([lease], [item], 160, self.counters):
             pass
         pool.close()
 

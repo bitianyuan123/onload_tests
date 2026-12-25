@@ -1,0 +1,53 @@
+// $1 is a single authorized process ID. Use a bounded observation interval.
+tracepoint:raw_syscalls:sys_enter
+/pid == $1/
+{
+    @syscalls[args->id] = count();
+}
+tracepoint:syscalls:sys_enter_futex
+/pid == $1/
+{
+    @futex[tid] = nsecs;
+    @ops[args->op & 127] = count();
+}
+tracepoint:syscalls:sys_exit_futex
+/@futex[tid]/
+{
+    @futex_us[args->ret] = hist((nsecs - @futex[tid]) / 1000);
+    delete(@futex[tid]);
+}
+tracepoint:sched:sched_switch
+/pid == $1/
+{
+    @off[tid] = nsecs;
+    if (args->prev_state == 0) {
+        @preempt[tid] = nsecs;
+    }
+}
+tracepoint:sched:sched_wakeup
+/@off[args->pid]/
+{
+    @ready[args->pid] = nsecs;
+}
+tracepoint:sched:sched_switch
+/@off[args->next_pid]/
+{
+    $t = args->next_pid;
+    @off_us = hist((nsecs - @off[$t]) / 1000);
+    if (@ready[$t]) {
+        @wakeup_to_run_us = hist((nsecs - @ready[$t]) / 1000);
+        delete(@ready[$t]);
+    }
+    if (@preempt[$t]) {
+        @runnable_us = hist((nsecs - @preempt[$t]) / 1000);
+        delete(@preempt[$t]);
+    }
+    delete(@off[$t]);
+}
+END
+{
+    clear(@off);
+    clear(@ready);
+    clear(@preempt);
+    clear(@futex);
+}

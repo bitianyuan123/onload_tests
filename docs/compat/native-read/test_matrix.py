@@ -20,13 +20,14 @@ class Matrix(unittest.TestCase):
         cfg.write_text(json.dumps(dict(namespace="test", integrity_mode="standard", secret="not-a-result")))
         self.args = SimpleNamespace(lab=root, config=cfg, phase="paired", writeback="append",
                                     framework="sglang", device="cuda:0", requests=4,
-                                    output=root / "results", native_only=False, trusted_client=True)
+                                    output=root / "results", native_only=False, trusted_client=True, capture_steps=False)
         environment = patch.dict(os.environ, dict(HS_NATIVE_FRAMEWORK_ROOT="f", HS_NATIVE_SDK_ROOT="s",
                                                   HS_NATIVE_ONLOAD_ROOT="o"), clear=True)
         environment.start()
         self.addCleanup(environment.stop)
 
     def test_isolated_configs_and_pairs(self):
+        self.args.capture_steps = True
         unique = set()
         comparisons = []
         private = []
@@ -36,6 +37,7 @@ class Matrix(unittest.TestCase):
                 comparisons.append(argv)
                 return
             path = Path(argv[argv.index("--config") + 1])
+            self.assertIn("--capture-steps", argv)
             private.append(path)
             job = json.loads(path.read_text())
             unique.add(job["namespace"])

@@ -71,6 +71,8 @@ def run(args):
                     command += ["--framework", args.framework, "--device", args.device,
                                 "--steps", str(steps), "--warmup", str(warmup),
                                 "--requests", str(args.requests), "--check", check, "--writeback", args.writeback]
+                    if args.capture_steps:
+                        command.append("--capture-steps")
                 sequence.append(result.name)
                 (out / "order.json").write_text(json.dumps(sequence), encoding="utf-8")
                 subprocess.run(command, cwd=scripts.parent, env=env, check=True)
@@ -98,4 +100,5 @@ if __name__ == "__main__":
     parser.add_argument("--writeback", choices=("frozen", "append"), default="append")
     parser.add_argument("--trusted-client", action="store_true")
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--capture-steps", action="store_true")
     run(parser.parse_args())
