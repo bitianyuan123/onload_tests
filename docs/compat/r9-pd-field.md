@@ -1,4 +1,4 @@
-# 现场 Agent 任务 · 接续 v11 → v15，验证 R9 P/D 交接和双口 READ
+# 现场 Agent 任务 · 接续 v11 → v15，验收 R9 P/D 大请求准入、双口 READ 和流水
 
 请直接执行到完成，持续定位、修复、独立复测、归档和总结。**本轮只允许现场使用 DataSystem B089。不要拉取、构建、部署或测试 DataSystem 新版。** 若 v11 → v15 还在运行，保留在途 B089 试验及其证据，不接管其端口、命名空间、GPU、Worker 或目录，不启动其他 DS 版本。等这一轮 B089 排空并归档后再切换。先读取现场最近的运行记录、环境适配和负结果。上一轮已有完整可复核证据的项目仅做回归哨兵。原会话可以续跑，新会话凭本文独立启动。
 
@@ -28,21 +28,23 @@ checkout_pd() {
   git -C "$repo" worktree add --detach "$dest" "$rev"
   test "$(git -C "$dest" rev-parse HEAD)" = "$rev"
 }
-checkout_pd "$ONLOAD_REPO" codex/hisparse-r9-pd d84cdb169fe2b676d9c801cf9beb774b983bffb1 "$RUN_ROOT/core"
+checkout_pd "$ONLOAD_REPO" codex/hisparse-r9-pd 6343e9926c47bc73d849ba39b3805bfb2c3b529d "$RUN_ROOT/core"
 git -C "$ONLOAD_REPO" archive FETCH_HEAD docs/compat | tar -x -C "$RUN_ROOT"
 test -s "$RUN_ROOT/docs/compat/r9-pd-design.md"
-checkout_pd "$DS_REPO" codex/hisparse-r9-pd-b089 806c26e1ed31d64b912de3ec7deb406387fd1ced "$RUN_ROOT/ds"
+checkout_pd "$DS_REPO" codex/hisparse-r9-pd-b089 8806cf307464dd03892ba86e97188b1e92fb990b "$RUN_ROOT/ds"
 if [[ "$SIDE" == A ]]; then
-  checkout_pd "${VLLM_REPO:?}" codex/hisparse-r9-pd b0ebfc3fa98c0ca519e2d6eebc83aa6012519482 "$RUN_ROOT/vllm"
-  checkout_pd "${SGLANG_REPO:?}" codex/hisparse-r9-pd db1a169663771c69b9b0f846136675fd433d3659 "$RUN_ROOT/sglang"
+  checkout_pd "${VLLM_REPO:?}" codex/hisparse-r9-pd f5b16d99da8476ed4b4e655fa022a29ead58ee9d "$RUN_ROOT/vllm"
+  checkout_pd "${SGLANG_REPO:?}" codex/hisparse-r9-pd 7a4e1ad19fd58629d1829353d90a41faa8646d95 "$RUN_ROOT/sglang"
 fi
 cd "$RUN_ROOT/core"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-unset HISPARSE_PD_JOIN_READS
+unset HISPARSE_PD_JOIN_READS HISPARSE_PD_PIPELINE HISPARSE_PD_LAYER_KEYS HISPARSE_PD_GRANT_KEYS
+unset HISPARSE_PD_BATCH_SCOPES HISPARSE_PD_SCOPE_KEYS HISPARSE_PD_PUBLIC_BATCH HISPARSE_PD_INDEX_BATCH
+unset HISPARSE_PD_OFFER_WORKERS HISPARSE_PD_REUSE_COMMIT HISPARSE_PRIVATE_DATA_RECEIPT
 ```
 
-先读 `$RUN_ROOT/docs/compat/` 下的 `r9-pd-design.md`、`r9-v15-design.md`、`r9-v14-design.md`、`rh2d-environment.md`、`r9-native-rails.md`、`r9-bar1-read.md`。`r9-v15-field.md` 仅限本文明确提到的局部操作参考，不执行其版本选择、checkout 或整份计划。记录旧现场适配与此次基线的差异。先在无补丁状态试跑。确实必要的适配须独立保存并核对提交、源码摘要、二进制 Build ID、加载路径、启动实参。
+先读 `$RUN_ROOT/docs/compat/` 下的 `r9-pd-scale.md`、`r9-pd-design.md`、`r9-v15-design.md`、`r9-v14-design.md`、`rh2d-environment.md`、`r9-native-rails.md`、`r9-bar1-read.md`。`r9-v15-field.md` 仅限本文明确提到的局部操作参考，不执行其版本选择、checkout 或整份计划。记录旧现场适配与此次基线的差异。先在无补丁状态试跑。确实必要的适配须独立保存并核对提交、源码摘要、二进制 Build ID、加载路径、启动实参。
 
 ## 2　硬件和软件基线
 
@@ -114,14 +116,17 @@ import inspect
 from yr.datasystem import hisparse as h
 assert hasattr(h.ClaimedHandoff, "adopt")
 assert "parent_ticket" in inspect.signature(h.HiSparseStore.claim_handoff).parameters
+for name in ("seal_handoffs","claim_handoffs","adopt_handoffs","finish_adopted_handoffs","release_adopted_handoffs"):
+    assert callable(getattr(h.HiSparseStore,name,None)),name
 print(h.__file__)
 PY
-python3 -B -m pytest -q -rs "$RUN_ROOT/ds/tests/python/test_hisparse.py" onload_tests/test_pd.py
+python3 -B -m pytest -q -rs "$RUN_ROOT/ds/tests/python/test_hisparse.py" onload_tests/test_pd.py onload_tests/test_pd_admission.py
 python3 -B -m onload_tests.r9_pd_process
 python3 -B -m onload_tests.r9_pd_process --base "${DS_JSON:?}" > "$PRIVATE/pd-process.json"
 (
   cd "$RUN_ROOT/ds/tests/python"
-  python3 -B -m pytest -q -rs test_kv_cache_client.py::TestKVClientMethods::test_hisparse_adopted_handoff_keeps_original_payload
+  python3 -B -m pytest -q -rs test_kv_cache_client.py::TestKVClientMethods::test_hisparse_adopted_handoff_keeps_original_payload \
+    test_kv_cache_client.py::TestKVClientMethods::test_hisparse_group_handoff_adopts_original_private_sources
 )
 ```
 
@@ -140,6 +145,7 @@ export CASE_ROOT="$RUN_ROOT/$EXPORT_CASE-p$PORTS-$ATTEMPT"
 export PRIVATE="$CASE_ROOT/private" OUT="$CASE_ROOT/evidence"
 mkdir -m 700 "$CASE_ROOT"
 mkdir -m 700 "$PRIVATE" "$OUT"
+unset ADMIT_BYTES ADMIT_REG_BYTES ADMIT_ENTRIES
 unset DS_PULL_HOST DS_PULL_GPU GROUP_RETIRE ZERO_CQE DATASYSTEM_ASYNC_RELEASE_BATCH
 unset WRITE_POLICY WORKER_CONTROL PLAN_ONLY HISPARSE_READ_ISSUER HISPARSE_READ_TIMING
 ```
@@ -163,7 +169,9 @@ assert 1 <= ports <= len(devices) <= 4
 devices = {k: devices[k] for k in sorted(devices)[:ports]}
 opts = dict(library=library, devices=devices, read_source=os.environ["READ_SOURCE"], batch_size=int(os.getenv("ADMIT_KEYS",128)),
             group_retire=os.getenv("GROUP_RETIRE","1")=="1", session_capacity=8,
-            limits=dict(max_bytes=536870912,max_registered_bytes=536870912,max_entries=8192),
+            limits=dict(max_bytes=int(os.getenv("ADMIT_BYTES",536870912)),
+                        max_registered_bytes=int(os.getenv("ADMIT_REG_BYTES",536870912)),
+                        max_entries=int(os.getenv("ADMIT_ENTRIES",8192))),
             queue=dict(max_wr_bytes=262144,queue_depth=int(os.getenv("DEPTH",16)),
                        max_dst_sge=int(os.getenv("SGE",1)),post_chain=int(os.getenv("CHAIN",8)),
                        cq_batch=int(os.getenv("CQ",16)),spin_polls=int(os.getenv("SPIN",0)),
@@ -237,6 +245,91 @@ python3 -B -m onload_tests.r9_export_evidence summarize --log "$B_INFO" \
 - 稳定历史包括 128 次单行和 1 次跨四页的混合读。C4 有效行 64/64/64/22，检查 value、scale、未选位置及 padding 哨兵。D 已完成接管，P 已结束交接。合批只改变最后混合批的逻辑调用。模拟器的 posts、WR 和分口计数不规定真实硬件值。该探针每步 D2H 断言，仅作功能验证。
 - 使用 A/B 两端短 trace、DS 调用计数、实际设备计数和 GPU 可见性证据独立证明无整页拉取、无逐层 QueryMeta/Get、无 prepare/release 增量和无逐次远端读 RPC。真实运行里的 `simulated_steady_sdk_calls={}` 表示未插桩。逐个证明 B 无 snapshot 和复制、同址 MR、A 无二次 CPU copy、required 无 H2D 中转。授权逻辑字节、页对齐注册额度、物理口字节、有效源字节、目标写入和控制面分开记。
 - 先验证已支持的 DMA-BUF 映射和可见性，required 无法获得合法授权、GPU 映射或可见性时明确失败，隔离该组合，继续 staged。比较双口物理设备前后差，不能用软件分流计数替代。异步乱序、单口失败、迟到 CQE 和撤权失败必须保留源和未完成目的区间。不得以睡眠或超时推断成功。
+
+## 3.1　先定位长上下文的准入瓶颈
+
+本轮优先交付 P 发布、D 领取与引用转移、物理准备与导入、Indexer 恢复、首层、持续 decode、退出七段的独立证据。执行顺序为单口功能哨兵、容量核算、小规模逐项开关对照、每种模式可行的最大请求、真实框架、候选复测。保留负结果。首次运行不要直接跑 10 GiB。申请预算或设备条目超限时先缩小规模，其余任务继续。不要让一次超大探针阻塞整轮。
+
+A 在上节同一目录执行。以下预算盘点不连接 DS。每条模型曲线使用实际对象大小分布、层数、rank、N、S、I 和唯一 KV 字节重算。`--scopes` 省略时假设每对象一个私有域。
+
+```bash
+cd "$RUN_ROOT/core"
+python3 -B -m onload_tests.r9_pd_scale --cpu-matrix > "$PRIVATE/scale-cpu.jsonl"
+for keys in 128 1024; do
+  for page in 37440 73728 1048576; do
+    HISPARSE_PD_GRANT_KEYS="$keys" python3 -B -m onload_tests.r9_pd_scale \
+      --plan-bytes 10737418240 --page-bytes "$page" --align "$(getconf PAGESIZE)" --rails "$PORTS"
+  done
+done > "$PRIVATE/scale-budget.jsonl"
+export PD_BASE="$PRIVATE/pd-scale-base.json"
+python3 -B - "$DS_JSON" "$PD_BASE" "$B_ID" <<'PY'
+import json,pathlib,sys
+src,out,owner=sys.argv[1:]
+cfg=json.loads(pathlib.Path(src).read_bytes())
+assert owner and cfg.get("expected_owner_id",owner)==owner and not cfg.get("durable")
+cfg["expected_owner_id"]=owner
+with open(out,"x") as f:
+    json.dump(cfg,f)
+PY
+```
+
+确保 `B_ID` 是 `get_object_locations` 返回的目录身份。先核实双方 SDK、Worker 和物理内存限额、B 的 `hisparse_direct_read_preregister_bytes`、活动字节和条目上限、D 对应 overlay 的 limits、每口 MR、memlock、导入资源、索引临时空间、NUMA 和元数据 RSS。预算示例为 286,791 个 37,440 B 对象，双口仅注册计费就可能达 21.88 GiB（4 KiB 页）或 35.01 GiB（64 KiB 页）。同一 backing 注册多口不会产生两份 DRAM。必要时在安全水位内调整两端 Worker 和预注册额度，重新部署后在 A 导出 `ADMIT_BYTES ADMIT_REG_BYTES ADMIT_ENTRIES`，用 `make_direct_config scale2` 生成新 overlay 并核对实参。不能只改 A。单请求、并发合计都要核算，实际放不下时报告可行上限和哪个限额先触发。
+
+下面在 A 的同一 shell 定义函数。每次使用独立 namespace。`scale_case` 最后一个参数 1 表示采集 SDK 调用计数，0 表示去掉 Python 包装单独计时。控制探针让 P、D 在同一进程使用不同会话，B 为真实远端。只做发布、领取、授权、接管、重复绑定、退役和 GC，不发送 KV READ。其 `required` 不能证明 GPU 直达。第 3 节 GPU 哨兵和第 4 节真实框架仍必须做。
+
+```bash
+scale_case() (
+  set -euo pipefail
+  local tag=$1 mode=$2 n=$3 scopes=$4 bytes=$5 group=$6 reuse=$7 grants=$8 chunk=$9
+  local workers=${10} trace=${11} overlay="$DS_PULL_HOST" extra=()
+  [[ "$tag" =~ ^[A-Za-z0-9_-]+$ && ! -e "$PRIVATE/scale-$tag.json" ]]
+  [[ "$mode" == staged || "$mode" == required ]]
+  if [[ "$mode" == required ]]; then overlay="$DS_PULL_GPU"; fi
+  if [[ "$trace" == 0 ]]; then extra+=(--no-trace); fi
+  export HISPARSE_PRIVATE_DATA_RECEIPT=1 HISPARSE_PD_BATCH_SCOPES="$group" HISPARSE_PD_SCOPE_KEYS=256
+  export HISPARSE_PD_REUSE_COMMIT="$reuse" HISPARSE_PD_GRANT_KEYS="$grants" HISPARSE_PD_OFFER_WORKERS="$workers"
+  export HISPARSE_PD_PIPELINE=0
+  unset HISPARSE_PD_LAYER_KEYS
+  if (( chunk > 0 )); then export HISPARSE_PD_PIPELINE=1 HISPARSE_PD_LAYER_KEYS="$chunk"; fi
+  python3 -B -m onload_tests.r9_pd_scale --mode "$mode" --base "$PD_BASE" --overlay "$overlay" \
+    --objects "$n" --scopes "$scopes" --page-bytes "$bytes" "${extra[@]}" > "$PRIVATE/scale-$tag.json"
+  python3 -B - "$PRIVATE/scale-$tag.json" "$n" "$mode" "$PORTS" "$trace" "$READ_SOURCE" <<'PY'
+import json,sys
+path,n,mode,ports,trace,source=sys.argv[1:]
+n=int(n)
+r=json.load(open(path))
+assert not r['simulated'] and r['status']=='verified' and r['mode']==mode
+assert r['objects']==n and int(r['trace'])==int(trace)
+t=r['reads']
+assert t['pull_ds_rails']==int(ports) and t['pull_ds_granted']==t['pull_ds_released']==n
+assert not any(t[k] for k in ('pull_ds_pending','pull_ds_live','pull_ds_live_registered_bytes'))
+assert t['pull_ds_logical_bytes']==n*r['size']
+assert t['pull_ds_snapshot_bytes']==(0 if source=='partition' else n*r['size'])
+assert t['pull_pd_reused_refs']==n
+assert set(r['phase']['reuse'])=={'elapsed_ns'}
+print(mode,n,t['pull_ds_prepare_calls'],t['pull_ds_preregistered'],t['pull_ds_peak_registered_bytes'])
+PY
+)
+for dest in staged required; do
+  scale_case "$dest-scalar"  "$dest" 256 256 4096 0 0 128 0 1 1
+  scale_case "$dest-batched" "$dest" 256 256 4096 1 0 128 0 1 1
+  scale_case "$dest-proof"   "$dest" 256 256 4096 1 1 128 0 1 1
+  scale_case "$dest-grant"   "$dest" 256 256 4096 1 1 256 0 1 1
+  scale_case "$dest-one"     "$dest" 256   1 4096 1 1 256 0 1 1
+  scale_case "$dest-workers" "$dest" 256 256 4096 1 1 256 0 2 1
+  scale_case "$dest-large"   "$dest" 1025 257 37440 1 1 1024 0 1 1
+  scale_case "$dest-split"   "$dest" 1025 257 37440 1 1 1024 256 1 1
+  scale_case "$dest-timing"  "$dest" 1025 257 37440 1 1 1024 0 1 0
+done
+```
+
+每条命令独立留状态、限时与原始输出。脚本遇错会停止本组，修复或记录后在干净子 shell 从下一个未测组合继续，不能用 `|| true` 覆盖错误。单独的追踪轮次一次只跑一条命令，用第 3 节的 B 日志窗口复核。先核对旧路径与预注册路径数据正确，再看控制面。
+
+1. D1 合批前后检查 `phase.offer / claim / adopt / producer_finish / retire_sources / offline` 每种 API 的次数、键数和字节。`_keys` 是处理量，不加进调用次数。native RPC 数以 Worker、pybind 和客户端调用记录交叉核对。P 首次产生、二次复验、offer 单键依赖发布分别计费。固定 owner、原实例命中才预计 `handoff_reused_commit_bytes` 增长。重建等值引用、恢复、错误 owner、缺失和冲突都必须触发复验或拒绝。再保留普通非 D1 对照。
+2. 同一 N 取 S=1、8、64、256、N，随后尝试 N=1、127、128、129、255、256、257、1024、1025、可用上限。容量足够时加 N=10001、S=1 的单源依赖边界。单独比较 `HISPARSE_PD_SCOPE_KEYS`、`HISPARSE_PD_OFFER_WORKERS=1/2/4`、`HISPARSE_PD_GRANT_KEYS=128/256/512/1024`。物理授权数量、实际导入成功数、释放数量、活跃上限和增量必须闭合。准备数至少按独立组与流水块向上取整。首授权、复用、过期、重建分别报告。
+3. 跟踪 `prepare_rpc_ns / import_ns / prepare_publish_ns`、SDK prepare 子段、D 排队、B 位置查询、Pin、预注册领取及即时注册、CPU 调度、Indexer 导入和最终等待。`pull_pd_wait_ns` 在 `wait_grants` 内，`pregrant` 也可能已包含同步工作。不能相加重复计费。单独比较 prepared 与 partition 的 `produce + offer + admit` 总关键路径。首个领取者可能消费预注册，后续重领须重新核实。保留 B 端证据和每口性能计数。
+4. 第 4 节真实框架验证 D1 复用时，两端配置继承 `PD_BASE` 中核实过的 `expected_owner_id`，双方明确 standard 和易失模式，沿用同一 compatibility_id，P 进程在创建 store 前导出 `HISPARSE_PRIVATE_DATA_RECEIPT=1 HISPARSE_PD_REUSE_COMMIT=1`，同时保留关闭复用对照。真实框架必须再做 `HISPARSE_PD_PIPELINE=0/1`，从 `HISPARSE_PD_LAYER_KEYS` 与 `HISPARSE_PD_GRANT_KEYS` 等值、两倍、四倍开始，再加更小块的反例。`HISPARSE_PD_INDEX_BATCH=32/128/512`，SGLang 加 `HISPARSE_PD_PUBLIC_BATCH=0/1`。记录 vLLM 的 claim、plan、grant_and_index、confirm、install，以及 SGLang 的 public_resolve、public_pin、local_page_table、index_prepare、index_gather、pipeline_wait、index_release。用同一请求时间线交叉核实两个阶段在途区间。只测控制探针不能得出流水加速。主 KV 刚好放得下但并持索引超额时，vLLM 验证串行恢复，SGLang 验证拒绝后关闭流水重试。不得提前公开部分历史。
+5. 将网关接收、P 首 token 生成、首 token 对外可见、P 发布根、D 收票、D 可调度、首次 attention、第二 token 对外可见和退出排空打点。分别给 TTFT、首到次 token 间隔、后续 TPOT、交接空档和总吞吐。跨机禁止直接相减未校准时钟。先确定哪条关键路径让用户等待，再按第 5 节独立优化。把成因拆成每请求固定成本、每个私有源、每个对象、每口导入、每个必需字节和握手次数，先用等字节变 S 与等 S 变 N 的配对试验验证。禁止用模拟 SDK 计数预测实机加速比。
 
 ## 4　真实框架入口
 

@@ -1,6 +1,6 @@
 # R9 · P/D 分离时交接请求的 KV 页表
 
-[验收与性能任务](r9-pd-field.md) · [可复核的 CPU 计数](r9-pd-cpu.jsonl) · [原池注册](r9-v15-design.md) · [Client READ](r9-v14-design.md) · [增量写回](r9-v12-design.md)
+[大请求准入、接口与规模数据](r9-pd-scale.md) · [验收与性能任务](r9-pd-field.md) · [可复核的 CPU 计数](r9-pd-cpu.jsonl) · [原池注册](r9-v15-design.md) · [Client READ](r9-v14-design.md) · [增量写回](r9-v12-design.md)
 
 ## 1　需求分析与结论
 
@@ -109,12 +109,12 @@ sequenceDiagram
     D->>S: 释放引用并退役私有源
 ```
 
-图中展示共同依赖。vLLM 先准备公共组与私有组再搬 Indexer，SGLang 先批量导入 Indexer、释放临时授权，再联合准备主 KV。只有全部检查及确认成功才允许调度使用结果。`ack` 表示接收方已承担责任，不能直接推断推理成功。若最终框架安装失败，回滚已经装入的块并由 D 退役，不能将已转移的对象重新交给 P 删除。
+图中展示共同依赖。vLLM 可以联合准备公共组、私有组和临时 Indexer，并按各自寿命释放。SGLang 默认先导入 Indexer，再准备主 KV。两者可选主 KV 分块授权与 Indexer 在途搬移重叠。只有全部检查及确认成功才允许调度使用结果。`ack` 表示接收方已承担责任，不能直接推断推理成功。若最终框架安装失败，回滚已经装入的块并由 D 退役，不能将已转移的对象重新交给 P 删除。
 
 ### 2.2　方案取舍
 
 * 持有期间保持源不可变。用同一个固定 owner 的不可覆盖写入和回读确认裁决竞争。普通历史读无需请求级读写锁、逐步版本广播或轮询。动态迁移应另建下一代完整快照，配合服务端写权代次与旧授权撤销。
-* vLLM 既有私有页可来自多个独立作用域。逐源冻结并按原引用交接，在根中保存子票据和内容身份。这样省下重新汇集 KV 的字节成本，但准入控制开销随源数增长。SGLang 现有 P/D 协议已经使用单个私有源，沿用它能减少改造。
+* vLLM 既有私有页可来自多个独立作用域。按批冻结多个独立源并按原引用交接，在根中保存子票据和内容身份。这样省下重新汇集 KV 的字节成本，但准入控制开销随源数增长。SGLang 现有 P/D 协议已经使用单个私有源，沿用它能减少改造。
 * 主 KV 的公共复用、私有引用转移、B 端无快照注册和 A 端设备直达是四个独立判断。逐项记录证据。D 接管源仍需真正装入 Indexer。P 首次创建公共页、共享私有页的保守复制、未封尾页首次写入、后续 CoW 和增量封存都可能搬字节。
 * 分布式历史按逻辑页组织，传输可以按行、按段。设历史行数 N、每页 R、层数 L，简化模型需要 `ceil(N/R) × L` 个主 KV 条目。131072 行、64 行/页、60 层即 122880 项。即便只按每项 64 B 预算也有 7.5 MiB，Python 对象、字符串、摘要、授权、Indexer 和注册记账还需另算。8192 个注册名额覆盖不了这样的全量预授权。容量不足必须拒绝或显式换策略，不能宣称整个工作集始终免 RPC。
 
@@ -124,13 +124,14 @@ sequenceDiagram
 
 | 入口与调用方 | 输入 | 处理 | 输出与下一跳 |
 |---|---|---|---|
-| P 调 `publish_request` | `store,ticket,metadata,public_keys,private[role]=(PrivateRequest,ref)` | 验同一 P 会话，按源归组，解析并持有公共键，生成 generation，逐子域封存，最后可见根 | `RequestSender` 负责 poll、cancel、close。根的 `public,manifests,metadata,parts` 交 D |
+| P 调 `publish_request` | `store,ticket,metadata,public_keys,private[role]=(PrivateRequest,ref)` | 验同一 P 会话，按源归组，解析并持有公共键，生成 generation，批量封存子域，最后可见根 | `RequestSender` 负责 poll、cancel、close。根的 `public,manifests,metadata,parts` 交 D |
 | DS `seal_handoff` | `ticket,shards,metadata,parent_ticket?` | 校验源归属、在途读和冻结状态，写 fence、owner 预留、offer 与依赖。子域绑定父票据摘要 | `handoff-offer` 包含 source、角色引用、元数据。无主 KV 重写要求 |
 | D 调 `claim_request` | `store,ticket,nonce` | 同会话相同 nonce 可重试。先根后子，核对公有清单、generation、part、角色不重复和引用摘要 | `RequestClaim.metadata/public_keys/public/shards/store_for(role)`，`detach_public(key)` 转交单页持有者 |
 | DS `claim_handoff` | 根或单源票据、claimant、可选父票据 | 固定 owner 校验预留和 offer，竞争 gate。子域只接受同会话同 claimant 且尚未结束的根 | `ClaimedHandoff.store` 仅允许其白名单。`ObjectRef` 必须来自对应域 |
 | `resolve_snapshot(keys)` | 请求根有序公共键 | 批量解析，`retain_group` 同时释放，`retain_independent` 支持独立释放，跨页依赖重叠时分开持有 | `LogicalRef[role] → ObjectRef`，公共条目进入 D 页表，独立持有者可脱离请求 |
 | `PageTransfer.retain_scoped_reads` | `[(scope,ref)]` | 校验会话与引用归属，去重，按 scope 保留 guard，已有版本增加使用者，新版本批量授权，注册回滚顺序 | 返回可重试的 release 函数，按反序释放，锁保护并发归还，失败保留未完成项 |
-| `ClaimedHandoff.adopt()` | 已领取的同一源 | 核对冻结操作清单，分批持有对象，写 adopted 回执。保留原读者以继续使用已经准备的授权 | `AdoptedHandoff` 和释放责任。vLLM `RequestClaim.ack()` 逐个 adopt，再对空根 ack。SGLang 直接 adopt |
+| `ClaimedHandoff.adopt()` | 已领取的同一源 | 核对冻结操作清单，分批持有对象，写 adopted 回执。保留原读者以继续使用已经准备的授权 | `AdoptedHandoff` 和释放责任。vLLM `RequestClaim.ack()` 批量 adopt，再对空根 ack。SGLang 直接 adopt |
+| `PageTransfer.begin_read_groups` | `[[(scope,ref)]]` | 同会话预检、去重、按序分块同步或后台准备，临时组与常驻组可共享版本 | `finish()` 返回与输入组同序的释放函数。`close()` 停止和回收未接管批次 |
 | `gather_scoped` | `(transfer,request_id,(ref,dst,src_layout,dst_layout,pairs))` 序列 | 复用授权，校验域，将同一目标的相邻批合并，保留各自的行对 | 目标热槽字节，完成失败屏蔽后续消费。无 miss 时跳过 |
 | `finish_handoff / release` | P 看见终态，D 引用归零 | P 对已接管源撤销本地责任。D 排空、返还授权、释放逻辑持有，清理已封源的对象和操作记录 | 退役记录，`handoff_status` 可观察 released。静默并确认没有重试者后才可离线清记录 |
 
@@ -161,6 +162,8 @@ classDiagram
         release()
     }
     class PageTransfer {
+        begin_read_groups()
+        retain_read_groups()
         retain_scoped_reads()
         for_store()
         write()
@@ -216,7 +219,7 @@ stateDiagram-v2
 1. P 使用 `HiSparseConnector`、`kv_both`、启用联合前缀、`eager_host_mirror` 和显式 host 预算。在 `kv_connector_extra_config` 的 `hisparse_source_store` 同级设 `hisparse_pd_handoff=true`。P 只生成一个 token，给请求设置 `kv_transfer_params.hisparse_pd.role=prefill`。路由将返回的 `kv_transfer_params` 原样交给 D，含 role=decode、ticket、length。D 传同一 prompt 和 cache_salt。若 P 的首 token 已发出，D 追加该 ID 并扣减剩余生成预算。原 prompt 不变时 D 重算末 token 获取 logits。路由负责采样状态及首 token 去重。
 2. `RequestSnapshot.fingerprint` 覆盖 layout.identity、盐、长度和原 prompt 的小端 uint32 序列。`Handoff.bind` 按主 KV 与 Indexer 各自块长检查目的块非空、非零、无别名。`HandoffWorker.publish` 等历史封页结束，使用已验证的连续公共键，其余逐层按 `source/{name}/{i}` 和 `index/{name}/{i}` 编排。尾部 Indexer 仅支持已知的 FP8 128+4 双平面，未写行清零。
 3. P 的主 KV 需 `Page.users == 1`、存在 page.owner、调度侧 `ref_cnt == 1` 且无 block_hash 才直接移动已有独占源。已共享或缓存拥有的块保留原引用并显式复制。`PrivateTail` 只封存有效部分并补零。`moved_source_bytes / copied_source_bytes / sealed_tail_bytes` 分开统计。写入专供交接的 Indexer 时关闭写后 READ 准备。
-4. D 的 `_plan` 校验公共键顺序、已命中范围、shape/dtype、角色全集、页长和目标是否占用。公共与私有分别保留授权。`gather_scoped` 写 D 的 Indexer，确认私有转让后 `SourceLayer._replace` 安装 `Page`。失败撤回已安装条目。已命中的公共页避免重复搬入。别名和 CoW 通过 `Page.users`、binding 和块回收路径管理，最后一份引用才触发物理退役。
+4. D 的 `_plan` 校验公共键顺序、已命中范围、shape/dtype、角色全集、页长和目标是否占用。合批准备，按公共页、私有绑定和临时索引独立保留授权。`gather_scoped` 写 D 的 Indexer，确认私有转让后 `SourceLayer._replace` 安装 `Page`。失败撤回已安装条目。已命中的公共页避免重复搬入。别名和 CoW 通过 `Page.users`、binding 和块回收路径管理，最后一份引用才触发物理退役。
 5. `mirror → _write` 合并新有效位。面对移交来的不可变非整页，vLLM 首次修改沿用原 CoW，可能需要读取基页。独占本地尾可在不覆盖旧行时原位追加、满页异步封存。P 的后台线程每 250 ms 轮询尚未结束的票据，120 s 只尝试取消未领取项。与 D 的逐层读取分开计费。
 
 当前限同构单 rank、可缓存文本、独立 joint connector、非 mapped_history。多模态、推测解码、恢复请求、适配器与 MultiConnector offloader 组合不在这一交接入口。关闭开关仍保留已有独立功能。见 vLLM 分支 `docs/design/hisparse.md`。
@@ -230,7 +233,7 @@ stateDiagram-v2
 | `prepare / ticket` | 以新 room、token 身份、模型兼容 ID、布局、角色、索引步长等计算 HMAC。adopt 与 copy 域不同。预约 D 的本地入口 |
 | `publish` | 密封私有 KV 与 Indexer。附 `schema=sglang-dsa-adopt-v2,length,public,page_rows,tail_rows,public_digest`。SGLang 使用单源 ticket，和 vLLM 的多源根不能互换 |
 | `_admit_history` | 校验 `req_to_token` 目的位置唯一且完整。`resolve_snapshot → retain_group`，校验公共摘要和私有角色。构造 `state.pages[layer,page]=(transfer,ref)`，未满页记录 `state.pd_tail[layer]` |
-| `_load_indexes` | 按字节预算和至多 128 个条目拆批，将 Indexer 导入 D 的本地位置，释放临时物理授权。历史主 KV 按来源联合准入，收到确认前不向运行请求暴露 |
+| `_load_indexes` | 按字节预算和 `HISPARSE_PD_INDEX_BATCH`（默认 128，上限 1024）拆批，将 Indexer 导入 D 的本地位置，释放临时物理授权。历史主 KV 按来源联合准入，收到确认前不向运行请求暴露 |
 | `_write_rows` | 保证 start 等于 state.length。原尾行由 pd_tail 持有，新增行写 D 私有版本。按 `source < pd_prefix_len` 选尾部读源。首次追加不重读原基页。完成后更新 state.pages、有效长度和本地映射 |
 | 驻留与释放 | `req_to_host_pool` 保存本地历史定位，`req_to_device_buffer` 管 GPU 热槽，二者不能跨机重用。只为真实 miss 生成行对，失败时禁止进入 attention。清理先排空和还授权再还源，取消或响应不明使用 detached/reap 路径 |
 
@@ -268,27 +271,28 @@ flowchart LR
 
 `T_admit = T_claim + T_manifest + T_bind + T_index + T_grant + T_receipt` 适用于串行片段，重叠时按时间线取关键路径。`T_first_use` 还要包括首次建链、映射、CUDA 可见性。`T_decode` 分为驻留、计划、提交、完成等待、设备可见性、attention 和增量写回。按生命周期额外报告 P 写入与交付、最终排空和清理。
 
-同一活授权覆盖的历史在稳定读取时无逐层 SDK 元数据查询或传输 RPC。不能外推到 D 全进程零 RPC、零 CPU 或无同步。P 的轮询、D 新页授权、显式写回、异常恢复另计。多源 vLLM 仍有逐私有域的冻结、认领和回执，长上下文可能把成本移到首轮。先测源数与时延关系，再评估批量条件写与清理，不把同步事务搬回逐 token 路径。逻辑依赖按页、版本与域协调，物理租约按被授权的具体对象固定。高压场景可按层分批预取下一组授权，需显式标记未覆盖请求，此扩展尚未启用。
+同一活授权覆盖的历史在稳定读取时无逐层 SDK 元数据查询或传输 RPC。不能外推到 D 全进程零 RPC、零 CPU 或无同步。P 的轮询、D 新页授权、显式写回、异常恢复另计。多源 vLLM 的冻结、认领、回执和退役按最多 256 个私有域合批，仍需逐源保护 offer 的依赖。物理授权按去重后的对象批量申请，具体对象仍要单独固定和导入。可按框架顺序分块并与 Indexer 流水，交接完成前不开放部分模型层。见[10 GiB 预算与现场消融](r9-pd-scale.md)。
 
 ## 5　工程版本与验证
 
 | 仓库 | 分支 | 验证源码 |
 |---|---|---|
-| onload_tests | codex/hisparse-r9-pd | d84cdb169fe2b676d9c801cf9beb774b983bffb1 |
-| yuanrong-datasystem | codex/hisparse-r9-pd-b089 | 806c26e1ed31d64b912de3ec7deb406387fd1ced |
-| yuanrong-datasystem | codex/hisparse-r9-pd-mainline | dd1f7bc9290c5ddc3749bce6d45b759aa8a66d55 |
-| vllm | codex/hisparse-r9-pd | b0ebfc3fa98c0ca519e2d6eebc83aa6012519482 |
-| sglang | codex/hisparse-r9-pd | db1a169663771c69b9b0f846136675fd433d3659 |
+| onload_tests | codex/hisparse-r9-pd | 6343e9926c47bc73d849ba39b3805bfb2c3b529d |
+| yuanrong-datasystem | codex/hisparse-r9-pd-b089 | 8806cf307464dd03892ba86e97188b1e92fb990b |
+| yuanrong-datasystem | codex/hisparse-r9-pd-mainline | 8fa5a596d3e0d6dcdbe9226b31481fe5b68bf9b0 |
+| vllm | codex/hisparse-r9-pd | f5b16d99da8476ed4b4e655fa022a29ead58ee9d |
+| sglang | codex/hisparse-r9-pd | 7a4e1ad19fd58629d1829353d90a41faa8646d95 |
 
-新版兼容线包含上游 `d880fd19a`，本次以本地核实的该基线为准。两个分支沿用 v15 已有 Worker 原池、直接读协议和原生库。两版 DS 的本轮差异集中于 `python/yr/datasystem/hisparse.py`、测试与指南。B089 使用 query_object_sizes，新版对易失对象使用 exist。共享镜像 [page_store.py](../../hisparse_onload/page_store.py) 与新版 SDK 逐字节比对。正式部署要核对真实加载的 SDK，不能用镜像代替。只在 B089 现场验收。
+新版兼容线合入上游 `e91c6b36c`，保留最新 MultiCreate 容量预检和单独分配隔离分区。两个分支沿用 v15 已有 Worker 原池、直接读协议和原生库。两版同步更新 `python/yr/datasystem/hisparse.py`、测试与指南。B089 使用 query_object_sizes，新版对易失对象使用 exist。共享镜像 [page_store.py](../../hisparse_onload/page_store.py) 与新版 SDK 逐字节比对。正式部署要核对真实加载的 SDK，不能用镜像代替。只在 B089 现场验收。
 
 | 开发机 CPU 回归 | B089 | 新版 | 范围 |
 |---|---:|---:|---|
-| SDK 与 [交接测试](../../onload_tests/test_pd.py) | 181 | 180 | 含 14 个共享 PD 测试，两组另各 69 子测试 |
-| onload_tests 全套 | 1434 | 1434 | 每组另 1173 子测试、28 跳过、1 warning，含前述 14 项 |
-| vLLM HiSparse 连接器与 prefix caching | 444 | 444 | 每组另 13 子测试、1 跳过、2 预期失败，CPU 平台替身，未载入模型 |
-| SGLang DataSystem | 64 | 64 | 每组每个 JOIN 取值另 14 子测试。TRITON_INTERPRET=1 |
+| SDK 与 [交接测试](../../onload_tests/test_pd.py) | 208 | 207 | 含 14 个交接和 11 个[规模与失败测试](../../onload_tests/test_pd_admission.py)，两组另各 69 子测试 |
+| onload_tests 全套 | 1445 | 1445 | 每组另 1173 子测试、28 跳过、1 warning，含前述 25 项 |
+| vLLM HiSparse 连接器与 prefix caching | 445 | 445 | 每组另 23 子测试、1 跳过、2 预期失败，CPU 平台替身，未载入模型 |
+| SGLang DataSystem | 73 | 73 | 每组在 JOIN/PIPELINE 同为 0 或 1 时各另 23 子测试。TRITON_INTERPRET=1 |
 
+* 另有 [24 组规模回放](r9-pd-scale-cpu.jsonl)，包括多域与单源 10,001 个依赖、合批、提交验证复用和分块准备。解释见[准入成本](r9-pd-scale.md)。
 * [进程竞争](../../onload_tests/r9_pd_process.py) 使用 spawn 启动两个独立接收进程和一个模拟存储服务。只有一个 D 获胜，P 取消失败，P 结束交接后 D 读取 8192 B 并释放。真实 Worker 可加 `--base`，只验控制面。
 * 两个 SDK、两种目标、两种合批设置共 8 条 [CPU 记录](r9-pd-cpu.jsonl)。128 次单行和一次四行混合共 77088 B，Indexer 单列 2048 B。4 份原引用、1 次模拟准备、1 次模拟释放，稳定段被观测的 5 个 SDK 接口调用均为 0。最后的混合批逻辑 READ 从 4 次变为 1 次，总调用 132 → 129，模拟双口 posts 264 → 258，模拟 WR 396 → 392。校验摘要相同，模拟注册余量归零。探针每步回读目的用于断言，不可报告为性能。
 * SGLang 测试单独覆盖 214 行后追加 128 步，以及两口模拟的 128 批三行混合读。后者 adopt 每批逻辑调用 3 → 1，copy 为 2 → 1。两者目标字节保持相同。vLLM 在模拟双口 staged 与 required 下验证独立 D 导入 Indexer、私有源转移、CoW 后旧别名仍可读、7 份物理授权全部释放。另覆盖共享页、尾部、接收与冲突，需单独实测每种模型布局。
