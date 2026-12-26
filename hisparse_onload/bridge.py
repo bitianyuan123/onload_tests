@@ -1265,6 +1265,7 @@ class PageTransfer:
         stream=None,
         base_ref=None,
         base_store=None,
+        base_offset=None,
         executor=None,
         tail_valid=None,
         tail_exclusive=False,
@@ -1277,6 +1278,11 @@ class PageTransfer:
         if base_store is not None and base_ref is None:
             raise ValueError("base_store requires base_ref")
         reader = self.store if base_store is None else base_store
+        if base_offset is not None:
+            if (base_ref is None or isinstance(base_ref, PrivateTail) or type(base_offset) is not int
+                    or size <= 0 or base_offset < 0 or base_offset % size or base_ref.size % size
+                    or base_offset + size > base_ref.size or tail_valid is not None):
+                raise ValueError("invalid immutable base page")
         if self.tail_pool and tail_valid is not None:
             if self.lease_cache is not None and base_ref is not None and not isinstance(base_ref, PrivateTail):
                 self.lease_cache.make_space(size)
@@ -1285,7 +1291,7 @@ class PageTransfer:
             if tail is not None:
                 return tail
         if base_ref is not None:
-            if base_ref.size != size:
+            if base_offset is None and base_ref.size != size:
                 raise ValueError("copy-on-write page size changed")
             if isinstance(base_ref, PrivateTail):
                 if base_ref.transfer.tail_pool is not self.tail_pool or base_ref.transfer.store is not reader:
@@ -1297,7 +1303,14 @@ class PageTransfer:
                     with self._lock:
                         self._counts["write_tail_flush_bytes"] += size
             else:
-                if self.lease_cache is not None:
+                if base_offset is not None:
+                    with reader.acquire_read(base_ref) as base:
+                        original = bytes(base.view[base_offset:base_offset + size])
+                    if self.profile:
+                        with self._lock:
+                            self._counts["write_extent_base_bytes"] += base_ref.size
+                            self._counts["write_extent_slice_bytes"] += size
+                elif self.lease_cache is not None:
                     write, original = self._begin_cached_copy(reader, base_ref, op_id)
                 if write is None and original is None:
                     if self.lease_cache is not None:

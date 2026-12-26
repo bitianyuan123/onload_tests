@@ -9,6 +9,7 @@ from time import perf_counter_ns
 import numpy as np
 
 from . import ops
+from .extents import ExtentLayout
 from .layout import RowLayout
 from .sparse_reads import RangeMap
 
@@ -23,7 +24,7 @@ def _prepare(planner, items, target, capacity, location):
     entries, refs, pages, slices = [], {}, [], {}
     for item in items:
         ref, dst, source, dest, pairs = item
-        if type(source) is not RowLayout or type(dest) is not RowLayout:
+        if type(source) not in (RowLayout, ExtentLayout) or type(dest) is not RowLayout:
             return None
         if type(pairs) is np.ndarray:
             if pairs.ndim != 2 or pairs.shape[1] != 2 or pairs.dtype.kind not in "iu":

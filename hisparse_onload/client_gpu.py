@@ -18,12 +18,19 @@ from .providers import _installed_factory
 from .registered_transport import BindRejected, BindUnsupported, _confirm_release
 
 
-class _Import(C.Structure):
-    _fields_ = [("fd", C.c_int), ("status", C.c_uint32), ("nents", C.c_uint32), ("reported", C.c_uint32),
-                ("pad", C.c_uint32), ("addresses", C.c_uint64 * 8), ("lengths", C.c_uint64 * 8)]
+def _import_abi(capacity):
+    class Import(C.Structure):
+        _fields_ = [("fd", C.c_int), ("status", C.c_uint32), ("nents", C.c_uint32), ("reported", C.c_uint32),
+                    ("pad", C.c_uint32), ("addresses", C.c_uint64 * capacity), ("lengths", C.c_uint64 * capacity)]
+
+    size = C.sizeof(Import)
+    if size >= 1 << 14:
+        raise ValueError("DMA-BUF import argument exceeds ioctl size field")
+    return Import, (3 << 30) | (size << 16) | (ord("D") << 8) | 1
 
 
-_IMPORT = (3 << 30) | (C.sizeof(_Import) << 16) | (ord("D") << 8) | 1
+_IMPORT_ABIS = {n: _import_abi(n) for n in (8, 1022)}
+_Import, _IMPORT = _IMPORT_ABIS[8]
 _RELEASE = (ord("D") << 8) | 2
 _DMA_BUF_MMAP_SUPPORTED = 152
 _DMA_BUF_FD = 1
@@ -33,7 +40,7 @@ _FLUSH_TO_OWNER = 100
 
 
 def _extent(arg, size, first, last):
-    if arg.status or not 1 <= arg.nents == arg.reported <= 8:
+    if arg.status or not 1 <= arg.nents == arg.reported <= len(arg.addresses):
         raise BindRejected("incomplete DMA-BUF mapping")
     start = cursor = arg.addresses[0]
     for i in range(arg.nents):
@@ -111,7 +118,8 @@ class _Mapping:
         self.fd = self.holder = self.mapping = None
         self.imported = False
 
-    def open(self, cuda, single):
+    def open(self, cuda, import_abi):
+        single = import_abi is not None
         target = self.target
         if target.data_ptr() % mmap.PAGESIZE or target.nbytes % mmap.PAGESIZE:
             raise BindRejected("pre-register a page-aligned whole CUDA slab")
@@ -125,9 +133,10 @@ class _Mapping:
         first, last = (int(x, 16) for x in bounds[:2])
         self.holder = os.open("/dev/dmabuf_import", os.O_RDWR | os.O_CLOEXEC)
         fcntl.flock(self.holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        arg = _Import(fd=self.fd)
+        argument, command = import_abi
+        arg = argument(fd=self.fd)
         self.imported = True
-        fcntl.ioctl(self.holder, _IMPORT, arg)
+        fcntl.ioctl(self.holder, command, arg)
         offset = _extent(arg, target.nbytes, first, last)
         # The experimental holder has one global slot. Never accept a caller-supplied physical address.
         fd = os.open(pci / "resource1", os.O_RDWR | os.O_SYNC | os.O_CLOEXEC)
@@ -154,8 +163,8 @@ class _Mapping:
 
 
 class _Gpu:
-    def __init__(self, cuda, mapper, single, flush):
-        self._cuda, self._mapper, self._single, self._flush = cuda, mapper, single, flush
+    def __init__(self, cuda, mapper, import_abi, flush):
+        self._cuda, self._mapper, self._import_abi, self._flush = cuda, mapper, import_abi, flush
         self._windows = {}
         self._process = client_process.epoch
         self._lock = RLock()
@@ -176,11 +185,11 @@ class _Gpu:
             if not isinstance(window, Bar1Window) or not callable(window.release):
                 self._fail(window, None)
             return window
-        if self._single and self._windows:
+        if self._import_abi is not None and self._windows:
             raise BindRejected("single-window holder is busy, use one pre-registered GPU slab")
         holder = _Mapping(target)
         try:
-            holder.open(self._cuda, self._single)
+            holder.open(self._cuda, self._import_abi)
             va = C.addressof(C.c_ubyte.from_buffer(holder.mapping))
             return Bar1Window(target.device, generation, target.data_ptr(), va, target.nbytes, holder.release)
         except BaseException as exc:
@@ -277,9 +286,14 @@ def open_gpu(options):
             or visibility not in ("flush", "stream-sync")
             or options.get("validated_stream_sync", False) is not (visibility == "stream-sync")):
         raise ValueError("select a BAR1 provider and an explicitly validated visibility mode")
-    single = name == "dmabuf-single"
-    if single and (settings.keys() != {"exclusive"} or settings["exclusive"] is not True):
-        raise ValueError("the legacy holder needs exclusive use of a single window")
+    import_abi = None
+    if name == "dmabuf-single":
+        if settings.keys() - {"exclusive", "import_sg_capacity"} or settings.get("exclusive") is not True:
+            raise ValueError("the legacy holder needs exclusive use of a single window")
+        capacity = settings.get("import_sg_capacity", 8)
+        if type(capacity) is not int or capacity not in _IMPORT_ABIS:
+            raise ValueError("select the installed DMA-BUF import ABI (8 or 1022 entries)")
+        import_abi = _IMPORT_ABIS[capacity]
     if name == "dmabuf-mmap" and settings:
         raise ValueError("unexpected DMA-BUF mmap options")
     cuda = _Cuda(visibility == "flush")
@@ -288,4 +302,4 @@ def open_gpu(options):
         mapper = _installed_factory("hisparse_onload.bar1_mappers", name)(options=dict(settings))
         if not all(callable(getattr(mapper, method, None)) for method in ("map_bar1", "close")):
             raise TypeError("expected a BAR1 mapping provider and close callback")
-    return _Gpu(cuda, mapper, single, visibility == "flush")
+    return _Gpu(cuda, mapper, import_abi, visibility == "flush")

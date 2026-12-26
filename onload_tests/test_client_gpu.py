@@ -4,6 +4,7 @@ from mmap import PAGESIZE
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import termios
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -42,6 +43,39 @@ class DriverTest(TestCase):
         with self.assertRaises(DrainError):
             cuda.flush()
         lib.cuFlushGPUDirectRDMAWrites.assert_called_once_with(0, 100)
+
+    def test_import_abi_layout_and_writable_ioctl_buffer(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        os.write(write_fd, b"abi")
+        for capacity, size in ((8, 152), (1022, 16376)):
+            arg_type, command = gpu._IMPORT_ABIS[capacity]
+            self.assertEqual(C.sizeof(arg_type), size)
+            self.assertEqual((arg_type.addresses.offset, arg_type.lengths.offset), (24, 24 + capacity * 8))
+            self.assertEqual(command, 0xc0004401 | (size << 16))
+            arg = arg_type(fd=-1)
+            self.assertEqual(gpu.fcntl.ioctl(read_fd, termios.FIONREAD, arg), 0)
+            self.assertEqual(arg.fd, 3)
+        with self.assertRaises(ValueError):
+            gpu._import_abi(1023)
+
+    def test_full_extent_required_on_extended_abi(self):
+        arg_type, _ = gpu._IMPORT_ABIS[1022]
+        size, start = 65536, 1 << 25
+        arg = arg_type(nents=1022, reported=1022)
+        for i in range(1022):
+            arg.addresses[i], arg.lengths[i] = start + i * size, size
+        total = size * 1022
+        self.assertEqual(gpu._extent(arg, total, start, start + total - 1), 0)
+        arg.addresses[-1] += 1
+        with self.assertRaises(BindRejected):
+            gpu._extent(arg, total, start, start + total - 1)
+        arg.addresses[-1] -= 1
+        for nents, reported in ((1022, 8), (1023, 1023), (0, 0)):
+            arg.nents, arg.reported = nents, reported
+            with self.assertRaises(BindRejected):
+                gpu._extent(arg, total, start, start + total - 1)
 
     def test_non_linear_unreported_or_outside_pci_aperture_is_rejected(self):
         first, size = 1 << 25, 2 * PAGESIZE
@@ -136,6 +170,53 @@ class ClientGpuTest(TestCase):
                 window.release()
                 holder.close()
                 self.assertEqual(calls, [gpu._IMPORT, gpu._RELEASE])
+
+    def test_explicit_extended_abi_reconstructs_32_segments_and_never_probes(self):
+        size, base, count = 65536, 1 << 25, 32
+        self.target.nbytes = count * size
+        settings = {"provider": "dmabuf-single", "options": {"exclusive": True, "import_sg_capacity": 1022}}
+        arg_type, command = gpu._IMPORT_ABIS[1022]
+        original = os.open
+        calls = []
+
+        def fake_open(path, flags):
+            return os.dup(self.fd) if path == "/dev/dmabuf_import" else original(path, flags)
+
+        def invoke(fd, operation, arg=None):
+            calls.append(operation)
+            if operation == gpu._RELEASE:
+                return 0
+            self.assertEqual(operation, command)
+            self.assertIsInstance(arg, arg_type)
+            if len(calls) > 1:
+                raise OSError("incompatible ABI")
+            arg.nents = arg.reported = count
+            for i in range(count):
+                arg.addresses[i], arg.lengths[i] = base + i * size, size
+            return 0
+
+        with TemporaryDirectory() as temp:
+            pci = Path(temp)
+            self.cuda.pci_device.return_value = pci
+            (pci / "resource").write_text("0 0 0\n02000000 021fffff 0\n")
+            (pci / "resource1").touch()
+            os.truncate(pci / "resource1", count * size)
+            with patch.object(gpu.os, "open", side_effect=fake_open), patch.object(gpu.fcntl, "ioctl", invoke):
+                holder = gpu.open_gpu(settings)
+                window = self.bind(holder)
+                self.assertEqual(window.nbytes, count * size)
+                window.release()
+                with self.assertRaises(BindRejected):
+                    self.bind(holder)
+                holder.close()
+        self.assertEqual(calls, [command, gpu._RELEASE, command, gpu._RELEASE])
+
+    def test_reject_unrecognized_capacity_before_open(self):
+        for capacity in (True, 0, 9, 1023, "1022", 1022.0):
+            with self.subTest(capacity=capacity), self.assertRaises(ValueError):
+                gpu.open_gpu({"provider": "dmabuf-single",
+                              "options": {"exclusive": True, "import_sg_capacity": capacity}})
+        self.cuda.export.assert_not_called()
 
     def test_stream_sync_requires_site_validation_and_post_cqe_synchronization(self):
         for opts in (dict(), dict(provider="dmabuf-single"), dict(provider="dmabuf-single", options={"exclusive": 1}),

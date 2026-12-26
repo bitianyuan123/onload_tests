@@ -8,6 +8,7 @@ from time import perf_counter_ns
 import numpy as np
 
 from . import ops
+from .extents import ExtentLayout
 from .layout import RowLayout, Segment, _small_pairs, compile_spans, row_pairs
 from .row_directory import Page
 from .sparse_reads import RangeMap, cold_union
@@ -124,9 +125,10 @@ def plan(store, items, stride, planes=None, engine=None, slab=None, bindings=Non
         if (ref.durable or not isinstance(src, RowLayout) or ref.size != src.page_bytes
                 or not isinstance(target, RowLayout)):
             raise ValueError("row residency requires one volatile immutable page per object")
-        page = pages.get(ref)
+        key = (ref, src) if isinstance(src, ExtentLayout) else ref
+        page = pages.get(key)
         if page is None:
-            page = pages[ref] = _bind_page(scopes[ref][0].store if scopes is not None else store,
+            page = pages[key] = _bind_page(scopes[ref][0].store if scopes is not None else store,
                                            ref, src, bindings)
         elif page.layout != src:
             raise ValueError("inconsistent source layout in one row demand")

@@ -108,20 +108,36 @@ def run(mode, steps=128, *, base=None, overlay=None):
             check(bytes(lease.view) == bytes([q + 1]) * 512, "indexer mismatch")
         table.append((tx.for_store(reader), ref))
     ready = perf_counter_ns()
-    if fixture is None:
-        import torch
+    release = window = None
+    try:
+        if fixture is None:
+            import torch
 
-        window = aligned_gpu_storage(_C4.page_bytes)
-        dst = window[: _C4.page_bytes]
-        if mode == "required":
-            tx.pull.bind.prepare_gpu(window, stream=torch.cuda.current_stream(dst.device))
-        stream = torch.cuda.current_stream(dst.device)
-        dst.fill_(255)
-        stream.synchronize()
-    else:
-        window = dst = bytearray([255]) * _C4.page_bytes
-        stream = None
-    release = tx.retain_scoped_reads((scoped.store, ref) for scoped, ref in table)
+            window = aligned_gpu_storage(_C4.page_bytes)
+            dst = window[: _C4.page_bytes]
+            stream = torch.cuda.current_stream(dst.device)
+            dst.fill_(255)
+            stream.synchronize()
+        else:
+            window = dst = bytearray([255]) * _C4.page_bytes
+            stream = None
+        allocated = perf_counter_ns()
+        release = tx.retain_scoped_reads((scoped.store, ref) for scoped, ref in table)
+        authorized = perf_counter_ns()
+        if fixture is None and mode == "required":
+            tx.pull.bind.prepare_gpu(window, stream=stream)
+    except DrainError:
+        _quarantined.append((producer, consumer, sender, claim, release, tx, table, window))
+        raise
+    except BaseException:
+        if release is not None:
+            release()
+        tx.close_reads()
+        claim.abort()
+        sender.close()
+        sender.purge_offline()
+        producer.purge_offline(inventory)
+        raise
     admitted = perf_counter_ns()
     claim.ack()
     check(sender.poll(), "P still awaits acknowledgement")
@@ -200,6 +216,9 @@ def run(mode, steps=128, *, base=None, overlay=None):
         publish_ns=published - start,
         resolve_and_index_ns=ready - published,
         prepare_ns=admitted - ready,
+        destination_init_ns=allocated - ready,
+        retain_reads_ns=authorized - allocated,
+        gpu_map_ns=admitted - authorized if fixture is None and mode == "required" else 0,
         transfer_ownership_ns=handed - admitted,
         retire_and_purge_ns=perf_counter_ns() - teardown,
         simulated_steady_sdk_calls=steady_calls,
