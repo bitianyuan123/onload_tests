@@ -1,11 +1,15 @@
 # P/D 交接的验证工具
 
+本轮新增[带宽分析和执行路径](../native-read/pd-bandwidth.md)与[B089 现场指南第 2BW 节](../native-read/field.md)。正式计时使用同一个会话内各调用的共同墙钟区间。
+
 当前版本先看[512 周期结论与紧凑 READ](../native-read/pd-adaptive-results.md)、[常驻页表设计](../native-read/pd-index.md)和[按批配对步骤](ROWS.md)。真实链路只验收 B089。
 
 [请求租约、Extent 与精准读取](../native-read/pd-extents.md) · [请求页表、API 和并发设计](../native-read/pd-runtime.md) · [NR 实测与本轮边界](../native-read/pd-results.md) · [B089 现场任务](../native-read/field.md)
 
 | 文件 | 用途 |
 |---|---|
+| `indexed_bandwidth.py`、`compare_bandwidth.py` | 持续缺行、单批分片和跨批并发。区分 D 直读、A 代理、B 聚合 WRITE，按同一输入核对返回内容、吞吐、端口和 p99 |
+| `test_indexed_bandwidth.py`、`verify_indexed_bandwidth.py` | CPU 单测与带编译行绑定的 SDK 主机回放，包含 65,536 行逻辑请求 |
 | `checkout.sh` | 在已存在的工作目录检出固定的 B089、vLLM、SGLang 与 Lab。已有目录须为相同提交且干净，脚本不会覆盖已有修改 |
 | [行计划对照](ROWS.md)、`row_decode.py`、`run_rows.sh` | B089 单线程代理和直读，同一输入分别对比常驻页表、紧凑目录和两种行计划 |
 | `profile_rows.sh`、`rows_wait.bt` | 指定进程的性能计数、用户态周期、Futex 和调度延迟、可选 ARM SPE |

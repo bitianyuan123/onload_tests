@@ -20,6 +20,15 @@ static bool Check(const std::vector<datasystem::PackedDevice> &specs)
             std::cerr << "stage=device_lookup failed\n";
             return false;
         }
+        urma_device_attr_t attr{};
+        if (urma_query_device(device, &attr) != URMA_SUCCESS) {
+            std::cerr << "stage=query_device failed\n";
+            return false;
+        }
+        const auto &cap = attr.dev_cap;
+        std::cerr << "max_jfs_depth=" << cap.max_jfs_depth << " max_jfc_depth=" << cap.max_jfc_depth
+                  << " max_jfs_sge=" << cap.max_jfs_sge << " max_jfs_rsge=" << cap.max_jfs_rsge
+                  << " max_read_size=" << cap.max_read_size << " max_write_size=" << cap.max_write_size << ' ';
         uint32_t count = 0;
         std::unique_ptr<urma_eid_info_t, decltype(&urma_free_eid_list)> ids(
             urma_get_eid_list(device, &count), urma_free_eid_list);

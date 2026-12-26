@@ -389,7 +389,7 @@ def check(args, sample):
         require(native.get("dst_sges") == native["wrs"] * (2 if planes else 1),
                 "unexpected interleaved destination SGE count")
     depth, chain = getattr(args, "depth", 4), getattr(args, "chain", 16)
-    require(1 <= depth <= 4 and 1 <= chain <= 32 and sample["cap"] == depth and sample["chain"] == chain
+    require(1 <= depth <= 64 and 1 <= chain <= 32 and sample["cap"] == depth and sample["chain"] == chain
             and not native.get("auto_batches") and 0 < sample["peak_chains"] <= depth * sample["peak_rails"],
             "wrong READ depth or chain, check issuer startup environment")
     if hasattr(args, "issuer_trace"):
@@ -589,7 +589,7 @@ def main():
     args.depth = int(os.getenv("DS_NATIVE_READ_PIPELINE", "4"))
     args.chain = int(os.getenv("DS_NATIVE_READ_CHAIN", "16"))
     issuer = os.getenv("DS_NATIVE_READ_TRACE", "0")
-    require(args.layout in LAYOUTS and 1 <= args.depth <= 4 and 1 <= args.chain <= 32 and issuer in ("0", "1"),
+    require(args.layout in LAYOUTS and 1 <= args.depth <= 64 and 1 <= args.chain <= 32 and issuer in ("0", "1"),
             "invalid HISPARSE_ROWS_LAYOUT, DS_NATIVE_READ_PIPELINE, CHAIN or TRACE")
     args.issuer_trace = issuer == "1"
     args.page_bytes = LAYOUTS[args.layout][1]

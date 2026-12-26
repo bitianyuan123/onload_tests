@@ -14,6 +14,8 @@ from markdown_it import MarkdownIt
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
     "pd-c0ae-results": "C4 双机结果与按链登记完成事件",
+    "pd-bandwidth": "高并发读取与 URMA 带宽",
+    "native-write-reference": "原生 WRITE 与 UMDK 实现",
     "pd-512-results": "常驻索引、长尾与 C4 布局",
     "pd-adaptive-results": "早期自适应流水",
     "pd-index": "P/D 常驻页表与切片授权",
@@ -378,7 +380,7 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("pd-c0ae-results", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         samples = ["adaptive-formal.csv", "audit_adaptive.py"] if key == "pd-adaptive-results" else []
         if key == "pd-c0ae-results":
             samples = ["rows-c0ae.csv", "audit_c0ae.py", "plan-c0ae.csv"]

@@ -30,14 +30,15 @@ def payload(rank, idx, layout="c4"):
     return b"".join(tag * 72 for tag in tags) + scales + bytes(64)
 
 
-def prepare(p, d, args, journal, *, layout="c4", recorder=None):
+def prepare(p, d, args, journal, *, layout="c4", recorder=None, sources=None):
     def invoke(stage, fn, *values, **kwargs):
         return recorder.call(stage, fn, *values, **kwargs) if recorder else fn(*values, **kwargs)
 
     def assemble(start, refs, entries):
         entries.update((role(i), (owner.store, ref)) for i, ref in enumerate(refs, start))
 
-    sources = []
+    if sources is None:
+        sources = []
     for rank in range(args.requests):
         ticket = uuid4().hex
         journal("ticket", ticket)
