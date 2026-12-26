@@ -1,6 +1,6 @@
 # HiSparse on DataSystem
 
-**R9 P/D 分离**　[10 GiB 准入预算、批量交接与流水](docs/compat/r9-pd-scale.md) · [请求级页表和引用转移](docs/compat/r9-pd-design.md) · [现场任务，仅限 B089](docs/compat/r9-pd-field.md) · [双版 CPU 计数](docs/compat/r9-pd-cpu.jsonl)
+**R9 P/D 分离**　[v15 现场复核](docs/compat/r9-v15-review.md) · [私有分区与偏移精读](docs/compat/r9-pd-extent.md) · [10 GiB 准入预算、批量交接与流水](docs/compat/r9-pd-scale.md) · [请求级页表和引用转移](docs/compat/r9-pd-design.md) · [现场任务，仅限 B089](docs/compat/r9-pd-field.md) · [双版 CPU 计数](docs/compat/r9-pd-cpu.jsonl)
 
 本分支从 v15 分出。请等正在运行的 B089 任务归档后，再用新的工作树验收 P/D。下列版本记录用于追溯，旧任务书的版本选择不适用于本轮。
 

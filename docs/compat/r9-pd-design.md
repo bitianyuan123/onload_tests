@@ -1,6 +1,6 @@
 # R9 · P/D 分离时交接请求的 KV 页表
 
-[大请求准入、接口与规模数据](r9-pd-scale.md) · [验收与性能任务](r9-pd-field.md) · [可复核的 CPU 计数](r9-pd-cpu.jsonl) · [原池注册](r9-v15-design.md) · [Client READ](r9-v14-design.md) · [增量写回](r9-v12-design.md)
+[私有分区与偏移读取](r9-pd-extent.md) · [v15 现场复核](r9-v15-review.md) · [大请求准入、接口与规模数据](r9-pd-scale.md) · [验收与性能任务](r9-pd-field.md) · [可复核的 CPU 计数](r9-pd-cpu.jsonl) · [原池注册](r9-v15-design.md) · [Client READ](r9-v14-design.md) · [增量写回](r9-v12-design.md)
 
 ## 1　需求分析与结论
 
@@ -214,6 +214,8 @@ stateDiagram-v2
 
 ### 4.1　vLLM
 
+开启分组时，P 端增加调度到 worker 的 `pd_extents` 计划。`HISPARSE_PD_PUBLIC_PAGES` 限制请求的本地前缀命中、延迟发布和外部候选。`HISPARSE_PD_EXTENT_PAGES` 控制完整私有主 KV 的合并上限。D 根据可选的 `source_extents` 目录恢复逻辑页，并按组内偏移取行。块池仍按页跟踪引用，硬件授权与归还按对象处理。见[目录校验和 CoW](r9-pd-extent.md)。
+
 `vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py` 在匹配、分配、构造元数据和请求结束时调用 `vllm/v1/hisparse/pd.py` 的 `HandoffScheduler`。`worker.py` 消费 `pd_offers / pd_receives`。不修改全局调度算法和 CUDA 算子的行号约定。
 
 1. P 使用 `HiSparseConnector`、`kv_both`、启用联合前缀、`eager_host_mirror` 和显式 host 预算。在 `kv_connector_extra_config` 的 `hisparse_source_store` 同级设 `hisparse_pd_handoff=true`。P 只生成一个 token，给请求设置 `kv_transfer_params.hisparse_pd.role=prefill`。路由将返回的 `kv_transfer_params` 原样交给 D，含 role=decode、ticket、length。D 传同一 prompt 和 cache_salt。若 P 的首 token 已发出，D 追加该 ID 并扣减剩余生成预算。原 prompt 不变时 D 重算末 token 获取 logits。路由负责采样状态及首 token 去重。
@@ -225,6 +227,8 @@ stateDiagram-v2
 当前限同构单 rank、可缓存文本、独立 joint connector、非 mapped_history。多模态、推测解码、恢复请求、适配器与 MultiConnector offloader 组合不在这一交接入口。关闭开关仍保留已有独立功能。见 vLLM 分支 `docs/design/hisparse.md`。
 
 ### 4.2　SGLang
+
+下表默认沿用逐页协议。adopt 指定公共上限或合并私有整页后采用 `sglang-dsa-extents-v3`，绑定宽度与上限。`state.pd_extents` 将逻辑页关联到锚点和同层布局。Indexer、公共页和尾页不并入完整私有页组。
 
 代码沿用 `python/sglang/srt/disaggregation/prefill.py` 与 `decode.py` 的交接时机。新增逻辑集中在 `managers/hisparse_datasystem_handoff.py` 和 `hisparse_datasystem.py`。通过原生 bootstrap 传控制信息、采样状态及至多一页入口数据。P/D 的 `datasystem` 配置使用同一 compatibility_id、命名空间和 `pd_handoff_secret_env` 指定的 32 字节十六进制密钥。启用 `pd_handoff_mode=adopt`。配置密钥但未选模式时使用 copy 对照。
 
@@ -277,23 +281,25 @@ flowchart LR
 
 | 仓库 | 分支 | 验证源码 |
 |---|---|---|
-| onload_tests | codex/hisparse-r9-pd | 6343e9926c47bc73d849ba39b3805bfb2c3b529d |
-| yuanrong-datasystem | codex/hisparse-r9-pd-b089 | 8806cf307464dd03892ba86e97188b1e92fb990b |
-| yuanrong-datasystem | codex/hisparse-r9-pd-mainline | 8fa5a596d3e0d6dcdbe9226b31481fe5b68bf9b0 |
-| vllm | codex/hisparse-r9-pd | f5b16d99da8476ed4b4e655fa022a29ead58ee9d |
-| sglang | codex/hisparse-r9-pd | 7a4e1ad19fd58629d1829353d90a41faa8646d95 |
+| onload_tests | codex/hisparse-r9-pd | 648803262c6a05eaa41d206082e6a3df721846d8 |
+| yuanrong-datasystem | codex/hisparse-r9-pd-b089 | 73424cdcbaca4fb370b2b8b644374521e8b4526b |
+| yuanrong-datasystem | codex/hisparse-r9-pd-mainline | f951a45566ee647c0040f5696da02c46f0315c61 |
+| vllm | codex/hisparse-r9-pd | e308078cf68e265738ef8d5aa575ef0298cca073 |
+| sglang | codex/hisparse-r9-pd | 6ac928ab08ecaebfc77db249b69cf6d551bd8b00 |
 
-新版兼容线合入上游 `e91c6b36c`，保留最新 MultiCreate 容量预检和单独分配隔离分区。两个分支沿用 v15 已有 Worker 原池、直接读协议和原生库。两版同步更新 `python/yr/datasystem/hisparse.py`、测试与指南。B089 使用 query_object_sizes，新版对易失对象使用 exist。共享镜像 [page_store.py](../../hisparse_onload/page_store.py) 与新版 SDK 逐字节比对。正式部署要核对真实加载的 SDK，不能用镜像代替。只在 B089 现场验收。
+新版兼容线合入上游 `43f1bce60`，保留最新 MultiCreate 容量预检和单独分配隔离分区。两个分支保留 v15 原池和 Client READ，补充 `kv_client.py` 的独立 NX 策略、计数、测试与指南。B089 修复 Worker 物理租约的服务地址。新版合并保留 R9 READ，适应旧 NPU RemoteH2D 接口退场。B089 使用 query_object_sizes，新版对易失对象使用 exist。共享镜像 [page_store.py](../../hisparse_onload/page_store.py) 与新版 SDK 逐字节比对。正式部署要核对真实加载的 SDK，不能用镜像代替。只在 B089 现场验收。
 
 | 开发机 CPU 回归 | B089 | 新版 | 范围 |
 |---|---:|---:|---|
-| SDK 与 [交接测试](../../onload_tests/test_pd.py) | 208 | 207 | 含 14 个交接和 11 个[规模与失败测试](../../onload_tests/test_pd_admission.py)，两组另各 69 子测试 |
-| onload_tests 全套 | 1445 | 1445 | 每组另 1173 子测试、28 跳过、1 warning，含前述 25 项 |
-| vLLM HiSparse 连接器与 prefix caching | 445 | 445 | 每组另 23 子测试、1 跳过、2 预期失败，CPU 平台替身，未载入模型 |
-| SGLang DataSystem | 73 | 73 | 每组在 JOIN/PIPELINE 同为 0 或 1 时各另 23 子测试。TRITON_INTERPRET=1 |
+| SDK 与 [交接测试](../../onload_tests/test_pd.py) | 215 | 214 | 含[规模与失败测试](../../onload_tests/test_pd_admission.py)、[分区测试](../../onload_tests/test_pd_extent.py)和 GPU 准入模拟，另各 85 子测试 |
+| onload_tests 全套 | 1457 | 1457 | 每组另 1200 子测试、28 跳过、1 warning，含交接与分区回归 |
+| vLLM HiSparse 连接器与 prefix caching | 448 | 448 | 每组另 34 子测试、1 跳过、2 预期失败，CPU 平台替身，未载入模型 |
+| SGLang DataSystem | 77 | 77 | 每组在 JOIN/PIPELINE 同为 0 或 1 时各另 38 子测试。TRITON_INTERPRET=1 |
 
+* [新分区的 32 组回环](r9-pd-extent-cpu.jsonl)覆盖双版 SDK、两种布局、两种读目标和四组域与宽度配置。每个布局选择相同行，检查摘要、哨兵和授权退役。测量口径见[分区设计](r9-pd-extent.md)。
+* 两版 `KVClient` 专项 30 / 31 项。B089 使用本机已有原生客户端及 Worker、etcd 双 Worker CPU 集群验证独立 NX 和 8 私有域交接等 6 项。没有用旧二进制证明新 C++ 修复；B089 地址修复与新版合并涉及的关键 C++ 文件通过 x86 和 ARMv9 的 USE_URMA 语法检查。未全量链接。新版缓存库的 HiXL 与线程池符号不匹配，未验证新版原生集群。
 * 另有 [24 组规模回放](r9-pd-scale-cpu.jsonl)，包括多域与单源 10,001 个依赖、合批、提交验证复用和分块准备。解释见[准入成本](r9-pd-scale.md)。
 * [进程竞争](../../onload_tests/r9_pd_process.py) 使用 spawn 启动两个独立接收进程和一个模拟存储服务。只有一个 D 获胜，P 取消失败，P 结束交接后 D 读取 8192 B 并释放。真实 Worker 可加 `--base`，只验控制面。
 * 两个 SDK、两种目标、两种合批设置共 8 条 [CPU 记录](r9-pd-cpu.jsonl)。128 次单行和一次四行混合共 77088 B，Indexer 单列 2048 B。4 份原引用、1 次模拟准备、1 次模拟释放，稳定段被观测的 5 个 SDK 接口调用均为 0。最后的混合批逻辑 READ 从 4 次变为 1 次，总调用 132 → 129，模拟双口 posts 264 → 258，模拟 WR 396 → 392。校验摘要相同，模拟注册余量归零。探针每步回读目的用于断言，不可报告为性能。
 * SGLang 测试单独覆盖 214 行后追加 128 步，以及两口模拟的 128 批三行混合读。后者 adopt 每批逻辑调用 3 → 1，copy 为 2 → 1。两者目标字节保持相同。vLLM 在模拟双口 staged 与 required 下验证独立 D 导入 Indexer、私有源转移、CoW 后旧别名仍可读、7 份物理授权全部释放。另覆盖共享页、尾部、接收与冲突，需单独实测每种模型布局。
-* 本机没有 UB 和 GPU。真实 Worker 并发、GPU 映射与可见性、实机双口和 RDMA/DMA 字节、完整模型 token、TTFT、TPOT、p99、功耗及 B 端原池无复制尚无本轮实测。现场任务已拆开功能、性能、故障和优化复验。
+* 本机没有 UB 和 GPU。现场 Worker 的多进程并发、GPU 映射与可见性、实机双口和 RDMA/DMA 字节、完整模型 token、TTFT、TPOT、p99、功耗及 B 端原池无复制尚无本轮实测。现场任务已拆开功能、性能、故障和优化复验。

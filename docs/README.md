@@ -1,5 +1,7 @@
 # HiSparse on DataSystem 设计文档
 
+**R9 P/D 分离**　[v15 现场复核](compat/r9-v15-review.md) · [请求页表](compat/r9-pd-design.md) · [大请求准入](compat/r9-pd-scale.md) · [同层私有分区](compat/r9-pd-extent.md) · [接续现场任务，仅 B089](compat/r9-pd-field.md)
+
 **R9 v15 B 端原池零拷贝**　[设计和 API](compat/r9-v15-design.md) · [现场任务](compat/r9-v15-field.md) · [CPU 计数](compat/r9-v15-cpu.jsonl)
 
 **R9 v14 Worker 授权与 Client READ**　[设计和 API](compat/r9-v14-design.md) · [现场任务](compat/r9-v14-field.md) · [CPU 计数](compat/r9-v14-cpu.jsonl)
