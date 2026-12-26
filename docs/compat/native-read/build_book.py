@@ -13,6 +13,7 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
+    "pd-c0ae-results": "C4 双机结果与按链登记完成事件",
     "pd-512-results": "常驻索引、长尾与 C4 布局",
     "pd-adaptive-results": "早期自适应流水",
     "pd-index": "P/D 常驻页表与切片授权",
@@ -43,7 +44,7 @@ CHAPTERS = {
     "README": "版本与复现方法",
 }
 GROUPS = {
-    "pd-512-results": "本次交付",
+    "pd-c0ae-results": "本次交付",
     "design": "NR 历史基线",
     "catalog": "查表与调用栈",
     "walkthrough": "验证与性能",
@@ -51,6 +52,9 @@ GROUPS = {
     "README": "复现与验收",
 }
 APPENDIX = [
+    "rows-c0ae.csv",
+    "plan-c0ae.csv",
+    "audit_c0ae.py",
     "audit_512.py",
     "rows-512.csv",
     "plan-512.csv",
@@ -185,6 +189,14 @@ def trace_panel():
     return element, json.dumps(rows, ensure_ascii=False).replace("<", r"\u003c")
 
 
+def c0ae_script():
+    fields = ("group", "arm", "order", "shape", "p50_ns", "p99_ns")
+    rows = [{k: r[k] for k in fields} for r in csv.DictReader(read("rows-c0ae.csv").splitlines())
+            if r["steps"] == "512"]
+    assert len({tuple(r[k] for k in fields[:4]) for r in rows}) == len(rows) == 264
+    return read("c0ae_chart.js") + "\nrenderC0ae(" + json.dumps(rows).replace("<", r"\u003c") + ")"
+
+
 def rows_script():
     rows = [r for r in csv.DictReader(read("rows-512.csv").splitlines()) if r["group"].startswith("rows-index-timing-")]
     assert len({(r["group"], r["arm"], r["shape"], r["order"]) for r in rows}) == len(rows) == 48
@@ -230,6 +242,8 @@ def extract_chapter(page, key, samples, trace=None):
             link.drop_tag()
     script = doc.xpath("//body/script")[0]
     script.text = read("reader.js")
+    if key == "pd-c0ae-results":
+        script.text += "\n" + c0ae_script()
     if key == "pd-512-results":
         script.text += "\n" + rows_script()
     if key == "pd-adaptive-results":
@@ -356,6 +370,7 @@ def build():
 attachTrace({trace})
 {adaptive_script()}
 {rows_script()}
+{c0ae_script()}
 </script></body></html>"""
     doc = html.fromstring(page)
     ids = doc.xpath("//@id")
@@ -363,8 +378,10 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("pd-c0ae-results", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         samples = ["adaptive-formal.csv", "audit_adaptive.py"] if key == "pd-adaptive-results" else []
+        if key == "pd-c0ae-results":
+            samples = ["rows-c0ae.csv", "audit_c0ae.py", "plan-c0ae.csv"]
         if key == "pd-512-results":
             samples = ["rows-512.csv", "audit_512.py", "plan-512.csv"]
         extract_chapter(page, key, samples)

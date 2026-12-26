@@ -1,6 +1,7 @@
 """Trace, offset, release, timing and counter checks. No transport or hardware is required."""
 
 import gc
+import hashlib
 import os
 import unittest
 from types import SimpleNamespace
@@ -9,13 +10,92 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from row_decode import (
-    LAYOUTS, SHAPES, check, check_pair, check_sdk, grouped_plan, materialize, measure, packed_bytes, row_indexes, trace,
+    LAYOUTS, SHAPES, Lifecycle, access_spec, check, check_binding, check_lifecycle, check_pair, check_sdk,
+    grouped_plan, interleave, materialize, measure, packed_bytes, prepare, retire, row_indexes, trace,
 )
 from shared_decode import payload, plan_step, role
 from replay_gc import ReplayGC, coincidence, policy
 
 
 class Rows(unittest.TestCase):
+    def test_true_packed_bytes_and_repeated_destinations(self):
+        source = np.frombuffer(b"".join(payload(1, i) for i in range(64)), np.uint8).reshape(64, -1)
+        packed = interleave(source)
+        self.assertEqual(packed.shape, (64, 37376))
+        self.assertEqual(packed.tobytes(), b"".join(payload(1, i, "interleaved") for i in range(64)))
+        lease = SimpleNamespace(view=memoryview(b"abcd"), spans=np.array([[0, 2, 2], [0, 0, 2], [2, 4, 2]], np.int64))
+        self.assertEqual(packed_bytes(lease, 6, 4), b"ababcd")
+        lease.spans[0, 0] = 1
+        with self.assertRaisesRegex(RuntimeError, "invalid source"):
+            packed_bytes(lease, 6, 4)
+
+    def test_cpu_pd_writes_and_grouped_overlap(self):
+        from hisparse_onload.testing import load_test_sdk
+        from test_adaptive_decode import Endpoint, LocalEndpoint
+        sdk = load_test_sdk()
+        if not hasattr(sdk, "PageSlice"):
+            self.skipTest("P/D write replay requires the matching DataSystem Python SDK")
+        opts = dict(integrity_mode="standard", native_read_mode="worker", extent_pages=64,
+                    request_index_format="compact", profile=True)
+        hashes = set()
+        for layout in LAYOUTS:
+            objects = {}
+            with patch.dict(os.environ, HISPARSE_NATIVE_READ_GROUPS="1", HISPARSE_NATIVE_READ_SHARD_BYTES="0"):
+                p = sdk.HiSparseStore(LocalEndpoint(objects), 8 << 20, **opts)
+                d = sdk.HiSparseStore(Endpoint(objects, "deep"), 8 << 20, native_read_prebind="all", **opts)
+                args = SimpleNamespace(requests=4, pages=128, mode="worker", layout=layout)
+                life = Lifecycle()
+                sources = prepare(p, d, args, lambda *_: None, layout=layout, recorder=life)
+                local, _ = materialize(sources, 128, "local")
+                for pattern in ("hot", "contiguous", "mixed"):
+                    rows, expected = trace(128, 4, 64, 15, pattern)
+                    access = access_spec(rows, layout)
+                    before = d.profile_snapshot()
+                    _, raw = measure(d, "grouped", local, rows, True, layout=layout, access=access)
+                    self.assertEqual(raw, expected)
+                    stats = {k: v - before.get(k, 0) for k, v in d.profile_snapshot().items()}
+                    check_sdk("grouped", "worker", 4, 64, stats, access=access)
+                life.call("retire", retire, p, d, sources)
+                self.assertFalse(objects)
+                record = life.summary(args)
+                info = dict(**vars(args), lifecycle=record, page_bytes=LAYOUTS[layout][1])
+                check_lifecycle(info)
+                self.assertEqual(record["calls"].get("repack", 0), 8 if layout == "interleaved" else 0)
+                hashes.add(record["input_sha256"])
+                with patch.dict(record, write_ns=record["write_ns"] + 1), self.assertRaisesRegex(RuntimeError, "timing"):
+                    check_lifecycle(info)
+                with patch.dict(record["calls"], ack=3), self.assertRaisesRegex(RuntimeError, "P/D transfer"):
+                    check_lifecycle(info)
+        self.assertEqual(len(hashes), 1)
+
+    def test_pattern_reconstruction_and_dynamic_planes(self):
+        rows, _ = trace(128, 4, 64, 15, "hot")
+        spec = access_spec(rows, "interleaved")
+        self.assertEqual((spec["requested_rows"], spec["unique_rows"], spec["intervals"]), (256, 64, 64))
+        self.assertTrue(spec["plane_eligible"])
+        rows, _ = trace(128, 4, 64, 15, "contiguous")
+        contiguous = access_spec(rows, "interleaved")
+        self.assertFalse(contiguous["plane_eligible"])
+        self.assertLessEqual(contiguous["intervals"], 8)
+        cross = np.array([(0, 4095, 0), (0, 4096, 1), (1, 4095, 2), (0, 4095, 3)])
+        self.assertEqual(access_spec(cross, "interleaved")["intervals"], 3)
+        self.assertEqual(access_spec(cross, "c4")["intervals"], 6)
+        inputs, outputs, samples = hashlib.sha256(), hashlib.sha256(), []
+        for step, (n, count) in enumerate(SHAPES * 4):
+            rows, expected = trace(128, n, count, step + 12, "mixed")
+            inputs.update(rows)
+            outputs.update(expected)
+            samples.append(dict(row_input_sha256=hashlib.sha256(rows).hexdigest(),
+                                access=access_spec(rows, "interleaved")))
+        self.assertEqual([s["access"]["plane_eligible"] for s in samples[3::6]], [False, False, True, False])
+        info = dict(warmup=12, pages=128, requests=4, layout="interleaved", pattern="mixed",
+                    inputs=inputs.hexdigest(), digest=outputs.hexdigest())
+        check_binding(info, samples)
+        with patch.dict(samples[3]["access"], unique_rows=256), self.assertRaisesRegex(RuntimeError, "step differs"):
+            check_binding(info, samples)
+        with patch.dict(info, digest="altered"), self.assertRaisesRegex(RuntimeError, "logical input"):
+            check_binding(info, samples)
+
     def test_same_trace_and_grouped_plan_as_adaptive(self):
         sources = [(slot, {role(i): i for i in range(128)}, None) for slot in range(4)]
         local, _ = materialize(sources, 128, "local")

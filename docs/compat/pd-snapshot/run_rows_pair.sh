@@ -33,9 +33,11 @@ import sys
 
 data = [json.loads((Path(sys.argv[1]) / order / "compare.json").read_text()) for order in ("ab", "ba")]
 runs = [r for pair in data for r in pair["runs"].values()]
-for key in ("table", "mode", "inputs", "digest", "warmup", "steps", "profile"):
+for key in ("table", "mode", "inputs", "digest", "warmup", "steps", "profile", "pattern"):
     if len({r[key] for r in runs}) != 1:
         raise RuntimeError(f"mismatched {key}")
+if len({r["lifecycle"]["input_sha256"] for r in runs}) != 1:
+    raise RuntimeError("mismatched canonical C4 prefill")
 for key in ("gc_policy", "compact_plan", "check_compact_plan", "layout", "page_bytes", "chain", "depth", "issuer_trace", "planes", "dst_sge", "events", "metrics"):
     if any(r.get(key) != runs[0].get(key) for r in runs):
         raise RuntimeError(f"mismatched {key}")

@@ -30,30 +30,39 @@ def payload(rank, idx, layout="c4"):
     return b"".join(tag * 72 for tag in tags) + scales + bytes(64)
 
 
-def prepare(p, d, args, journal, *, layout="c4"):
+def prepare(p, d, args, journal, *, layout="c4", recorder=None):
+    def invoke(stage, fn, *values, **kwargs):
+        return recorder.call(stage, fn, *values, **kwargs) if recorder else fn(*values, **kwargs)
+
+    def assemble(start, refs, entries):
+        entries.update((role(i), (owner.store, ref)) for i, ref in enumerate(refs, start))
+
     sources = []
     for rank in range(args.requests):
         ticket = uuid4().hex
         journal("ticket", ticket)
-        owner = p.private_request()
+        owner = invoke("owner", p.private_request)
         entries = {}
         for start in range(0, args.pages, 64):
-            refs = owner.put_extent(role(start), [payload(rank, i, layout) for i in range(start, start + 64)])
-            entries.update((role(i), (owner.store, ref)) for i, ref in enumerate(refs, start))
+            pages = (recorder.extent(rank, start, layout) if recorder else
+                     [payload(rank, i, layout) for i in range(start, start + 64)])
+            refs = invoke("put_extent", owner.put_extent, role(start), pages)
+            invoke("assemble", assemble, start, refs, entries)
+            del pages
         meta = metadata(rank, args.pages)
         if layout == "interleaved":
             meta.update(layout="C4/64/interleaved", page_bytes=64 * 584)
         require(all(ref.size == meta["page_bytes"] for _, ref in entries.values()), "wrong storage page size")
-        p.publish_request(ticket, entries, meta)
-        owner.close()
-        claim = d.claim_request(ticket, uuid4().hex, expected_metadata=meta)
-        reader = claim.adopt()
+        invoke("publish", p.publish_request, ticket, entries, meta)
+        invoke("owner_close", owner.close)
+        claim = invoke("claim", d.claim_request, ticket, uuid4().hex, expected_metadata=meta)
+        reader = invoke("adopt", claim.adopt)
         if rank == 0 and args.mode == "client":
             token = d.native_read_recovery_ticket(claim.shards[role(0)])
             journal("recovery_hex", token.hex())
-        require(reader.prepare_native_reads() == args.pages // 64, "missing physical grant")
-        claim.ack()
-        p.finish_request(ticket)
+        require(invoke("prebind", reader.prepare_native_reads) == args.pages // 64, "missing physical grant")
+        invoke("ack", claim.ack)
+        invoke("finish", p.finish_request, ticket)
         sources.append((reader, claim.shards, ticket))
     return sources
 

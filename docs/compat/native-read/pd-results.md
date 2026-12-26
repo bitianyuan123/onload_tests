@@ -1,6 +1,10 @@
 # NR 现场结果复核与 P/D 版本验收
 
-## 常驻索引正式结果与当前版本
+## 最新双机正式结果与配套代码
+
+[交错页与按链完成](pd-c0ae-results.md) 复核 `delivery-b089-c0ae.log`。代理 4×64 的 indexed 原生页+模式 0 对交错页+模式 2，p50 下降 42.7% / 44.6%。新模式 3、写端净收益和 10 GiB 容量仍需现场。配套提交见第 3 节。
+
+## 上轮常驻索引正式结果
 
 [双机 512 周期实测、计时口径与 C4 设计](pd-512-results.md) 记录 `delivery-b089-512.log`。正式 indexed 代理 p50 约 1.178 ms，直读 0.930 / 0.943 ms。新事件表、代理组装和 C4 布局另待现场复测。现场按第 3 节和 [任务书](field.md) 检出。
 
@@ -154,14 +158,14 @@ flowchart TB
 
 ## 3　版本与本地验证
 
-当前配套特性为常驻索引、C4 私有交错页、双目的接收、按链事件、代理窗口与 CPU 分段计时。agent 在现场只检出 B089。主线同步到官方上游 `43f1bce60`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新数字见 [双机与开发机复测](pd-512-results.md)。
+当前配套版本增加紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 `43f1bce60`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新数字见 [双机与开发机复测](pd-c0ae-results.md)。
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `c0ae69522cac` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `1a84e45eca58` | 开发机兼容验证，基于上游 `43f1bce60` |
+| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `52e2f5dee9e0` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `b5761dc6cae0` | 开发机兼容验证，基于上游 `43f1bce60` |
 | vLLM | `codex/hisparse-extent-lease` | `0cff5c44bcd8` | 联合页源与调度 |
-| SGLang | `codex/hisparse-extent-lease` | `ef41f2350130` | 常规 DSA 与私有 C4 |
+| SGLang | `codex/hisparse-extent-lease` | `1d941164d002` | 常规 DSA 与私有 C4 |
 | hisparse-lab | `codex/hisparse-native-read` | `c305714a1ea6` | 缺行快照、按步核验和配对回放 |
 | onload_tests | `codex/hisparse-extent-lease` | 本文所在提交 | 共享适配、验证和现场任务 |
 

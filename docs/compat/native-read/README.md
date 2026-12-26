@@ -1,6 +1,6 @@
 # NR 基线的版本、证据与复现方法
 
-[最新双机常驻索引、长尾与 C4 设计](pd-512-results.md) · [早期流水实测](pd-adaptive-results.md) · [B089 复测步骤](field.md)
+[双机实测、C4 写读成本和完成事件](pd-c0ae-results.md) · [上轮常驻索引、长尾与 C4 设计](pd-512-results.md) · [早期流水实测](pd-adaptive-results.md) · [B089 复测步骤](field.md)
 
 [常驻页表与切片授权](pd-index.md) · [原生行计划与批量读取](pd-rows.md) · [单线程 decode 与自适应 READ](pd-adaptive.md) · [源码逐行对照](source-walk.html) · [源码 Markdown](source-walk.md) · [架构离线版](index.html) · [版本检出](checkout.sh) · [配对矩阵](run_matrix.py) · [现场执行指南](field.md)
 

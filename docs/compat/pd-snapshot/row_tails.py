@@ -29,12 +29,66 @@ def check_events(data, events, metrics, large=False):
     wrs = data["wrs"]
     blocks = data.get("trace_event_blocks", 0)
     entries = data.get("trace_event_entries", 0)
+    routes = data.get("trace_event_routes", 0)
+    detail = (f"requested DS_NATIVE_READ_EVENTS={events}, observed WR={wrs}, "
+              f"blocks={blocks}, routes={routes}, TBB entries={entries}")
     require(data.get("trace_wr_metric_samples", 0) == metrics * wrs, "wrong per-WR metric sampling")
-    require(0 <= entries <= wrs and (events == 2 or entries == wrs), "wrong TBB event entry count")
+    require(0 <= entries <= wrs and (events in (2, 3) or entries == wrs), f"wrong TBB event entry count: {detail}")
     groups = data.get("completion_groups", 0)
-    require(blocks == (groups if events else 0), "wrong event block count")
+    require(blocks == (groups if events else 0), f"wrong event block count: {detail}, completion groups={groups}")
+    require(0 <= routes <= blocks and (events == 3 or not routes), f"wrong event route count: {detail}")
+    if events == 3:
+        require((entries == wrs if not routes else entries <= wrs - 2 * routes),
+                f"route/TBB counts disagree: {detail}")
     if large and events and wrs > data["posts"]:
-        require(blocks and (events != 2 or entries < wrs), "no grouped or direct event evidence on large batch")
+        require(blocks and (events != 2 or entries < wrs) and (events != 3 or routes),
+                f"no grouped or direct event evidence on large batch: {detail}")
+
+
+def check_event_mode(data, requested, mode):
+    observed = {k: v for k, v in data.items() if k.startswith("event_mode_") and v}
+    issuer = "A Worker" if mode == "worker" else "direct D Client"
+    require(observed == {f"event_mode_{requested}_batches": 1},
+            f"DS_NATIVE_READ_EVENTS={requested} requested by D, {issuer} reported {observed or 'no mode counters'}. "
+            f"Check the {issuer} startup environment, D replay environment and matching SDK/Worker builds.")
+
+
+def access_summary(samples, planes):
+    totals = {k: sum(s["access"][k] for s in samples) for k in samples[0]["access"]}
+    actual = sum(s["native"].get("c4_plane_batches", 0) for s in samples)
+    totals.update(dedup_fraction=1 - totals["unique_rows"] / totals["requested_rows"],
+                  logical_bytes=584 * totals["requested_rows"], plane_batches=actual,
+                  plane_fallback_batches=len(samples) - actual if planes else 0)
+    return totals
+
+
+def amortization(records, samples, baseline, candidate):
+    if "lifecycle" not in records[baseline]:
+        return None
+    costs = {}
+    for arm in (baseline, candidate):
+        run, group = records[arm], samples[arm]
+        life = run["lifecycle"]
+        setup = life["write_ns"] + life["handoff_ns"] + run["materialize_ns"] + run["index_build_ns"]
+        active = sum(s["wall_plus_release_ns"] for s in group)
+        costs[arm] = dict(setup_ns=setup, read_release_ns=active, setup_and_reads_ns=setup + active,
+                          with_cleanup_ns=setup + active + run["index_clear_ns"] + life["retire_ns"])
+    setup_delta = costs[candidate]["setup_ns"] - costs[baseline]["setup_ns"]
+
+    def paired(pairs):
+        n = len(pairs)
+        saved = sum(a["wall_plus_release_ns"] - b["wall_plus_release_ns"] for a, b in pairs)
+        # A crossing requires positive read savings. Use integer arithmetic for partial steps.
+        crossing = max(0, (setup_delta * n + saved - 1) // saved) if saved > 0 else None
+        return dict(steps=n, read_saving_ns=saved, mean_read_saving_ns=saved / n,
+                    estimated_break_even_steps=crossing)
+
+    pairs = list(zip(samples[baseline], samples[candidate], strict=True))
+    mixed = paired(pairs)
+    large = paired([(a, b) for a, b in pairs if (a["requests"], a["rows"]) == (4, 64)])
+    return dict(arms=costs, setup_delta_ns=setup_delta, measured_mix=mixed,
+                measured_net_saving_ns=mixed["read_saving_ns"] - setup_delta,
+                estimated_4x64=large)
 
 
 def phases(sample):
@@ -50,8 +104,10 @@ def evidence(sample):
     events = sample.get("gc")
     row = {k: sample[k] for k in ("step", "wall_ns", "cpu_ns", "release_ns", "release_cpu_ns")}
     row.update(phases(sample))
+    if "access" in sample:
+        row.update(access=sample["access"], row_input_sha256=sample["row_input_sha256"])
     for key, value in native.items():
-        if key.startswith(("trace_", "client_")) or key in (
+        if key.startswith(("trace_", "client_", "event_mode_")) or key in (
                 "wrs", "posts", "dst_sges", "queue_wait_ns", "post_ns", "wait_ns", "read_ns", "intervals"):
             row[key] = value
     row["credit_stalls"] = native.get("credit_stalls", 0)

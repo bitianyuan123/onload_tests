@@ -1,0 +1,28 @@
+// Dedicated diagnostic run. Never store futex addresses.
+tracepoint:syscalls:sys_enter_futex
+/pid == $1 && ($2 == 0 || tid == $2)/
+{
+    $op = args->op & 127;
+    @operations[$op] = count();
+    if ($op == 0 || $op == 9 || $op == 11) {
+        @op[tid] = $op;
+        @start[tid] = nsecs;
+    }
+}
+tracepoint:syscalls:sys_exit_futex
+/pid == $1 && @start[tid]/
+{
+    $dt = nsecs - @start[tid];
+    $op = @op[tid];
+    @wait_ns[tid, $op, args->ret] = stats($dt);
+    if ($dt >= 10000) {
+        @slow_wait_ns[$op, args->ret, ustack(perf, 16)] = sum($dt);
+    }
+    delete(@start[tid]);
+    delete(@op[tid]);
+}
+END
+{
+    clear(@start);
+    clear(@op);
+}

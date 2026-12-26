@@ -64,10 +64,10 @@ python -B row_decode.py compare "$direct" > "$direct/compare.json"
 
 ## 计时和验收
 
-- 每周期依次重放请求数 × 每请求缺行数 `1×1, 4×1, 4×8, 4×64, 1×32, 4×16`。前 12 步预热且执行同样的正确性校验。轨迹与 `adaptive_decode.py` 对齐。这里的冷访问指每一步均需从已授权的远端对象读取实际字节，行可能跨周期重复。脚本不证明远端 CPU 缓存是否冷。
+- 每周期依次重放请求数 × 每请求目标行数 `1×1, 4×1, 4×8, 4×64, 1×32, 4×16`。前 12 步预热且执行同样的正确性校验。默认离散轨迹与 `adaptive_decode.py` 对齐。这里的冷访问指每一步均需从已授权的远端对象读取实际字节，行可能跨周期重复。脚本不证明远端 CPU 缓存是否冷。
 - `wall_ns` 从相同的 `(slot, logical_row, dst_row)` 矩阵就绪开始，到租约可用结束，等于 `plan_ns + acquire_ns`。前者包含从矩阵选页及本地查表，排除一次性展开成本，后者包含 SDK 内部规划、DS 读取及生成返回视图。上一轮 `adaptive_decode.py` 已在计时前建好 Python 计划，历史值只宜与 `grouped.acquire_ns` 做量级比对。
-- 按 `(紧凑源偏移, 目标偏移, 长度)` 恢复目标行，检查偏移完整覆盖、无重叠、所有 value/scale 字节及行序。校验和统计采样不进入 wall。租约校验后释放，`release_ns` 单列，`wall_plus_release_ns` 为两段之和。`cpu_ns` 及 `release_cpu_ns` 只覆盖 Python 所在进程，A Worker 和 B Worker 的 CPU 需单独采样。
-- 每步严格检查一次批读、每行恰好 584 B、所有 WR 完成、无重绑定或刷新、窗口归零。Worker 模式恰好一次本地 RPC，Client 模式零 RPC。拒绝静默回退和未生效的深度设置。整轮结束校验授权和 P/D 对象回收。
+- 按 `(紧凑源偏移, 目标偏移, 长度)` 恢复目标行，检查源和目的全覆盖、所有 value/scale 字节及行序。允许多个目标引用同一完整源段，禁止部分源重叠、目标重叠和越界。校验和统计采样不进入 wall。租约校验后释放，`release_ns` 单列，`wall_plus_release_ns` 为两段之和。`cpu_ns` 及 `release_cpu_ns` 只覆盖 Python 所在进程，A Worker 和 B Worker 的 CPU 需单独采样。
+- 每步严格检查一次批读、每个不同源行恰好 584 B、所有 WR 完成、无重绑定或刷新、窗口归零。Worker 模式恰好一次本地 RPC，Client 模式零 RPC。拒绝静默回退和未生效的深度设置。整轮结束校验授权和 P/D 对象回收。
 - `{arm}.jsonl` 保留每步计时及 SDK、原生计数器差分。`{arm}.json` 在回收成功后记录输入、结果和 JSONL 摘要。`compare` 核对输入、输出、步骤、配置和摘要，按形状给出分位、总计与同一步差值 `native_rows − grouped`。差值的分位数与两臂分位数之差需分别解释。样本数少于 100 时 p99 即本组最大值。
 - `client_total_ns` 等于客户端九个互斥阶段之和。`read_ns`、`post_ns`、`wait_ns`、`queue_wait_ns` 是各自父区间中的观测，禁止叠加计费。以实际有效字节、WR、doorbell、完成数和 RPC 复核策略是否可比。硬件传输、调度和 CPU 归因需要另行采样。
 
@@ -183,9 +183,43 @@ taskset -c 1 bash run_compact_cpu.sh "$PREVIOUS_SDK" "$CURRENT_SDK" "$NEW_OUTPUT
 | `c4` | 576r，长 576 | 36,864 + 8r，长 8 | 37,440 B，含 64 B 填充 | 512 |
 | `interleaved` | 584r，长 576 | 584r + 576，长 8 | 37,376 B | 256 |
 
-`shared_decode.prepare` 在 P 端按实际布局生成数据和请求元数据，D 端校验后接管。两次运行使用相同的逻辑请求、历史行、缺行矩阵和目标行序，物理对象与票据各自独立。交错页向 SDK 提供 `(64,37376,[(0,584,576),(576,584,8)])`。逻辑目标仍为两段。每步校验所有字节、偏移和端到端摘要。4×64 两组都读取 149,504 B，每个请求仍有两个 Extent 授权。当前轨迹每个被选页只取一行，完整周期内不存在跨页相邻行。相邻行、重复源在一般请求下可能合并，表中数值不能推广到所有轨迹。实际 WR、目标 SGE、提交与完成数量取自 `native` 的差分，不以页数或区间数推导。
+`c0ae6952` 的上一轮现场 512 周期结果中，4×64 的 Worker 代理 indexed 只切换交错存储时，wall p50 正序由 1,136 降至 721 µs，反序由 1,157 降至 723 µs。交错存储与事件模式 2 同时启用时，对照原生页和模式 0，p50 由 1,140 / 1,155 降至 653 / 640 µs，p99 由 1,314 / 1,337 降至 1,003 / 995 µs。组合结果包含两项改动，旧回放没有记录重排及交接成本，不能据此推算请求净收益。来源为现场 `report-main.md` 第 2 节。
 
-`layout` 比较远端存储排列，A 为原始页，B 为交错页。`planes` 则让远端始终存交错页，两组发起端都支持两个目标 SGE。A 的本机接收区保持 584 B 一行，B 按每个父对象把 value 与 scale 写入两个连续区。只有所有物理区间均恰好是一行，才允许这项优化。当前离散轨迹要求 `c4_plane_batches=1` 且 `dst_sges=2×wrs`，普通交错接收则为 0 和 `dst_sges=wrs`。重复行去重，两个相邻行合并时回到连续接收区。该能力要求原生紧凑提交，默认关闭。测试未计生产端重排与 GPU 写回成本。
+`shared_decode.prepare` 在 P 端按实际布局写入数据和请求元数据，D 端校验后接管。两次运行使用相同的逻辑请求、历史行、缺行矩阵和目标行序，物理对象与票据各自独立。交错页向 SDK 提供 `(64,37376,[(0,584,576),(576,584,8)])`。逻辑目标仍为两段。每步校验所有字节、偏移和端到端摘要。默认离散 4×64 两组都读取 149,504 B，每个请求仍有两个 Extent 授权。实际 WR、目标 SGE、提交与完成数量取自 `native` 的差分，不以页数或区间数推导。
+
+`layout` 比较远端存储排列，A 为原始页，B 为交错页。`planes` 则让远端始终存交错页，两组发起端都支持两个目标 SGE。A 的本机接收区保持 584 B 一行，B 按每个父对象把 value 与 scale 写入两个连续区。只有所有物理区间均恰好是一行，才允许这项优化。当前离散轨迹要求 `c4_plane_batches=1` 且 `dst_sges=2×wrs`，普通交错接收则为 0 和 `dst_sges=wrs`。重复行去重，任一父对象有相邻行合并时整批回到连续接收区。该能力要求原生紧凑提交，默认关闭。
+
+### 写入、交接与摊销
+
+每次运行均先生成相同的 512 个分面页，按 64 页构造一个连续的 CPU 源矩阵。原始页直接交给 `put_extent`。交错页由 `interleave` 一次分配整个 Extent 的输出，使用两次 NumPy 切片赋值分别搬移 value 与 scale，丢弃页尾的 64 B 填充。两臂传给 SDK 的都是按页可遍历的连续数组。P/D 接管和 READ 共用同一批对象。
+
+| `runs.<arm>.lifecycle` | 所测内容 |
+|---|---|
+| `input_sha256`、`source_bytes`、`stored_bytes` | 重排前的输入摘要和字节数、实际写入的页载荷。比较时独立重建源数据并核对摘要 |
+| `write_ns` | 四次 `private_request`，交错页八次 `repack`，八次 `put_extent` 和页表装配，四次 `publish_request`、P 端私有引用关闭 |
+| `handoff_ns` | 四次 `claim_request`、`adopt`、`prepare_native_reads`、`ack` 和 `finish_request`。预绑定具体发生在哪一段以 SDK 实现为准 |
+| `calls`、`<stage>_ns`、`<stage>_cpu_ns` | 每段的实际调用次数、同步 wall 和本进程 CPU 累计值。两类时间不可相加 |
+| `retire_ns` | 测试末尾关闭 reader、归还授权和离线清理。包括测试票据清理，单独列出 |
+
+计时不含样本生成、摘要、票据日志刷盘、预热、结果验证。P 和 D 为同一测试进程的两个 SDK 会话，后端使用现场部署。已计真实 CPU 重排、SDK 写入和交接。未计 GPU 产生 KV、设备到主机写回、封页队列、模型计算和调度。每轮只有四个请求和八个 Extent，不能把这些合计当作单请求 p99。
+
+读取每个 `summary.jsonl` 的 `amortization`。令 `setup = write_ns + handoff_ns + materialize_ns + index_build_ns`，`read = Σ(wall_ns + release_ns)`。每个正序与反序分别计算，单位均为 ns。
+
+- `setup_delta_ns = setup_B − setup_A`。`measured_net_saving_ns = read_A − read_B − setup_delta_ns`。正值表示候选在实测混合轨迹上节省了时间。含索引清理和离线回收的总额另见 `arms.<arm>.with_cleanup_ns`。
+- `measured_mix` 用实测混合步骤平均收益，`estimated_4x64` 只取 4×64 步的平均收益。均按 `ceil(max(0, setup_delta_ns) / mean_read_saving_ns)` 估算摊销步数。读取没有平均收益时记 `null`。4×64 是假设后续只运行该形状的估算，不能视为实测模型 decode 步数。
+
+### 访问局部性和去重
+
+同一组只允许一种 `HISPARSE_ROWS_PATTERN`。这些是可重建的合成缺行分布，用于测试局部性和去重，不代表模型实测分布。
+
+| 取值 | 每个请求的逻辑地址 | 关注点 |
+|---|---|---|
+| `scatter` | 保持原来的步长 67 页、页内步长 13 行 | 每个被选页一行，沿用原基线 |
+| `contiguous` | 连续读取 m 行，窗口起点随步骤和请求移动 | 允许跨页合并，跨 Extent 不合并。链数不够时不要求多链在途 |
+| `hot` | 从固定的 `max(1, m // 4)` 行轮换，每次写不同目标 | 4×64 只有 64 个不同源行，传输 37,376 B，逻辑输出 149,504 B |
+| `mixed` | 每四周期有一周期使用热点，其余周期一半热点、四分之一连续、四分之一离散 | 同一进程中观察双目标生效与整批降级 |
+
+每步在计时外独立按 `(slot, page // 64, offset)` 求选中物理段的并集。相邻段可合并，重复源只传一次。非离散的 grouped 对照在计时内按页合并源段并生成目标映射，避免同页多行触发多次 SDK 提交。原始离散 grouped 的组装方式不变。每组保留同样的目标行数，不能把目标数当成独立缺行数。校验 `access.unique_rows`、`unique_pages`、`parent_keys`、`intervals`、`unique_bytes` 与 SDK 和 DS 的实际计数，另查 `by_shape.<shape>.<arm>.access` 中的 `dedup_fraction`、`plane_batches`、`plane_fallback_batches`。离线复核重新生成每一步的矩阵、物理并集和逻辑字节，核对每步 `row_input_sha256`、整轮 `inputs` 和 `digest`。旧记录仅按原有信息复核。
 
 先按文首启动 A 并在回放进程设置相同的策略。每个输出目录必须是新的。现场只使用 B089。初次 8 周期只检查正确性。正式组每种形状 512 个样本，另有 12 个预热步，仍执行全量校验。脚本顺序为 `ab/a → ab/b → ba/b → ba/a`。样本不足只用于定位，复核时要求 `--require-512`。
 
@@ -199,6 +233,11 @@ bash run_indexed_pair.sh "$RUN/layout-worker" "$CONFIG" worker 512 layout
 python -B diagnose_reads.py layout "$RUN/layout-worker" --require-512 >"$RUN/layout-worker.jsonl"
 # 仅在授权直读环境执行
 bash run_indexed_pair.sh "$RUN/layout-client" "$CONFIG" client 512 layout --trusted-client
+
+# 同一事件模式比较四种轨迹的两种存储布局。默认 scatter 已在上面执行。
+for pattern in contiguous hot mixed; do
+    HISPARSE_ROWS_PATTERN=$pattern bash run_indexed_pair.sh "$RUN/layout-worker-$pattern" "$CONFIG" worker 512 layout
+done
 ```
 
 另起诊断组时在发起端和回放进程都设置 `DS_NATIVE_READ_TRACE=1`，回放进程另设 `DS_NATIVE_READ_PROFILE=1`。对照不带逐步跟踪的独立纯测。先确认设备支持 `max_sge>=2`，再在 A 启动前设置 `DS_NATIVE_READ_DST_SGE=2` 并运行下一组。Client 直读由脚本给新进程设置 2。Worker 的双目标选择通过请求携带，A 的上限仍然必须提前配置。
@@ -206,6 +245,8 @@ bash run_indexed_pair.sh "$RUN/layout-client" "$CONFIG" client 512 layout --trus
 ```bash
 DS_NATIVE_READ_DST_SGE=2 bash run_indexed_pair.sh "$RUN/planes-worker" "$CONFIG" worker 512 planes
 DS_NATIVE_READ_DST_SGE=2 bash run_indexed_pair.sh "$RUN/planes-client" "$CONFIG" client 512 planes --trusted-client
+HISPARSE_ROWS_PATTERN=mixed DS_NATIVE_READ_DST_SGE=2 \
+    bash run_indexed_pair.sh "$RUN/planes-worker-mixed" "$CONFIG" worker 8 planes
 ```
 
 ## 链长、深度和完成事件
@@ -216,7 +257,7 @@ DS_NATIVE_READ_DST_SGE=2 bash run_indexed_pair.sh "$RUN/planes-client" "$CONFIG"
 |---|---|---|---|
 | `chain` | `DS_NATIVE_READ_CHAIN=16` | 8、32，支持 1 至 32 | 发起端 `chain_limit`、每步 posts、每次提交实际 WR 数 |
 | `depth` | `DS_NATIVE_READ_PIPELINE=4` | 1、2，支持 1 至 4 | `pipeline_cap` 和进程累计 `peak_chains`。深度 1 允许每个活动口仅一条在途链 |
-| `events` | `DS_NATIVE_READ_EVENTS=0` | 1、2 | 0 逐 WR 分配事件，1 按链分配并登记到 TBB 表，2 优先使用 4096 槽的直接索引。占槽冲突时整链回到 TBB |
+| `events` | `DS_NATIVE_READ_EVENTS=0` | 1、2、3 | 0 逐 WR 分配事件，1 按链分配并逐 WR 登记到 TBB 表，2 使用 4096 槽直接索引，3 每个多 WR 完成组登记一条路由。占槽冲突时整链回到 TBB |
 | `metrics` | `DS_NATIVE_READ_WR_METRICS=1` | 0 | 0 跳过逐 WR 直方图，核对指标损失与提交时间的权衡 |
 
 直读模式在授权环境用下列命令。每个子进程都重新读取环境，基线由上表的变量设定，候选显式指定。筛选可先用 128 周期，最终复测 512 周期。另做 `events=1` 对 `events=2` 的直接对照，以分离整链分配和索引变化。
@@ -230,6 +271,10 @@ for case_arg in chain:8 chain:32 depth:1 depth:2 events:1 events:2 metrics:0; do
     HISPARSE_ROWS_CANDIDATE="$value" bash run_indexed_pair.sh \
         "$RUN/client-$axis-$value" "$CONFIG" client 512 "$axis" --trusted-client
 done
+
+# 复测当前较快的模式 2，单独评估 3 降低事件登记和回收成本的效果
+DS_NATIVE_READ_EVENTS=2 HISPARSE_ROWS_CANDIDATE=3 \
+    bash run_indexed_pair.sh "$RUN/client-events-2-3" "$CONFIG" client 512 events --trusted-client
 ```
 
 Worker 模式需要按组在专用 A Worker 重启时设定策略，D 进程的环境用于校验和记录。脚本不重启或修改运行中的服务。以事件 0 对 2 为例，先建新目录并固定下列值，随后按表执行每一次。在 `ab/b` 与 `ba/b` 之间保留相同的服务即可。修改链长、深度、指标时改用对应的变量和轴名。
@@ -256,7 +301,9 @@ python -B diagnose_reads.py events "$trial" --require-512 > "$trial/summary.json
 python -B diagnose_reads.py events "$trace_trial" --trace > "$trace_trial/summary.jsonl"
 ```
 
-`events` 和 `metrics` 在纯计时组只记录配置。要确认发起端实际选择，需保留对应的运行命令和单独诊断组。首先要求 `trace_chains=posts`，随后核对 `trace_wr_metric_samples` 依开关等于 wrs 或 0。0 和 1 的 `trace_event_entries` 应等于 wrs。1 和 2 只对有完成组且有多个 WR 的链批量分配，`trace_event_blocks` 对应这些链数。2 的 `trace_event_entries` 仍可能包括单个 WR 和冲突回退。4×64 有多 WR 链时应看到批量分配，2 还应看到 TBB 登记数小于 wrs。若全部回退，保留原始记录检查竞争。不能用配置值直接报告生效。
+Worker 比较事件 2 和 3 时，把表中的 A 端与 D 端环境值同时从 0/2 替换为 2/3，再用新目录运行。纯计时也要求每步 `native.event_mode_<n>_batches` 只有一个非零桶且对应请求配置。代理时由 A 上报，直读时由 D 上报。旧组件没有这些计数、新旧构建混用、`event_mode_mixed_batches` 非零或 D 请求与实际发起端不符时，检查报错所列进程的启动环境和版本，不要单改汇总文件继续统计。模式计数只证明运行配置，需要另一组打开诊断才能确认实际执行。
+
+单独诊断时首先要求 `trace_chains=posts`，随后核对 `trace_wr_metric_samples` 依开关等于 wrs 或 0。0 和 1 的 `trace_event_entries` 应等于 wrs。1、2、3 只对有完成组且有多个 WR 的链批量分配，`trace_event_blocks` 对应这些链数。2 和 3 的 `trace_event_entries` 仍可能包括单个 WR 和冲突回退。模式 3 中 `trace_event_routes` 记录实际使用路由的链数，`trace_event_blocks − trace_event_routes` 是整链回退数。4×64 有多 WR 链时应看到批量分配，2 还应看到 TBB 登记数小于 wrs，3 应有路由命中。若全部回退，保留原始记录检查竞争。不能用配置值直接报告生效。
 
 ## 逐步归因与统计口径
 

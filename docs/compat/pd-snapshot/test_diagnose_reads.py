@@ -1,10 +1,44 @@
 import unittest
 
 from diagnose_reads import validate_trace, verify_conditions
-from row_tails import check_events, slow_windows, tail
+from row_tails import access_summary, amortization, check_event_mode, check_events, slow_windows, tail
 
 
 class Diagnostics(unittest.TestCase):
+    def test_runtime_mode_and_routes(self):
+        data = dict(wrs=32, posts=2, completion_groups=2, trace_event_blocks=2, trace_event_routes=1,
+                    trace_event_entries=16, trace_wr_metric_samples=32, event_mode_3_batches=1)
+        check_event_mode(data, 3, "worker")
+        check_events(data, 3, 1, True)
+        for altered in ({}, dict(event_mode_2_batches=1), dict(event_mode_mixed_batches=1)):
+            with self.assertRaisesRegex(RuntimeError, "A Worker reported"):
+                check_event_mode(altered, 3, "worker")
+        with self.assertRaisesRegex(RuntimeError, "wrong event route"):
+            check_events(data, 2, 1)
+        with self.assertRaisesRegex(RuntimeError, "route/TBB"):
+            check_events(dict(data, trace_event_entries=32), 3, 1)
+        with self.assertRaisesRegex(RuntimeError, "direct event"):
+            check_events(dict(data, trace_event_routes=0, trace_event_entries=32), 3, 1, True)
+
+    def test_setup_costs_and_paired_amortization(self):
+        def run(write):
+            return dict(lifecycle=dict(write_ns=write, handoff_ns=3, retire_ns=101), materialize_ns=5,
+                        index_build_ns=7, index_clear_ns=31)
+
+        def sample(ns, size):
+            return dict(wall_plus_release_ns=ns, requests=4, rows=size, native={},
+                        access=dict(requested_rows=8, unique_rows=2))
+
+        data = dict(a=[sample(31, 64), sample(20, 8)], b=[sample(21, 64), sample(18, 8)])
+        result = amortization(dict(a=run(20), b=run(37)), data, "a", "b")
+        self.assertEqual((result["setup_delta_ns"], result["measured_net_saving_ns"]), (17, -5))
+        self.assertEqual(result["measured_mix"]["estimated_break_even_steps"], 3)
+        self.assertEqual(result["estimated_4x64"]["estimated_break_even_steps"], 2)
+        self.assertEqual(result["arms"]["a"]["with_cleanup_ns"], 218)
+        slower = amortization(dict(a=run(20), b=run(37)), data, "b", "a")
+        self.assertIsNone(slower["measured_mix"]["estimated_break_even_steps"])
+        self.assertEqual(access_summary(data["a"], True)["dedup_fraction"], 0.75)
+
     def test_trace_completeness(self):
         trace = dict(trace_batches=2, batches=2, posts=4, trace_chains=4, trace_wait_ready=1, trace_wait_pending=3,
                      wait_ns=19, trace_pending_ns=15, trace_notify_to_return_ns=4, trace_windows=3,

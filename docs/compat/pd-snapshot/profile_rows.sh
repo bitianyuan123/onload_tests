@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 pid=${1:?PID}
 seconds=${2:?seconds}
-mode=${3:?threads|stat|cpu|wait|sched|spe}
+mode=${3:?threads|stat|cpu|cache|wait|futex|sched|spe}
 root=${4:?private scratch parent}
 [[ $pid =~ ^[1-9][0-9]*$ && $seconds =~ ^[1-9][0-9]*$ && $seconds -le 300 ]] || exit 2
 [[ -r /proc/$pid/status && -d $root ]] || exit 2
@@ -29,18 +29,25 @@ threads)
 stat)
     perf stat -x, -o stat.csv -e "${ROW_EVENTS:-task-clock,cycles,instructions,context-switches,cpu-migrations,page-faults,cache-references,cache-misses}" "${target[@]}" -- sleep "$seconds"
     ;;
-cpu)
-    perf record -o cpu.data -e cycles:u -F 199 "${target[@]}" --call-graph fp -- sleep "$seconds"
-    perf report --stdio -i cpu.data --no-children --sort comm,dso,symbol --percent-limit 0.3 > functions.txt
+cpu|cache)
+    event=cycles:u
+    if [[ $mode == cache ]]; then event=${ROW_MISS_EVENT:-cache-misses:u}; fi
+    perf record -o "$mode.data" -e "$event" -F 199 "${target[@]}" --call-graph fp -- sleep "$seconds"
+    perf script -G -i "$mode.data" -F event,ip,sym,symoff,dso |
+        "${PYTHON:-python3}" -B "$here/profile_samples.py" > samples.json
+    perf report --stdio -i "$mode.data" --no-children --sort comm,dso,symbol --percent-limit 0.3 > functions.txt
     if [[ -n ${ROW_SYMBOL:-} ]]; then
-        perf annotate -i cpu.data --stdio -s "$ROW_SYMBOL" > instructions.txt
+        perf annotate -i "$mode.data" --stdio -s "$ROW_SYMBOL" > instructions.txt
     fi
     ;;
-wait)
+wait|futex)
+    probe=rows_wait.bt
+    marker=@syscalls
+    if [[ $mode == futex ]]; then probe=rows_futex.bt; marker=@operations; fi
     bpftrace -lv tracepoint:syscalls:sys_enter_futex > format
     status=0
-    timeout --signal=INT --kill-after=5s "${seconds}s" bpftrace "$here/rows_wait.bt" "$pid" "$tid" > waits.txt 2>wait-errors || status=$?
-    [[ $status == 0 || $status == 124 ]] && grep -q '@syscalls' waits.txt || exit 1
+    timeout --signal=INT --kill-after=5s "${seconds}s" bpftrace "$here/$probe" "$pid" "$tid" > waits.txt 2>wait-errors || status=$?
+    [[ $status == 0 || $status == 124 ]] && grep -q "$marker" waits.txt || exit 1
     ;;
 sched)
     perf record -o sched.data "${target[@]}" -e sched:sched_switch -e syscalls:sys_enter_futex \
@@ -51,6 +58,8 @@ spe)
     [[ -d /sys/bus/event_source/devices/arm_spe_0 ]] || { echo "No arm_spe_0" >&2; exit 2; }
     perf record -o spe.data -e "${ROW_SPE_EVENT:-arm_spe_0//}" "${target[@]}" -- sleep "$seconds"
     perf report --stdio -i spe.data --percent-limit 0.5 > spe.txt
+    perf script -G -i spe.data -F event,ip,sym,symoff,dso |
+        "${PYTHON:-python3}" -B "$here/profile_samples.py" > samples.json
     ;;
 *) exit 2 ;;
 esac

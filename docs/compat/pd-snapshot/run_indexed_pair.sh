@@ -33,7 +33,7 @@ case "$axis" in
         elif [[ $axis == depth ]]; then
             [[ $candidate =~ ^[1-4]$ && $candidate != "$depth" ]] || exit 2
         elif [[ $axis == events ]]; then
-            [[ $candidate =~ ^[0-2]$ && $candidate != "$events" ]] || exit 2
+            [[ $candidate =~ ^[0-3]$ && $candidate != "$events" ]] || exit 2
         else
             [[ $candidate =~ ^[01]$ && $candidate != "$metrics" ]] || exit 2
         fi ;;

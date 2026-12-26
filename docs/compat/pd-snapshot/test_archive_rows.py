@@ -28,3 +28,20 @@ class ArchiveTest(unittest.TestCase):
         result = report({(1, 1): a, (2, 1): a}, {(1, 1): b, (2, 2): b}, 20)
         self.assertEqual((result["born"], result["exited"], result["matched"]), (1, 1, 1))
         self.assertEqual(result["threads"][0]["runqueue_ns"], 5)
+
+    def test_sample_offset_and_unresolved_denominator(self):
+        from profile_samples import summarize
+        data = summarize(["cycles:u: 7fff1234 foo(int)+0x24 (/tmp/app)"] * 3 +
+                         ["cycles:u: 77 [unknown] ([unknown])", "bad record"])
+        self.assertEqual(data["events"], {"cycles:u": 4})
+        self.assertEqual((data["malformed"], data["unresolved"]), (1, 1))
+        hot = data["instructions"][0]
+        self.assertEqual((hot["module"], hot["offset"], hot["fraction"]), ("app", "0x24", .75))
+        self.assertNotIn("7fff", str(data))
+        with self.assertRaises(ValueError):
+            summarize([])
+
+    def test_rejects_different_source_pages_before_amortization(self):
+        runs = {k: dict(lifecycle=dict(input_sha256=k)) for k in ["a", "b"]}
+        with self.assertRaisesRegex(ValueError, "mismatched source"):
+            list(reduce_run(dict(runs=runs, by_shape=dict.fromkeys(range(6))), "ab", True))
