@@ -1,14 +1,14 @@
-# 现场 Agent 接续任务 · B089 单批多 Jetty、并行 READ 与大页
+# 现场 Agent 接续任务 · B089 物理拓扑、负载均衡与稀疏 READ
 
-请在授权测试环境独立完成部署、正确性验收、性能对照、系统剖析、现场源码优化、多轮回归和本地归档。**仅使用 HTTPS，仅拉取构建运行 DataSystem B089。禁止下载或测试 DataSystem 主线。禁止外传文件、日志、代码、补丁，禁止 push。** 等待正在进行的 `b089-urma-bandwidth-full.md` 完成并归档，复用同一现场会话和双机知识，绝不打断旧实验。新会话按本文从头执行。新建独立检出、命名空间与结果目录，旧结果与二进制只读。仅操作授权的测试实例和合成 KV，不调整共享主机全局策略、驱动或其他租户。
+请在授权测试环境独立完成部署、正确性验收、性能对照、系统剖析、现场源码优化、多轮回归和本地归档。**仅使用 HTTPS，仅拉取构建运行 DataSystem B089。禁止下载或测试 DataSystem 主线。禁止外传文件、日志、代码、补丁，禁止 push。** 上一轮带宽记录已返回，复用原会话的双机知识，先冻结已有结果。新会话按本文从头执行。新建独立检出、命名空间与结果目录，旧结果与二进制只读。仅操作授权的测试实例和合成 KV，不调整共享主机全局策略、驱动或其他租户。
 
 ## 0　先看结论和执行顺序
 
-目标是本地 DRAM 容量不足时保障长上下文高并发。A 运行推理侧 D 和本地 Worker，B Worker 管理远端历史。使用 staged，Lab 只做测试。禁止独立 owner、issuer 服务。D 直读仅限批准的单一可信域。保留 Worker 代理路径和拒绝直读的对照。先读 [单批多队列](pd-jetty.md)、[KVAF 和大页](kvaf-jetty.md)、[URMA 带宽设计](pd-bandwidth.md)、[原生 WRITE 对照](native-write-reference.md)，再读新源码中的 `docs/compat/native-read/pd-c0ae-results.md` 和 `docs/compat/pd-snapshot/ROWS.md`。
+目标是本地 DRAM 容量不足时保障长上下文高并发。A 运行推理侧 D 和本地 Worker，B Worker 管理远端历史。使用 staged，Lab 只做测试。禁止独立 owner、issuer 服务。D 直读仅限批准的单一可信域。保留 Worker 代理路径和拒绝直读的对照。先看[带宽复算](bw-review.md)、[并行提交](bw-control.md)、[双端验收](bw-topology.md)与[链尾顺序](bw-order-audit.md)。再读 [单批多队列](pd-jetty.md)、[KVAF 和大页](kvaf-jetty.md)、[URMA 带宽设计](pd-bandwidth.md)、[原生 WRITE 对照](native-write-reference.md)，再读新源码中的 `docs/compat/native-read/pd-c0ae-results.md` 和 `docs/compat/pd-snapshot/ROWS.md`。
 
-上次 B089 `c0ae69522cac`，原生页+模式 0 对交错页+模式 2，代理 indexed 4×64 的 AB / BA 为 p50 1140→653 / 1155→640 µs，p99 1314→1003 / 1337→995 µs。直读交错页模式 2 另一组 p50 442 / 427，p99 528 / 509。原生页 512 WR 的带时间戳诊断中，A 模式 2 登记 178、回收 214 µs。D 模式 0 回收 201、pending 141 µs。不能把 wait 当硬件耗时，也不能将原生页和交错页的成本混算。以上是历史参考，本轮必须重建同版配对。
+早期 B089 `c0ae69522cac`，原生页+模式 0 对交错页+模式 2，代理 indexed 4×64 的 AB / BA 为 p50 1140→653 / 1155→640 µs，p99 1314→1003 / 1337→995 µs。直读交错页模式 2 另一组 p50 442 / 427，p99 528 / 509。原生页 512 WR 的带时间戳诊断中，A 模式 2 登记 178、回收 214 µs。D 模式 0 回收 201、pending 141 µs。不能把 wait 当硬件耗时，也不能将原生页和交错页的成本混算。以上是历史参考，本轮必须重建同版配对。
 
-**执行顺序为第 1、2 节 → 第 2J 节 → 第 4、5、6 节。第 2J 节为本轮主任务。** 先核对上轮交付清单。后文 2BW、2A、3 系列保留完整操作方法，只补测未完成、失效或本轮需要的对照。先完成单调用、多队列和真实框架验证，再按资源推进大页、容量和独立流。出现阻塞记录原因并推进独立项。所有正式结果使用独立新标签，上一轮完成前不可变更其服务、环境和工作树。
+**执行顺序为第 1、2 节 → 第 2C 节，配合 2J → 第 4、5、6 节。第 2C 节为本轮主任务。** 先核对上轮交付清单。后文 2BW、2A、3 系列保留完整操作方法，只补测未完成、失效或本轮需要的对照。先完成单调用、多队列和真实框架验证，再按资源推进大页、容量和独立流。出现阻塞记录原因并推进独立项。所有正式结果使用独立新标签，上一轮完成前不可变更其服务、环境和工作树。
 
 ## 1　固定版本，隔离部署
 
@@ -120,12 +120,90 @@ fi
 
 每次换配置使用新后缀。先验未授权和禁池的明确拒绝，再在隔离 B 启用授权后重跑完整三组。需要 `native_read_trusted=true` 的配置仅由脚本为获批 Client 生成。不要让未批准路径悄悄走 off。故障测试不要只调小窗口。至少连续访问超过窗口容量的不同键，确认 rotations 和 releases 增加，再读第一批键并核对重新绑定。检查 probe 热 3 批数据 1,752 B，Client 热提交 0 RPC，worker 共 3 次。双进程探针使用四个独立私有域，P 完成 `finish_request` 后 D 才开始访问。冷批单列，热 128 批应有 1,024 个区间、299,008 B，授权窗口足够时热 bind=0，worker RPC=128、client=0。每批逐字节校验，完成数与 WR 一致。此探针同机两个 Python 进程连接真实双 Worker，无 GPU。
 
-## 2J　主实验　让一次 SDK 调用使用多个发送 Jetty
+## 2C　本轮必做的带宽和时延对照
+
+### 2C.1　冻结证据，识别可用路径
+
+1. 复用上次双机知识和获准服务配置。上轮 B089 9acaef6a3、onload_tests f880c54ae 的 65 组应用与 17 组裸测已经返回。先看[复算](bw-review.md)。若现场保留原始窗口，补充 jfs1024-d1/dp8、dir-sp0/1-d1、cq-off/on、双设备首错的原始参数和进程库版本。旧 accepted 补丁混入了 ChainTailCqe 片段，不在新版本重放。此轮构建已独立实现三种轮询策略。
+2. 严格按[双端拓扑](bw-topology.md)第 3 至 5 节采集和校准。建立成员设备、EID 下标、IODie、物理端口、peer、NUMA、速率和计数器对应关系。每条链路单独做双向 READ / WRITE 与内容验收，再同时发流。记录孤立端点、共享端口和瓶颈链路。先测物理单口，再测 standalone、active_backup、BALANCE、独立双设备和所有可达独立口。启动成功、双 Jetty 或两条逻辑 rail 均不能验收多口。缺计数时保留能力边界，继续其他组。
+3. 分别测 584 B、7592 B、64 KiB、2 MiB。584 B 先固定 Q=1 扫链长 1/8/16/32，再在同一裸口、同一链长比较 Q=1 与 Q=L。大消息和软件 bond 固定 Q=1。总迭代与字节配平，按实际返回的 JFS/JFC 深度、J=1/2/4/8 和每队列在途量扫描。进一步区分同核多队列、不同核多队列、独立进程。至少测单向与双向各一组，不把双向和当单向容量。对长时间发流使用真实交叠时间和双端同一窗口。对工具未返回完整结束状态的多流组整组标无效。
+4. 使用[链尾探针](bw-order-audit.md)的 plain / ordered / tail。仅限裸 UDMA、独占物理 SQ、合成数据及专用进程。逐行核对内容、保护区、状态、超时与实际 CQE 数量。普通链对有序链测栅栏成本，有序链对有序尾通知测节省。失败停止该组并保留证据。缺少单项错误传播与回收保证，禁止在 DS 或软件 bond 上省略通知。
+
+### 2C.2　同一 SDK 调用的多口实验
+
+先按第 2J.2 节首个代码块定义环境、jetty_run、short 和 large，基线先用单设备。各组改动在实际发起端启动前设置并重建相关会话。A 代理修改 A Worker，受信直读修改 D，B 按本端设备配对。每组核对真实加载库、requested_ctp_priority、actual_priority、URMA_RAILS、URMA_POLL_CONFIG 及指标。配置 `--urma_event_mode=false` 后再用轮询开关。只在诊断时打开日志和计数。任何设置失效均标记失败并定位。
+
+```bash
+export DS_NATIVE_READ_EVENTS=3 DS_NATIVE_READ_CHAIN=32 DS_NATIVE_READ_PIPELINE=8
+export DS_NATIVE_READ_JFS_DEPTH=1024 DS_URMA_POLL_SPIN=0 DS_URMA_POLL_STATS=0
+export DS_URMA_STRICT_DEVICE=1 DS_NATIVE_READ_ORDERED=0 DS_NATIVE_READ_RAIL_PARALLEL=0
+unset DS_NATIVE_READ_CHAIN_CQE DS_URMA_BALANCE_LEVEL DS_URMA_MIN_ACTIVE_PORTS DS_URMA_REQUIRE_BALANCE
+unset DS_HISPARSE_UDMA_RAILS DS_HISPARSE_CLIENT_UDMA_RAILS
+# A、B、D 分别选择本端已通过校准的物理设备及索引
+export DS_UB_DEV_NAME="${P0:?}" DS_UB_DEV_EID="${E0:?}"
+# 重建和准入后运行
+jetty_run base-p0-w worker 64 "${short[@]}" --require-single-call
+if (( ${#trusted[@]} )); then jetty_run base-p0-d client 64 "${short[@]}" --require-single-call; fi
+```
+
+- 物理口分别跑单口组。按 2J 执行同一连接的多 Jetty 矩阵。相同 J、深度、核数和预热条件下单变量切换 EVENTS=2/3、POLL_SPIN=0/1/2，模式 2 扫 4/16/32/64 µs，轮询取数上限 DS_URMA_POLL_BATCH 取默认、8、16，裸口另试 32/64。用 DS_URMA_POLL_CPUS 指定每路一个可用核并验 pin_ok。额外对比 DS_NATIVE_READ_ORDERED=0/1，仍收齐每项。对 4×64 的链 32 只有八次应用 post，不能因提高到深度 64 就声称并发 64。利用 8192 行提高在途压力。
+- bond 先关闭 ORDERED，清除两类显式设备列表。按下例在双端切换实际设备及层次。先验证配置受理、已启用/活跃成员，再根据计数验收。若 fail-fast，保存具体失败点和单口恢复，不得去掉检查后计为成功。
+
+```bash
+export DS_UB_DEV_NAME="${BOND:?}" DS_UB_DEV_EID="${EB:?}"
+export DS_URMA_REQUIRE_BALANCE=1 DS_URMA_MIN_ACTIVE_PORTS=2 DS_URMA_BALANCE_LEVEL=iodie
+export DS_NATIVE_READ_JETTIES=1 DS_NATIVE_READ_SUBMITTERS=1 DS_NATIVE_READ_ORDERED=0
+# 两端重建后运行，第二组改为 port，重建并改名。两个层次各测 J=1/2/4
+jetty_run bond-iodie-w worker 64 "${short[@]}" --require-single-call
+```
+
+显式设备组必须给所有参与方使用同顺序、对应可达的本地设备对。按各自权限在 Worker 和直读进程中设置相应变量。先完成每一条单路握手，再组合，失败从设备选择、CTP、导入、对端实例、JFR、注册范围和首个状态逐层定位。先测试单线程交错，随后固定每路 1 个 Jetty、每路相同深度，用 2 个原生提交者。仍只有一个 Python 调用者。
+
+```bash
+unset DS_URMA_BALANCE_LEVEL DS_URMA_MIN_ACTIVE_PORTS DS_URMA_REQUIRE_BALANCE DS_URMA_POLL_CPUS
+export DS_HISPARSE_UDMA_RAILS="${P0:?}:${E0:?},${P1:?}:${E1:?}"
+export DS_HISPARSE_CLIENT_UDMA_RAILS="$DS_HISPARSE_UDMA_RAILS"
+export DS_NATIVE_READ_JETTIES=1 DS_NATIVE_READ_SUBMITTERS=1 DS_NATIVE_READ_RAIL_PARALLEL=0
+# 双端重建
+jetty_run rails-s1-w worker 64 "${short[@]}" --require-rails 2 --require-single-call
+export DS_NATIVE_READ_SUBMITTERS=2 DS_NATIVE_READ_RAIL_PARALLEL=1
+# 重建 A，受信直读另以新 D 执行。要求实际并行证据
+jetty_run rails-s2-w worker 64 "${short[@]}" --require-rails 2 --require-single-call --require-parallel
+if (( ${#trusted[@]} )); then
+    jetty_run rails-s2-d client 64 "${large[@]}" --require-rails 2 --require-single-call --require-parallel
+fi
+```
+
+对代理和获批的直读分别配齐单口、bond 与显式设备的同形状 A/B。--require-parallel 要求计时区至少一次 C++ post 重叠。另以 parallel_overlap_groups 除以原生调用次数，统计有重叠的调用比例。--require-rails 2 只校验逻辑流量。对更小 payload 允许只选择一路，单独关闭跨路强制检查。增加小请求、4×64、同一调用 8192 行、逻辑 65536 行拆分，按等总额度和每路满额度各测。与同向 RPC WRITE 对照时重置 READ 并行、ORDERED、队列与 TRACE 开关，按 2BW 的 WRITE 组独立执行。复核远端 SELECT、SGE 数、门铃、B CPU、RPC 往返和 ACK。
+
+### 2C.3　同步取证与持续负载
+
+另开诊断组。用 --cycle-windows K 轮换预生成输入，先用 4 组，再以默认新输入复验。K≤64，标记数据≤128 MiB/进程。两种轨迹分开，保持唯一行数、总字节和访问距离可解释。按试跑校准 windows、burst 和 bins。下面例子为 D 端单进程的连续组，使用第 2 节的 CONFIG 和授权数组。A、B 分别在独立终端运行拓扑指南的 sample，给三者相同的 START，留足准入、建连和预热，最长提前 300 秒。至少提前一整个采样段加 0.15 秒完成预热。实际触发在 START 后 0.1 秒，最后一个活动区间结束前 0.1 秒须结束。工具会等到空闲尾段之后才退休。窗口不合适重新校准。
+
+```bash
+: "${START:?future epoch}" "${TAG:?new trial name}"
+proof=()
+if [[ ${DS_NATIVE_READ_RAIL_PARALLEL:-0} == 1 ]]; then proof=(--require-rails 2 --require-parallel); fi
+if (( ${#trusted[@]} )); then
+    python -B "$PD/indexed_bandwidth.py" --config "$CONFIG" --mode client "${trusted[@]}" \
+      --transport read --layout interleaved --requests 4 --rows 64 --pages 128 --pattern scatter \
+      --processes 1 --submitters 1 --schedule batches --burst 8 --windows 512 --warmup 4 \
+      --cycle-windows 4 --capture-at "$START" --bins 8 --bin-seconds 1 "${proof[@]}" --output "$RUN/$TAG.json"
+    python -B "$PD/compare_bandwidth.py" "$RUN/$TAG.json"
+fi
+```
+
+1. 将上述连续组切换至 worker 并去掉信任参数。另测 2/4/8 个 D 进程，给共同窗口数和起点偏斜。分别报告 SDK 活跃窗口 GBps、包含校验和间隙的 series_GBps、duty_cycle、每秒 WR 和实际物理口占比。A/B 净字节需双端校准、空闲扣除和有效时窗。只有包数时只报告活动。若时钟或计数不可用，结论必须保留未知。
+2. 回到单调用组比较分段 p50/p95/p99、最慢 1% 和调度轨迹。仅诊断组开 DS_URMA_POLL_STATS=1、DS_NATIVE_READ_TRACE=1，分离 post、首/末 CQE、分发、通知、等待与归还。按进程、rail 和线程用 `urma_topology.py poll` 核算累计计数差，核对 poll_errors、空轮询率、满批率、CQE/次、睡眠时长与线程 CPU。不要将 posted 当作 WR 数。分开保存 A、B、D 各线程 CPU、RSS、页型及 NUMA，采样组和无探针组配对量化扰动。
+3. 按第 5、6 节对最优组和对照组执行 perf stat/record/report/annotate、Arm SPE、BPF 或 ftrace。分别检查每百万 WR 的 cycles、instructions、cache miss、访存及 TLB、锁所在缓存行、futex 和其他系统调用、调度唤醒到运行、线程迁移、CPU 亲和性与 NUMA。定位 bondp 调度、锁、udma 编码、实际物理 post、CQ 回收和通知热点，必要时只在诊断构建增加分线程计数。用 UMMU 事件验证大页假设。工具或权限不足写明缺失，禁止推算热点。
+4. 自主迭代至少三个可证伪假设。优先修复多口首错，随后比较链聚合、并发提交、完成分发和核占用。每轮只改一项，记录依据、反例、正确性/异常测试、配对复测和回滚决定。保留最优版，干净检出重放补丁，并以未参与调参的输入复测。正式候选遵循 2J.3 及 4–6 节，覆盖 10 GiB、异常会话、跨路部分提交和迟到完成、真实框架及 CUDA。仅在现场本地保留脱敏文本归档，最多 50 个文件，每文件最多 5000 行。禁止外传、推送及归档二进制。
+
+## 2J　配套实验　让一次 SDK 调用使用多个发送 Jetty
 
 ### 2J.1　交接与单队列回归
 
-1. 等待上一轮完整归档，先看第 2BW 节的历史完成表。记录最好的原生 READ、RPC WRITE、裸口、bonding、显式设备、事件模式、链长、深度、页型、可用 NUMA 和测试未通过原因。冻结未经修改的旧版与获益补丁版，不能把未重放的现场补丁归入本次源码。现场仓库无输出权限，允许在新的本地检出修改、编译和生成文本补丁。
-2. 使用第 1、2 节的全新 B089 检出，检查 `4f1737a395770e6aea966298711f3a1460180bd8` 和实际加载库。按上轮相同条件做旧版与本版 J=1、S=1 的短对照。若旧集群不可用，记录历史差异，随后的配对仍以本版 J=1、S=1 为准。预热和旧的失败组不能混入正式计时。
+1. 核对上一轮归档和第 2BW 节的早期历史表。记录最好的原生 READ、RPC WRITE、裸口、bonding、显式设备、事件模式、链长、深度、页型、可用 NUMA 和测试未通过原因。冻结未经修改的旧版与获益补丁版，不能把未重放的现场补丁归入本次源码。现场仓库无输出权限，允许在新的本地检出修改、编译和生成文本补丁。
+2. 使用第 1、2 节的全新 B089 检出，检查 `990cbd36ef9ce98b84ccf19a549b840106841477` 和实际加载库。按上轮相同条件做旧版与本版 J=1、S=1 的短对照。若旧集群不可用，记录历史差异，随后的配对仍以本版 J=1、S=1 为准。预热和旧的失败组不能混入正式计时。
 3. 用第 2BW.1 节确认 RM、实际 JFS/JFC 深度和物理口统计。未获授权不要改变共享设备设置。先单裸口，再同一 bonding 设备，最后在已有独立可达路径上补显式双设备。多 Jetty 需要 RM，资源不足或 RC 应明确失败。记录预绑定、首批、稳态、销毁重建分别用了多少时间和内存。禁止仅改 D 的环境推断 A 已生效。
 
 ### 2J.2　先隔离队列数，再隔离 CPU 并发
@@ -218,7 +296,7 @@ python -B "$PD/hugepage_probe.py" --process A="$A_PID" --process D="$D_PID" --po
 
 ## 2BW　补测与对照　并发 READ、实际多口和聚合 WRITE
 
-固定 B089 `4f1737a395770e6aea966298711f3a1460180bd8`。第 1、2 节通过后执行。脚本以同一真实 SDK 会话读取双机合成 KV，计时边界为最早一次 acquire 进入至最后一次返回。内容检查、释放及 P/D 准入另计。它不模拟 GPU 并发或模型时延。最终候选须回到第 4 节验证框架和 CUDA。上轮交错 4×64 单批有效 READ 约 0.42–0.45 GB/s，缺少端口计数，严禁当作物理带宽基线。
+固定 B089 `990cbd36ef9ce98b84ccf19a549b840106841477`。第 1、2 节通过后执行。脚本以同一真实 SDK 会话读取双机合成 KV，计时边界为最早一次 acquire 进入至最后一次返回。内容检查、释放及 P/D 准入另计。它不模拟 GPU 并发或模型时延。最终候选须回到第 4 节验证框架和 CUDA。上轮交错 4×64 单批有效 READ 约 0.42–0.45 GB/s，缺少端口计数，严禁当作物理带宽基线。
 
 ### 2BW.1　确认设备、注册和原生上限
 

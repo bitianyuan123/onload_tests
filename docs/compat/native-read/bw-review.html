@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B089 带宽回放复核与争议定位</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw-review-0">1　哪些结果可以复用</a><a class="section" href="#bw-review-1">2　裸设备速率与链路上限</a><a class="section" href="#bw-review-2">3　应用分母与 CPU 成本</a><a class="section" href="#bw-review-3">4　拓扑和提交路径的源码差异</a><a class="section" href="#bw-review-4">5　链尾 CQE 与轮询补丁的证据</a><a class="section" href="#bw-review-5">6　如何比较小包方案</a></nav><article><section id="bw-review"><h1>B089 带宽回放复核与争议定位</h1>
+<h2 id="bw-review-0">1　哪些结果可以复用</h2>
+<p>现场运行的是 DataSystem <code>9acaef6a3</code>。本文引用 <code>delivery-b089-bw.log</code> 中的行号和实验标签。此轮没有运行后续同会话多 Jetty 版本。数据可以支持优化轮询、继续比较链长和队列额度。尚未证明主机已经达到小包上限、两口已经负载均衡、CPU 可以排除或链尾 CQE 在所有模式下都无收益。</p>
+<pre><code class="language-bash">python3 -B audit_bw.py /path/to/delivery-b089-bw.log
+</code></pre>
+<p>审计脚本只解析原文中的 JSONL，不执行其中的程序、命令或补丁。原文件 SHA-256 为 <code>13d54dd3a1862c192994e7ce7163bdc38facf4a6b62b4f51302dd91c7e48f138</code>。统一换行后用脚本的 <code>same_source_after_lf_normalization</code> 核对。报告中的吞吐为十进制 GB/s。</p>
+<ul>
+<li>第 81–255 行有 175 条摘要，包括 65 个顶层结果和 110 个子进程明细。顶层结果中单进程 45 条，2、4、8 进程分别 1、11、8 条。各多进程组的 bytes、WR、post、completed、原生调用数和 D 进程 CPU 总量均能由子项复算。顶层合计 18,568,291 个 WR，完成数相符。这个总数只用于检查摘要，包含不同负载和轮次。</li>
+<li>工具 <code>indexed_bandwidth.py::measure/synchronized_totals</code> 按每个窗口最早进入至最晚退出计算吞吐，窗口内逐计划计时，结束后核验内容并归还窗口。分母不含完整 admission、GPU、attention 和模型调度。多进程汇总采用共同墙钟，不能把子进程 GB/s 相加。交付摘要没有每个窗口的起止时间、重叠、轨迹摘要和端口差值，无法独立重建 p99、采样误差或实际并发分布。</li>
+<li>归档程序第 61 行附近对普通字典输出默认填 1 个进程，现场说明后来依据标签补充。脚本同时核验每组的子项数。聚合程序第 72–76 行对每个裸测日志只取第一个匹配的数值行，缺少参数回显和失败码。下轮应保存每个窗口和完整的工具参数、退出状态及有效数据行。</li>
+</ul>
+<h2 id="bw-review-1">2　裸设备速率与链路上限</h2>
+<p>本地 B089 配套的 UMDK 25.12.0 源包中，<code>src/urma/tools/urma_perftest/perftest_parameters.h:94,99</code> 定义百万消息使用 10⁶、带宽分母使用 2²⁰。<code>perftest_run_test.c:37,2527–2528</code> 标题写 MB/sec，实际为 MiB/s。第 419–435 行全部 17 条记录均满足下式，误差在两个显示字段的舍入范围内。</p>
+<pre><code class="language-text">GB/s = BW_average × 1,048,576 / 1,000,000,000
+     ≈ MsgRate_Mpps × bytes / 1,000
+</code></pre>
+<div class="table"><table>
+<thead>
+<tr>
+<th>原始标签</th>
+<th style="text-align:right">消息</th>
+<th style="text-align:right">重算 GB/s</th>
+<th>解读</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>read2m-p0 / p1</td>
+<td style="text-align:right">2 MiB</td>
+<td style="text-align:right">47.326 / 47.320</td>
+<td>若单口 400 Gbit/s，约为名义值的 94.6%</td>
+</tr>
+<tr>
+<td>read2m-dual0 / dual1</td>
+<td style="text-align:right">2 MiB</td>
+<td style="text-align:right">27.609 / 29.626</td>
+<td>数值和 57.235，缺共同窗口</td>
+</tr>
+<tr>
+<td>quad-port* 四条</td>
+<td style="text-align:right">2 MiB</td>
+<td style="text-align:right">16.241、16.285、16.435、17.142</td>
+<td>数值和 66.103，无法确认每流重叠程度</td>
+</tr>
+<tr>
+<td>dual2-1 / dual3-0</td>
+<td style="text-align:right">2 MiB</td>
+<td style="text-align:right">47.321 / 47.143</td>
+<td>两轮分别只保留一路，不能拼成一轮</td>
+</tr>
+<tr>
+<td>read584-p0</td>
+<td style="text-align:right">584 B</td>
+<td style="text-align:right">1.011</td>
+<td>1.731 M WR/s</td>
+</tr>
+<tr>
+<td>read584-l16Q16 / l32Q32</td>
+<td style="text-align:right">584 B</td>
+<td style="text-align:right">9.798 / 9.856</td>
+<td>16.777 / 16.876 M WR/s</td>
+</tr>
+<tr>
+<td>m584-* 三条</td>
+<td style="text-align:right">584 B</td>
+<td style="text-align:right">9.415、9.265、13.274</td>
+<td>速率数值和 54.716 M WR/s，即 31.954 GB/s。第 462 行的 32.4 M WR/s 与字节不符</td>
+</tr>
+<tr>
+<td>read7592</td>
+<td style="text-align:right">7,592 B</td>
+<td style="text-align:right">13.578</td>
+<td>连续大消息，缺少多 SGE 正确性证据</td>
+</tr>
+</tbody>
+</table>
+</div><p><strong>不能把上述多流数值和定为物理上限。</strong> 每流用时不同，即使起始同步，整批有效吞吐也应以最早开始到最后完成为分母。若只有两个跨机可达的 400 Gbit/s 口，单向名义上限为 100 GB/s；要支持 200 GB/s 判断，需证实两端有至少 1.6 Tbit/s 独立单向可达容量。需按主机、物理口、路由、成员关系和方向去重，区分通道、EID、设备、逻辑 bond、独立链路。</p>
+<p>B089 <code>perftest_parameters.c:280–282,1093–1109,1138–1163</code> 及对应头文件第 37、40 行中，默认列表长度为 1、CQ moderation 为 100，受 JFS 深度约束。仅当列表长度大于 1 时才要求它为 Q 的整数倍。未保存参数回显时不能将 <code>read584-p0</code> 推定为 Q=1。列表长度 16 的结果相对首组快 9.69 倍，同时改变了 post 列表和完成策略。大消息超过 8,192 B 且 Q&gt;1 时该工具还可能给出计量警告。应显式比较 <code>-l 1 -Q 1</code>、<code>-l 16 -Q 1</code>、<code>-l 16 -Q 16</code>、<code>-l 32 -Q 1</code>、<code>-l 32 -Q 32</code>。大块基准先固定 Q=1。记录 JFS 深度、Jetty 数、CTP、页型及两端的参数回显。未确认顺序语义前只在支持的独立工具上探索 Q&gt;1，不以工具发流成功替代应用读正确性验收。</p>
+<h2 id="bw-review-2">3　应用分母与 CPU 成本</h2>
+<p><code>indexed_bandwidth.py::plans</code> 会按每计划行数、父对象区间上限和 split 策略切成多个调用。表中的批次时延是对应逻辑批的墙钟分位数，<code>batches</code> 计数指原生调用。两者不总相等。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>标签</th>
+<th>执行方式</th>
+<th style="text-align:right">GB/s</th>
+<th style="text-align:right">批次 p50 / p99 µs</th>
+<th style="text-align:right">D CPU µs/原生调用</th>
+<th style="text-align:right">WR/原生调用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>a1b</td>
+<td>A 代理，单线程，初始组</td>
+<td style="text-align:right">0.255</td>
+<td style="text-align:right">580 / 747</td>
+<td style="text-align:right">168.3</td>
+<td style="text-align:right">256</td>
+</tr>
+<tr>
+<td>b8</td>
+<td>A 代理，8 线程，初始组</td>
+<td style="text-align:right">0.644</td>
+<td style="text-align:right">1425 / 1992</td>
+<td style="text-align:right">257.1</td>
+<td style="text-align:right">256</td>
+</tr>
+<tr>
+<td>spin-p4-on</td>
+<td>A 代理，4 进程</td>
+<td style="text-align:right">1.148</td>
+<td style="text-align:right">471 / 734</td>
+<td style="text-align:right">184.7</td>
+<td style="text-align:right">256</td>
+</tr>
+<tr>
+<td>dir-sp0-d1</td>
+<td>D 直读，单线程，原轮询</td>
+<td style="text-align:right">0.506</td>
+<td style="text-align:right">287 / 367</td>
+<td style="text-align:right">163.5</td>
+<td style="text-align:right">256</td>
+</tr>
+<tr>
+<td>dir-sp1-d1</td>
+<td>D 直读，单线程，自旋</td>
+<td style="text-align:right">0.855</td>
+<td style="text-align:right">177 / 247</td>
+<td style="text-align:right">216.3</td>
+<td style="text-align:right">256</td>
+</tr>
+<tr>
+<td>jfs1024-d1</td>
+<td>D 直读，单线程，链 32</td>
+<td style="text-align:right">1.149</td>
+<td style="text-align:right">125 / 191</td>
+<td style="text-align:right">137.1</td>
+<td style="text-align:right">256</td>
+</tr>
+<tr>
+<td>jfs1024-dp8</td>
+<td>D 直读，8 进程，链 32</td>
+<td style="text-align:right">7.532</td>
+<td style="text-align:right">133 / 235</td>
+<td style="text-align:right">152.8</td>
+<td style="text-align:right">256</td>
+</tr>
+<tr>
+<td>jfs8192-dp8</td>
+<td>D 直读，8 进程，链 32</td>
+<td style="text-align:right">6.728</td>
+<td style="text-align:right">134 / 267</td>
+<td style="text-align:right">161.2</td>
+<td style="text-align:right">256</td>
+</tr>
+<tr>
+<td>contig-dp8</td>
+<td>D 直读，8 进程，连续</td>
+<td style="text-align:right">33.579</td>
+<td style="text-align:right">2050 / 2820</td>
+<td style="text-align:right">516.0</td>
+<td style="text-align:right">1.992</td>
+</tr>
+<tr>
+<td>mix-dp8</td>
+<td>D 直读，8 进程，混合</td>
+<td style="text-align:right">14.924</td>
+<td style="text-align:right">4210 / 4912</td>
+<td style="text-align:right">114.0</td>
+<td style="text-align:right">117.352</td>
+</tr>
+</tbody>
+</table>
+</div><ul>
+<li>4×64 离散行每批 149,504 B，最佳单进程速率 1.968 M WR/s，8 进程合计 12.897 M WR/s。单流同消息尺寸工具参考 16.777 M WR/s，对应 256 行约 15.26 µs 的连续发流摊销。单进程 SDK 的 124.61 µs 包含表查找、编排、提交与同步，不能把两种口径的差值全部归给设备或 CQ。8 进程会复制发送、轮询和连接资源，不能外推到一个推理 Worker。200 GB/s、584 B 单行单 WR 理论需 342.5 M WR/s，100 GB/s 需 171.2 M WR/s，不能据一次探针证明整机达不到其中任一值。</li>
+<li>第 626–633 行把连续负载的单次调用当成一个完整请求批。<code>contig-dp8</code> 有 2,449,473,536 B、1,024 次调用、2,040 WR。每个逻辑批为 4×4,096×584 = 9,568,256 B，合计 256 批，每批 4 次调用、7.969 WR。混合组每次调用约 239,951 B、117.352 WR，去重和切分改变了字节及调用次数，不能拿这两个数代表一整个逻辑批。</li>
+<li>第 643–653 行的连续组为 4.031 WR/调用、275 µs。离散 <code>on-b1</code> 为 256 WR、496 µs，差 221 µs，且 on 标签可能包含链尾实验。不能从这两组推出 WR 数无关。<code>hot-b1</code> 为 64 WR、37,376 B，去重后发出的有效字节是离散组的 1/4。构造冷热对照应保持唯一行数、相邻性、WR 数、payload 相同，只变访存重用距离和工作集。</li>
+<li>单线程直读开启自旋后 D 进程 CPU 总时间增加 32.3%，吞吐提高 69.1%，p99 降低 32.6%。代理单提交两轮吞吐提高 27.9% / 36.0%，p99 降低 6.1% / 19.6%。代理八提交吞吐提高 12.1% / 9.4%。D 端 CPU 不代表 A Worker，直读还包含本地 CQ 线程。CPU 采样窗口包含线程屏障和返回调度，略宽于 SDK wall，不能直接从总量推算某线程占用。</li>
+<li><code>jfs1024-dp8</code> 的 D 进程合计 CPU 时间与共同墙钟之比为 7.70，单进程 <code>jfs1024-d1</code> 为 1.05。代理 <code>b8</code> 的 D 进程为 1.11。现场的 A Worker 21% 和 D 低于 8% 没有对应测量区间及逐线程原始数据。低全机平均利用率不能排除单线程串行、抢占、轮询或单核热点。</li>
+<li>256 个 WR、每链 32 个时，单次计划最多 8 个非空 post。深度 16、32 和 64 均已足以覆盖这些链。若单 SQ 初始 256 只按 75% 接纳，192 个名额会使整批等待额度。1024 可容纳；继续提高到 8192 的一次配对吞吐下降 10.7%、p99 上升 14.0%，当前证据不足以把 1024 定为通用最优。复验需要实际创建深度、使用峰值、共享 JFC、信用停顿和 WQEBB 消耗。</li>
+</ul>
+<h2 id="bw-review-3">4　拓扑和提交路径的源码差异</h2>
+<p>下面的资料分两套。B089 采用应用提交 <code>9acaef6a3</code> 与本地配套的 25.12.0 源包，后者 <code>bondp_datapath.c</code> 的 SHA-256 前缀为 <code>4df6dced96bf</code>。对照的是工作区 UMDK <code>cc31636d</code> 与 DS 主线兼容分支 <code>f46915b18</code>。现场需核验实际加载的 liburma、provider 和工具版本，不能由 DS 版本推定 UMDK 行为。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>层次</th>
+<th>已核对的源码</th>
+<th>对实验的影响</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>设备选择</td>
+<td>B089 <code>common/rdma/urma_manager.cpp</code> 的 <code>GetUrmaDeviceName → UrmaGetEffectiveDevice</code> 按前缀找设备，未找到可回退到第一个 bonding。未显式设 EID 时默认索引 0</td>
+<td>保存实际选中设备、eid_index、模式和 provider 结果。单口对照若回退或选错设备则作废</td>
+</tr>
+<tr>
+<td>CTP 优先级</td>
+<td><code>9acaef6a3</code> 的 <code>urma_resource.cpp:582–583</code> 写 <code>jettyPriority_</code>，第 272 行创建 Jetty 时读 <code>GetJfsPriority()</code>，其字段 <code>jfsPriority_</code> 在头文件第 797 行初始化为 0，未见赋值。主线第 432 行使用 <code>GetJettyPriority()</code>。B089 工具 <code>perftest_resources.c:188–215,509</code> 依据 CTP/RTP 选择并传入 priority</td>
+<td>现场必须加 <code>--ctp</code> 才能发流，应比对实际 Jetty priority 与设备表。代码错配可确认，缺失失败栈使其与现场双口代理失败的因果关系仍待查</td>
+</tr>
+<tr>
+<td>bonding 策略</td>
+<td>B089 <code>UrmaContext::ChangeBondingBalanceMode</code> 请求 BALANCE/PORT，旧版未编译支持时只告警，设置失败也可继续。主线也请求该模式</td>
+<td>启动成功不足以验收。记录编译支持、返回状态、实际成员、链路映射和两端物理口增量</td>
+</tr>
+<tr>
+<td>B089 provider</td>
+<td><code>src/urma/lib/urma/bond/bondp_types.h:303</code> 单设备模式仅指 STANDALONE。<code>bondp_datapath.c:292–384</code> 的 BALANCE 逐 WR 进入 send_lock，各自选路、分配跟踪项、拷贝并转换虚拟 WR、提交至物理设备。<code>bondp_datapath_schedule.c:23–45,97–146</code> 比较活跃候选的 sqe_cnt，平局随机</td>
+<td>一次 DS 链表调用可能对应多个物理提交，单条链可能跨口。分流增益与锁、转换、逐 WR 提交成本需要分开测。无法用 DS 的 posts 计数推导物理 doorbell 数</td>
+</tr>
+<tr>
+<td>UMDK 对照版</td>
+<td><code>cc31636d</code> 的 <code>bondp_datapath.c:903–1131</code> 多设备路径先对列表选路，再统一转换和投递。重试可重新选路</td>
+<td>列表长度、在途列表数都会改变分流。不得用这个版本的调度解释 B089。一个连续大 WR 仍需主动切片才有多个发流机会</td>
+</tr>
+<tr>
+<td>显式多设备</td>
+<td><code>UrmaManager::InitPackedRails → RegisterSegment → AddPackedHandshakes → ExchangePackedHandshakes → FinalizePackedHandshakes</code> 为每口持有上下文、队列和段。A 和 B 使用 <code>DS_HISPARSE_UDMA_RAILS</code>，直读 D 使用 <code>DS_HISPARSE_CLIENT_UDMA_RAILS</code></td>
+<td>本地 EID 通过不能证明跨机可达。先每条路径单独双端验收，再对应序号同发，区分握手拒绝、段导入不全、首次 post、CQ 错误、连接重建、上层 RPC 超时</td>
+</tr>
+</tbody>
+</table>
+</div><p>第 348、699–704 行只留了代理多设备“流失败”的描述。D 四进程显式多设备 <code>rails-dir-dp4</code> 为 2.258 GB/s、p99 367 µs。同参数标签单设备两轮为 3.194 / 2.640 GB/s、p99 233 / 350 µs。多设备时 D CPU 每调用增加 56.3% / 33.7%。缺少每条路径的字节、就绪延迟、设备选择及并行时间，不能归因于双物理口或 bonding 的容量。记录 Worker 的首条错误及链路级事件，避免只保留 Python 末端异常。</p>
+<h2 id="bw-review-4">5　链尾 CQE 与轮询补丁的证据</h2>
+<p>第 7–45 行的 <code>accepted-poll-spin.patch</code> 同时包含轮询修改和关闭非尾 WR 完成通知的第二个 hunk，后者调用的 <code>ChainTailCqe</code> 却定义在第 506–575 行的回滚补丁。两片分别通过文本匹配检查，单独使用保留片缺少符号。不可据此重建现场运行二进制。复用轮询思想时应独立实现开关与有界自旋，区分稳态有进展、待处理第一笔、无进展超时、退出和空闲；避免旧事件或故障导致永久占核。纯轮询的 <code>PollJfcWait</code> 和 JFCE 的 wait/ack/rearm 是不同路径，必须留存实际启用值。</p>
+<p>按标签对照，代理 <code>cq-off → on-b1</code> 吞吐下降 5.7%、p99 上升 7.0%，<code>off-b8 → on-b8</code> 吞吐下降 4.8%、p99 降低 2.2%。归档中没有实际 CQE/WR、有效标志、链尾到达顺序、错误注入或开启自旋后的同构配对。只能得出该试验没有展示稳定净收益。回滚片 <code>ConfirmedBy</code> 把成功位及其以下所有 live 位标成完成。B089 BALANCE 可跨端口，尾 CQE 到达时其他队列的 DMA 或失败通知可能仍在途。单凭末尾成功不能授权复用所有目标槽。在缺乏由 provider 保证的完成边界时，应继续收齐必要完成，用批量 poll 和软件按链唤醒降成本。</p>
+<h2 id="bw-review-5">6　如何比较小包方案</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>参照</th>
+<th>可以借鉴</th>
+<th>验收条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>hisparse-host <code>6248cdf</code>，<code>hisim/probes/dualhost/urma_probe.c:612–750</code></td>
+<td>远端冷工作集轮换、提交与计时分离、长窗口采样</td>
+<td>其 SG2 READ 将离散远端段放在 src 列表，计时循环只数返回项，未逐项检查状态和内容。B089 <code>udma_u_jfs.c:573–606</code> 和 <code>cc31636d:676–719</code> 读取远端 src[0]，循环编码本地 dst。必须用非相邻可辨识行逐字节验证，不能把该探针的 26 GB/s 当作多源精准 READ 证据</td>
+</tr>
+<tr>
+<td>KVAF <code>7209193</code> 的 Direct BatchGet</td>
+<td>以缺行量分配队列和有限在途预算，独立比较发起核数和 FE 数</td>
+<td>8,192×656 B 的 4 核、4 队列，1 → 2 FE 为 30.29 → 40.93 GB/s。其载荷约为 4×64×584 B 的 35.95 倍，目的为 NPU HBM，不能直接换算 DS 的 SDK 时延</td>
+</tr>
+<tr>
+<td>DataSystem READ</td>
+<td>同一连续源使用多个本地目的 SGE，离散源使用 WR 链；把 CPU 提交与设备并发分别扫描</td>
+<td>固定实际字节和地址分布，对照按链登记、主动轮询、相同 SQ 下多个在途链、同连接多 SQ 和显式多设备</td>
+</tr>
+<tr>
+<td>DataSystem 远端聚合 WRITE</td>
+<td>B 按授权收集离散本地源 SGE，写入 A 的连续注册目标。按 13 个有效源 SGE 的理想上界，256 段至少 20 WR</td>
+<td>需要 A→B 的控制 RPC、B 端计划装配与完成确认。实际可用 SGE、段边界、硬件 WQEBB、两端 CPU 和 p99 必须同时报告。现场第 407–416 行明确未测</td>
+</tr>
+</tbody>
+</table>
+</div><p>下一轮首先验证同版本工具对相同 payload 的发流能力与实际物理拓扑，然后在真实 SDK 内分别控制队列、CPU 与地址布局，最终回到框架页源。对每条候选记录正常窗口与最慢 1% 的 post、首次 CQE、最后 CQE、通知、D 返回和回收。用 perf 的周期/指令/迁移与 BPF 或 ftrace 的唤醒至运行延迟判断提交或 CQ 等待原因，Arm SPE 分析访存和锁所在缓存行，UMMU 事件独立归因设备地址转换。正式时延和采样分开，按 A、B、D 及 CQ 线程记录 CPU 时间。聚合 WRITE、65,536 行、bonding、故障和 CUDA 上轮均未验收。</p>
+</section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

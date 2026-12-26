@@ -1,6 +1,8 @@
 # NR 基线的版本、证据与复现方法
 
-[单批多 Jetty 调度与并发提交](pd-jetty.md) · [KVAF 源码、远端 FE 与 1 GiB 大页](kvaf-jetty.md) · [现场接续任务 2J](field.md)
+[双机实测复算](bw-review.md) · [多口 READ 设计](bw-control.md) · [硬件拓扑和物理口采样](bw-topology.md) · [链尾通知源码与隔离实验](bw-order-audit.md) · [本轮现场任务 2C](field.md)
+
+[单批多 Jetty 调度与并发提交](pd-jetty.md) · [KVAF 源码、远端 FE 与 1 GiB 大页](kvaf-jetty.md) · [多队列对照 2J](field.md)
 
 [高并发读取与带宽](pd-bandwidth.md) · [原生 WRITE 与 UMDK 实现对照](native-write-reference.md) · [B089 单口、bonding、多口和远端 WRITE 验证](field.md)
 

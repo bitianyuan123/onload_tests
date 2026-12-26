@@ -241,6 +241,11 @@ class IndexedBandwidth(unittest.TestCase):
                       samples=[sample], **totals([sample]))
         reference = {}
         self.assertEqual(summarize(result, reference)["p99_ratio"], 1)
+        sample["start_ns"] = 123
+        self.assertEqual(summarize(result, reference)["duty_cycle"], 1)
+        with self.assertRaisesRegex(RuntimeError, "stored summary"):
+            summarize(dict(result, config=dict(config, cycle_windows=0)), reference)
+        result.update(totals([sample]))
         with self.assertRaisesRegex(RuntimeError, "different logical"):
             summarize(dict(result, trace_sha256="other"), reference)
         with self.assertRaisesRegex(RuntimeError, "stored summary"):
@@ -248,6 +253,47 @@ class IndexedBandwidth(unittest.TestCase):
         sample["call_start_ns"][1] -= 1
         with self.assertRaisesRegex(RuntimeError, "logical latency"):
             summarize(result, reference)
+
+
+class CapturedWindows(unittest.TestCase):
+    def test_series_counts_wall_gaps_once(self):
+        a = dict(start_ns=100, elapsed_ns=100, logical_bytes=100, process_cpu_ns=105, call_ns=[100],
+                 batch_ns=[100], native=dict(wrs=1, posts=1, bytes=100), ports={})
+        r = totals([a, dict(a, start_ns=400)])
+        self.assertEqual((r["series_ns"], r["GBps"], r["series_GBps"], r["duty_cycle"]), (400, 1., .5, .5))
+        with self.assertRaisesRegex(RuntimeError, "overlapping"):
+            totals([a, dict(a, start_ns=199)])
+
+    def test_capture_excludes_requests_generated_during_warmup(self):
+        from indexed_bandwidth import wait_for_capture
+        with patch("indexed_bandwidth.time.time", return_value=4), patch("indexed_bandwidth.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "missed capture"):
+                wait_for_capture(5, 1.25, 300)
+            wait_for_capture(8, 1.25, 300)
+            sleep.assert_called_once_with(4)
+
+    def test_bounded_trace_reuses_only_released_windows(self):
+        from indexed_bandwidth import templates
+        cfg = settings(cycle_windows=2, windows=8, burst=1, submitters=1, schedule="batches")
+        digest = hashlib.sha256()
+        jobs = templates(cfg, digest)
+        self.assertEqual(len(jobs), 2)
+        self.assertNotEqual(jobs[0][0][0].expected, jobs[1][0][0].expected)
+        d = Store(1)
+        with ThreadPoolExecutor(1) as pool:
+            for step in range(4):
+                tasks = jobs[step % 2]
+                measure(pool, d, None, tasks, {}, cfg.layout)
+                self.assertTrue(all(t.lease is None for lane in tasks for t in lane))
+        self.assertEqual(len(d.leases), 4)
+        cfg.cycle_windows = 65
+        with self.assertRaisesRegex(RuntimeError, "template memory"):
+            templates(cfg, digest)
+
+    def test_single_call_rejects_plan_amplification(self):
+        cfg = settings(require_single_call=True, burst=1, submitters=1, plan_rows=32)
+        with self.assertRaisesRegex(RuntimeError, "split"):
+            check(cfg, plans(cfg, 0, hashlib.sha256())[0], {}, {}, {})
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from threading import Barrier
 from time import perf_counter_ns as now, process_time_ns as cpu
 
@@ -174,8 +175,7 @@ def measure(pool, store, indexes, jobs, ports, layout, sync=None):
                       batch_ns=[steps[i][1] - steps[i][0] for i in range(len(steps))],
                       call_step=[t.step for t in tasks], call_start_ns=[t.started - start for t in tasks],
                       call_ns=[t.finished - t.started for t in tasks])
-        if sync is not None:
-            record["start_ns"] = start
+        record["start_ns"] = start
     for task in tasks:
         task.lease = None
     return record
@@ -185,6 +185,8 @@ def check(args, tasks, native, sdk, state):
     logical = ROW * args.burst * args.requests * args.rows
     size = sum(t.spec["unique_bytes"] for t in tasks)
     calls = len(tasks)
+    if getattr(args, "require_single_call", False):
+        require(calls == 1, "logical input was split into multiple indexed calls")
     require(state.get("concurrency_limit") == args.limit and not state.get("inflight"),
             "wrong native concurrency or pending READ")
     require(1 <= state["peak_inflight"] <= args.limit, "impossible session concurrency")
@@ -238,7 +240,16 @@ def totals(samples):
         size = sum(s["ports"][name]["bytes"] for s in samples)
         ns = sum(s["ports"][name]["ns"] for s in samples)
         ports[name] = dict(bytes=size, ns=ns, GBps=size / ns)
-    return dict(elapsed_ns=elapsed, process_cpu_ns=sum(s["process_cpu_ns"] for s in samples),
+    timeline = {}
+    if all("start_ns" in sample for sample in samples):
+        first = samples[0]["start_ns"]
+        end = first
+        for sample in samples:
+            require(sample["start_ns"] >= end and sample["elapsed_ns"] > 0, "overlapping measurement windows")
+            end = sample["start_ns"] + sample["elapsed_ns"]
+        timeline = dict(series_ns=end - first, duty_cycle=elapsed / (end - first),
+                        series_GBps=counts["bytes"] / (end - first))
+    return dict(**timeline, elapsed_ns=elapsed, process_cpu_ns=sum(s["process_cpu_ns"] for s in samples),
                 logical_GBps=sum(s["logical_bytes"] for s in samples) / elapsed,
                 GBps=counts["bytes"] / elapsed, million_wrs_per_second=counts["wrs"] * 1e3 / elapsed,
                 million_posts_per_second=counts["posts"] * 1e3 / elapsed,
@@ -262,15 +273,41 @@ def run(p, d, args, journal):
             retire(p, d, sources)
 
 
+def wait_for_capture(epoch, lead, timeout):
+    remaining = epoch - time.time()
+    require(lead <= remaining <= timeout, "missed capture window or excessive lead time")
+    if remaining > 0:
+        time.sleep(remaining)
+
+
+def templates(args, digest):
+    cycle = getattr(args, "cycle_windows", 0)
+    if not cycle:
+        return []
+    require(1 <= cycle <= min(64, args.windows)
+            and cycle * args.requests * args.rows * args.burst * ROW <= (128 << 20),
+            "cycle exceeds template memory or window budget")
+    digest.update(f"cycle={cycle},windows={args.windows}".encode())
+    return [plans(args, i * args.burst, digest) for i in range(cycle)]
+
+
 def replay(d, args, sources, ports):
     require(d.native_read_stats()["held_keys"] == args.requests * args.pages // 64, "incomplete admission")
     tables, _ = materialize(sources, args.pages, "local")
     samples = []
     digest = hashlib.sha256()
+    cycle = templates(args, digest)
+    capture = getattr(args, "capture_at", 0)
+    clock = {}
     with row_indexes(d, "indexed", tables) as (indexes, setup), ThreadPoolExecutor(args.submitters) as pool:
         for window in range(-args.warmup, args.windows):
-            jobs = plans(args, (window if window >= 0 else -window) * args.burst,
-                         digest if window >= 0 else hashlib.sha256())
+            if window == 0:
+                if capture:
+                    wait_for_capture(capture + 0.1, args.bin_seconds + 0.25, 300)
+                clock["begin_wall_ns"] = time.time_ns()
+                clock["begin_monotonic_ns"] = now()
+            jobs = (cycle[window % len(cycle)] if cycle else
+                    plans(args, abs(window) * args.burst, digest if window >= 0 else hashlib.sha256()))
             before, profile = d.native_read_stats(), d.profile_snapshot()
             sample = measure(pool, d, indexes, jobs, ports, args.layout, getattr(args, "sync", None))
             state = d.native_read_stats()
@@ -281,7 +318,14 @@ def replay(d, args, sources, ports):
                 sample["native"] = {k: v for k, v in stats.items() if v and k not in PEAKS}
                 sample["sdk_ns"] = {k: v for k, v in sdk.items() if k.startswith("read_index_") and k.endswith("_ns")}
                 samples.append(sample)
+        clock["end_monotonic_ns"] = now()
+        clock["end_wall_ns"] = time.time_ns()
+        if capture:
+            deadline = capture + args.bins * args.bin_seconds
+            require(clock["end_wall_ns"] <= (deadline - 0.1) * 1e9, "series exceeds physical counter window")
+            wait_for_capture(deadline + args.bin_seconds + 0.15, 0, 7300)
     result = totals(samples)
+    result["clock"] = clock
     if args.require_parallel:
         require(result["totals"].get("parallel_overlap_groups", 0) > 0,
                 "no overlapping native PostNativeReads calls during timed windows")
@@ -291,11 +335,17 @@ def replay(d, args, sources, ports):
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
     policies = ("JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
-                "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS")
+                "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED")
     result["client_settings"] = {key: int(os.environ["DS_NATIVE_READ_" + key]) for key in policies
                                  if os.getenv("DS_NATIVE_READ_" + key)}
+    for key in ("POLL_SPIN", "POLL_SPIN_US", "POLL_BATCH", "POLL_STATS", "MIN_ACTIVE_PORTS",
+                "STRICT_DEVICE", "REQUIRE_BALANCE", "BALANCE_LEVEL", "CLIENT_HUGEPAGE_MB"):
+        val = os.getenv("DS_URMA_" + key)
+        if val is not None:
+            result["client_settings"]["URMA_" + key] = val
     result.update(status="pass", config={k: getattr(args, k) for k in run_keys}, trace_sha256=digest.hexdigest(),
                   lifetime_peaks={k: state.get(k, 0) for k in PEAKS}, index=setup, samples=samples)
+    result["config"]["cycle_windows"] = len(cycle)
     return result
 
 
@@ -317,7 +367,7 @@ def synchronized_totals(streams):
         counts = Counter()
         for s in samples:
             counts.update(s["native"])
-        windows.append(dict(elapsed_ns=last - first, start_skew_ns=latest - first,
+        windows.append(dict(start_ns=first, elapsed_ns=last - first, start_skew_ns=latest - first,
                             common_ns=max(0, earliest - latest), ports=samples[0]["ports"],
                             process_cpu_ns=sum(s["process_cpu_ns"] for s in samples),
                             logical_bytes=sum(s["logical_bytes"] for s in samples),
@@ -326,6 +376,7 @@ def synchronized_totals(streams):
                             call_step=[i * burst + v for i, s in enumerate(samples) for v in s["call_step"]],
                             call_ns=[v for s in samples for v in s["call_ns"]], native=dict(counts)))
     return dict(status="pass", processes=len(streams), config=reference["config"],
+                clock=[s.get("clock", {}) for s in streams],
                 client_settings=reference["client_settings"], trace_sha256=reference["trace_sha256"],
                 lifetime_peaks=[s["lifetime_peaks"] for s in streams],
                 common_windows=sum(s["common_ns"] > 0 for s in windows),
@@ -390,6 +441,11 @@ def main():
                         help="independent D processes on this host, each with its own session and workload")
     parser.add_argument("--submitters", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--plan-rows", type=int, default=4096)
+    parser.add_argument("--cycle-windows", type=int, default=0, help="precompute and repeat a bounded trace bank")
+    parser.add_argument("--capture-at", type=int, default=0, help="first active epoch of urma_topology sample")
+    parser.add_argument("--bins", type=int, default=8)
+    parser.add_argument("--bin-seconds", type=int, default=1)
+    parser.add_argument("--require-single-call", action="store_true")
     parser.add_argument("--windows", type=int, default=64)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--burst", type=int, default=1)
@@ -406,7 +462,14 @@ def main():
             "RPC WRITE requires a Worker and does not report READ overlap")
     args.jetties = int(os.getenv("DS_NATIVE_READ_JETTIES", "0"))
     args.posters = int(os.getenv("DS_NATIVE_READ_SUBMITTERS", "1"))
-    require(0 <= args.jetties <= 8 and 1 <= args.posters <= max(1, args.jetties), "invalid queue or poster limit")
+    parallel_rails = os.getenv("DS_NATIVE_READ_RAIL_PARALLEL") == "1"
+    require(not parallel_rails or (args.require_rails or 0) >= 2, "parallel rails require --require-rails")
+    require(0 <= args.jetties <= 8 and 1 <= args.posters <= max(1, args.jetties,
+            args.require_rails if parallel_rails else 1), "invalid queue or poster limit")
+    require(not args.require_single_call or args.burst == args.submitters == args.processes == 1,
+            "single-call proof requires one caller, one process and one batch")
+    require(3 <= args.bins <= 120 and 1 <= args.bin_seconds <= 60 and args.capture_at >= 0,
+            "invalid capture schedule")
     require(not args.require_parallel or (args.posters > 1 and args.transport == "read"),
             "parallel post proof requires READ and multiple CPU submitters")
     require(not args.require_jetties or (args.jetties >= args.require_jetties and args.transport == "read"),

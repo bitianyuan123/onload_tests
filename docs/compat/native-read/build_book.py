@@ -13,6 +13,10 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
+    "bw-control": "多口 READ 与完成队列",
+    "bw-review": "B089 带宽记录复核",
+    "bw-topology": "拓扑、负载均衡与物理计数",
+    "bw-order-audit": "链尾通知的正确性与实验",
     "pd-jetty": "单批多 Jetty 与并行提交",
     "kvaf-jetty": "KVAF 单批调度与大页证据",
     "pd-c0ae-results": "C4 双机结果与按链登记完成事件",
@@ -48,7 +52,7 @@ CHAPTERS = {
     "README": "版本与复现方法",
 }
 GROUPS = {
-    "pd-jetty": "本次交付",
+    "bw-control": "本次交付",
     "pd-c0ae-results": "传输设计与验证",
     "design": "NR 历史基线",
     "catalog": "查表与调用栈",
@@ -57,6 +61,7 @@ GROUPS = {
     "README": "复现与验收",
 }
 APPENDIX = [
+    "audit_bw.py",
     "rows-c0ae.csv",
     "plan-c0ae.csv",
     "audit_c0ae.py",
@@ -383,7 +388,7 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("bw-control", "bw-review", "bw-topology", "bw-order-audit", "pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         samples = ["adaptive-formal.csv", "audit_adaptive.py"] if key == "pd-adaptive-results" else []
         if key == "pd-c0ae-results":
             samples = ["rows-c0ae.csv", "audit_c0ae.py", "plan-c0ae.csv"]

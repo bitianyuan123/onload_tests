@@ -1,6 +1,8 @@
 # P/D 交接的验证工具
 
-当前版本先读[同一批次的多 Jetty 调度](../native-read/pd-jetty.md)和[现场指南第 2J 节](../native-read/field.md)。`indexed_bandwidth.py` 可检查计时窗口内多队列、并行提交和 8192 行单计划。`hugepage_probe.py` 只读核对页池、进程页型和 UMMU 事件。
+本轮执行[双端验收第 2C 节](../native-read/field.md)。先读[多设备并行提交与完成](../native-read/bw-control.md)、[校准步骤](../native-read/bw-topology.md)和[顺序语义](../native-read/bw-order-audit.md)。
+
+多队列实验另见[同一批次的多 Jetty 调度](../native-read/pd-jetty.md)和[现场指南第 2J 节](../native-read/field.md)。`indexed_bandwidth.py` 可检查计时窗口内多队列、并行提交和 8192 行单计划。`hugepage_probe.py` 只读核对页池、进程页型和 UMMU 事件。
 
 前轮新增[带宽分析和执行路径](../native-read/pd-bandwidth.md)与[B089 现场指南第 2BW 节](../native-read/field.md)。正式计时使用同一个会话内各调用的共同墙钟区间。
 
@@ -10,6 +12,8 @@
 
 | 文件 | 用途 |
 |---|---|
+| `urma_topology.py`、`test_urma_topology.py` | 双端拓扑匹配、物理端口同步采样、裸测单位核验 |
+| `build_urma_tail_probe.sh`、`urma_tail_probe.c`、`urma_tail_fake.h` | B089 裸口单链通知实验和 CPU 故障模拟 |
 | `indexed_bandwidth.py`、`compare_bandwidth.py` | 持续缺行、单批分片和跨批并发。区分 D 直读、A 代理、B 聚合 WRITE，按同一输入核对返回内容、吞吐、端口和 p99 |
 | `test_indexed_bandwidth.py`、`verify_indexed_bandwidth.py` | CPU 单测与带编译行绑定的 SDK 主机回放，包含 65,536 行逻辑请求 |
 | `checkout.sh` | 在已存在的工作目录检出固定的 B089、vLLM、SGLang 与 Lab。已有目录须为相同提交且干净，脚本不会覆盖已有修改 |

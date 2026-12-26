@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B089 双机 URMA 拓扑、负载均衡与物理口验收</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw-topology-0">1　现场记录能支持的判断</a><a class="section" href="#bw-topology-1">2　面向真实 provider 的测试设计</a><a class="section" href="#bw-topology-2">3　清点物理链路</a><a class="section" href="#bw-topology-3">4　可复现的传输对照</a><a class="section" href="#bw-topology-4">5　两端采样和归因</a><a class="section" href="#bw-topology-5">6　按发起进程核算轮询成本</a></nav><article><section id="bw-topology"><h1>B089 双机 URMA 拓扑、负载均衡与物理口验收</h1>
+<h2 id="bw-topology-0">1　现场记录能支持的判断</h2>
+<p><code>delivery-b089-bw.log</code> 第 326–416、418–436、715–740 行显示，原测使用两个裸设备，代理启用双 rail 后报流失败。没有完成 bonding、物理口计数、聚合 WRITE 或框架 CUDA 对照。单独跑通两条路径证明存在两个可用的设备选项，还需双端拓扑与同时窗流量证明路径独立性。两口与四口的上限都应根据新一轮实测接线重新求和。旧档案中“两端各两个 400 Gbit/s 口”只对应 B→A 100 GB/s。每口 x4 通道、双向和 bond 设备都不能重复计算。</p>
+<p>B089 源码路径以下相对于配套 UMDK 25.12 的 <code>src/urma</code>。运行时先核对安装包、实际动态库和构建版本。主干 provider 的调度行为已有变化。</p>
+<ul>
+<li><code>tools/urma_perftest/perftest_parameters.h:94–99</code> 和 <code>perftest_run_test.c:2520–2545</code> 用 2²⁰ 换算 MB/sec，用 10⁶ 换算 Mpps。按归档的 17 条记录重算，全部通过行宽乘消息率的单位检查。2 MiB 单流分别为 47.326、47.320 GB/s。双流两个平均值相加为 57.235 GB/s，四流合计约 66.10 GB/s。旧档案未保留各流完全重叠的时间边界，后两数只能视作独立均值之和。</li>
+<li>584 B 单条提交为 1.011 GB/s，<code>-l 16 -Q 16</code> 为 9.798 GB/s，<code>-l 32 -Q 32</code> 为 9.856 GB/s。前两档同时改变了链长与完成通知频率，实测无法分配两种优化各自的贡献。旧记录未留单条提交的实际 CQ Moderation，B089 默认值为 100。需要明确指定 <code>-Q 1</code> 重测。以单口 50 GB/s 为例，584 B 负载达到该速率需要 85.62 M WR/s，未扣协议开销。容量压测应同时报告 M WR/s 和有效 GB/s。</li>
+<li>历史 <code>RH2D-final-delivery-v2-20261217</code> 中双流 bond 有 67.9 和 27.8 GB/s 两个窗口。<code>hisparse-host@6248cdf</code> 的早期文档记载跨机 bond send 失败。业务类型、模式和驱动版本均须复核。以上记录不能决定本轮 bond READ 的可用性。</li>
+</ul>
+<h2 id="bw-topology-1">2　面向真实 provider 的测试设计</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>入口</th>
+<th>B089 行为</th>
+<th>测试约束</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>tools/urma_perftest/urma_perftest.c:161</code>、<code>perftest_parameters.c:891–904</code>、<code>perftest_resources.c:231–249</code></td>
+<td>配置清零，bond 创建后调用 SET_BONDING_MODE。枚举 0 为 standalone</td>
+<td>仅指定 bond 名和 <code>--ctp</code> 不能证明启用 balance。两端都显式传 <code>--aggr_mode balance</code>，对照 standalone、active_backup。检查版本是否识别参数</td>
+</tr>
+<tr>
+<td><code>perftest_resources.c:427–434,520–526</code></td>
+<td><code>--use_bonding</code> 增加 SGE 预留，<code>--single_path</code> 改变调度层次及 multi_path</td>
+<td>此轮使用 RM、CTP、IODie 级，禁用 single_path 与 tp_aware。SGE 配置另测</td>
+</tr>
+<tr>
+<td><code>lib/urma/bond/bondp_datapath.c:235–286,289–386</code>，<code>bondp_types.h:303–306</code></td>
+<td>standalone 可将整链转为物理 post。多设备分支逐 WR 获取 send_lock、调度、暂存、转换和投递</td>
+<td>1 次应用层 post 不一定是 1 次物理 doorbell。分别统计应用 post、provider 物理 post、CQE 和各口字节。多设备下保留逐 WR 完成</td>
+</tr>
+<tr>
+<td><code>bondp_datapath_schedule.c:24–66,98–147,177–202</code></td>
+<td>balance 以双方可用数量、有效设备、IODie 或端口范围选择最低 sqe_cnt，平局随机。active_backup 选择首个有效设备</td>
+<td>不强求每个小批恰好 50/50。多个 Jetty 可能降低锁争用。一个 Jetty 也可能覆盖多个物理口</td>
+</tr>
+<tr>
+<td><code>hisparse-host/hisim/probes/dualhost/urma_probe.c:600–746</code></td>
+<td>sg2read 以 31 个远端 SGE 和一个本地连续目的组成 WR，计算申报数据量。B089 <code>hw/udma/udma_u_jfs.c:578–609</code> 只编码第一个远端源地址和本地目的列表</td>
+<td>先用三个乱序且非连续的不同 marker、间隙哨兵、非重复目的槽，逐字节核验结果和保护区。缺少该证据时，历史约 26 GB/s 不能作为多远端源精准 READ 的基线</td>
+</tr>
+<tr>
+<td>KVAF Direct BatchGet</td>
+<td>按核、Jetty、远端 FE 分配在途任务，单组按参与队列确认完成</td>
+<td>固定总负载和总在途预算，再各自放宽。分别记录同进程多 Jetty、不同进程、不同远端设备的增益</td>
+</tr>
+</tbody>
+</table>
+</div><h2 id="bw-topology-2">3　清点物理链路</h2>
+<p>以下命令只在获准的现场双机执行。所有路径、地址、EID、设备原始输出和映射表只留当地受控目录。两边分别设置 <code>SIDE=A</code> 或 <code>SIDE=B</code>，每次运行使用新 RUN。A 发起 READ 时，数据由 B 流向 A。</p>
+<pre><code class="language-bash">set -euo pipefail
+umask 077
+: "${SIDE:?A or B}" "${PD:?pd-snapshot directory}" "${RUN:?new run directory}"
+T="$PD/urma_topology.py"
+rpm -qf "$(command -v urma_admin)" "$(command -v urma_perftest)"
+uname -r
+getconf PAGE_SIZE
+lscpu -e=CPU,NODE,SOCKET,CORE,ONLINE
+numactl --hardware
+urma_admin show --all --whole &gt; "$RUN/$SIDE.admin.local"
+urma_admin show topo &gt; "$RUN/$SIDE.topo.local"
+python3 -B "$T" inventory --admin &gt; "$RUN/$SIDE.inventory.json"
+</code></pre>
+<p><code>inventory</code> 读取 ubcore 或旧 uburma 的设备、非零 EID 下标、队列能力、NUMA、端口状态、速率和宽度枚举、fwctl 候选设备。对照 <code>admin_cmd_show.c:1022–1085</code> 解析 IODie、物理 Port、peer、聚合成员及 EID 在本机的匹配，输出中去除 EID 值。默认的 <code>urma_admin show</code> 可能只列出 bond。B089 的 active_speed=12 表示 SP_400G，active_width=4 表示 x4。若版本或名称格式不同，按现场表头和对应头文件复核。未知 NUMA、空 EID 或空成员列表均不得写作节点 0 已绑定。</p>
+<p>在允许双机共享的受控工作区用两份结果匹配反向边。若机器之间只允许传递脱敏计数摘要，按授权方式在现场核对。禁止外传。</p>
+<pre><code class="language-bash">python3 -B "$T" pair "$RUN/A.inventory.json" "$RUN/B.inventory.json"
+</code></pre>
+<p>每条候选记录 <code>(A.IODie, A.Port) ↔ (B.IODie, B.Port)</code>，同时登记两端 UDMA 名称、EID 下标、NUMA、实际协商速率、链路状态和计数器别名 p0、p1 等。不同宿主机的同名设备不自动配对。有向边不对称、多个设备共用同一物理口、peer 缺失或拓扑陈旧时，保留错误并逐一验证。对实际授权的每一对端点先各跑短 READ 和 WRITE，再做双方向内容测试。先确认每条底层链都可用，再测聚合。每个别名单独施加负载，其余口保持空闲。记录两端目标口与其他口的净增量，完成计数器校准。</p>
+<h2 id="bw-topology-3">4　可复现的传输对照</h2>
+<p>B089 的 <code>-P</code> 是控制连接端口，<code>-p 0</code> 才是 RM 模式。仅客户端传 <code>-S</code>。使用现有空闲、获准端口并为并发流分配不同的端口。不要按进程名批量清理。每次记录两端退出状态、启动结束时刻、实际参数、stderr，单个失败不能将其余流冒充完整组。</p>
+<pre><code class="language-bash">run_urma_bw() {
+    local tag=$1 dev=$2 idx=$3 ctrl=$4 mode=$5 op=$6 size=$7 iters=$8
+    local depth=$9 j=${10} chain=${11} cq=${12}
+    local extra=() file="$RUN/$SIDE.$tag.log"
+    [[ ! -e "$file" ]] || return 1
+    if [[ "$SIDE" == A ]]; then extra+=(-S "${B_CONTROL:?approved B address}"); fi
+    if [[ "$mode" != bare ]]; then
+        [[ "$dev" == bonding_dev_* ]] || return 1
+        extra+=(--aggr_mode "$mode")
+        [[ "$mode" == standalone || "$cq" == 1 ]] || return 1
+    else
+        [[ "$dev" != bonding_dev_* ]] || return 1
+    fi
+    timeout -k 5 90 urma_perftest "$op" -d "$dev" --eid_idx "$idx" -P "$ctrl" \
+      -p 0 --ctp -s "$size" -n "$iters" -T "$depth" -J "$j" -l "$chain" -Q "$cq" \
+      -N "${extra[@]}" &gt; "$file" 2&gt;&amp;1 || return 1
+    if [[ "$SIDE" == A ]]; then python3 -B "$T" perftest "$file"; fi
+}
+# 逐组在 B 启动，等待控制端口就绪，再由 A 启动对应一组
+run_urma_bw bare01 "$P0" "$E0" "$CTRL0" bare read_bw 584 400000 128 1 1 1
+run_urma_bw bare16 "$P0" "$E0" "$CTRL0" bare read_bw 584 400000 128 1 16 1
+run_urma_bw bare16q "$P0" "$E0" "$CTRL0" bare read_bw 584 400000 128 1 16 16
+run_urma_bw bond_s "$BOND" "$EB" "$CTRL0" standalone read_bw 584 400000 128 1 16 1
+run_urma_bw bond_b "$BOND" "$EB" "$CTRL0" balance read_bw 584 400000 128 1 16 1
+run_urma_bw bond_j4 "$BOND" "$EB" "$CTRL0" balance read_bw 584 400000 128 4 16 1
+</code></pre>
+<p>变量 P0、P1、BOND 是已校准的本机设备名，E0、E1、EB 是各自有效 EID 下标，CTRL0/1 为双端对应的控制端口。脚本条件是 A 为工具客户端，READ 流向 B→A，WRITE 流向 A→B。比较 DataSystem 的远端聚合 WRITE 时换成 B 发起 WRITE，使负载方向也为 B→A。确认安装版支持所有参数，缺失参数须标为受限并保留版本，不得静默去掉 <code>--aggr_mode</code> 或切换设备。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>顺序</th>
+<th>固定条件</th>
+<th>单变量与判定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>每一裸口、RM+CTP、Q=1、J=1</td>
+<td>READ、WRITE 各测 64/584/1152/7592/16 KiB/256 KiB/2 MiB。先测链长 1，按 1/16/32 递增。大消息显式 Q=1，记录内存占用</td>
+</tr>
+<tr>
+<td>2</td>
+<td>584 B，裸口，J=1</td>
+<td>对照 (l,Q)=(1,1)、(16,1)、(16,16)、(32,1)、(32,32)。单列通知频率收益。只有裸设备工具层可用降频诊断，禁止将此作为 SDK 数据正确性证明</td>
+</tr>
+<tr>
+<td>3</td>
+<td>单进程、固定设备和固定总在途预算</td>
+<td>裸口、bond standalone、active_backup、balance 各测 J=1/2/4/8。先令 J×T 相等且 T≥l，再固定 T=128/256/512；记录 JFC 深度和总 WQEBB 消耗</td>
+</tr>
+<tr>
+<td>4</td>
+<td>同一机器、同一方向、各流独立端口、单流已过正确性</td>
+<td>双流同裸口、双流不同裸口、双流同 bond、4 流每口 2。启动 B 各进程后同时释放 A，分别保存所有 PID 并逐个 wait。做相同核数、NUMA、本地与跨 NUMA 对照</td>
+</tr>
+<tr>
+<td>5</td>
+<td>相同已验收拓扑与页型</td>
+<td>DS 单 D 单会话单批、再到多请求、多进程。按 4×64 与 8192 行、热/冷、连续/乱序分组，比较代理、直读、RPC WRITE，选优后回到真实框架</td>
+</tr>
+</tbody>
+</table>
+</div><p><code>-n</code> 在固定迭代方式中以每个 Jetty 计数，工具报告中已乘 J，切换 J 时按目标总量除以 J，并保证迭代数整除链长，链长不超过深度且是 Q 的整数倍。B089 <code>perftest_parameters.h:51–67</code> 限制迭代数最多 100,000,000、JFS 深度最多 15,000；工具校验失败不能推断硬件上限。较大的测试用 <code>-N</code> 关闭峰值搜索。工具的 MB 标签换算和 Mpps 交叉检查由 <code>perftest</code> 子命令完成，每份输入仅含一个单向 BW 结果。长时稳态另测，不能把多流各自的平均带宽之和当共同窗口速率。</p>
+<h2 id="bw-topology-4">5　两端采样和归因</h2>
+<p><code>kernel@b348f069274e</code> 的 <code>drivers/ub/urma/hw/udma/udma_main.c:227–259</code> 在 UBL 上将 show_stats 的两个字节字段置零，包数字段来自 DL 统计。IF 的 IP 字节、逻辑 bond 与成员口之和、查询一次所得零值都不适合作为物理字节证据。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>数据源</th>
+<th>采集方式与限制</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>UB DL 累计字节</td>
+<td>已核实内核 ABI、获授权并完成映射后才启用 <code>--fwctl</code>。使用 FWCTL_INFO 验证设备类型，再以只读 scope 调用 QUERY_DL_RT_BANDWIDTH。每个 fwctl 设备一次查询 32 位端口位图，按驱动返回的 port_id 和有效位取字节。驱动中按 flit×20 换算，用户态不再重复乘。输入是物理 DL 位号，不能用 UDMA 后缀或 EID 下标替代</td>
+</tr>
+<tr>
+<td>其他已校准累计字节</td>
+<td>使用 <code>--bytes p0=/本机对应方向的物理累计字节文件</code>。A、B 端根据数据方向分别选择 RX 或 TX。检查单位、独立来源和单调性。不要使用软件收发统计</td>
+</tr>
+<tr>
+<td>只有 UDMA 包数</td>
+<td>两端改用 <code>--admin p0=udmaN</code>，按现场映射重复传入其他口。内部运行 <code>urma_admin show_stats --dev udmaN --resource_type 8 --key 0</code>。只说明包活动，不能换算字节利用率。多 UE 共用计数器时拒绝归因</td>
+</tr>
+<tr>
+<td>缺失</td>
+<td>记录实际能力、errno 和空闲基线。允许保留 SDK 有效速率与 provider 调度证据，物理口流量写未知</td>
+</tr>
+</tbody>
+</table>
+</div><p>内核依据为 <code>include/uapi/fwctl/{fwctl,ub_fwctl}.h</code>、<code>drivers/fwctl/ub/{main.c:31–61,ub_common.h:50–55,ub_cmd.c:1381–1494}</code>、<code>drivers/ub/ubase/ubase_stats.c:361–503</code>。此版本 K0/K1 明确禁用该 DL 查询。不同 ABI 或无权访问时跳过该来源。工具不尝试提权、改变设备配置或调试写入。开发机只验证了协议字节布局与模拟应答。</p>
+<pre><code class="language-bash"># 两机先核对时钟并设成同一个未来整秒 START、相同 TAG。A/B 的 F0/DL0 等分别取自各自校准表
+sources=(--fwctl "p0=$F0/$DL0" --fwctl "p1=$F1/$DL1")
+# 仅有包数时两端替换为 sources=(--admin "p0=$P0" --admin "p1=$P1")
+python3 -B "$T" sample --side "$SIDE" --trial "$TAG" --flow B-A --at "$START" \
+  --bin-seconds 1 --bins 8 "${sources[@]}" &gt; "$RUN/$SIDE.$TAG.stats.json" &amp;
+counter_pid=$!
+# 使用独立前台任务在两端执行发流和等待。最前与最后各保留完整一秒空闲
+wait "$counter_pid"
+# 以下在现场授权工作区处理两端同组证据
+python3 -B "$T" compare "$RUN/A.$TAG.stats.json" "$RUN/B.$TAG.stats.json" \
+  --physical-map-verified --payload "$ACTUAL_BYTES"
+</code></pre>
+<ul>
+<li>先用无流量和单口校准，再固定负载。绝对时钟需独立验证偏差小于采样间隔的 1%。采样在 START 前一个间隔开始，活跃区间为 [START, START+8s)，最后再采一秒空闲。至少提前 10 秒启动采样。用本轮短测时间反推迭代数，将实际发流放入中间 4–6 秒，必要时拉长采样时间。目标为多个区间同时捕获流量。过早结束、跨过边界、重建、后台业务变化、时钟跳变、采样过慢都应隔离重测。</li>
+<li><code>ACTUAL_BYTES</code> 为采样覆盖内全部受控传输的单向字节。固定迭代单向工具按报告 iterations×size 计算，核对额外的预热或重复传输。DS 预先完成准入、建连，单列诊断组，在稳态窗口内只发受测数据。不得将 8 秒采样区间除以某一批的字节，也不允许把混入 P/D 写入、预热或其他请求的计数强行归因给目标负载。无准确覆盖数据就省略 payload，保留未知结论。包数模式不需要 payload。</li>
+<li><code>compare</code> 以实际单调时钟时长换算各段速率，扣除两侧空闲中较高值；同一物理链取 A、B 两端较小净量算份额，不将 TX 与 RX 相加。示例采用保守的筛选条件，单口背景超过总净量 5%、合计超过 10%、两端明显不一致、字节与载荷之比在 0.90–1.75 以外时均返回未知。小负载协议开销很大时需另做报文校准。空闲既有业务不稳定时，即使自动检查通过也要撤回归因。</li>
+<li>两端已校准且至少两条链各占 10% 以上，并且至少两个采样段内都观察到对应的两条链活动，才标出 multi_link_bytes 或 multi_link_packets。Jain 指数按同速口份额计算。多口同秒有流量不能证明逐周期重叠或吞吐提升。另需同窗有效字节除以首发到末完成的墙钟，并与同总工作量单口最优组配对。按实际物理速率报告各自的净计数速率与应用有效速率，二者的时间边界分别记录。</li>
+<li>若 bond 不扩展，先定位候选成员、双端激活、逐 WR 路径分配、线程与锁，再看独立双设备是否扩展。用 perf、SPE、调度跟踪和可用的 BPF 对照应用调用数、<code>bondp_post_send_wr_and_store</code>、<code>comp_post_send</code>、实际 UDMA 提交和完成线程。每组说明哪些符号被内联或不可见。只在诊断构建增加有界的每物理设备计数，不在正式结果中逐 WR 记录。</li>
+</ul>
+<h2 id="bw-topology-5">6　按发起进程核算轮询成本</h2>
+<p>诊断组启动前设置 DS_URMA_POLL_STATS=1。每份输入只含一次启动、一个进程、同一稳态区间，保留该区间所有 rail 的原始计数行及现场时间戳。D 直读取 D，代理取 A。避免长时间混入空闲、预热和退出阶段。</p>
+<pre><code class="language-bash">python3 -B "$PD/urma_topology.py" poll "$LOCAL_POLL_EXCERPT"
+</code></pre>
+<p>按 rail 分开计算首末快照之差，输出摘录行号、CPU ns/完成、空轮询率、非空轮询满批率、每次非空取得的记录数和每次休眠的墙钟。无完成时单位成本为空。每路少于两次有效采样、计数重置或有轮询错误，不能用作性能对照。共享 CQ 包含其他业务，只有独占条件下能与同窗口应用计数配对。时间范围以原日志为准，工具不将线程时间换算成全机 CPU 利用率。</p>
+</section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

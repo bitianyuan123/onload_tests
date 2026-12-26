@@ -49,11 +49,18 @@ def summarize(result, reference):
         require(all(0 < x <= sample["elapsed_ns"] for x in sample["batch_ns"] + sample["call_ns"]),
                 "invalid call or logical batch latency")
     computed = totals(samples)
-    require(all(result[k] == v for k, v in computed.items()), "stored summary differs from measured windows")
+    timing = {"series_ns", "series_GBps", "duty_cycle"}
+    legacy = "cycle_windows" not in cfg and not timing.intersection(result)
+    require(all(result.get(k) == v for k, v in computed.items() if not (legacy and k in timing)),
+            "stored summary differs from measured windows")
     counts = computed["totals"]
     batches = cfg["windows"] * burst
     baseline = reference.setdefault("baseline", computed)
-    return dict(config=cfg, processes=processes, common_windows=result.get("common_windows"),
+    return dict(config=cfg, series_GBps=computed.get("series_GBps"), duty_cycle=computed.get("duty_cycle"),
+                payload_bytes=counts["bytes"], logical_batches=batches,
+                cpu_ns_per_batch=computed["process_cpu_ns"] / batches,
+                process_cpu_per_active_wall=computed["process_cpu_ns"] / computed["elapsed_ns"],
+                processes=processes, common_windows=result.get("common_windows"),
                 start_skew_ns=result.get("start_skew_ns"), client_settings=result["client_settings"], lifetime_peaks=result["lifetime_peaks"],
                 GBps=computed["GBps"], logical_GBps=computed["logical_GBps"],
                 logical_rate_ratio=computed["logical_GBps"] / baseline["logical_GBps"],
