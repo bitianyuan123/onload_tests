@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>双机 2 个 IODie、4 个端口的复验方法</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw-four-ports-0">1　先确认两个设备能否对应四条链路</a><a class="section" href="#bw-four-ports-1">2　正在运行的实验应如何接续</a><a class="section" href="#bw-four-ports-2">3　新环境逐口校准</a><a class="section" href="#bw-four-ports-3">4　四口同窗、负载比例与速率</a><a class="section" href="#bw-four-ports-4">5　定位多口收益消失的位置</a></nav><article><section id="bw-four-ports"><h1>双机 2 个 IODie、4 个端口的复验方法</h1>
+<h2 id="bw-four-ports-0">1　先确认两个设备能否对应四条链路</h2>
+<p>管理员提供了“每端 2 个 IODie，每个 IODie 2 个端口”的新环境信息。上一轮 <code>delivery-b089-bw.log</code> 第 355–363、408–416、715–740 行未给出双端物理计数，也未运行 bonding。现阶段可按四条候选链设计试验。旧环境的 100 GB/s、新环境的 200 GB/s 都需要现场核实实际连线、协商速率和方向。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>观察位置</th>
+<th>源码行为</th>
+<th>现场含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>kernel <code>b348f069274e</code>，<code>drivers/ub/urma/ubagg/ubagg_ioctl.c:90–146</code></td>
+<td>先按每个 UE 的 primary EID 查设备，再遍历该 UE 的端口 EID，在同一设备的 EID 表内查不同下标</td>
+<td>两个 udmaN 设备可能覆盖四个端口。仅按设备名计数会漏掉它们。有效 EID 也可能是别名，需逐口验证</td>
+</tr>
+<tr>
+<td>B089 UMDK 25.12，<code>src/urma/lib/urma/bond/bondp_provider_ops.c:455–531</code>、<code>bondp_types.h:33</code>、<code>utils/topo_info.h:25–27</code></td>
+<td>IODie 上下文用 primary EID，内部槽号为 i。PORT 上下文用 port EID，槽号为 2 + 9 × i + j</td>
+<td>若实际端口下标为 0 和 1，两 die 上相应的 PORT 槽为 2、3、11、12。它们与 EID 下标和 DL 计数位分别记录</td>
+</tr>
+<tr>
+<td>同目录 <code>bondp_api.c:434–455,1487–1513</code>、<code>bondp_datapath_schedule.c:97–147</code></td>
+<td>JFR 查询返回已创建的本地候选。BALANCE 选择还取决于对端有效路径、健康状态和在途负载</td>
+<td>IODIE 级的两个 active 与 PORT 级的四个 active 表示不同资源。二者均需验证实际流量</td>
+</tr>
+<tr>
+<td>kernel <code>drivers/ub/urma/hw/udma/udma_main.c:103–125,227–259</code></td>
+<td>查询速率及 lanes 时写入 port_status[0]。UBL 模式的 show_stats 字节字段固定为零</td>
+<td>不能将一个设备的 port0 速率复制给所有候选边。x4 是通道宽度。双端每条链的速率应另由端口级资料核实</td>
+</tr>
+<tr>
+<td>B089 <code>tools/urma_admin/admin_cmd_show.c:1022–1088</code>、UMDK <code>cc31636d</code> 同路径 1097–1121、kernel <code>drivers/ub/urma/ubagg/ubagg_topo_info.h:18–59</code></td>
+<td>B089 记录具体 peer Node。较新工具可输出不带 peer Node 的连通矩阵，一个端口可匹配多个对端</td>
+<td>带 peer 的拓扑先做双向校对。矩阵中的可达边数不能直接换成链路数。对端范围和各边需要独立确认</td>
+</tr>
+</tbody>
+</table>
+</div><p>两端分别记录 <code>(Node, IODie, Port) ↔ (UE, device, EID index) ↔ 物理计数器</code>，将一条实际路径标为 p0、p1 等。使用 <code>pair</code> 返回的 endpoints 检查每条候选边及其 bond 成员。UE 下标取自 topo 的 IODie 循环变量，不能以 Chip id、Die id、设备名后缀或 EID 后缀代替。若设备存在多个候选 EID，逐个测试路由。两个方向分别校准，READ 的请求方向与载荷方向相反。</p>
+<h2 id="bw-four-ports-1">2　正在运行的实验应如何接续</h2>
+<p>保持当前实验二进制、流量、工作树不变。先在新目录离线处理已保留的 A/B 同时窗快照。若上轮只采了两口，只说明这两口，用新一轮独立试验补齐。使用新版 <code>docs/compat/pd-snapshot/urma_topology.py</code>。原始拓扑、路径、数值地址和 EID 只留现场。以下命令均在现场授权目录运行。</p>
+<pre><code class="language-bash">set -euo pipefail
+umask 077
+T="${PD:?}/urma_topology.py"
+# 仅在上轮已独立确认双方 p0..p3 映射时使用。N 为本采样区间内实际传输的唯一有效字节
+python3 -B "$T" compare "$OLD_A" "$OLD_B" --payload "$N" --physical-map-verified --require-links 4
+</code></pre>
+<p>旧数据可以判定同一组四个端口活跃与否，结果中 calibrated 为 false，不计算容量。只有两个别名、计数不可信或证据不足时工具会返回非零。保留该结果，进入后续独立测试。<code>joint_packets</code> 只反映包活动。</p>
+<h2 id="bw-four-ports-2">3　新环境逐口校准</h2>
+<ol>
+<li>按拓扑、裸测和计数器说明的第 3 至 5 节清点 A 和 B，生成两份 inventory 和 pair 结果。先手工核实候选路径。每次改动接线、端口组合、计数映射、驱动或重启后重新校准，使用新的 SESSION。保留现场原始软件版本、端口速率和计数单位。</li>
+<li>在两端分别设置相同的 SESSION、TAG、START，按数据方向选择各自的计数器。校准与正式组使用同一套采样配置。在每条候选链单独发流的同时采集所有四口。不可只读选中口。每次确保时钟已校准，开始前和结束后各空闲一段。建议 1 秒一段、8 个活动段，至少有 4–6 秒受控流量。根据试跑调整迭代数和时窗。</li>
+<li>逐轮将 TAG 设为 solo0 至 solo3，对应 p0 至 p3。每次只选择已核实的单一端口 EID、单路径、同一方向的大块传输。核对数据和状态。发流结束后等待两个采样器退出。将受控载荷总字节记作每轮的 N0 至 N3。若软件只能绑定 die 或转发可能经多个端口，尝试核实每个端口专属 EID，暂时无法隔离时保留该限制。</li>
+</ol>
+<pre><code class="language-bash"># 每端各自设置。RXn 或 TXn 为经过单位和方向核实的本地物理字节源
+if [[ "$SIDE" == A ]]; then
+    sources=(--bytes "p0=$RX0" --bytes "p1=$RX1" --bytes "p2=$RX2" --bytes "p3=$RX3")
+else
+    sources=(--bytes "p0=$TX0" --bytes "p1=$TX1" --bytes "p2=$TX2" --bytes "p3=$TX3")
+fi
+# 已核准且该内核支持 DL 查询时，可以改用以下形式。F 和 DL 下标按各自映射填写
+# sources=(--fwctl "p0=$F0/$DL0" --fwctl "p1=$F1/$DL1" --fwctl "p2=$F2/$DL2" --fwctl "p3=$F3/$DL3")
+python3 -B "$T" sample --side "$SIDE" --session "$SESSION" --trial "$TAG" --flow B-A \
+    --at "$START" --bins 8 --bin-seconds 1 "${sources[@]}" &gt; "$RUN/$SIDE.$TAG.json"
+</code></pre>
+<p>在独立终端或进程发流，按同一调用多设备实验的采样方式避免准入、建连、P/D 写入及释放流量污染。若使用 SDK 的 --capture-at，时间参数须与采样端相同。裸测须另核实工具的附加流量。调用下方命令时，每一项 Ax、Bx 为本端拓扑中已经确认的 IODie/Port，例如 1/0。RAx、RBx 为各端该链路的速率，单位 Gbit/s。两机只在获准的本地工作区处理配对信息。</p>
+<pre><code class="language-bash">python3 -B "$T" calibrate "$RUN/A.inventory.json" "$RUN/B.inventory.json" \
+    --link p0 "$A0" "$B0" "$RA0" "$RB0" "$RUN/A.solo0.json" "$RUN/B.solo0.json" "$N0" \
+    --link p1 "$A1" "$B1" "$RA1" "$RB1" "$RUN/A.solo1.json" "$RUN/B.solo1.json" "$N1" \
+    --link p2 "$A2" "$B2" "$RA2" "$RB2" "$RUN/A.solo2.json" "$RUN/B.solo2.json" "$N2" \
+    --link p3 "$A3" "$B3" "$RA3" "$RB3" "$RUN/A.solo3.json" "$RUN/B.solo3.json" "$N3" \
+    &gt; "$RUN/calibration.json"
+</code></pre>
+<ul>
+<li>B089 明确指定 peer 时要求反向边吻合。较新工具只有无节点号的 peerless_candidates 时，必须由现场拓扑管理记录独立证明两份矩阵恰好对应这两个端点，才可添加 --peer-scope-verified。多个可达边共用端点时只选经过校准的互斥集合。没有拓扑证据时将物理容量记为未知。</li>
+<li>校准要求所有端点唯一、时间不重叠、流向相同。每轮各端目标口承载至少 90% 净字节，至少两个活动段仅它满足阈值。程序复核两端字节、背景、载荷和速率。session 和 counter_id 用于检查配置是否一致，不会自动辨认现场换线。校准结果只适用于原采样配置。</li>
+<li>仅有包计数时继续按上节做活动筛查。某些内核禁用 DL 查询，禁止修改驱动和全局配置以规避限制。无法核实每一条链路时可以另建仅含两条已核实链的实验，不能据此推断其他两条不可用。</li>
+</ul>
+<h2 id="bw-four-ports-3">4　四口同窗、负载比例与速率</h2>
+<p>完成校准后再采相同会话和计数源的正式组。每个组重新设置 START 和 TAG。N 取此次全部被测调用实际传输的有效字节，不能用请求的逻辑行数乘行长代替去重后的传输量。</p>
+<pre><code class="language-bash">python3 -B "$T" compare "$RUN/A.$TAG.json" "$RUN/B.$TAG.json" \
+    --calibration "$RUN/calibration.json" --require-links 4 --payload "$N"
+</code></pre>
+<div class="table"><table>
+<thead>
+<tr>
+<th>输出</th>
+<th>判定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>joint_links、joint_bins</td>
+<td>同一组四个口，每口在全窗份额至少 10%，且至少两个相同采样段内各占该段净量 10% 以上并超过全窗平均总速率的 2%。按每段 A 与 B 对应计数较小值匹配。两两交替和短促毛刺不通过。共同活动只精确到采样粒度</td>
+</tr>
+<tr>
+<td>capacity.nominal_GBps</td>
+<td>各独立已校准边取双方速率较低值，求和再除以 8。4×400 Gbit/s 对应单向名义 200 GB/s。共享交换路径和内存带宽还可能降低实测上限</td>
+</tr>
+<tr>
+<td>capacity.payload_GBps、payload_fraction</td>
+<td>受控 payload 除以双方较长的完整活动采样窗，再与名义总和比较。时间包含活动窗内不发包的间隙。SDK 活跃时间、持续时间、长窗平均值三者单列</td>
+</tr>
+<tr>
+<td>capacity.ports、weakest</td>
+<td>每口的双端净字节速率、容量占比、预期流量份额及相对偏差。异速端口按各自速度归一化，weakest 为归一化占用最低者。即使四口都有流量，也可能只有少量有效吞吐</td>
+</tr>
+<tr>
+<td>evidence、reasons</td>
+<td>缺失、背景或双端差异超限、单口超过已录速率 110%、不足四路同时活跃等均不能通过。保留未知原因及现场原始计数。门限是本次筛查规则，需同时审阅原始各段</td>
+</tr>
+</tbody>
+</table>
+</div><h2 id="bw-four-ports-4">5　定位多口收益消失的位置</h2>
+<p>先在同一端口分别测大块和 584 B，随后依次测同 die 两口、跨 die 两口、四条物理路径独立并流、单 bond 的 IODIE 与 PORT、DS 多 Jetty 和显式多设备。保持单向有效总量、链长、通知策略和地址工作集可比，另做每路等压力容量组。IODIE 下按 die 检查成员，PORT 下按四个成员检查，均须再看实际双端字节。无法启用四条显式路径时，继续独立流和 bond 试验。</p>
+<ul>
+<li>独立流可扩展而单 bond 不扩展，比较每 SQ 在途压力、每物理队列实际投递次数、软件锁与 CPU 成本。B089 <code>bondp_datapath.c:358–387</code> 在多设备分支逐 WR 获取发送锁并调用调度，应用层链长无法说明物理门铃数。</li>
+<li>裸测可扩展而 DS 不扩展，核对实际请求的缺行数、有效字节和每次 SDK 调用的链数。分别对 D 和 A 发起进程收集 poll、perf、SPE、BPF 或 ftrace 诊断。对照线程与内存所在 NUMA、CQ/SQ 资源、跨 die 访存和唤醒到运行延迟。单独报告绑定失败和采样扰动。</li>
+<li>四条链高负载而有效字节低，检查方向、单位、重放或重试、协议头、后台业务和校验窗口。若活跃速率高而长期平均低，检查发流空洞、SDK 调用间隔和 CPU 提交。单因素修改后以同一采样口径做 AB/BA 和留出输入复测。</li>
+</ul>
+</section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

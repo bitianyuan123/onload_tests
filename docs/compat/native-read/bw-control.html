@@ -105,7 +105,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 </tr>
 <tr>
 <td>native_read_plan.h · Execute / native_read_submit.h · SubmitParallel</td>
-<td>从轮转位置选择有未发数据且未达深度的设备，每个设备取一链。复用有界 TBB 线程，按各自截止时间 post</td>
+<td>从轮转位置选择有未发数据且未达深度的设备，每路默认取一链，开启批量派发后可追加多链。复用有界 TBB 线程，按各自截止时间 post</td>
 <td>只有一条可发时沿用原调度。额度不足的链留在原偏移，已接受的前缀登记到对应队列。任一路失败停止新增，排空已接收项，未知完成不返还窗口</td>
 </tr>
 <tr>

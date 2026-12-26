@@ -13,6 +13,10 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
+    "bw-streams": "离散 READ 与四口调度",
+    "bw-kvaf-evidence": "KVAF 小包与多卡测量",
+    "bw-host-evidence": "hisparse-host 原始记录复核",
+    "bw-four-ports": "四条物理链路的校准",
     "bw-control": "多口 READ 与完成队列",
     "bw-review": "B089 带宽记录复核",
     "bw-topology": "拓扑、负载均衡与物理计数",
@@ -52,7 +56,7 @@ CHAPTERS = {
     "README": "版本与复现方法",
 }
 GROUPS = {
-    "bw-control": "本次交付",
+    "bw-streams": "本次交付",
     "pd-c0ae-results": "传输设计与验证",
     "design": "NR 历史基线",
     "catalog": "查表与调用栈",
@@ -388,7 +392,7 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("bw-control", "bw-review", "bw-topology", "bw-order-audit", "pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("bw-streams", "bw-kvaf-evidence", "bw-host-evidence", "bw-four-ports", "bw-control", "bw-review", "bw-topology", "bw-order-audit", "pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         samples = ["adaptive-formal.csv", "audit_adaptive.py"] if key == "pd-adaptive-results" else []
         if key == "pd-c0ae-results":
             samples = ["rows-c0ae.csv", "audit_c0ae.py", "plan-c0ae.csv"]

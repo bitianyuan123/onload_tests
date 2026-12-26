@@ -8,7 +8,7 @@ B089 源码路径以下相对于配套 UMDK 25.12 的 `src/urma`。运行时先�
 
 - `tools/urma_perftest/perftest_parameters.h:94–99` 和 `perftest_run_test.c:2520–2545` 用 2²⁰ 换算 MB/sec，用 10⁶ 换算 Mpps。按归档的 17 条记录重算，全部通过行宽乘消息率的单位检查。2 MiB 单流分别为 47.326、47.320 GB/s。双流两个平均值相加为 57.235 GB/s，四流合计约 66.10 GB/s。旧档案未保留各流完全重叠的时间边界，后两数只能视作独立均值之和。
 - 584 B 单条提交为 1.011 GB/s，`-l 16 -Q 16` 为 9.798 GB/s，`-l 32 -Q 32` 为 9.856 GB/s。前两档同时改变了链长与完成通知频率，实测无法分配两种优化各自的贡献。旧记录未留单条提交的实际 CQ Moderation，B089 默认值为 100。需要明确指定 `-Q 1` 重测。以单口 50 GB/s 为例，584 B 负载达到该速率需要 85.62 M WR/s，未扣协议开销。容量压测应同时报告 M WR/s 和有效 GB/s。
-- 历史 `RH2D-final-delivery-v2-20261217` 中双流 bond 有 67.9 和 27.8 GB/s 两个窗口。`hisparse-host@6248cdf` 的早期文档记载跨机 bond send 失败。业务类型、模式和驱动版本均须复核。以上记录不能决定本轮 bond READ 的可用性。
+- 历史 `RH2D-final-delivery-v2-20261217` 中双流 bond 有 67.9 和 27.8 GB/s 两个窗口。[hisparse-host 现场工作树快照](bw-host-evidence.md) 的早期文档记载跨机 bond send 失败。业务类型、模式和驱动版本均须复核。以上记录不能决定本轮 bond READ 的可用性。
 
 ## 2　面向真实 provider 的测试设计
 

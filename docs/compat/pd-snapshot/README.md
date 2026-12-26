@@ -1,6 +1,6 @@
 # P/D 交接的验证工具
 
-本轮执行[双端验收第 2C 节](../native-read/field.md)。先读[多设备并行提交与完成](../native-read/bw-control.md)、[校准步骤](../native-read/bw-topology.md)和[顺序语义](../native-read/bw-order-audit.md)。
+本轮执行[双端验收第 2D 节](../native-read/field.md)。先读[四口校准](../native-read/bw-four-ports.md)和[调度器复算](../native-read/bw-streams.md)。build_urma_tail_probe.sh 同时生成两个 B089 原生探针，urma_sparse_probe 逐字节验证离散 READ 和聚合 WRITE。verify_rail_schedule.cpp 只复算 C++ 调度次数。另见[多设备并行提交与完成](../native-read/bw-control.md)、[校准步骤](../native-read/bw-topology.md)和[顺序语义](../native-read/bw-order-audit.md)。
 
 多队列实验另见[同一批次的多 Jetty 调度](../native-read/pd-jetty.md)和[现场指南第 2J 节](../native-read/field.md)。`indexed_bandwidth.py` 可检查计时窗口内多队列、并行提交和 8192 行单计划。`hugepage_probe.py` 只读核对页池、进程页型和 UMMU 事件。
 

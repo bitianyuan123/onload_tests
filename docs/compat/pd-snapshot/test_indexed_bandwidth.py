@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from compare_bandwidth import summarize
-from indexed_bandwidth import ROW, check, counters, inputs, measure, plans, run, snapshot, totals, traffic
+from indexed_bandwidth import ROW, check, check_burst, counters, inputs, measure, plans, run, snapshot, totals, traffic
 from indexed_bandwidth import run_streams, stream_worker, synchronized_totals
 from shared_decode import marker
 
@@ -174,6 +174,13 @@ class IndexedBandwidth(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check(args, tasks, native | mutation, sdk, state)
 
+    def test_post_burst_requires_observed_amortization(self):
+        native = dict(parallel_post_groups=4, posts=32, parallel_posts=17)
+        check_burst(native, 4)
+        for change in (dict(parallel_post_groups=0), dict(parallel_posts=16), dict(parallel_posts=33)):
+            with self.assertRaisesRegex(RuntimeError, "multiple posts"):
+                check_burst(native | change, 4)
+
     def test_indexed_8192_misses_one_sdk_call_and_queue_evidence(self):
         args = settings(mode="client", requests=1, rows=8192, pages=2048, plan_rows=8192, submitters=1, burst=1,
                         require_rails=1, require_jetties=3, jetties=4, posters=2)
@@ -186,6 +193,10 @@ class IndexedBandwidth(unittest.TestCase):
                       event_mode_3_batches=1, rail_0_bytes=size, selected_jetty_sum=4, observed_jetty_sum=3,
                       parallel_posts=512, parallel_overlap_groups=1)
         state = dict(concurrency_limit=4, chain_limit=16, pipeline_cap=8, peak_inflight=1, jetty_limit=4)
+        args.wr_budget = 512
+        with self.assertRaisesRegex(RuntimeError, "WR budget"):
+            check(args, tasks, native, sdk, state | {"peak_outstanding_wrs": 513})
+        state["peak_outstanding_wrs"] = 512
         check(args, tasks, native, sdk, state)
         with self.assertRaisesRegex(RuntimeError, "insufficient mean"):
             check(args, tasks, dict(native, observed_jetty_sum=1), sdk, state)

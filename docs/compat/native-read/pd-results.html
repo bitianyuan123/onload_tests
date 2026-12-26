@@ -440,7 +440,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 </table>
 </div><p>上述控制项在发起 READ 的进程中读取。改代理路径时重启隔离 A Worker，改直读时重新启动 D 进程，不能只修改控制脚本的 shell 变量就宣称已切换。组完成用原子位图，事件槽索引按组加锁，额度和活动计数另外维护。真实 ARMv9 上须验证 cache line 争用和调度延迟，当前没有绑核收益证据。</p>
 <h2 id="pd-results-7">3　版本与本地验证</h2>
-<p>当前配套版本增加双机拓扑、跨设备并行与 CQ 轮询，沿用单批多队列与大页，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 <code>43f1bce60</code>，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新带宽见双机带宽复算，此前数据见 双机与开发机复测。</p>
+<p>当前配套版本支持端口 EID、整行分片和批量派发，保留双机拓扑、跨设备并行与 CQ 轮询，沿用单批多队列与大页，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 <code>43f1bce60</code>，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新带宽见双机带宽复算，此前数据见 双机与开发机复测。</p>
 <div class="table"><table>
 <thead>
 <tr>
@@ -454,13 +454,13 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 <tr>
 <td>DataSystem B089</td>
 <td><code>codex/hisparse-extent-jetty-b089</code></td>
-<td><code>990cbd36ef9c</code></td>
+<td><code>51a69c09be9d</code></td>
 <td>现场唯一 DS 版本</td>
 </tr>
 <tr>
 <td>DataSystem 主线</td>
 <td><code>codex/hisparse-extent-jetty-mainline</code></td>
-<td><code>e2a93c6d8ff2</code></td>
+<td><code>c1d50def2d19</code></td>
 <td>开发机兼容验证，基于上游 <code>43f1bce60</code></td>
 </tr>
 <tr>

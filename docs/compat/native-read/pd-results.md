@@ -160,12 +160,12 @@ flowchart TB
 
 ## 3　版本与本地验证
 
-当前配套版本增加[双机拓扑、跨设备并行与 CQ 轮询](bw-control.md)，沿用[单批多队列与大页](pd-jetty.md)，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 `43f1bce60`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新带宽见[双机带宽复算](bw-review.md)，此前数据见 [双机与开发机复测](pd-c0ae-results.md)。
+当前配套版本支持[端口 EID、整行分片和批量派发](bw-streams.md)，保留[双机拓扑、跨设备并行与 CQ 轮询](bw-control.md)，沿用[单批多队列与大页](pd-jetty.md)，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 `43f1bce60`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新带宽见[双机带宽复算](bw-review.md)，此前数据见 [双机与开发机复测](pd-c0ae-results.md)。
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `990cbd36ef9c` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `e2a93c6d8ff2` | 开发机兼容验证，基于上游 `43f1bce60` |
+| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `51a69c09be9d` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `c1d50def2d19` | 开发机兼容验证，基于上游 `43f1bce60` |
 | vLLM | `codex/hisparse-extent-lease` | `0cff5c44bcd8` | 联合页源与调度 |
 | SGLang | `codex/hisparse-extent-lease` | `1d941164d002` | 常规 DSA 与私有 C4 |
 | hisparse-lab | `codex/hisparse-native-read` | `c305714a1ea6` | 缺行快照、按步核验和配对回放 |

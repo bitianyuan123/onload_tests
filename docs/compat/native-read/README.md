@@ -1,6 +1,8 @@
 # NR 基线的版本、证据与复现方法
 
-[双机实测复算](bw-review.md) · [多口 READ 设计](bw-control.md) · [硬件拓扑和物理口采样](bw-topology.md) · [链尾通知源码与隔离实验](bw-order-audit.md) · [本轮现场任务 2C](field.md)
+[本轮设计和开发机结果](bw-streams.md) · [KVAF 实测](bw-kvaf-evidence.md) · [hisparse-host 证据复核](bw-host-evidence.md) · [四口复验](bw-four-ports.md) · [现场执行第 2D 节](field.md)
+
+[双机实测复算](bw-review.md) · [多口 READ 设计](bw-control.md) · [硬件拓扑和物理口采样](bw-topology.md) · [链尾通知源码与隔离实验](bw-order-audit.md) · [对照实验 2C](field.md)
 
 [单批多 Jetty 调度与并发提交](pd-jetty.md) · [KVAF 源码、远端 FE 与 1 GiB 大页](kvaf-jetty.md) · [多队列对照 2J](field.md)
 

@@ -226,8 +226,18 @@ def check(args, tasks, native, sdk, state):
     if getattr(args, "require_jetties", 0):
         require(native.get("observed_jetty_sum", 0) >= calls * args.require_jetties,
                 "insufficient mean distinct Jettys in this timed window")
+    if getattr(args, "wr_budget", 0) and not writes:
+        require(0 < state.get("peak_outstanding_wrs", 0) <= args.wr_budget,
+                "missing or exceeded per-call WR budget")
     if args.require_rails:
         require(sum(v > 0 for v in rails) >= args.require_rails, "requested logical rails not observed")
+
+
+def check_burst(counts, posters):
+    groups = counts.get("parallel_post_groups", 0)
+    posts = counts.get("parallel_posts", 0)
+    require(groups > 0 and groups * posters < posts <= counts["posts"],
+            "no conclusive evidence for multiple posts per parallel task")
 
 
 def totals(samples):
@@ -326,6 +336,8 @@ def replay(d, args, sources, ports):
             wait_for_capture(deadline + args.bin_seconds + 0.15, 0, 7300)
     result = totals(samples)
     result["clock"] = clock
+    if getattr(args, "require_burst", False):
+        check_burst(result["totals"], args.posters)
     if args.require_parallel:
         require(result["totals"].get("parallel_overlap_groups", 0) > 0,
                 "no overlapping native PostNativeReads calls during timed windows")
@@ -335,11 +347,12 @@ def replay(d, args, sources, ports):
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
     policies = ("JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
-                "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED")
+                "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED",
+                "POST_BURST", "ALIGN_ROWS", "WR_BUDGET")
     result["client_settings"] = {key: int(os.environ["DS_NATIVE_READ_" + key]) for key in policies
                                  if os.getenv("DS_NATIVE_READ_" + key)}
     for key in ("POLL_SPIN", "POLL_SPIN_US", "POLL_BATCH", "POLL_STATS", "MIN_ACTIVE_PORTS",
-                "STRICT_DEVICE", "REQUIRE_BALANCE", "BALANCE_LEVEL", "CLIENT_HUGEPAGE_MB"):
+                "STRICT_DEVICE", "REQUIRE_BALANCE", "BALANCE_LEVEL", "CLIENT_HUGEPAGE_MB", "PORT_EIDS"):
         val = os.getenv("DS_URMA_" + key)
         if val is not None:
             result["client_settings"]["URMA_" + key] = val
@@ -451,6 +464,7 @@ def main():
     parser.add_argument("--burst", type=int, default=1)
     parser.add_argument("--require-jetties", type=int, choices=range(1, 9),
                         help="minimum mean distinct outstanding SQ count per call in every window")
+    parser.add_argument("--require-burst", action="store_true", help="require more posts than single-post tasks allow")
     parser.add_argument("--require-parallel", action="store_true", help="require timed C++ post overlap")
     parser.add_argument("--require-overlap", action="store_true")
     parser.add_argument("--require-rails", type=int, choices=range(1, 5))
@@ -462,6 +476,12 @@ def main():
             "RPC WRITE requires a Worker and does not report READ overlap")
     args.jetties = int(os.getenv("DS_NATIVE_READ_JETTIES", "0"))
     args.posters = int(os.getenv("DS_NATIVE_READ_SUBMITTERS", "1"))
+    args.wr_budget = int(os.getenv("DS_NATIVE_READ_WR_BUDGET", "0"))
+    post_burst = int(os.getenv("DS_NATIVE_READ_POST_BURST", "1"))
+    require(0 <= args.wr_budget <= 8192 and 1 <= post_burst <= 8 and (post_burst == 1 or args.posters > 1),
+            "invalid WR budget or native post burst")
+    require(not args.require_burst or (post_burst > 1 and args.transport == "read"),
+            "enable parallel READ and POST_BURST before requiring its effect")
     parallel_rails = os.getenv("DS_NATIVE_READ_RAIL_PARALLEL") == "1"
     require(not parallel_rails or (args.require_rails or 0) >= 2, "parallel rails require --require-rails")
     require(0 <= args.jetties <= 8 and 1 <= args.posters <= max(1, args.jetties,
@@ -495,7 +515,7 @@ def main():
     for name, value in (("CHAIN", args.chain), ("PIPELINE", args.depth), ("EVENTS", args.events)):
         os.environ["DS_NATIVE_READ_" + name] = str(value)
     result = run_config(args, run) if args.processes == 1 else run_streams(args)
-    summary = ("config", "GBps", "batch_ns", "call_ns", "ports", "lifetime_peaks", "processes", "common_windows",
+    summary = ("config", "GBps", "series_GBps", "duty_cycle", "batch_ns", "call_ns", "ports", "lifetime_peaks", "processes", "common_windows",
                "start_skew_ns")
     print(json.dumps({k: result[k] for k in summary if k in result}))
 

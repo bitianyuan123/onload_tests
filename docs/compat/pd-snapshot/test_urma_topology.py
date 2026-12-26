@@ -238,3 +238,174 @@ class PollEvidence(unittest.TestCase):
         idle = [s(n=i).replace(f"empty={80*i}", f"empty={100*i}").replace(
             f"cqes={60*i}", "cqes=0").replace(f"full={5*i}", "full=0") for i in (1, 2)]
         self.assertIsNone(ut.poll_deltas(idle)["rails"][0]["cpu_ns_per_cr"])
+
+
+class FourPorts(unittest.TestCase):
+    @staticmethod
+    def hosts(matrix=False):
+        left, right = [], []
+        for i in range(4):
+            x, y = list(divmod(i, 2)), list(divmod(3 - i, 2))
+            left.append(dict(local=x, peer_node=None if matrix else 9, peer=y))
+            right.append(dict(local=y, peer_node=None if matrix else 7, peer=x))
+        a = dict(topology=dict(node=7, links=left))
+        b = dict(topology=dict(node=9, links=right))
+        return a, b
+
+    @staticmethod
+    def record(side, at=110, samples=None):
+        ns = 1000000000
+        point = [0] * 4
+        trace = []
+        if samples is None:
+            samples = [[8 * ns] * 4] * 3
+        for idx, amounts in enumerate([[0] * 4, [0] * 4, *samples, [0] * 4]):
+            point = [v + delta for v, delta in zip(point, amounts)]
+            trace.append(dict(wall_ns=(at-1+idx)*ns, steady_ns=(at-1+idx)*ns, read_ns=1000,
+                              values={f"p{i}": v for i, v in enumerate(point)}))
+        return dict(side=side, session="newlab", counter_id=side.lower()*64, flow="B-A", source="fwctl",
+                    snapshots=trace, trial=f"trial{at}", at=at, bin_seconds=1)
+
+    def trials(self):
+        rows = []
+        for i in range(4):
+            rates = [0] * 4
+            rates[i] = 8 * 10**9
+            a, b = [self.record(side, 10*(i+1), [rates] * 3) for side in "AB"]
+            rows.append([f"p{i}", divmod(i, 2), divmod(3-i, 2), 400, 400, a, b, 24 * 10**9])
+        return rows
+
+    def test_topology_reports_alias_candidates_and_ignores_cna(self):
+        left = dict(topology=ut.parse_topo(TOPO, {ut.address("2001:db8::3"): [["udma2", 5]]}))
+        right = dict(topology=ut.parse_topo(OTHER, {}))
+        r = ut.pair(left, right)
+        self.assertEqual(r["endpoints"][0]["A_members"],
+                         [dict(device="udma2", bond="bonding_dev_0", eid_candidates=[["udma2", 5]])])
+
+    def test_matrix_is_uncertain_without_independent_peer_confirmation(self):
+        a, b = self.hosts(True)
+        self.assertEqual(len(ut.pair(a, b)["peerless_candidates"]), 4)
+        self.assertEqual(ut.pair(a, b)["evidence"], "unknown")
+        with self.assertRaises(ValueError):
+            ut.calibrate(a, b, self.trials())
+        self.assertEqual(len(ut.calibrate(a, b, self.trials(), peer_scope=True)["ports"]), 4)
+
+    def test_four_links_matched_measurement(self):
+        cert = ut.calibrate(*self.hosts(), self.trials())
+        r = ut.assess_links(self.record("A"), self.record("B"), False, 96*10**9, 4, cert)
+        self.assertEqual(r["evidence"], "joint_bytes")
+        self.assertEqual(r["joint_bins"], [0, 1, 2])
+        self.assertEqual(r["capacity"]["nominal_GBps"], 200)
+        self.assertEqual(r["capacity"]["payload_GBps"], 32)
+        self.assertAlmostEqual(r["capacity"]["payload_fraction"], .16)
+        self.assertEqual(r["capacity"]["ports"]["p0"]["matched_GBps"], 8)
+        self.assertEqual(r["capacity"]["ports"]["p0"]["relative_deviation"], 0)
+
+    def test_speed_mismatch_uses_slower_end_and_reports_weakest(self):
+        trials = self.trials()
+        trials[0][4] = 200
+        cert = ut.calibrate(*self.hosts(), trials)
+        rates = [[i * 10**9 for i in (4, 10, 8, 6)]] * 3
+        a, b = [self.record(side, samples=rates) for side in "AB"]
+        r = ut.assess_links(a, b, False, 84*10**9, calibration=cert)
+        self.assertEqual(r["capacity"]["nominal_GBps"], 175)
+        self.assertEqual(r["capacity"]["weakest"], "p3")
+        self.assertEqual(r["capacity"]["ports"]["p3"]["relative_deviation"], -.25)
+
+    def test_alternating_pairs_are_not_four_ports(self):
+        rates = [[25, 25, 0, 0], [0, 0, 25, 25]] * 2
+        a, b = [self.record(side, samples=rates) for side in "AB"]
+        self.assertEqual(ut.compare(a, b, True, 200)["evidence"], "multi_link_bytes")
+        r = ut.assess_links(a, b, True, 200, 4)
+        self.assertEqual(r["evidence"], "unknown")
+        self.assertEqual(r["joint_bins"], [])
+        self.assertNotIn("capacity", r)
+        self.assertEqual(ut.assess_links(a, b, True, 200, 2)["evidence"], "joint_bytes")
+
+    def test_insufficient_overlap_and_one_idle_port(self):
+        for rates in ([[25]*4, [50, 50, 0, 0], [0, 0, 50, 50]], [[35, 30, 35, 0]] * 3):
+            a, b = [self.record(side, samples=rates) for side in "AB"]
+            self.assertEqual(ut.assess_links(a, b, True, 300, 4)["evidence"], "unknown")
+
+    def test_calibration_rejects_reuse_wrong_link_and_shared_counters(self):
+        for index, value in ((0, "p0"), (1, (0, 0)), (2, (0, 0)), (3, 0), (3, 5), (7, 1)):
+            trials = self.trials()
+            trials[1][index] = value
+            with self.assertRaises(ValueError):
+                ut.calibrate(*self.hosts(), trials)
+        for replace in ("different", "both", "overlap", "wrong"):
+            trials = self.trials()
+            if replace == "different":
+                trials[1][5]["counter_id"] = "e" * 64
+            elif replace == "both":
+                trials[1][5:7] = [self.record(s, 20, [[4*10**9, 4*10**9, 0, 0]]*3) for s in "AB"]
+            elif replace == "overlap":
+                trials[1][5:7] = [self.record(s, 13, [[0, 8*10**9, 0, 0]]*3) for s in "AB"]
+            else:
+                trials[1][5:7] = [self.record(s, 20, [[0, 0, 8*10**9, 0]]*3) for s in "AB"]
+            with self.assertRaises(ValueError):
+                ut.calibrate(*self.hosts(), trials)
+
+    def test_no_false_capacity_after_mapping_or_epoch_change(self):
+        cert = ut.calibrate(*self.hosts(), self.trials())
+        for attr, value in (("session", "new"), ("counter_id", "c"*64), ("flow", "A-B")):
+            with self.assertRaises(ValueError):
+                ut.assess_links(*[dict(self.record(s), **{attr: value}) for s in "AB"], False, 96*10**9, 4, cert)
+        with self.assertRaises(ValueError):
+            ut.assess_links(*[self.record(s, 30) for s in "AB"], False, 96*10**9, 4, cert)
+        with self.assertRaises(ValueError):
+            ut.assess_links(*[dict(self.record(s), source="admin") for s in "AB"], True, 96*10**9, 4, cert)
+        a, b = [dict(self.record(side), source="admin") for side in "AB"]
+        r = ut.assess_links(a, b, True, None, 4)
+        self.assertEqual(r["evidence"], "joint_packets")
+        self.assertNotIn("capacity", r)
+
+    def test_above_nominal_rate_rejected(self):
+        cert = ut.calibrate(*self.hosts(), self.trials())
+        a, b = [self.record(side, samples=[[60*10**9]*4]*3) for side in "AB"]
+        r = ut.assess_links(a, b, False, 720*10**9, 4, cert)
+        self.assertEqual(r["evidence"], "unknown")
+        self.assertNotIn("capacity", r)
+
+    def test_sample_session_uses_opaque_binding(self):
+        args = ut.arguments(["sample", "--session", "lab", "--at", "9", "--side", "A", "--trial", "x",
+                             "--bins", "3", "--admin", "p0=udma5"])
+        def signature():
+            ticks = iter(8*10**9 + i*10**9 for i in range(6) for _ in range(2))
+            with patch.object(ut.time, "time", return_value=1), patch.object(ut.time, "sleep"), \
+                    patch.object(ut.time, "time_ns", side_effect=range(8*10**9, 14*10**9, 10**9)), \
+                    patch.object(ut.time, "monotonic_ns", side_effect=ticks), \
+                    patch.object(ut, "admin_packets", side_effect=range(6)):
+                record = ut.sample(args)
+                self.assertNotIn("udma", json.dumps(record))
+                return record["counter_id"]
+        before = signature()
+        self.assertEqual(signature(), before)
+        args.admin = ["p0=udma4"]
+        self.assertNotEqual(signature(), before)
+
+    def test_cli_replays_solo_then_parallel(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            def save(name, record):
+                path = Path(tmp) / name
+                path.write_text(json.dumps(record))
+                return str(path)
+
+            def run(command):
+                result = io.StringIO()
+                with contextlib.redirect_stdout(result):
+                    self.assertEqual(ut.main(command), 0, result)
+                return json.loads(result.getvalue())
+
+            a, b = self.hosts()
+            args = ["calibrate", save("topo-a", a), save("topo-b", b)]
+            for k, x, y, ag, bg, sa, sb, count in self.trials():
+                args.extend(["--link", k, "%d/%d" % x, "%d/%d" % y, str(ag), str(bg),
+                             save(k+"a", sa), save(k+"b", sb), str(count)])
+            cert = save("calibration", run(args))
+            report = run(["compare", save("new-a", self.record("A")), save("new-b", self.record("B")),
+                          "--calibration", cert, "--require-links", "4", "--payload", str(96*10**9)])
+            self.assertEqual(report["evidence"], "joint_bytes")
+            self.assertEqual(report["capacity"]["nominal_GBps"], 200)

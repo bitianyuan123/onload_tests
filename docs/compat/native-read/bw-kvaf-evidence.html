@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KVAF 离散 READ、聚合 WRITE 和多卡吞吐的证据</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw-kvaf-evidence-0">1　先区分两个带宽说法</a><a class="section" href="#bw-kvaf-evidence-1">2　可复核的实测及其边界</a><a class="section" href="#bw-kvaf-evidence-2">3　离散小包如何交给设备</a><a class="section" href="#bw-kvaf-evidence-3">4　对 DataSystem 有价值的对照</a></nav><article><section id="bw-kvaf-evidence"><h1>KVAF 离散 READ、聚合 WRITE 和多卡吞吐的证据</h1>
+<h2 id="bw-kvaf-evidence-0">1　先区分两个带宽说法</h2>
+<p><strong>两颗 AIV 执行单次 BatchGet 可以超过 50 GB/s。</strong> KVAF 的远端 A+K 提交记录中，2 核、每核 2 条 Jetty、1 个 CPU FE、每行 1968 B，Graph 平均有效带宽为 58.32 GB/s。同样的 2 核改成 656 B 行、2 个 FE，Graph 为 38.46 GB/s，kernel 为 45.10 GB/s。记录没有给出每物理口字节，无法认定为单个 400 Gbit/s 口传了 58.32 GB/s，也不能用大行数据断言 584 B 已经跑满。</p>
+<p><strong>full mesh 超过 300 GB/s 仍缺可复核记录。</strong> 已核对 <a href="https://gitcode.com/hhccyyq/kvaf_boostkit">kvaf_boostkit</a> 的本地 main1@7209193、远端 main_kvaf@5944001 及可见分支。能定位到同机 NPU 之间的 full mesh 选路代码、单卡和多卡传输测量。未找到同时给出 300 GB/s、源和目的介质、同时活跃链路、卡数、方向及时间窗口的结果。该数值保留为待复现实验目标。两组材料中的“本机 A+K”“同机 NPU Pull”“同机多卡”分别描述 CPU 和 NPU 的相对位置、HBM 之间的读取、并发的设备数，含义不同。</p>
+<p>本文中 AIV 指 NPU 上执行向量和标量代码的计算核，FE 指提供访问的前端设备。一张卡可有多核，一个核可有多条发送队列，一条虚拟队列的物理路径还取决于设备和传输实现。不能把 AIV、FE、Jetty、EID 或控制端口数直接换算成物理链路数。GB/s 使用十进制。历史测量来自 Git 合并说明及仓库文档，缺少原始样本的条目只作历史参照。</p>
+<h2 id="bw-kvaf-evidence-1">2　可复核的实测及其边界</h2>
+<h3>Direct 由 NPU 主动读取 CPU DDR</h3>
+<p>版本 main1，合并说明 <code>e71eb4d</code> 第 10–31、35–59 行。图模式，输入容量 32768，实际缺行 8192，每块 128 行，全局在途上限 2048。行宽为 656 或 1968 B 时每批有效载荷分别为 5.125、15.375 MiB。说明没有逐项列出随机种子、源布局和每个端口的计数。表中最后一列按每行一条 READ 从 kernel 平均带宽换算。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th style="text-align:right">每行 B</th>
+<th style="text-align:right">核 × 每核 Jetty</th>
+<th style="text-align:right">CPU FE</th>
+<th style="text-align:right">Graph 平均 GB/s</th>
+<th style="text-align:right">kernel 平均 GB/s</th>
+<th style="text-align:right">Graph p99 µs</th>
+<th style="text-align:right">kernel 等效 M READ/s</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">2 × 2</td>
+<td style="text-align:right">1</td>
+<td style="text-align:right">28.87</td>
+<td style="text-align:right">32.46</td>
+<td style="text-align:right">202.66</td>
+<td style="text-align:right">49.48</td>
+</tr>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">2 × 2</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">38.46</td>
+<td style="text-align:right">45.10</td>
+<td style="text-align:right">145.68</td>
+<td style="text-align:right">68.75</td>
+</tr>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">1</td>
+<td style="text-align:right">30.29</td>
+<td style="text-align:right">34.24</td>
+<td style="text-align:right">182.81</td>
+<td style="text-align:right">52.20</td>
+</tr>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">40.93</td>
+<td style="text-align:right">48.75</td>
+<td style="text-align:right">141.46</td>
+<td style="text-align:right">74.32</td>
+</tr>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">3</td>
+<td style="text-align:right">40.94</td>
+<td style="text-align:right">48.65</td>
+<td style="text-align:right">135.19</td>
+<td style="text-align:right">74.17</td>
+</tr>
+<tr>
+<td style="text-align:right">1968</td>
+<td style="text-align:right">2 × 2</td>
+<td style="text-align:right">1</td>
+<td style="text-align:right">58.32</td>
+<td style="text-align:right">62.75</td>
+<td style="text-align:right">280.47</td>
+<td style="text-align:right">31.89</td>
+</tr>
+<tr>
+<td style="text-align:right">1968</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">3</td>
+<td style="text-align:right">62.56</td>
+<td style="text-align:right">67.97</td>
+<td style="text-align:right">272.82</td>
+<td style="text-align:right">34.54</td>
+</tr>
+</tbody>
+</table>
+</div><p>固定 4 核、4 条 Jetty 和 656 B，1→2 FE 的 Graph 平均吞吐提升 35.1%，第三个 FE 基本持平。相同总队列数下，双 FE 的 4×1 比 2×2 高 6.4%。保持 50 GB/s 需要每秒约 7622 万次 656 B READ 或 8562 万次 584 B READ。增加行宽可在消息率下降时提高 GB/s。不能以 GB/s 单独判断离散小包效率。</p>
+<p><code>docs/batch_get_performance.md:87–96</code> 定义 Graph 为 stream 上的 Event 间隔，kernel 为最早 worker 进入到最晚退出。D 端 SDK 调用墙钟还包括调用、授权和返回处理，GPU 搬运另计。四请求每请求 64 行、每行 584 B 只有 149504 B，远小于此处的 5373952 B。固定行宽再扩大批量，才容易区分每次提交开销和持续处理能力。</p>
+<h3>跨介质、跨卡及多种传输方向</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>传输与来源</th>
+<th>历史结果</th>
+<th>读数条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>HBM→CPU DDR，CPU Pull，main1 的 <code>813f175</code> 第 31–46 行</td>
+<td>本机 73.005、远端 23.889 GB/s</td>
+<td>1024 × 83968 B。包含 READ 和提交元数据。与 H2D 方向相反</td>
+</tr>
+<tr>
+<td>HBM→HBM，NPU Pull，同一提交第 48–61 行</td>
+<td>本机 45.858、远端 A+K 184.877 GB/s</td>
+<td>2 核 × 2 Jetty，单个 256 MiB 源 MR，随机源、连续输出，1024 × 16384 B 加 1024 × 512 B，图回放到 stream 同步。未指明此次运行的实际物理路由</td>
+</tr>
+<tr>
+<td>CPU DDR→HBM，AIV Scatter 和 Gather-Scatter，main_kvaf 的 <code>40fffb6</code> 第 14–36、62–73 行</td>
+<td>两卡并发时 Scatter 各 49.60 / 49.58，Gather-Scatter 各 55.06 / 55.27 GB/s</td>
+<td>K 端两服务，默认 8 AIV，4 条共享 payload Jetty。报告给出各卡速率之和 99.18 / 110.33，未给共同时间窗。数据面是 CPU 发起 WRITE</td>
+</tr>
+<tr>
+<td>CPU DDR→HBM，AIV Gather，main_kvaf 的 <code>c7d2a60</code> 第 30–36、73–80 行</td>
+<td>单卡远端 4 AIV，CPU 线程 4→8，Graph 平均 33.28→38.00 GB/s，p99 928.82→148.39 µs。12 线程为 38.21 GB/s</td>
+<td>8192 × 656 B，随机源、连续输出，聚集后每 WR 最多 6 行。预热 100 次，采样 1000 次。不能把多线程收益直接归给原生离散 READ</td>
+</tr>
+<tr>
+<td>同一 Gather 提交第 84–155 行</td>
+<td>同机四卡 154.983 GB/s，跨机两卡 87.236 GB/s</td>
+<td>持续回放，实际跨度 10.022 / 10.030 s，重叠 99.853% / 99.993%。两组分别为 4 核 4 线程和 4 核 8 线程。多卡在窗口前后验证内容</td>
+</tr>
+</tbody>
+</table>
+</div><p>main1 的 <code>docs/hbm_raw_addr_read.md:31,145–153,421</code> 与 <code>f76a3e2</code> 说明 NPU Pull 按 boot ID、卡号、拓扑优先选同机 full mesh 或跨机 CLOS，允许显式 EID 覆盖。路径选择与能力探测不等于一次提交使用全部互联边。main_kvaf 的 <code>tests/python/batch_get_multicard_perf.py:178–190,207–212</code> 以所有卡有效字节之和除以最晚结束减最早开始，另报重叠率。将 4 卡吞吐按卡数简单翻倍不能证明 8 卡达到 300 GB/s。</p>
+<p>在有这两条历史分支的源码仓内，用下列命令复核说明和代码行号。版本清单可由开发机查询。B089 现场无须拉取或部署 NPU 软件。</p>
+<pre><code class="language-bash">git show -s --format=%B e71eb4d | nl -ba | sed -n '29,59p'
+git show -s --format=%B 813f175 | nl -ba | sed -n '29,61p'
+git show -s --format=%B c7d2a60 | nl -ba | sed -n '73,80p;121p;146p'
+git show 5944001:common/include/execution_config.h | nl -ba | sed -n '78,98p'
+</code></pre>
+<h2 id="bw-kvaf-evidence-2">3　离散小包如何交给设备</h2>
+<h3>Direct 的主要优化是批量生成并投递独立 READ</h3>
+<p>main1 的 <code>runtime/peer/peer_link.cc:671–750</code> 和 <code>access_operator/include/direct_hccp/direct_hccp_remote_transport.h:106–110</code> 按可达设备和资源分配远端 FE。多个 FE 各自注册同一块源 DDR，按执行实体序号对 FE 数取模。4 条 Jetty 配双 FE 的映射为 0、1、0、1。单核内请求在连续区间上分组，<strong>分到同一核的是相邻的请求编号，其源地址可以离散</strong>。</p>
+<p>以下相对 <code>access_operator/algorithms/get/direct/urma_aiv/</code>。main1 的 <code>kernel/execute_batch_get_aiv.asc:302–351,377–395,426–452,485–512,602–648,681–706</code> 实现了下列寻址与投递。</p>
+<pre><code class="language-text">i = request_begin + post_offset + threadIdx.x
+src = address_table[indices[i]] + (registered_base - remote_host_ddr_address) + offsets[i]
+dst = local_hbm_address + output_indices[i] * token_bytes
+
+FillBatchGetReadWqes(i)     → 64 B WQE，1 个远端地址，1 个本地目的，长度 token_bytes
+PreparePostVectorStage     → SIMT 并行组装至片上缓冲，最多 128 个 WQE
+PreparePostMte3Stage       → 写入 SQ，跨环尾时拆分
+CommitPostScalarStage      → 更新生产索引，向 SQ doorbell 写入新位置
+WaitForCompletion(jetty)   → 确认本组在该 SQ 上的末项
+</code></pre>
+<p>核内两块片上缓冲允许准备与提交重叠。每个参与队列在本组最后一条 WQE 请求完成，末项强序。这里的“组”可包含多次 doorbell。按 <code>include/batch_get_schedule.h:16–70,73–109</code> 和上述 kernel 第 714–810 行，每核最多两个待回收组，先验 SQ 与 CQ 容量，收齐该组参与队列的全部确认后才退组。失败时有未退休项的队列会被隔离。调用者负责输入合法性，不能把该信任前提代入跨租户的存储接口。</p>
+<p>本次在开发机调用 main_kvaf 原始调度头的 <code>CoreBudget / Schedule::Next / PostCount / Posted / Completed</code> 做 CPU 复算。假设队列容量足够、单次无额外分窗，归纳如下。数字为调度计划，未测量真实 doorbell 或硬件 CQE。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th style="text-align:right">缺行</th>
+<th style="text-align:right">核 × Jetty</th>
+<th style="text-align:right">总在途上限</th>
+<th style="text-align:right">预计 post</th>
+<th style="text-align:right">预计成功 CQE</th>
+<th style="text-align:right">每核退组总数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:right">256</td>
+<td style="text-align:right">2 × 2</td>
+<td style="text-align:right">2048</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">1</td>
+</tr>
+<tr>
+<td style="text-align:right">256</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">2048</td>
+<td style="text-align:right">4</td>
+<td style="text-align:right">4</td>
+<td style="text-align:right">1</td>
+</tr>
+<tr>
+<td style="text-align:right">8192</td>
+<td style="text-align:right">2 × 2</td>
+<td style="text-align:right">2048</td>
+<td style="text-align:right">64</td>
+<td style="text-align:right">32</td>
+<td style="text-align:right">8</td>
+</tr>
+<tr>
+<td style="text-align:right">8192</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">2048</td>
+<td style="text-align:right">64</td>
+<td style="text-align:right">32</td>
+<td style="text-align:right">8</td>
+</tr>
+<tr>
+<td style="text-align:right">8192</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">2432</td>
+<td style="text-align:right">80</td>
+<td style="text-align:right">28</td>
+<td style="text-align:right">7</td>
+</tr>
+</tbody>
+</table>
+</div><p>256 行分给两核后，每核 128 行只投一批，各自只使用第一条 Jetty。按上述 0、1、0、1 映射，若两核均从 Jetty 0 起步，实体 0 和 2 都访问 FE 0。四条队列已创建也可能只用一个 FE。8192 行、4 核时，总预算由 2048 调到 2432，每核组从 256 增至 304 行，会从两次 128 WQE 变成 128+128+48，减少确认次数同时增加提交次数。main_kvaf 的 <code>common/include/execution_config.h:81–98</code> 已改为本机 3×1 / 1280、远端 4×1 / 2432，<code>c44b0d1</code> 第 19–24 行明确该次变更没有做硬件性能测试。</p>
+<h3>Gather 的连续源与 Scatter 的多源写入</h3>
+<ul>
+<li><strong>Gather READ</strong>。main_kvaf 的 <code>runtime/cpu_service/gather/cpu_gather_ready_push.h:50–89</code> 在 CPU 完成连续 DDR 前缀后，用 8 B 有序 WRITE 推送带序号的累计进度，保留最终或错误通知所需的空间。设备端 <code>access_operator/algorithms/get/gather/urma_aiv/include/gather_device.h:658–706,938–1020</code> 读取本地进度，将等候描述符、构建 WQE、轮询控制与数据 CQ、提交就绪部分分开推进。每路默认在途 128 WR、每批 32 WR，组装连续源与最多六个本地目的。8192 行在理想单路无边界时至少需 1366 条数据 READ，另有 CPU 搬运、描述符及 Ready 成本。实际按每路分别取整。</li>
+<li><strong>Scatter WRITE</strong>。同版 <code>runtime/cpu_service/push/aiv_cpu_push_get_transport.cc:93–117,311–349,374–434,573–634</code> 以设备能力和 16 中较小者约束本地源 SGE 数，一条 WRITE 指向一个连续远端目的。每条队列预制多个提交链，轮流投递每条队列第一段后才发第二段。只刷新待发源，已投递的 SGE 和标志保持有效。每个计划内各队列的末项通知，按队列回收。目的 HBM 中另需 scatter。Gather-Scatter 则在 CPU 先整理连续源后 WRITE。</li>
+<li><strong>CPU Pull READ</strong>。main1 的 <code>runtime/src/cpu_pull_urma.cc:22,458–496,535–563</code> 每条 READ 仅有一个远端源，每链至多 32 WR，波次深度上限 1024。每队列末项申请通知、强序，先前有 READ 时设置 fence。该实现的角色和队列所有权不同于共享软件 bonding，不能用它证明一个虚拟尾 CQE 覆盖多个物理 SQ。</li>
+</ul>
+<h2 id="bw-kvaf-evidence-3">4　对 DataSystem 有价值的对照</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>目标</th>
+<th>实验</th>
+<th>保留条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>识别小批只用首路</td>
+<td>256 行分别使用 1/2/4 个物理设备，固定总在途与总提交者数，逐个设备观测首个 post 及首次完成。对照单设备多 Jetty 与逐设备首链交错</td>
+<td>设备有独立注册、端口字节和实际 post 证据。小批 p99 不退化，额外线程成本可解释</td>
+</tr>
+<tr>
+<td>分离消息率和带宽</td>
+<td>裸测 584/656/1968 B，每批 256/8192 行，固定总字节另作一组。随机源、连续输出，再对照连续源。DS C4 保持 584 B 原生数据。独立工具补 656/1968 B，不改有效字节凑数</td>
+<td>报 M WR/s、有效 GB/s、在途峰值、工作集、CPU ns/WR 与同窗 p99。工具重复固定内存与随机工作集分别解释</td>
+</tr>
+<tr>
+<td>分离填充深度和提交成本</td>
+<td>每路在途 WR 预算保持一致，改变链长及链数，按实际已投递和未完成项统计。再固定链长，扫描总额度，包含不能整除链长的边界</td>
+<td>除硬件上限外，还须核对实际 WQEBB、共享 CQ 深度、抢占和空轮询成本。已满一条队列时其他队列能够继续发</td>
+</tr>
+<tr>
+<td>比较减少 WR 的代价</td>
+<td>逐行 READ、物理连续段合并、B 端多源 WRITE 三组，控制源行集合、目标排列、校验和可见性。必要时另做 CPU 聚集连续化实验</td>
+<td>同时报 B 端 CPU、内存读写、临时空间、控制 RPC、D 端数据就绪时间，不能只比较 DMA 段</td>
+</tr>
+<tr>
+<td>避免计划反复重建</td>
+<td>交替满窗、差一行的尾窗及一行尾窗。固定形状但改变实际地址与权限代际。复用无授权的结构，重填当前地址、长度、注册句柄和上下文</td>
+<td>先验证撤销、回收、失败和迟到 CQE。不得缓存跨会话物理指针。仅在 CPU 和 p99 配对均有收益时保留</td>
+</tr>
+</tbody>
+</table>
+</div><p>最后一项已有工程先例。main_kvaf 的 <code>5548de3</code> 第 12–20、25–39 行记录了满窗与尾窗交替淘汰问题。增加两份计划并统一生产消费边界后，131071 行的 Graph 均值从 2.525 ms 降至 1.004 ms。该结果含多项修改。源码 <code>runtime/cpu_service/push/aiv_cpu_push_get_transport.h:82–84,107</code> 和同名 .cc 第 241–250、351–364 行在扩容和注销前清空两份计划。需要先用 perf 确认 DS 在相同问题上确有重复构造成本。</p>
+<p>若现场只有双机 CPU 和 GPU，按物理链路验证方法核实 2 die × 2 port 的四条候选边。四条独立 400 Gbit/s 直连的单向名义合计是 200 GB/s。此环境不能验证 NPU 全互联的 300 GB/s 主张。另有合适 NPU 环境时，分别保留 2×2 Direct 的图和核时间、HBM→HBM 的实际路由、每卡源/目的和共同时间窗，并行测试 1/2/4/可用总卡数。每一有效字节按目的端消费一次计，排除同时统计源 TX 和目标 RX。</p>
+</section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

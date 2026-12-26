@@ -36,9 +36,45 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
     grep -q "stage=${item#*:} " "$out/$fault.txt"
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
+(
+    unset HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH
+    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -DSPARSE_FAKE "$here/urma_sparse_probe.c" -o "$out/sparse_test"
+    "$out/sparse_test" read ok
+    HS_ROWS=1 HS_BYTES=434496 "$out/sparse_test" read ok
+    HS_ROWS=24 HS_BYTES=18104 "$out/sparse_test" read ok
+    HS_SPLIT=1 HS_DEPTH=65 HS_ROWS=745 "$out/sparse_test" read ok
+    HS_ROWS=8192 HS_BYTES=656 HS_CHAIN=32 HS_DEPTH=2048 "$out/sparse_test" read ok
+    HS_ROWS=256 HS_BYTES=1968 HS_SCATTER=0 "$out/sparse_test" read ok
+    HS_GROUP=13 HS_ROWS=745 "$out/sparse_test" write ok
+    for item in partial:partial error:status missing:content guard:guard old:completion duplicate:completion; do
+        fault=${item%:*}
+        if "$out/sparse_test" read "$fault" > "$out/sparse-$fault.txt" 2>&1; then
+            echo "missed sparse case: $fault" >&2
+            exit 1
+        fi
+        grep -q "stage=${item#*:} " "$out/sparse-$fault.txt"
+    done
+    if HS_GROUP=2 "$out/sparse_test" read ok > "$out/illegal-read.txt" 2>&1; then exit 1; fi
+    grep -q 'stage=shape ' "$out/illegal-read.txt"
+    echo 'Sparse feedback passed (7 shapes, 7 negative cases)'
+)
 read -r -a extra <<< "${TAIL_CFLAGS:-}"
 read -r -a link <<< "${TAIL_LDFLAGS:--L/usr/lib64/urma}"
-"${CC:-cc}" "${opts[@]}" "${extra[@]}" -DUB_ARCH_ARM64 -march=armv8-a+crc "${inc[@]}" \
-    "$here/urma_tail_probe.c" "$pt"/perftest_{parameters,resources,communication}.c \
-    "${link[@]}" -l:liburma.so.0 -l:liburma_common.so.0 -pthread -ldl -lm -lrt -o "$out/urma_tail_probe"
-sha256sum "$out/urma_tail_probe"
+# The hash-pinned perftest sizes local, remote and receive vectors identically.
+# The sparse probe always addresses one remote range and posts no receives.
+resources="$out/sparse_resources.c"
+sed -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfs_sge/cfg->sge_num + !!cfg->use_bonding > ctx->dev_attr.dev_cap.max_jfs_sge/' \
+    -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfr_sge/1u + !!cfg->use_bonding > ctx->dev_attr.dev_cap.max_jfr_sge/' \
+    -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfs_rsge/1u > ctx->dev_attr.dev_cap.max_jfs_rsge/' \
+    -e 's/jfs_cfg->max_rsge = cfg->sge_num;/jfs_cfg->max_rsge = 1;/' \
+    -e 's/jfr_cfg->max_sge = cfg->sge_num;/jfr_cfg->max_sge = 1;/' \
+    "$pt/perftest_resources.c" > "$resources"
+sha256sum "$resources"
+for probe in urma_tail_probe urma_sparse_probe; do
+    source_file="$pt/perftest_resources.c"
+    if [[ "$probe" == urma_sparse_probe ]]; then source_file="$resources"; fi
+    "${CC:-cc}" "${opts[@]}" "${extra[@]}" -DUB_ARCH_ARM64 -march=armv8-a+crc "${inc[@]}" \
+        "$here/$probe.c" "$pt"/perftest_{parameters,communication}.c "$source_file" \
+        "${link[@]}" -l:liburma.so.0 -l:liburma_common.so.0 -pthread -ldl -lm -lrt -o "$out/$probe"
+    sha256sum "$out/$probe"
+done

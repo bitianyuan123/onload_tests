@@ -67,6 +67,10 @@ def summarize(result, reference):
                 batch_ns=computed["batch_ns"], call_ns=computed["call_ns"],
                 p99_ratio=computed["batch_ns"]["p99"] / baseline["batch_ns"]["p99"],
                 million_wrs_per_second=computed["million_wrs_per_second"],
+                posts_per_parallel_dispatch=(counts.get("parallel_posts", 0) / counts["parallel_post_groups"]
+                                             if counts.get("parallel_post_groups") else None),
+                active_bytes_per_wr=counts["bytes"] / counts["wrs"],
+                wrs_per_post=counts["wrs"] / counts["posts"],
                 per_batch={k: counts.get(k, 0) / batches for k in
                            ("bytes", "wrs", "posts", "batches", "rpc_calls", "credit_stalls", "ready_reaps",
                             "selected_jetty_sum", "observed_jetty_sum", "effective_chain_sum", "multi_jetty_groups",

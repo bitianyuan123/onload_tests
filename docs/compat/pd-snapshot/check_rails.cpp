@@ -77,7 +77,10 @@ int main()
 {
     const auto *value = std::getenv("DS_HISPARSE_UDMA_RAILS");
     std::vector<datasystem::PackedDevice> specs;
-    if (!value || !datasystem::ParsePackedDevices(value, specs) || specs.empty()) {
+    const auto *mode = std::getenv("DS_URMA_PORT_EIDS");
+    const bool portEids = mode && !std::strcmp(mode, "1");
+    if ((mode && !portEids && std::strcmp(mode, "0")) || !value
+        || !datasystem::ParsePackedDevices(value, specs, portEids) || specs.size() < (portEids ? 2U : 1U)) {
         std::cerr << "stage=parse expected DS_HISPARSE_UDMA_RAILS=device:eid_index[,device:eid_index...]\n";
         return 2;
     }

@@ -3,6 +3,8 @@
 import argparse
 import ctypes
 import fcntl
+import hashlib
+from itertools import combinations
 import ipaddress
 import json
 import math
@@ -122,6 +124,13 @@ def inventory(root, admin=None):
     return result
 
 
+def port_members(topo, endpoint):
+    die, port = endpoint
+    return [dict(bond=b["name"], device=m["device"], eid_candidates=m["ports"][str(port)])
+            for b in topo.get("bonds", []) for m in b["members"]
+            if m["index"] == die and str(port) in m["ports"]]
+
+
 def pair(a, b):
     left, right = a["topology"], b["topology"]
     check(left["node"] is not None and right["node"] is not None and left["node"] != right["node"],
@@ -135,8 +144,17 @@ def pair(a, b):
 
     forward = links(left, right)
     reverse = {(y, x) for x, y in links(right, left)}
-    return dict(reciprocal_candidates=sorted(forward & reverse), asymmetric=sorted(forward ^ reverse),
-                evidence="physical_map_only" if forward & reverse else "unknown")
+    # Newer admin tools may show a reachability matrix without peer node IDs.
+    def matrix(topo):
+        return {(tuple(x["local"]), tuple(x["peer"])) for x in topo["links"] if x["peer_node"] is None}
+
+    direct = forward & reverse
+    possible = matrix(left) & {(y, x) for x, y in matrix(right)}
+    members = [dict(A=x, B=y, A_members=port_members(left, x), B_members=port_members(right, y))
+               for x, y in sorted(direct | possible)]
+    return dict(reciprocal_candidates=sorted(direct), asymmetric=sorted(forward ^ reverse),
+                peerless_candidates=sorted(possible), endpoints=members,
+                evidence="physical_map_only" if direct else "unknown")
 
 
 def admin_packets(device, direction):
@@ -225,6 +243,11 @@ def sample(args):
     check(1 <= args.bin_seconds <= 60 and 3 <= args.bins <= 120, "use 3..120 bins of 1..60 seconds")
     check(re.fullmatch("[A-Za-z0-9_-]{1,60}", args.trial), "invalid trial alias")
     source, read = build_reader(args)
+    identity = {}
+    if args.session:
+        check(re.fullmatch("[A-Za-z0-9_-]{1,60}", args.session), "invalid session alias")
+        spec = json.dumps([args.session, args.side, args.flow, source, sorted(getattr(args, source))])
+        identity = dict(session=args.session, counter_id=hashlib.sha256(spec.encode()).hexdigest())
     first = args.at - args.bin_seconds
     check(first > time.time(), "choose an epoch leaving time for a complete idle bin")
     samples = []
@@ -237,7 +260,7 @@ def sample(args):
         samples.append(dict(wall_ns=wall + elapsed // 2, steady_ns=t + elapsed // 2,
                             read_ns=elapsed, values=values))
     return dict(side=args.side, source=source, flow=args.flow, trial=args.trial, at=args.at,
-                bin_seconds=args.bin_seconds, snapshots=samples)
+                bin_seconds=args.bin_seconds, snapshots=samples, **identity)
 
 
 def intervals(r):
@@ -279,6 +302,7 @@ def compare(a, b, mapped, payload=None):
     check(a["side"] == "A" and b["side"] == "B" and a["flow"] in ("B-A", "A-B"), "expected side A then B")
     check(all(a[k] == b[k] for k in ("at", "bin_seconds", "flow", "trial")) and
           len(a["snapshots"]) == len(b["snapshots"]), "mismatched trial, window or direction")
+    check(a.get("session") == b.get("session"), "mismatched session")
     check({a["source"], b["source"]} <= {"fwctl", "bytes", "admin"}, "unknown counter source")
     packets = a["source"] == "admin"
     check((b["source"] == "admin") == packets, "packet and byte evidence cannot be mixed")
@@ -317,19 +341,130 @@ def compare(a, b, mapped, payload=None):
     denom = sum(matched.values())
     shares = {k: v / denom for k, v in matched.items()} if denom else {}
     concurrent = 0
+    bins = []
     for i in range(len(a["snapshots"]) - 3):
         rates = {k: min(aa[k]["net_per_s"][i], bb[k]["net_per_s"][i]) for k in matched}
         total = sum(rates.values())
         threshold = max(.10 * total, .02 * denom * 1e9 / max(ad, bd))
-        if total > 0 and sum(rate >= threshold for rate in rates.values()) >= 2:
+        active = sorted(k for k, rate in rates.items() if total > 0 and rate >= threshold)
+        bins.append(dict(active=active, matched_per_s=rates))
+        if len(active) >= 2:
             concurrent += 1
     result = dict(trial=a["trial"], unit=units, flow=a["flow"], sides=sides, matched_shares=shares,
-                  simultaneous_bins=concurrent, reasons=reasons, evidence="unknown")
+                  simultaneous_bins=concurrent, bins=bins, reasons=reasons, evidence="unknown")
     if not reasons:
         result["evidence"] = ("multi_link" if concurrent >= 2 and sum(v >= .10 for v in shares.values()) >= 2
                               else "split_unconfirmed") + "_" + units
         result["jain_fairness"] = 1 / (len(shares) * sum(x*x for x in shares.values()))
     return result
+
+
+def counter_set(a, b):
+    check(a.get("session") and a["session"] == b["session"] and
+          all(re.fullmatch("[a-f0-9]{64}", row.get("counter_id", "")) for row in (a, b)),
+          "sample both hosts with the same --session alias")
+    return {x["side"]: x["counter_id"] for x in (a, b)}
+
+
+def capture_span(sample):
+    return (sample["at"] - sample["bin_seconds"],
+            sample["at"] + (len(sample["snapshots"]) - 2) * sample["bin_seconds"])
+
+
+def calibrate(a, b, links, peer_scope=False):
+    """Each row is an isolated directed transfer observed on all candidate counters."""
+    topology = pair(a, b)
+    candidates = set(topology["reciprocal_candidates"])
+    if peer_scope:
+        candidates.update(topology["peerless_candidates"])
+    labels = {link[0] for link in links}
+    check(2 <= len(links) <= 4 and len(labels) == len(links), "need two to four distinct physical aliases")
+    ports, spans = {}, []
+    identifiers = None
+    for name, x, y, ag, bg, left, right, payload in links:
+        check((x, y) in candidates, "unmatched physical edge or unconfirmed matrix peer")
+        check(all(x != p["A"] and y != p["B"] for p in ports.values()), "reused physical endpoint")
+        check(ag > 0 and bg > 0, "need verified line rates in Gbit/s")
+        ids = counter_set(left, right)
+        if identifiers is None:
+            identifiers, session, flow = ids, left["session"], left["flow"]
+        check(ids == identifiers and session == left["session"] and flow == left["flow"],
+              "changed sampling inputs or direction between solo trials")
+        result = compare(left, right, True, payload)
+        check(not result["reasons"] and result["unit"] == "bytes" and result["matched_shares"].keys() == labels,
+              "calibration requires all aliases and matched byte evidence")
+        lo, hi = capture_span(left)
+        check(all(hi < start or lo > end for start, end in spans), "overlapping solo calibration trials")
+        spans.append((lo, hi))
+        check(all(s["ports"][name]["share"] >= .90 for s in result["sides"].values())
+              and sum(r["active"] == [name] for r in result["bins"]) >= 2, "not an isolated link")
+        capacity = min(ag, bg) / 8
+        check(all(s["ports"][name]["net"] / s["duration_ns"] <= capacity * 1.1
+                  for s in result["sides"].values()), "solo counter exceeds line rate")
+        ports[name] = dict(A=x, B=y, A_Gbps=ag, B_Gbps=bg, nominal_GBps=capacity, trial=left["trial"],
+                           at=left["at"], payload=payload, matched_shares=result["matched_shares"])
+    return dict(evidence="calibrated_bytes", session=session, flow=flow, counter_set=identifiers, ports=ports,
+                last_idle_end=max(hi for _, hi in spans), peer_scope_verified=peer_scope)
+
+
+def assess_links(a, b, mapped, payload, required=None, calibration=None):
+    report = compare(a, b, mapped or bool(calibration), payload)
+    labels = report["sides"]["A"]["ports"].keys()
+    if calibration is not None:
+        check(calibration["evidence"] == "calibrated_bytes" and report["unit"] == "bytes" and
+              calibration["counter_set"] == counter_set(a, b) and calibration["flow"] == a["flow"]
+              and calibration["session"] == a["session"] and calibration["ports"].keys() == labels
+              and calibration["last_idle_end"] < capture_span(a)[0], "run does not match this calibration")
+        required = required or len(labels)
+    if not required:
+        return report
+    check(2 <= required <= 4 and required <= len(labels) <= 4, "wrong number of requested or measured ports")
+    candidates = [k for k, v in sorted(report["matched_shares"].items()) if v >= .10]
+    best, joint = (), []
+    for group in combinations(candidates, required):
+        periods = [idx for idx, row in enumerate(report["bins"]) if set(group).issubset(row["active"])]
+        if len(periods) > len(joint):
+            best, joint = group, periods
+    report["required_links"] = required
+    report["joint_links"] = best
+    report["joint_bins"] = joint
+    report["calibrated"] = calibration is not None
+    if len(joint) < 2:
+        report["reasons"].append("insufficient_same_link_overlap")
+    if calibration:
+        # These figures use the complete counter window, including idle time within its active bounds.
+        rates = {k: p["nominal_GBps"] for k, p in calibration["ports"].items()}
+        check(all(math.isfinite(v) and v > 0 for v in rates.values()), "invalid capacity")
+        for k, capacity in rates.items():
+            for side in report["sides"].values():
+                if max(side["ports"][k]["net_per_s"]) > 1.1e9 * capacity:
+                    report["reasons"].append(k + "_above_nominal_rate")
+                    break
+    if report["reasons"]:
+        report["evidence"] = "unknown"
+        return report
+    report["evidence"] = "joint_" + report["unit"]
+    if calibration:
+        duration = max(s["duration_ns"] for s in report["sides"].values())
+        total = sum(rates.values())
+        by_port = {}
+        for k, cap in rates.items():
+            net = min(s["ports"][k]["net"] for s in report["sides"].values())
+            share = report["matched_shares"][k]
+            by_port[k] = dict(nominal_GBps=cap, matched_GBps=net / duration, capacity_fraction=net / duration / cap,
+                              share=share, target_share=cap / total, relative_deviation=share * total / cap - 1)
+        report["capacity"] = dict(nominal_GBps=total, window_ns=duration, payload_GBps=payload / duration,
+                                  payload_fraction=payload / duration / total, ports=by_port,
+                                  weakest=min(by_port, key=lambda k: by_port[k]["capacity_fraction"]))
+    return report
+
+
+def read_link(fields):
+    name, x, y, ag, bg, left, right, payload = fields
+    check(all(re.fullmatch(r"\d+/\d+", p) for p in (x, y)), "use die/port endpoints")
+    check(all(v.isdecimal() and len(v) <= 20 for v in (ag, bg, payload)), "expected two line rates and measured bytes")
+    return (name, tuple(map(int, x.split("/"))), tuple(map(int, y.split("/"))), int(ag), int(bg),
+            json.loads(Path(left).read_text()), json.loads(Path(right).read_text()), int(payload))
 
 
 def perftest(text):
@@ -404,15 +539,23 @@ def arguments(argv):
     sub.add_parser("poll").add_argument("log", type=Path)
     test = sub.add_parser("perftest")
     test.add_argument("log", type=Path)
-    for k in ("pair", "compare"):
+    for k in ("pair", "compare", "calibrate"):
         run = sub.add_parser(k)
         run.add_argument("A", type=Path)
         run.add_argument("B", type=Path)
+        if k == "calibrate":
+            run.add_argument("--link", nargs=8, action="append", required=True,
+                             metavar=("ALIAS", "A_DIE/PORT", "B_DIE/PORT", "A_Gbps", "B_Gbps", "A_JSON", "B_JSON", "BYTES"))
+            run.add_argument("--peer-scope-verified", action="store_true",
+                             help="both peerless matrices independently verified to describe this same pair")
         if k == "compare":
+            run.add_argument("--calibration", type=Path)
+            run.add_argument("--require-links", type=int, choices=(2, 3, 4))
             run.add_argument("--physical-map-verified", action="store_true",
                              help="both aliases physically matched by topology and solo-link calibration")
             run.add_argument("--payload", type=int, help="verified one-way bytes within measurement bins")
     measure = sub.add_parser("sample")
+    measure.add_argument("--session", help="fresh alias for a stable topology and counter mapping")
     measure.add_argument("--trial", required=True)
     measure.add_argument("--side", choices=("A", "B"), required=True)
     measure.add_argument("--flow", choices=("A-B", "B-A"), default="B-A")
@@ -440,7 +583,14 @@ def main(argv=None):
             out = sample(args)
         else:
             a, b = (json.loads(p.read_text()) for p in (args.A, args.B))
-            out = pair(a, b) if args.op == "pair" else compare(a, b, args.physical_map_verified, args.payload)
+            if args.op == "pair":
+                out = pair(a, b)
+            elif args.op == "calibrate":
+                out = calibrate(a, b, [read_link(row) for row in args.link], args.peer_scope_verified)
+            else:
+                calibration = json.loads(args.calibration.read_text()) if args.calibration else None
+                check(not args.calibration or isinstance(calibration, dict), "invalid calibration document")
+                out = assess_links(a, b, args.physical_map_verified, args.payload, args.require_links, calibration)
         print(json.dumps(out, separators=(",", ":"), allow_nan=False))
         return int(out.get("evidence") == "unknown" or (args.op == "inventory" and
                    (not out["devices"] or (args.admin and not out.get("topology", {}).get("links")))))

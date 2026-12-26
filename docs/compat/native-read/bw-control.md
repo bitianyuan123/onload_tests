@@ -32,7 +32,7 @@ flowchart TD
 | urma_manager.cpp · Init / InitPackedRails | 解析本端设备与 EID，严格模式核对完整名称和有效索引。显式设备按序建立独立资源 | 错设备或路径无效即拒绝。B089 创建 Jetty 使用已选 CTP 优先级，记录请求值和实际值。以前读取了未赋值的 JFS 优先级，是否导致旧双口失败须复现 |
 | urma_resource.cpp · ChangeBondingBalanceMode / UrmaJfr::Create | 请求 BALANCE，创建 JFR 后用真实句柄查询 enabled、active，校验下限后共享 | 返回值确认配置受理和启动时可用性。实际负载仍由两端计数验证 |
 | fast_transport_manager_wrapper.cpp · Build / Execute | 输入授权区间、地址、长度、链长和在途额度。单设备按缺行量选多 Jetty。显式多设备分配互不重叠的目标范围 | 小批可用一条路径。多设备预检各自导入段。设备内队列数与设备数分别记录 |
-| native_read_plan.h · Execute / native_read_submit.h · SubmitParallel | 从轮转位置选择有未发数据且未达深度的设备，每个设备取一链。复用有界 TBB 线程，按各自截止时间 post | 只有一条可发时沿用原调度。额度不足的链留在原偏移，已接受的前缀登记到对应队列。任一路失败停止新增，排空已接收项，未知完成不返还窗口 |
+| native_read_plan.h · Execute / native_read_submit.h · SubmitParallel | 从轮转位置选择有未发数据且未达深度的设备，每路默认取一链，开启[批量派发](bw-streams.md)后可追加多链。复用有界 TBB 线程，按各自截止时间 post | 只有一条可发时沿用原调度。额度不足的链留在原偏移，已接受的前缀登记到对应队列。任一路失败停止新增，排空已接收项，未知完成不返还窗口 |
 | native_read_routes.h · DispatchBatch | 模式 3 将同一次 poll 中交错到达的成功记录按链和位合并，8 个固定桶，冲突时先提交已有记录，异常及旧路径独立处理 | 只确认实际收到的完成。逻辑唤醒、硬件 CQE、物理提交次数须分别计数 |
 | native_poll.h · PollControl / PollDoorbell | 每个 CQ 消费者独立维护计时和统计。自适应模式有新提交或有效完成后短时轮询，空闲用原子状态与带超时的 futex 等待 | 提交者只唤醒已休眠消费者。先发布状态再唤醒，等待前内核复核，超时仍会复查 CQ。此信号只表示有工作，无法确认 DMA 完成 |
 

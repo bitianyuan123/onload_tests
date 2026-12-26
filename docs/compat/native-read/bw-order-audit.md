@@ -45,7 +45,7 @@ B089 `lib/urma/bond/bondp_types.h:303–306` 仅将 STANDALONE 判为 single_dev
 - `delivery-b089-bw.log:7–44,504–575,689–696` 中，保留的自旋补丁末尾混入调用 `ChainTailCqe()` 的第二段，声明却在被否定的补丁里。两段必须分开审查。尾通知试验只改变 complete_enable，没设置有序完成及 READ fence，收到一个成功位便推断低位全部完成。它没有解决中段出错、尾项未提交、队列超时和虚拟 SQ 拆分。有限的代理对照不能证明减少 CQE 没有收益。
 - DataSystem B089 `4f1737a39` 的 `common/rdma/urma_manager.cpp:1723,1863–1920,1941–2004` 中，模式 3 尝试为一组 WR 建一条路由，失败时可改为逐项事件。每条 WR 仍请求完成。`native_read_routes.h:115–140,249–274` 聚合的是实际已完成位，不能由最高位推断其他位。部分提交、失败和超时仍按项结算，未知完成保留额度。主线另有发送 lane 许可，须保留每项退休和故障重建语义。
 - `kvaf_boostkit@7209193` 的 `runtime/src/cpu_pull_urma.cc:449–527` 是更接近本场景的 CPU READ 参考。每个物理队列一组，内部 WR 为 RELAX，所有项 comp_order=1，最后一个 STRONG 并在多项时设置 fence，只有尾项通知。每条队列有独立的待确认编号，所有队列完成后才返回。部分 post 或异常不能覆盖尚在使用的描述符。其专用队列和故障隔离方式不能直接代入共享 DS。
-- `hisparse-host@6248cdf` 的 `hisim/probes/dualhost/urma_probe.c:388,640–690,723–748` 可参考滚动源地址和工作集划分。其 sg2 探针将多个离散远端源地址填入一个 READ，计时循环只累计取到的 CR 数量，没有逐行和错误状态验证。B089 裸 UDMA 只编码第一个远端地址。该探针的带宽不能证明硬件完成了离散源聚集。应以互异行标记和保护区校验为准。
+- [hisparse-host 现场工作树快照](bw-host-evidence.md) 的 `hisim/probes/dualhost/urma_probe.c:388,640–690,723–748` 可参考滚动源地址和工作集划分。其 sg2 探针将多个离散远端源地址填入一个 READ，计时循环只累计取到的 CR 数量，没有逐行和错误状态验证。B089 裸 UDMA 只编码第一个远端地址。该探针的带宽不能证明硬件完成了离散源聚集。应以互异行标记和保护区校验为准。
 
 ## 5　裸口三组对照的可执行方法
 
