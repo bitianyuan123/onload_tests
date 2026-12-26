@@ -1,11 +1,11 @@
-// $1 is a single authorized process ID. Use a bounded observation interval.
+// $1 is a single authorized process ID. $2 selects one TID, or zero for all threads.
 tracepoint:raw_syscalls:sys_enter
-/pid == $1/
+/pid == $1 && ($2 == 0 || tid == $2)/
 {
     @syscalls[args->id] = count();
 }
 tracepoint:syscalls:sys_enter_futex
-/pid == $1/
+/pid == $1 && ($2 == 0 || tid == $2)/
 {
     @futex[tid] = nsecs;
     @ops[args->op & 127] = count();
@@ -17,7 +17,7 @@ tracepoint:syscalls:sys_exit_futex
     delete(@futex[tid]);
 }
 tracepoint:sched:sched_switch
-/pid == $1/
+/pid == $1 && ($2 == 0 || tid == $2)/
 {
     @off[tid] = nsecs;
     if (args->prev_state == 0) {

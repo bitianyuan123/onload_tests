@@ -33,7 +33,7 @@ class WritePipeline:
         self.seals.close()
 
     def write_layers(self, transfer, op_id, layers, layout, pairs, size, *, tail_valid=None, complete=False,
-                     base_store=None):
+                     base_store=None, storage_layout=None):
         """Write independent (role, source, base_ref) entries for one private page."""
         def entries():
             for role, source, base in layers:
@@ -44,7 +44,7 @@ class WritePipeline:
                     options.update(tail_valid=(1 << layout.page_rows) - 1, tail_exclusive=True, defer_seal=True)
                 elif tail_valid is not None:
                     options.update(tail_valid=tail_valid, tail_exclusive=True)
-                yield role, transfer, (op_id + role, source, layout, layout, pairs, size), options
+                yield role, transfer, (op_id + role, source, layout, storage_layout or layout, pairs, size), options
 
         return self.write_entries(transfer, entries(), size)
 

@@ -36,7 +36,7 @@ runs = [r for pair in data for r in pair["runs"].values()]
 for key in ("table", "mode", "inputs", "digest", "warmup", "steps", "profile"):
     if len({r[key] for r in runs}) != 1:
         raise RuntimeError(f"mismatched {key}")
-for key in ("gc_policy", "compact_plan", "check_compact_plan"):
+for key in ("gc_policy", "compact_plan", "check_compact_plan", "layout", "page_bytes", "chain", "depth", "issuer_trace", "planes", "dst_sge", "events", "metrics"):
     if any(r.get(key) != runs[0].get(key) for r in runs):
         raise RuntimeError(f"mismatched {key}")
 for order, pair in zip(("ab", "ba"), data):

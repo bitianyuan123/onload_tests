@@ -62,6 +62,27 @@ class RowLayout:
         )
 
 
+@dataclass(frozen=True)
+class C4Storage:
+    device: RowLayout
+    storage: RowLayout
+    identity: str
+
+    @classmethod
+    def create(cls, device, mode):
+        if device.page_rows != 64 or device.segments != (
+            Segment(0, 576, 576), Segment(64 * 576, 8, 8)
+        ):
+            raise ValueError("C4 requires 64 rows with separate 576-byte value and 8-byte scale planes")
+        if mode == "native":
+            storage = device
+        elif mode == "interleaved":
+            storage = RowLayout(64, 64 * 584, (Segment(0, 584, 576), Segment(576, 584, 8)))
+        else:
+            raise ValueError("C4 storage must be native or interleaved")
+        return cls(device, storage, f"c4-{mode}-{storage.page_bytes}-v1")
+
+
 def _overlap(a, b, rows):
     i = j = 0
     while i < rows and j < rows:

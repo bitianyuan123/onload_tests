@@ -1,5 +1,7 @@
 # B089 单线程 C4 缺行读取对比
 
+现场两条路径都用原始 `CONFIG`，仅授权直读加 `--trusted-client`，禁止预先把配置改成 trusted。最新任务见 [现场复测](../native-read/field.md)，开发机双树说明仅供本地使用。
+
 目标是测量同一个进程从缺行矩阵到可消费的 DRAM 读租约所需的时间。各组都从真实 P/D 票据取得四个请求的逻辑页表，使用 HSP4、每请求 128 页、每 Extent 64 页和预绑定的 8 个物理授权。只比较组装读取计划、调用 DS、生成返回视图及释放租约。脚本没有运行 GPU 计算、Attention 或完整推理。
 
 | 比较臂 | 输入相同 | 成功返回 |
@@ -20,12 +22,14 @@
 
 沿用 [P/D 现场准备与故障恢复](README.md) 的 B089 Worker、wheel 和脱敏配置规范。安装同一轮包含行计划接口的 SDK。A、B 必须是不同的 URMA Worker。先检查 EID 和端口健康，确认实例已就绪。不要混用主线 wheel、第三方集群和未排空的旧实例。
 
-沿用上一轮 `deep` 设置。Worker 代理模式须在 **启动 A Worker 之前** 设置以下变量。两臂使用相同策略，可共用同一个已就绪的 A Worker。Client 直读由脚本给独立 Python 进程设置。两臂均禁止用 Python 线程切分请求。
+不传参数时沿用上一轮 `deep` 设置。可调范围见[链长、深度和完成事件](#链长深度和完成事件)。Worker 代理模式须在 **启动 A Worker 之前** 设置以下变量。两臂使用相同策略，可共用同一个已就绪的 A Worker。Client 直读由脚本给独立 Python 进程设置。两臂均禁止用 Python 线程切分请求。
 
 ```bash
 export DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_PIPELINE=4 DS_NATIVE_READ_AUTO=0
 export DS_NATIVE_READ_CONCURRENCY=1 DS_NATIVE_READ_REFILL=1 DS_NATIVE_READ_GROUP_WAIT=1
 export DS_NATIVE_READ_STRIPE_BYTES=16384 DS_NATIVE_READ_DST_SGE=1
+export DS_NATIVE_READ_EVENTS=0 DS_NATIVE_READ_WR_METRICS=1
+export DS_NATIVE_READ_C4_PLANES=0 HISPARSE_ROWS_LAYOUT=c4 DS_NATIVE_READ_TRACE=0
 ```
 
 在当前目录执行。每次试验使用新目录，两个臂写到同一个目录。首轮可用 8 个周期检查正确性，再用 128 个或更多周期观察长尾。复测交换两臂顺序。脚本沿用当前环境的 `python`，如需指定解释器，设置 `PYTHON` 为其绝对路径。
@@ -63,7 +67,7 @@ python -B row_decode.py compare "$direct" > "$direct/compare.json"
 - 每周期依次重放请求数 × 每请求缺行数 `1×1, 4×1, 4×8, 4×64, 1×32, 4×16`。前 12 步预热且执行同样的正确性校验。轨迹与 `adaptive_decode.py` 对齐。这里的冷访问指每一步均需从已授权的远端对象读取实际字节，行可能跨周期重复。脚本不证明远端 CPU 缓存是否冷。
 - `wall_ns` 从相同的 `(slot, logical_row, dst_row)` 矩阵就绪开始，到租约可用结束，等于 `plan_ns + acquire_ns`。前者包含从矩阵选页及本地查表，排除一次性展开成本，后者包含 SDK 内部规划、DS 读取及生成返回视图。上一轮 `adaptive_decode.py` 已在计时前建好 Python 计划，历史值只宜与 `grouped.acquire_ns` 做量级比对。
 - 按 `(紧凑源偏移, 目标偏移, 长度)` 恢复目标行，检查偏移完整覆盖、无重叠、所有 value/scale 字节及行序。校验和统计采样不进入 wall。租约校验后释放，`release_ns` 单列，`wall_plus_release_ns` 为两段之和。`cpu_ns` 及 `release_cpu_ns` 只覆盖 Python 所在进程，A Worker 和 B Worker 的 CPU 需单独采样。
-- 每步严格检查一次批读、每行恰好 584 B 两个区间、所有 WR 完成、无重绑定或刷新、窗口归零。Worker 模式恰好一次本地 RPC，Client 模式零 RPC。拒绝静默回退和未生效的深度设置。整轮结束校验授权和 P/D 对象回收。
+- 每步严格检查一次批读、每行恰好 584 B、所有 WR 完成、无重绑定或刷新、窗口归零。Worker 模式恰好一次本地 RPC，Client 模式零 RPC。拒绝静默回退和未生效的深度设置。整轮结束校验授权和 P/D 对象回收。
 - `{arm}.jsonl` 保留每步计时及 SDK、原生计数器差分。`{arm}.json` 在回收成功后记录输入、结果和 JSONL 摘要。`compare` 核对输入、输出、步骤、配置和摘要，按形状给出分位、总计与同一步差值 `native_rows − grouped`。差值的分位数与两臂分位数之差需分别解释。样本数少于 100 时 p99 即本组最大值。
 - `client_total_ns` 等于客户端九个互斥阶段之和。`read_ns`、`post_ns`、`wait_ns`、`queue_wait_ns` 是各自父区间中的观测，禁止叠加计费。以实际有效字节、WR、doorbell、完成数和 RPC 复核策略是否可比。硬件传输、调度和 CPU 归因需要另行采样。
 
@@ -85,8 +89,8 @@ DS_NATIVE_READ_PROFILE=1 bash run_rows_pair.sh "$root/worker-check" "$CONFIG" wo
 DS_NATIVE_READ_PROFILE=0 bash run_rows_pair.sh "$root/worker-timing" "$CONFIG" worker 128
 python -B row_decode.py compare "$root/worker-timing/ab" --pair indexed
 # 仅限已获授权的直读部署
-DS_NATIVE_READ_PROFILE=1 bash run_rows_pair.sh "$root/client-check" "$TRUSTED_CONFIG" client 8 --trusted-client
-DS_NATIVE_READ_PROFILE=0 bash run_rows_pair.sh "$root/client-timing" "$TRUSTED_CONFIG" client 128 --trusted-client
+DS_NATIVE_READ_PROFILE=1 bash run_rows_pair.sh "$root/client-check" "$CONFIG" client 8 --trusted-client
+DS_NATIVE_READ_PROFILE=0 bash run_rows_pair.sh "$root/client-timing" "$CONFIG" client 128 --trusted-client
 ```
 
 - `row_indexes` 为四个请求各建一个 `new_row_index(64)`，按逻辑页号写入请求作用域、PageSlice 和 64 位有效行掩码。本例 512 个完整页共用原有 8 个 Extent 授权。读完先清索引，再回收请求。索引不分配 KV 副本。每个作用域仍受原租约限制。
@@ -131,8 +135,8 @@ for trace in 1 0; do
 done
 ```
 
-- 在受信环境中独立替换为 `"$TRUSTED_CONFIG" client 512 --trusted-client`，更换输出目录。复核历史 Python 组装开销时设 `HISPARSE_ROWS_PAIR=grouped`。每个目录为同一配置下的 AB、BA。首次短测 8 周期只校验接口和字节。若有新的长尾结论，交换默认和高阈值两组的执行顺序再复核。
-- `DS_NATIVE_READ_COMPACT_PLAN` 默认 1，进程首次调用后固定。`HISPARSE_CHECK_COMPACT_PLAN` 默认 0，现场新构建设为 1。输出 `compact_plan`、`check_compact_plan` 为请求配置。开启强校验后，native_rows、indexed 开紧凑提交时每步必须有 `native.compact_plan_batches=1`、正数 `compact_plan_keys` 和 `compact_plan_ranges=2×请求数×行数`。关闭时及 grouped 组这三项都必须为零。计数器差分中未列出的键按零解释。
+- 在受信环境中独立替换为 `"$CONFIG" client 512 --trusted-client`，更换输出目录。复核历史 Python 组装开销时设 `HISPARSE_ROWS_PAIR=grouped`。每个目录为同一配置下的 AB、BA。首次短测 8 周期只校验接口和字节。若有新的长尾结论，交换默认和高阈值两组的执行顺序再复核。
+- `DS_NATIVE_READ_COMPACT_PLAN` 默认 1，进程首次调用后固定。`HISPARSE_CHECK_COMPACT_PLAN` 默认 0，现场新构建设为 1。输出 `compact_plan`、`check_compact_plan` 为请求配置。开启强校验后，native_rows、indexed 开紧凑提交时每步必须有 `native.compact_plan_batches=1`、正数 `compact_plan_keys` 和与物理区间数一致的 `compact_plan_ranges`。原生分面页每行两个区间，交错页每行一个区间。关闭时及 grouped 组这三项都必须为零。计数器差分中未列出的键按零解释。
 - `HISPARSE_GC_TRACE=1` 只在预热结束后到采样结束安装进程级 `gc.callbacks`。默认关闭。`HISPARSE_GC_THRESHOLDS` 为空时沿用解释器阈值。显式填写三个正整数只影响这一段回放，结束或异常时恢复。两种开关独立，脚本不主动回收、冻结或关闭 GC。只能在独立的测试进程里运行。高阈值用于反证，长期运行可能积累循环引用。
 - `gc_policy` 保存 Python 版本、阈值、是否覆盖、启用、已有冻结对象和采样状态。配置不匹配则拒绝配对。旧结果可按原分组复算。无 GC 采样的纯测比较 wall 和 CPU，开启采样的输出只用于解释现象。采样回调本身也会造成开销。
 
@@ -149,7 +153,7 @@ done
 
 ## 常驻索引上的单变量复测
 
-固定 `DS_NATIVE_READ_AUTO=0 DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_PIPELINE=4 DS_NATIVE_READ_CONCURRENCY=1`。代理在 A Worker 启动前设置。先跑 `run_rows_pair.sh` 的 indexed 对照确认两种 SDK 路径均实际生效。以下每行是四个独立进程，正序 A/B 后反序 B/A。默认关闭回收和完成时间观测，输出原始 JSONL 与每轮比较，重跑须用新目录。
+固定 `DS_NATIVE_READ_AUTO=0 DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_PIPELINE=4 DS_NATIVE_READ_CONCURRENCY=1`。代理在 A Worker 启动前设置。先跑 `run_rows_pair.sh` 的 indexed 对照确认两种 SDK 路径均实际生效。以下每行是四个独立进程，正序 A/B 后反序 B/A。默认关闭 GC 回调和完成时间观测，输出原始 JSONL 与每轮比较，重跑须用新目录。
 
 ```bash
 export DS_NATIVE_READ_PROFILE=0 DS_NATIVE_READ_TRACE=0 HISPARSE_GC_TRACE=0
@@ -169,3 +173,110 @@ taskset -c 1 bash run_compact_cpu.sh "$PREVIOUS_SDK" "$CURRENT_SDK" "$NEW_OUTPUT
 ```
 
 每形状预热 8 步，默认正式 512 步。`old` 为旧常驻索引，`expanded` 为新索引和旧提交方式，`compact` 为新索引与紧凑提交。每个计时样本在退出计时后校验完整字节、释放窗口，另保留归还耗时。生成的 `report.csv` 分版本、模式、形状、顺序和实现列出分位值，单位 ns。双版本汇总见 [compact_cpu.csv](compact_cpu.csv)。性能计数原始汇总见 [compact_perf_stat.csv](compact_perf_stat.csv)。这些数据不能用于估算真实代理 RPC 或直读延迟。
+
+## C4 分面页与交错页
+
+现场 B089 的 512 周期测试中，4×64 的 Worker 代理将原生行计划换成常驻索引后，wall p99 正序从 1,608 增至 2,232 µs，逆序从 1,665 增至 2,196 µs。Client 直读的 p99 则下降。另一次诊断中，同一形状代理端和直读端提交耗时中位数分别约 438 和 202 µs。分面页每批读 512 个区间。下一轮分别验证物理区间减少、完成事件开销下降和流水深度变化能否降低 p99。GC 保留默认值。现场常驻索引组的 3,072 个采样步仅记录一次 35 µs 回收，在计时区间外。
+
+| 存储页 | 行号 r 的 value 位置 | scale 位置 | 页大小 | 4×64 实验的物理源区间 |
+|---|---:|---:|---:|---:|
+| `c4` | 576r，长 576 | 36,864 + 8r，长 8 | 37,440 B，含 64 B 填充 | 512 |
+| `interleaved` | 584r，长 576 | 584r + 576，长 8 | 37,376 B | 256 |
+
+`shared_decode.prepare` 在 P 端按实际布局生成数据和请求元数据，D 端校验后接管。两次运行使用相同的逻辑请求、历史行、缺行矩阵和目标行序，物理对象与票据各自独立。交错页向 SDK 提供 `(64,37376,[(0,584,576),(576,584,8)])`。逻辑目标仍为两段。每步校验所有字节、偏移和端到端摘要。4×64 两组都读取 149,504 B，每个请求仍有两个 Extent 授权。当前轨迹每个被选页只取一行，完整周期内不存在跨页相邻行。相邻行、重复源在一般请求下可能合并，表中数值不能推广到所有轨迹。实际 WR、目标 SGE、提交与完成数量取自 `native` 的差分，不以页数或区间数推导。
+
+`layout` 比较远端存储排列，A 为原始页，B 为交错页。`planes` 则让远端始终存交错页，两组发起端都支持两个目标 SGE。A 的本机接收区保持 584 B 一行，B 按每个父对象把 value 与 scale 写入两个连续区。只有所有物理区间均恰好是一行，才允许这项优化。当前离散轨迹要求 `c4_plane_batches=1` 且 `dst_sges=2×wrs`，普通交错接收则为 0 和 `dst_sges=wrs`。重复行去重，两个相邻行合并时回到连续接收区。该能力要求原生紧凑提交，默认关闭。测试未计生产端重排与 GPU 写回成本。
+
+先按文首启动 A 并在回放进程设置相同的策略。每个输出目录必须是新的。现场只使用 B089。初次 8 周期只检查正确性。正式组每种形状 512 个样本，另有 12 个预热步，仍执行全量校验。脚本顺序为 `ab/a → ab/b → ba/b → ba/a`。样本不足只用于定位，复核时要求 `--require-512`。
+
+```bash
+set -euo pipefail
+RUN=$(mktemp -d)
+export DS_NATIVE_READ_PROFILE=0 DS_NATIVE_READ_TRACE=0 HISPARSE_GC_TRACE=0
+unset HISPARSE_GC_THRESHOLDS
+export DS_NATIVE_READ_C4_PLANES=0 DS_NATIVE_READ_DST_SGE=1 HISPARSE_ROWS_LAYOUT=c4
+bash run_indexed_pair.sh "$RUN/layout-worker" "$CONFIG" worker 512 layout
+python -B diagnose_reads.py layout "$RUN/layout-worker" --require-512 >"$RUN/layout-worker.jsonl"
+# 仅在授权直读环境执行
+bash run_indexed_pair.sh "$RUN/layout-client" "$CONFIG" client 512 layout --trusted-client
+```
+
+另起诊断组时在发起端和回放进程都设置 `DS_NATIVE_READ_TRACE=1`，回放进程另设 `DS_NATIVE_READ_PROFILE=1`。对照不带逐步跟踪的独立纯测。先确认设备支持 `max_sge>=2`，再在 A 启动前设置 `DS_NATIVE_READ_DST_SGE=2` 并运行下一组。Client 直读由脚本给新进程设置 2。Worker 的双目标选择通过请求携带，A 的上限仍然必须提前配置。
+
+```bash
+DS_NATIVE_READ_DST_SGE=2 bash run_indexed_pair.sh "$RUN/planes-worker" "$CONFIG" worker 512 planes
+DS_NATIVE_READ_DST_SGE=2 bash run_indexed_pair.sh "$RUN/planes-client" "$CONFIG" client 512 planes --trusted-client
+```
+
+## 链长、深度和完成事件
+
+所有调整都用同一页布局和常驻索引。单臂 `run_rows.sh` 支持 `HISPARSE_ROWS_LAYOUT=c4|interleaved`。启用双平面必须同时设 `HISPARSE_ROWS_LAYOUT=interleaved DS_NATIVE_READ_COMPACT_PLAN=1 DS_NATIVE_READ_C4_PLANES=1 DS_NATIVE_READ_DST_SGE=2`。下面的基线和候选一次只改一项。
+
+| 试验 | 基线变量和默认值 | 候选示例 | 需要检查 |
+|---|---|---|---|
+| `chain` | `DS_NATIVE_READ_CHAIN=16` | 8、32，支持 1 至 32 | 发起端 `chain_limit`、每步 posts、每次提交实际 WR 数 |
+| `depth` | `DS_NATIVE_READ_PIPELINE=4` | 1、2，支持 1 至 4 | `pipeline_cap` 和进程累计 `peak_chains`。深度 1 允许每个活动口仅一条在途链 |
+| `events` | `DS_NATIVE_READ_EVENTS=0` | 1、2 | 0 逐 WR 分配事件，1 按链分配并登记到 TBB 表，2 优先使用 4096 槽的直接索引。占槽冲突时整链回到 TBB |
+| `metrics` | `DS_NATIVE_READ_WR_METRICS=1` | 0 | 0 跳过逐 WR 直方图，核对指标损失与提交时间的权衡 |
+
+直读模式在授权环境用下列命令。每个子进程都重新读取环境，基线由上表的变量设定，候选显式指定。筛选可先用 128 周期，最终复测 512 周期。另做 `events=1` 对 `events=2` 的直接对照，以分离整链分配和索引变化。
+
+```bash
+export HISPARSE_ROWS_LAYOUT=interleaved DS_NATIVE_READ_C4_PLANES=0 DS_NATIVE_READ_DST_SGE=1
+export DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_PIPELINE=4 DS_NATIVE_READ_EVENTS=0 DS_NATIVE_READ_WR_METRICS=1
+for case_arg in chain:8 chain:32 depth:1 depth:2 events:1 events:2 metrics:0; do
+    axis=${case_arg%:*}
+    value=${case_arg#*:}
+    HISPARSE_ROWS_CANDIDATE="$value" bash run_indexed_pair.sh \
+        "$RUN/client-$axis-$value" "$CONFIG" client 512 "$axis" --trusted-client
+done
+```
+
+Worker 模式需要按组在专用 A Worker 重启时设定策略，D 进程的环境用于校验和记录。脚本不重启或修改运行中的服务。以事件 0 对 2 为例，先建新目录并固定下列值，随后按表执行每一次。在 `ab/b` 与 `ba/b` 之间保留相同的服务即可。修改链长、深度、指标时改用对应的变量和轴名。
+
+```bash
+trial="$RUN/worker-events"
+export HISPARSE_ROWS_TABLE=local HISPARSE_ROWS_LAYOUT=interleaved HISPARSE_CHECK_COMPACT_PLAN=1
+export DS_NATIVE_READ_COMPACT_PLAN=1 DS_NATIVE_READ_C4_PLANES=0 DS_NATIVE_READ_DST_SGE=1
+export DS_NATIVE_READ_CHAIN=16 DS_NATIVE_READ_PIPELINE=4 DS_NATIVE_READ_WR_METRICS=1
+export DS_NATIVE_READ_AUTO=0 DS_NATIVE_READ_CONCURRENCY=1 DS_NATIVE_READ_REFILL=1
+export DS_NATIVE_READ_GROUP_WAIT=1 DS_NATIVE_READ_STRIPE_BYTES=16384
+```
+
+| 次序 | 启动 A 时的变量 | 就绪后执行 |
+|---|---|---|
+| 1 | `DS_NATIVE_READ_EVENTS=0` | `DS_NATIVE_READ_EVENTS=0 bash run_rows.sh "$trial/ab/a" "$CONFIG" worker indexed 512` |
+| 2 | `DS_NATIVE_READ_EVENTS=2` | `DS_NATIVE_READ_EVENTS=2 bash run_rows.sh "$trial/ab/b" "$CONFIG" worker indexed 512` |
+| 3 | `DS_NATIVE_READ_EVENTS=2` | `DS_NATIVE_READ_EVENTS=2 bash run_rows.sh "$trial/ba/b" "$CONFIG" worker indexed 512` |
+| 4 | `DS_NATIVE_READ_EVENTS=0` | `DS_NATIVE_READ_EVENTS=0 bash run_rows.sh "$trial/ba/a" "$CONFIG" worker indexed 512` |
+
+```bash
+python -B diagnose_reads.py events "$trial" --require-512 > "$trial/summary.jsonl"
+# 单独诊断组需在 A 和 D 设 DS_NATIVE_READ_TRACE=1，且 D 设 DS_NATIVE_READ_PROFILE=1
+python -B diagnose_reads.py events "$trace_trial" --trace > "$trace_trial/summary.jsonl"
+```
+
+`events` 和 `metrics` 在纯计时组只记录配置。要确认发起端实际选择，需保留对应的运行命令和单独诊断组。首先要求 `trace_chains=posts`，随后核对 `trace_wr_metric_samples` 依开关等于 wrs 或 0。0 和 1 的 `trace_event_entries` 应等于 wrs。1 和 2 只对有完成组且有多个 WR 的链批量分配，`trace_event_blocks` 对应这些链数。2 的 `trace_event_entries` 仍可能包括单个 WR 和冲突回退。4×64 有多 WR 链时应看到批量分配，2 还应看到 TBB 登记数小于 wrs。若全部回退，保留原始记录检查竞争。不能用配置值直接报告生效。
+
+## 逐步归因与统计口径
+
+- `row_decode.py compare` 适用于 grouped 与 native_rows、native_rows 与 indexed。复查旧版常驻索引对照可执行 `python -B row_decode.py compare "$old/ab" --pair indexed --require-512`，反序另查 `ba`。单变量组用 `diagnose_reads.py`。新旧记录各自配对，不混合缺失配置和完整配置。统计时间均为 ns。两个工具都在回放结束后分析原始样本，纯测无需 trace。
+- 按形状查看 `by_shape["4x64"].<arm>.native.total` 内的 `compact_plan_batches`、`compact_plan_keys`、`compact_plan_ranges`、`c4_plane_batches`、`intervals`、`wrs`、`dst_sges`、`posts` 和 `completed`。上轮汇总有脚本从 `sdk.total` 查紧凑提交，零值无法证明未生效。`sdk.total` 保存 `read_index_batches` 等 SDK 计数。原始差分省略零增量，未启用 trace 时不对诊断指标补零推断。
+- 每个形状分别按 wall 的最近秩 p99 取慢步，`tail.n` 包含同值样本。`tail.at_or_above_p99` 列出最慢的至多 12 步和相同输入的另一组 `peer`。正负差为当前步减对照步。`slowest_release` 专门检查归还时间。`runs.<arm>.slow_windows` 按原始相邻 step 合并不同形状各自的慢步，保留最长的 8 段，不会将隔了五个其他形状的样本当作连续步骤。
+- `tail.mean_delta_vs_rest` 为慢步均值减同组余下步骤均值。其 `plan_ns` 包含外部选页和 SDK 的作用域、计划时间，`native_ns` 取 SDK 的 `read_native_ns`，`other_ns` 为余项。三项相加等于 wall 的均值差。对 grouped，SDK 内部准备归到余项。核对进程 CPU、排队、信用不足、提交、等待和释放，勿将 CPU 或子区间与 wall 直接相加。p99 样本集合可能不同，不能相减各阶段 p99 拆解总 p99。
+- `tail.cost` 是各项总时长除以实际 WR、提交或链数。诊断时另看 `trace_prepare_ns`、`trace_event_build_ns`、`trace_group_wait_ns`、`trace_event_reap_ns`、`trace_post_cpu_ns`、`trace_wait_cpu_ns`。批量分配的 `trace_event_alloc_ns`、`trace_event_index_ns` 是构建子区间。`trace_pending_ns + trace_notify_to_return_ns = wait_ns` 按各链等待区间核对，后者可能包含早到完成等待其他链的时间，不能直接称为唤醒延迟。
+
+## 开发机 C4 校验
+
+从配套源码抽取 pybind 与行计划，内存替身仅复制数据。实际执行两版 SDK 的 P/D 接管、授权、建表、读取与释放，检查完整字节、去重、跨父对象的 value/scale 偏移及相邻行合并时的回退。每次用新进程启动，命令里的路径取本地检出。可用 `--includes` 指定 pybind11 头文件目录，`--binding-dir` 可复用与该版本匹配的本地 rows_memory 构建。无 URMA、硬件双 SGE、GPU 和模型时延结论。
+
+```bash
+export PYTHONPATH="$ONLOAD${PYTHONPATH:+:$PYTHONPATH}" OPENBLAS_NUM_THREADS=1
+python -B -m unittest test_row_decode test_diagnose_reads
+for sdk in "$DS_B089" "$DS_MAINLINE"; do
+    for planes in 0 1; do
+        DS_NATIVE_READ_C4_PLANES=$planes DS_NATIVE_READ_COMPACT_PLAN=1 \
+            python -B verify_c4_layout.py "$sdk"
+    done
+done
+```

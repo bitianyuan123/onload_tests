@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>现场 Agent 任务 · B089 紧凑提交、完成延迟与持续 decode</title>
+<title>现场 Agent 任务 · B089 常驻索引、C4 交错页、代理提交与 p99</title>
 <style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
 main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
 article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
@@ -71,55 +71,18 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 </style></head>
 <body><header><div><small>现场测试仅限 B089</small>
 <strong>HiSparse × DataSystem</strong></div></header>
-<main><nav aria-label="章节"><a class="section" href="#field-0">0　从 delivery-b089-adaptive 继续</a><a class="section" href="#field-1">1　固定版本，隔离部署</a><a class="section" href="#field-2">2　配置和首轮验收</a><a class="section" href="#field-3">2A　本轮优先执行的配对和优化</a><a class="section" href="#field-4">3　连续首次触页与封页回授</a><a class="section" href="#field-5">3A　请求租约和真实容量矩阵</a><a class="section" href="#field-6">4　真实框架和故障矩阵</a><a class="section" href="#field-7">5　配对复测与性能归因</a><a class="section" href="#field-8">6　定位、迭代与归档</a></nav><article><section id="field"><h1>现场 Agent 任务 · B089 紧凑提交、完成延迟与持续 decode</h1>
-<p>请独立完成部署核对、正确性验收、配对复测、瓶颈定位、现场编码优化、多轮回归和本地归档。<strong>只拉取、构建、测试 B089，禁止拉取或测试 DataSystem 主线。禁止向外发送文件、日志、补丁或向远端推送。</strong> 优先复用上一轮会话中的机器、环境、隔离集群和构建经验，始终另建本轮工作目录。新会话也可以按本文执行。所有测试均使用合成 KV 和独立授权的实例。</p>
-<h2 id="field-0">0　从 delivery-b089-adaptive 继续</h2>
-<p>本次接续更新版 <code>delivery-b089-adaptive.log</code>。先阅读 实测与设计、常驻页表 和检出后的 <code>$PD/ROWS.md</code>。优先执行第 1、2、2A 节和第 4 节的真实页源冷读。按第 6 节完成优化复测和本地归档。时间紧时保留正确性、紧凑提交 ABBA、默认 GC 的 512 周期、真实框架和一次硬件完成诊断，减少重复的旧矩阵。现场禁止下载或构建主线，不需要另部署 owner、issuer。</p>
-<p>上轮 B089 <code>8d94ed285e</code> 的 Worker 代理单线程 4×64 每步 149,504 B。legacy 和 auto 的 wall p50 分别为 4758/5180 与 2974/3083 µs，auto p99 为 10061/9527 µs。深度 4 是主要收益来源，分组在正式轮也有收益。不要再用 8 步的结果排名。旧版先清理、冻结并调高 GC 阈值后 p99 为 3034 µs。此结果只是线索。不能在服务进程全局关闭或冻结 GC。新一轮验证三个独立问题。</p>
+<main><nav aria-label="章节"><a class="section" href="#field-0">0　基线与执行顺序</a><a class="section" href="#field-1">1　固定版本，隔离部署</a><a class="section" href="#field-2">2　配置和首轮验收</a><a class="section" href="#field-3">2A　本轮优先执行的配对和优化</a><a class="section" href="#field-4">3　连续首次触页与封页回授</a><a class="section" href="#field-5">3A　请求租约和真实容量矩阵</a><a class="section" href="#field-6">4　真实框架和故障矩阵</a><a class="section" href="#field-7">5　配对复测与性能归因</a><a class="section" href="#field-8">6　定位、迭代与归档</a></nav><article><section id="field"><h1>现场 Agent 任务 · B089 常驻索引、C4 交错页、代理提交与 p99</h1>
+<p>请在授权测试环境独立完成部署、正确性验收、配对测试、系统剖析、现场源码优化、多轮回归和本地归档。<strong>只拉取、编译、运行 DataSystem B089。禁止下载或测试 DataSystem 主线。仅使用 HTTPS。禁止外传文件、日志、代码、补丁，禁止 push。</strong> 建议复用完成 <code>delivery-b089-512.log</code> 的会话与已知的双机环境知识。保留旧验收目录，另建本轮检出、命名空间和结果目录。只操作授权专用进程、合成 KV 和专用端口，不替换驱动，不触及其他服务。</p>
+<h2 id="field-0">0　基线与执行顺序</h2>
+<p>目标是长上下文、高并发、本地 DRAM 不足时，用 B 端 DS 内存池提供历史 KV。D 的每层缺行已经在一个 batch 内。预绑定后 D 直接 READ 不再逐批本地 RPC，代理 READ 每批经 A 一次。P/D、封页、重连和回收另计。保留 SDK 授权与隔离，禁止启动独立 owner、issuer，本次限 staged。Lab 只作测试驱动。先读检出目录 <code>docs/compat/native-read/pd-512-results.md</code> 与 <code>docs/compat/pd-snapshot/ROWS.md</code> 的 C4 和事件章节。</p>
+<p>上轮 4×64 的 512 步正式轮中，代理 native_rows → indexed 的 p50 为 1428→1178 / 1402→1178 µs，p99 为 1608→2232 / 1665→2196。直读 indexed 为 p50 930/943、p99 1068/1108。另一次 128 步诊断的代理 / 直读 post 为 438 / 202 µs，等待约 400 µs。不要把诊断的 736 µs 用作直读正式基线。上轮未定位慢步，不能先认定 GIL、GC、URMA 带宽或 CPU 调度为原因。</p>
 <ol>
-<li>P/D 准入后，是否只做一次历史表安装，每步只改尾页、CoW 和封页。核对首次冷读和封页授权，热读 Client 零 RPC，Worker 每批一次本机 RPC。</li>
-<li><code>native_rows → indexed</code> 能否消除 Python 逐页处理，<code>DS_NATIVE_READ_COMPACT_PLAN=0 → 1</code> 能否进一步消除每区间重复父键。两版 SDK 共享接口。开发机 B089 内存回放 4×64 进程 CPU p50 为 314/317 → 243/239 µs，不能当作双机时延目标。</li>
-<li>分别量化回收、原生提交、poll、通知、线程唤醒到运行以及 CUDA 依赖。旧版同会话分片在 4×64 快约 21%，4×1 反而慢。不要凭峰值在途数宣布硬件重叠。不要跨不同 pipeline、接口、缓存、计时范围对比速度。</li>
+<li>完成第 1、2 节，确认实际加载的库和二进制哈希、etcd leader、Worker 注册、EID、路由、连接、预注册和真实数据一致。重新核对 Agent 环境，禁止复用上一轮的 so。使用基础 CONFIG，直读只在获批专用域中完成拒绝对照后追加 <code>--trusted-client</code>。</li>
+<li>先做第 2A 的正确性和短实验，8 步只筛错，128 步筛方向，512 步正式 ABBA。优先原生双平面与交错单目的，接着测事件 1/2、逐 WR 指标、链长、深度，最后双目的。每次改变一个变量。固定相同输入和预算，在正式组外抓 TRACE。三轮以上独立优化或明确停止证据。</li>
+<li>本次必须安排第 3、3A 并发、3A.2 容量、3B 异常、4 故障及框架，补齐多口。先跑一组可容纳的真实对照再扩展。记录硬件、权限或依赖阻塞，不能因一项受阻跳过其他项。上轮已闭环的 GC 调参和旧调度矩阵仅作回归备查。</li>
+<li>第 2A.3、5、6 节针对最优与明显退化组做逐步对齐、独立采样、实现修改、反证、基线回滚和留出集复测。保留失败与未测清单，最终提供现场可复算的脱敏文本。没有完整模型就报告租约、HBM ready、算子时间和容量，禁止换名成 TTFT/TPOT。</li>
 </ol>
-<p>启动后交叉核实 etcd leader、Worker 实际注册、有效 EID 和路由、Jetty 导入、GPU 符号与跨机探针。等待就绪后探活，不能仅凭 LISTEN 或固定休眠判断成功。上轮 vLLM 缺 pydantic，SGLang 旧测试替身绕开 scoped 路径，已提供轻量和定向回归。先检查离线依赖与本机软件栈，禁止伪造 <code>_version.py</code> 或改共享解释器。报告运行的是完整入口、Worker 快照、内存替身还是实际算子。</p>
-<p>目标是 P 退役后 D 持有正确页表，实际缺失才发 READ，热命中无提交。SDK 和物理授权仍由 DS 管理。仅测试 staged，不启动独立 owner、issuer 或 RH2D。回放器只生成数据、调用真实页源和核对结果。</p>
-<div class="table"><table>
-<thead>
-<tr>
-<th>顺序</th>
-<th>必做</th>
-<th>扩展条件</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>1</td>
-<td>核对检出、加载的 so、协议、P/D 探针与错误输入。运行上一轮 deep 短对照</td>
-<td>有异常先保留失败样本，排查错误版本、软件回退和服务就绪</td>
-</tr>
-<tr>
-<td>2</td>
-<td>2A 先在 local 对比 native_rows 与 indexed，两种提交位置，再补 grouped / compact</td>
-<td>追加分散与同页、连续与热点、共享和尾页混合</td>
-</tr>
-<tr>
-<td>3</td>
-<td>vLLM 和 SGLang 分别跑 frozen、append、单层和共享层</td>
-<td>真实可用时再跑模型。双进程导入、封页与回收独立验证</td>
-</tr>
-<tr>
-<td>4</td>
-<td>使用纯计时选出最佳组和显著退化组，另起进程做逐步打点和系统采样</td>
-<td>候选优化逐项提交到现场本地分支，反向顺序复测，在干净树重放</td>
-</tr>
-<tr>
-<td>5</td>
-<td>继续前轮缺少的 HSP3/HSP4、创建确认、异常回收、固定总量和每请求 10 GiB 的可容纳组</td>
-<td>不得让压力测试挤掉真实行计划验收。记录容量不足和所有跳过项</td>
-</tr>
-</tbody>
-</table>
-</div><h2 id="field-1">1　固定版本，隔离部署</h2>
+<h2 id="field-1">1　固定版本，隔离部署</h2>
 <p>先查本机 NR 的脚本、日志、虚拟环境和依赖缓存，不复用旧二进制作为本轮实现。确认现有服务、端口、CPU、NUMA、锁页限制、GPU、UB/EID 与 Worker 归属。仅操作获准的专用实例。不要重启他人服务，不修改系统驱动、固件、全机调度策略或原有环境。未批准整段授权时跳过 Client 并记录原因，继续代理和普通路径。禁止将凭据、配置、ticket、地址或真实业务数据写入交付目录。</p>
 <pre><code class="language-bash">set -euo pipefail
 umask 077
@@ -184,6 +147,7 @@ PYTHONPATH="$LAB/scripts:$PYTHONPATH" python "$PD/test_summarize.py"
 unset HISPARSE_GC_THRESHOLDS
 export HISPARSE_GC_TRACE=0 HISPARSE_GC_PROBE_DIR="$PD"
 export DS_NATIVE_READ_COMPACT_PLAN=1 DS_NATIVE_READ_TRACE=0 HISPARSE_CHECK_COMPACT_PLAN=1
+export DS_NATIVE_READ_EVENTS=0 DS_NATIVE_READ_WR_METRICS=1 DS_NATIVE_READ_C4_PLANES=0 HISPARSE_ROWS_LAYOUT=c4
 export HISPARSE_NATIVE_ROWS=0 HISPARSE_NATIVE_INDEX=0 HISPARSE_NATIVE_ROWS_MIN=8 DS_NATIVE_READ_PROFILE=0
 export HISPARSE_PROFILE=1 HISPARSE_SCOPED_READS=1 HISPARSE_READ_POLICY=exact
 export HISPARSE_PACKED_INTERVALS=1 HISPARSE_PACKED_SINGLETONS=1
@@ -255,36 +219,61 @@ rows_round local 0 128 local-timing
 rows_round local 1 128 local-profile
 rows_round compact 0 128 compact-timing
 </code></pre>
-<p><code>HISPARSE_ROWS_PAIR=indexed</code> 使用 native_rows、indexed、indexed、native_rows 顺序，只接收 local。<code>grouped</code> 才使用 grouped、native_rows、native_rows、grouped 顺序。各臂独立进程。先核对 <code>read_index_batches</code>，旧臂为 0，新臂每批为 1。4×64 固定散布组应有 256 个选中页、4 个作用域、8 个键、512 个区间、149,504 B。核对物理授权复用和请求结束后的回收。分别报告 <code>index_build_ns</code>、<code>index_clear_ns</code>、<code>index_chunk_bytes</code>、RSS/PSS、总读时间与 <code>with_setup_sum_ns</code>。正式对照每臂启新进程。另在同一进程测首次建表和重新建表，避免把已缓存的父对象令牌当作首次登记。表块只计净大小。容量组额外记录 10 GiB 的对齐连续页、非对齐及随机 block 的内存和准入时间。</p>
+<p><code>HISPARSE_ROWS_PAIR=indexed</code> 使用 native_rows、indexed、indexed、native_rows 顺序，只接收 local。<code>grouped</code> 才使用 grouped、native_rows、native_rows、grouped 顺序。各臂独立进程。原生双平面基准先核对 <code>read_index_batches</code>，旧臂为 0，新臂每批为 1。4×64 固定散布组应有 256 个选中页、4 个作用域、8 个键、512 个区间、149,504 B。核对物理授权复用和请求结束后的回收。分别报告 <code>index_build_ns</code>、<code>index_clear_ns</code>、<code>index_chunk_bytes</code>、RSS/PSS、总读时间与 <code>with_setup_sum_ns</code>。正式对照每臂启新进程。另在同一进程测首次建表和重新建表，避免把已缓存的父对象令牌当作首次登记。表块只计净大小。容量组额外记录 10 GiB 的对齐连续页、非对齐及随机 block 的内存和准入时间。</p>
 <p>每步核对实际字节、源范围、目标行序、完成数、窗口归还和绑定变化。每个周期六个形状，要求每形状至少 128 个正式样本。比较同一步差值、整组 p50/p95/p99 和两轮独立方向。发现慢步周期性或 p99 模糊，选代表组再做 512 周期和独立种子留出验证。将 local 一次展开的时间、页数、浅大小、RSS 增量和复用步数一起报告。compact 只解析本地 HSP4，无新增元数据 RPC。严禁把 SDK 的 lease ready 标成 HBM ready。</p>
 <p>统计 <code>wall_ns=plan_ns+acquire_ns</code>，释放单列。旧 SDK 臂内分 scope、plan、reserve、native、result。新臂外层 <code>plan_ns=0</code>，内部用 <code>read_index_plan_ns / reserve_ns / native_ns / result_ns</code>（完整字段均有 read_index_ 前缀）。新计划已包含旧臂外层查表和授权。<code>read_native_ns</code> 与原生调用时间重合。原生 9 段之和应等于 client_total_ns，分别比较 proxy_rpc、proxy_map 和 direct_lookup、direct_alloc、direct_execute。read、post、wait、queue_wait 是子项。用逐步差分并核对计时父子关系，不能重复相加或用不同层的 p50 相减。代理每批允许一次本地 READ RPC，可信直读预绑定生效后应为零。不把新封页 BIND、会话恢复、P/D 或回收算入热读。</p>
-<h3>2A.1 补充　一次只改一个因素</h3>
-<p>先在 A 代理和 D 直读进程均关闭 <code>DS_NATIVE_READ_TRACE</code>，固定单线程、深度 4、chain 16、AUTO=0、GROUP_WAIT=1、REFILL=1。必须在 A 启动前设置，D 新开进程。用以下脚本做本轮正式 ABBA。<code>compact</code> 的 A 臂展开父键，B 臂使用紧凑计划，均为常驻索引。<code>gc</code> 固定紧凑提交，A 臂保持阈值，B 臂仅在预热结束后设为 1000000,1000,1000。每臂起新进程。脚本校验输入摘要、逐步计数、计划键数和回收条件，输出 <code>summary.jsonl</code>，每顺序一行，<code>paired_b_minus_a_ns</code> 为逐步差值分位数。</p>
-<pre><code class="language-bash">indexed_trial() {
+<h3>2A.1 补充　只改变一个配置</h3>
+<p>默认 <code>HISPARSE_ROWS_LAYOUT=c4</code> 表示原生 37440 B 页。交错页为 37376 B，D 对同一输入只改变 DS 存储布局。开启强校验。切换 A 的启动变量时，先排空授权集群，再依照已确认的现场命令重启受控实例并验明生效。代理以 A 为提交者，直读以 D 为提交者。不要把改 D 的变量当作更改代理。每一组把 A/B/D 的有效配置单独记录。纯计时记得关闭 TRACE 和 PROFILE。</p>
+<pre><code class="language-bash">export DS_NATIVE_READ_TRACE=0 DS_NATIVE_READ_PROFILE=0 HISPARSE_GC_TRACE=0
+export DS_NATIVE_READ_COMPACT_PLAN=1 HISPARSE_CHECK_COMPACT_PLAN=1
+export HISPARSE_ROWS_LAYOUT=c4 DS_NATIVE_READ_C4_PLANES=0 DS_NATIVE_READ_DST_SGE=1
+export DS_NATIVE_READ_EVENTS=0 DS_NATIVE_READ_WR_METRICS=1
+indexed_trial() {
     local axis="$1" cycles="$2" tag="$3"
     bash "$PD/run_indexed_pair.sh" "$RUN/$tag-worker" "$CONFIG" worker "$cycles" "$axis"
     if (( ${#trusted[@]} )); then
         bash "$PD/run_indexed_pair.sh" "$RUN/$tag-client" "$CONFIG" client "$cycles" "$axis" --trusted-client
     fi
 }
-(
-    unset HISPARSE_GC_THRESHOLDS
-    export DS_NATIVE_READ_PROFILE=0 DS_NATIVE_READ_TRACE=0 HISPARSE_GC_TRACE=0
-    indexed_trial compact 8 compact-smoke
-    indexed_trial compact 512 compact-time
-    indexed_trial gc 512 gc-time
-    export HISPARSE_GC_TRACE=1
-    indexed_trial gc 512 gc-observe
-)
+indexed_trial layout 8 layout-smoke
+indexed_trial layout 512 layout-time
+python -B "$PD/diagnose_reads.py" layout "$RUN/layout-time-worker" --require-512 &gt; "$RUN/layout-worker-summary.jsonl"
 </code></pre>
-<p>正式轮与 GC 观测轮分开看。在 <code>gc_summary</code> 查看每代回收次数、阶段相交、RSS、allocated_blocks 和未回收量的增长。<code>gc_coincidence</code> 的 &gt;5 ms 以逐步 wall 减本步 read_native 为准。相交发生在 plan 或 acquire 内，并不证明停顿发生在原生段外。单列每个形状默认和调参组的 p50/p95/p99、最大值、超 5 ms 次数，列出原生段外残差、异常步前后各 2 步。若新路径消除了大部分分配或内存持续增长，保留默认阈值。独立重放更长生命周期和反复准入/退役，确认没有把回收推迟到下一批请求。</p>
-<p>另启硬件诊断轮。在已排空的专用 A 用同一配置外加 <code>DS_NATIVE_READ_TRACE=1</code> 重启并验明实际进程，直读在 D 启动前设置。下列检查若失败，先核对 SDK、协议和实际 issuer。不得删断言。完成后把隔离 A 恢复为 TRACE=0 后再测纯计时。</p>
+<p>每步 4×64 分散组 256 个唯一行，8 个父键，149504 B。原生 512 区间，交错 256。单口、16 WR/链理想为 512→256 WR，32→16 post。要求 <code>wrs=completed</code>、参考字节及 padding、窗口归还和权限正确。记录实际 SGE、WR、post、CQE、流量、信用与 RPC。若有分片、重试或邻接合并，解释差异。双平面接收只改变本地窗口的排布，不应再次减半。先保留单目的，不在未确认设备上打开双目的。</p>
 <pre><code class="language-bash">(
-    export DS_NATIVE_READ_TRACE=1 DS_NATIVE_READ_PROFILE=1 HISPARSE_GC_TRACE=0
-    indexed_trial compact 128 compact-cq
+    export HISPARSE_ROWS_LAYOUT=interleaved
+    if (( ${#trusted[@]} )); then
+        for trial in events:1 events:2 metrics:0 chain:8 chain:32 depth:1 depth:2; do
+            axis=${trial%:*}
+            value=${trial#*:}
+            HISPARSE_ROWS_CANDIDATE="$value" bash "$PD/run_indexed_pair.sh" \
+                "$RUN/client-$axis-$value" "$CONFIG" client 128 "$axis" --trusted-client
+        done
+    fi
 )
 </code></pre>
-<p>只在 <code>trace_chains == posts</code> 且 <code>trace_pending_ns + trace_notify_to_return_ns == wait_ns</code> 时拆等待。查看 <code>trace_wait_ready/pending</code>、<code>trace_ready_backlog_ns</code>、<code>trace_post_call_ns</code>、<code>trace_post_to_poll_ns</code>、<code>trace_poll_to_notify_ns</code>、<code>trace_credit_wait_ns</code>。单调用者同会话不可有跨批 overlap。不能把链时间简单累加成 wall，也不能把 pending 链数当 futex 睡眠次数。</p>
+<p>代理按 <code>ROWS.md</code> 的启动表做 0→1→1→0 和 0→2→2→0。每次新起 A，复查就绪，重新建立授权，D 同步设置同名变量。以下函数只负责跑一种配置。调用顺序为 <code>worker_arm ab a 0</code>、<code>worker_arm ab b 2</code>、<code>worker_arm ba b 2</code>、<code>worker_arm ba a 0</code>。四次均在相应 A 就绪后单独执行，禁止在未切换 A 时连跑。调 <code>metrics/chain/depth</code> 时按同样目录规则替换轴和变量。正式比较关闭诊断，启用诊断后另建目录，加 <code>--trace</code> 复核。</p>
+<pre><code class="language-bash">export TRIAL="$RUN/worker-events-2"
+worker_arm() {
+    local order="$1" arm="$2" event_mode="$3"
+    HISPARSE_ROWS_LAYOUT=interleaved DS_NATIVE_READ_EVENTS="$event_mode" \
+        bash "$PD/run_rows.sh" "$TRIAL/$order/$arm" "$CONFIG" worker indexed 512
+}
+</code></pre>
+<pre><code class="language-bash">python -B "$PD/diagnose_reads.py" events "$TRIAL" --require-512 &gt; "$TRIAL/summary.jsonl"
+</code></pre>
+<p>事件试验固定 GROUP_WAIT=1，模式 1 按链分配，模式 2 加直接索引。核对 <code>trace_event_blocks / trace_event_entries / trace_wr_metric_samples</code>，检查冲突回退与异常。关逐 WR 直方图仅作定位，不能以丢掉重要监控换取默认收益。有收益的组合在原生格式和交错格式上都要复测。签发端必须分别重启，不能混合不同二进制的两端。</p>
+<p>在 A 恢复默认事件、指标、深度和链长，开启 <code>DS_NATIVE_READ_DST_SGE=2</code> 并确认 Jetty 和 provider 支持两个本地目的后，再运行下列双目的组。D 的 <code>DS_NATIVE_READ_C4_PLANES</code> 会在代理请求中传给 A。两臂都允许 2 个 SGE，只有候选按父对象分平面。确认 <code>c4_plane_batches=1</code>、<code>dst_sges=2*wrs</code>。旧 Worker 缺少确认、不支持双目的、错位长度、超界和超时必须拒收或隔离。不得误用连续回包。密集邻接行仍允许单目的合并。</p>
+<pre><code class="language-bash">DS_NATIVE_READ_DST_SGE=2 indexed_trial planes 8 planes-smoke
+DS_NATIVE_READ_DST_SGE=2 indexed_trial planes 512 planes-time
+</code></pre>
+<p>恢复单目的，选最优组和 p99 明显退化组，用 A 的 TRACE=1、D 的 TRACE=1/PROFILE=1 单独重跑 <code>rows_round local 1 512 index-traced</code>（先设 <code>HISPARSE_ROWS_PAIR=indexed</code>）及 <code>indexed_trial layout 128 layout-traced</code>。核对 <code>trace_chains == posts</code>、<code>trace_pending_ns + trace_notify_to_return_ns == wait_ns</code>，退出后恢复 A、D 的 TRACE=0。每批使用 <code>native.total</code>，SDK 计数用 <code>sdk.total</code>。不要沿用旧汇总脚本中的 <code>sdk.native</code>。字段缺失记未采到，启用强校验后才可解释零增量。</p>
+<h3>2A.1 补充　多口和真实布局</h3>
+<ul>
+<li>单口建立基线，再使用经现场确认的 <code>DS_HISPARSE_UDMA_RAILS</code>。源码 <code>ParsePackedDevices</code> 使用逗号分隔的 <code>设备名:EID索引</code>，设备名不能重复，不接受 bond 前缀。区分底层 bonding 与两条独立 rail。仅在本端和对端的设备顺序、可达域、授权和注册都核实后，重建会话，对比一口和两口。以相同布局、固定总字节、相同并发复跑第 2A 和同会话组。检查逻辑 rails、真实口计数器前后差、背景流量、出错、信用和 CQ。不能用聚合带宽或两个逻辑口证明物理分流。</li>
+<li>C4 在 SGLang 的真实入口使用 <code>--enable-hisparse --disable-cuda-graph --disable-radix-cache</code>，<code>--hisparse-config</code> 原有 datasystem 对象内加入 <code>"c4_storage":"native"</code> 或 <code>"c4_storage":"interleaved"</code>。限 DeepSeek V4 私有、分离 C4 池、单步 CUDA，禁用映射历史、speculative 和 P/D。无整模型时复用 <code>test_hisparse_datasystem_cpu.py</code> 的 <code>test_c4_private_extent_swap_and_aligned_decode</code>，另构造真实设备缓冲和 DS 读写，与 CPU 参考逐字节比对，记录缺少的调用层级。覆盖 767→768 token、跨压缩边界、跨页、重复源、尾行、块内连续和随机行、污染 padding。线性 vLLM/DSA 只测共用的索引、事件和代理，不可重解释成 C4。完整回放保留第 2A.2 和 4 节的线性对照。</li>
+<li>每类数据同时报告 prefill 写窗口、D2H、主机重排与复制、commit、交接、每步封页、READ、H2D、HBM 可见与退役。写入和发布均完成才允许交给下一请求。按相同有效 KV 容量、相同缺行和相同在途数算净收益。仍须测 10 GiB、并发、异常和回收，不能把 128 页矩阵当容量证据。</li>
+</ul>
 <h3>2A.2　真实页源到 HBM</h3>
 <p>在两个框架分别执行。使用第 2 节的 native_matrix 函数、受信参数和新命名目录。先逐步采样确认代码生效，再独立运行纯计时。矩阵启动器默认运行三轮 paired，每轮 128 步、8 步预热。老组和新组保持一致的映射与注册设置。绝对基线另保留第 2 节的 off。</p>
 <pre><code class="language-bash">export HISPARSE_NATIVE_ROWS_MIN=8 HISPARSE_BATCH_SHARED_LAYERS=0
@@ -333,7 +322,16 @@ bash "$PD/profile_rows.sh" "$TARGET_PID" 15 cpu "$scratch"
 # 在有 tracepoint 权限的独立回放中执行，确保 TARGET_PID 仍为获准实例
 bash "$PD/profile_rows.sh" "$TARGET_PID" 15 sched "$scratch"
 </code></pre>
+<p>先在相同稳态区间做线程差分。<code>threads</code> 仅做两次快照。按 <code>runtime_ns</code> 和 <code>runqueue_ns</code> 找到活跃的 OcGetThread、UrmaPollJfc、D 调用线程及 ZMQ。换轮后重新找 TID，不用旧编号。内核没有启用 schedstats 时零排队不能证明没有调度干扰。以下每条命令均在对应的独立重复回放期间运行。所有 PID、TID、原地址和 .data 留在受控目录。</p>
+<pre><code class="language-bash">bash "$PD/profile_rows.sh" "$TARGET_PID" 15 threads "$scratch"
+: "${HOT_TID:?choose an active thread of the authorized process}"
+for mode in stat cpu sched; do
+    ROW_TID="$HOT_TID" bash "$PD/profile_rows.sh" "$TARGET_PID" 15 "$mode" "$scratch"
+done
+</code></pre>
 <ul>
+<li>使用 <code>ROW_SYMBOL</code> 限定热点函数做指令归因，若 annotate 不可用，用 <code>perf script -F comm,ip,sym,symoff,dso</code> 与同 build-id 的 objdump 在机内对照，仅归档相对符号偏移。对获准 TID 用 <code>ROW_TID</code> 分别运行 <code>wait</code> 和 <code>spe</code>。BPF 分 futex 操作、返回码、换出到唤醒和唤醒到运行。用独立 tracefs 实例的调度、唤醒、futex 事件或 <code>sched</code> 的 perf tracepoint 交叉检查。不要从仅按进程采集的 switch 事件推断完整的 wakeup 延迟。</li>
+<li>对两路慢步和同形状正常步，按顺序拆 <code>client_proxy_rpc_ns / trace_proxy_window_ns / trace_proxy_alloc_ns / trace_proxy_assemble_ns / read_ns / trace_proxy_publish_ns</code>。post 比较 <code>trace_post_cpu_ns</code>、<code>trace_prepare_ns</code>、<code>trace_event_build_ns</code>（含批量分配与索引）、<code>trace_post_call_ns</code>、<code>trace_credit_wait_ns</code>。wait 对照 <code>trace_wait_cpu_ns / trace_group_wait_ns / trace_event_reap_ns</code>。使用 <code>tail.at_or_above_p99</code> 的对臂和 <code>slow_windows</code> 定位连续干扰。若 CPU 时间同涨先看指令和访存；若仅墙钟涨先查排队、抢占和锁。诊断时钟开销单列，绝不把 <code>notify_to_return</code> 当作单次唤醒延迟。</li>
 <li>按每步、有效行和字节归一化 cycles、instructions、IPC、上下文切换、迁核、缺页、cache-misses。按 <code>perf list</code> 补充本机 L1D/LLC refill、TLB、stall、远端 NUMA 指标。使用 <code>perf report</code>、<code>perf annotate --stdio</code> 定位函数与指令，记录 build-id、DSO、相对符号偏移、样本数与代表调用栈。检查 frame pointer 或另跑低频 DWARF。区分 Python 分配、GC、授权、排序、protobuf、锁、doorbell、CQ 线程与 CUDA 等待。</li>
 <li>允许 BPF 时用 <code>bash "$PD/profile_rows.sh" "$TARGET_PID" 15 wait "$scratch"</code>，先核对本机 tracepoint 字段。按 TID 和 syscall id 分析 futex 操作、返回码和时延直方图，结合 off-CPU 调用栈确定等待对象。off-CPU 时长包含睡眠与排队。用专用 ftrace instance 或 perf sched 按目标 TID 过滤 sched_wakeup、sched_switch、sched_migrate_task，区分阻塞、唤醒后排队和被抢占。交叉线程唤醒按目标 PID 字段过滤。禁止输出原始地址，结束恢复本次创建的实例。</li>
 <li>允许 SPE 时用 <code>bash "$PD/profile_rows.sh" "$TARGET_PID" 15 spe "$scratch"</code>。按本机 PMU 调整 ROW_SPE_EVENT，核对采样 CPU、访存层次、load latency、热点指令和页表、对象键、描述符、窗口的相对工作集。若不可用，记录实际错误并退到 PMU 计数和符号采样。GPU 另用事件拆出 D2H、复制核、stream wait，和 CPU launch、同步点对齐。</li>
@@ -927,9 +925,12 @@ python "$PD/summarize.py" --lab "$LAB" "$RUN/$FRAMEWORK-frozen" "$RUN/$FRAMEWORK
 </table>
 </div><p>P/D 准入还需测索引大小随页数、层数和 rank 的增长，分别给出发布、领取、构造本地表、ACK、P 退役的耗时和 DS 写入字节。对比 copy 与 adopt，区分主 KV、新写的索引、辅助状态和尾页流量。保留能证实没有重新发布主 KV 的对象身份与字节计数，使用不可逆匿名编号。记录每步请求索引读取次数、bind/hit/rotation、RPC、实际 transfer 字节、区间数、目标行数、WR、posts 与 CQE。读放大以真实唯一缺行区间的并集为分母，所有命中时记录 0 B 并将比率留空。</p>
 <h2 id="field-8">6　定位、迭代与归档</h2>
-<p><strong>上轮报告里有两处计数口径需要本轮纠正。</strong> 逐步原始列统一用整数 ns，转成摘要时注明单位，禁止把已换算为 ms 的数字标成微秒。按 step 和 shape 验证代理 <code>rpc_calls</code>、热态 <code>binds</code>、<code>wrs==completed</code>。矩阵六个形状，不使用手工推断的 <code>8×cycles</code>。只用全量样本计算分位数，单列每一顺序、每形状分母和失败数。交付本机目录内附聚合脚本或最短可执行复算方法。</p>
-<p>逐轮按证据排序。先找 D 端 <code>read_index_plan_ns</code>、窗口准入、GC 或回收的剩余成本，再对照 A 端 post、poll 和完成通知，最后检查真实 GPU 等待和封页竞争。普通步、触冷、新封页、写入回授、首次 P/D 和最终 drain 分列。记录相同 trace 下未改版、每个独立改动和累积最佳组合，不能用新旧不同输入或接口切换充当代码提升。保留失败和无效改动的反例。对最佳组合从干净检出顺序应用纯文本补丁，重跑故障与留出组，核对无额外 RPC、授权扩大、错误发布或回收泄漏。</p>
-<p>本轮先定量区分三个问题。第一，真实约 512 个区间下的跨语言调用、键复制、排序与物理 BIND 分别占多少。第二，若 <code>client_total_ns</code> 占主导，代理排队、映射、直读提交与 CQ 等待哪项在关键路径。第三，初始化、CoW 和封页增量维护是否抵消稳态收益。至少做两轮独立定位，按当轮证据选择一个主要变量。优先考虑按父键复用区间描述、减少临时分配、已排序输入少排序、减少门锁内工作量，或按实际 WR/链深调整在途批次。禁止为了改善数据改写内存替身、放宽授权或取消排空。若没有可信收益，保留负结果与复现步骤并回滚现场试验。</p>
+<p><strong>本轮同时核对计时单位、聚合字段层级、post 与 WR 的数量关系。</strong> 逐步原始列统一用整数 ns，转成摘要时注明单位，禁止把已换算为 ms 的数字标成微秒。按 step 和 shape 验证代理 <code>rpc_calls</code>、热态 <code>binds</code>、<code>wrs==completed</code>。矩阵六个形状，不使用手工推断的 <code>8×cycles</code>。只用全量样本计算分位数，单列每一顺序、每形状分母和失败数。交付本机目录内附聚合脚本或最短可执行复算方法。</p>
+<p>逐轮按证据排序。先对照 A 与 D 的提交 CPU、事件登记与回收、代理慢步和完成通知，再检查 D 端计划、窗口准入、真实 GPU 等待和封页竞争。普通步、触冷、新封页、写入回授、首次 P/D 和最终 drain 分列。记录相同 trace 下未改版、每个独立改动和累积最佳组合，不能用新旧不同输入或接口切换充当代码提升。保留失败和无效改动的反例。对最佳组合从干净检出顺序应用纯文本补丁，重跑故障与留出组，核对无额外 RPC、授权扩大、错误发布或回收泄漏。</p>
+<p>本轮分别回答 A 提交慢在 CPU 还是失调度、代理 indexed 慢步集中在哪一段、交错页净收益能否覆盖写入和交接。按第 0 节的迭代要求验证主要变量。禁止为了改善数据改写替身、放宽授权或取消排空。以下脚本将两种格式的正式配对汇总为每组 12 行，保留正确计数层级，拒绝无法解释的链上限或完成数。另留慢步与普通步的原始摘录，记录本机全量输入、时间轴与选择规则。</p>
+<pre><code class="language-bash">python -B "$PD/archive_rows.py" "$RUN/layout-time-worker" --require-512 &gt; "$RUN/layout-compact-summary.jsonl"
+python -B "$PD/archive_rows.py" "$RUN/rows-index-timing-worker" --require-512 &gt; "$RUN/index-compact-summary.jsonl"
+</code></pre>
 <ol start="0">
 <li>先核对每个进程的二进制与计数。分别记录 P、D、A Worker、B Worker、Master 的 CPU 秒与总时间。用 B 的 VerifyCommit、哈希函数调用栈、Get 请求按键种类的计数、memcpy 体量和内存带宽交叉验证。commit_bind_created_bytes 统计成功安装的授权，不能排除失败尝试发生过扫描。客户端计数下降而 B 的 CPU 同量上升，不能算系统级节省。每轮只改一个明确变量，重复使用完整正确性与干净配对脚本。</li>
 <li>优先按同机配对的绝对耗时排序。写入阶段先分离页摘要、父对象摘要、普通确认、窗口拷贝与 Set。交接分离角色装配和排序、索引字节、回执检查、保活、PREPARE、恢复 Indexer 和本地重叠校验。检查压缩后是否仍由 Python entries、Page 对象或物理授权主导。对于稳态读，检查预绑把多少耗时移入准入、封页回授是否减少读回、目的窗口是否重复注册、Client 发布与 READ 共用会话锁的等待、增量回收是否阻塞下一步。用同一进程相对单调时间关联 request、step、layer 和读取批号。分别统计 p50、p95、p99、最大值、样本数、每次配对差值及分布。按 <code>sum(gather_host_ns)/sum(ready_ns)</code> 计算阶段占比。不要把子阶段再加到父阶段。区分写回、计划、查表、bind、RPC、提交、CQ 等待、拆包、注册、GPU 提交与等待、attention 和回收。聚合计数无法给出逐步 p99，必要时在独立诊断版增加有界事件记录。</li>

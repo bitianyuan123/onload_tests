@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from row_decode import (
-    SHAPES, check, check_pair, check_sdk, grouped_plan, materialize, measure, packed_bytes, row_indexes, trace,
+    LAYOUTS, SHAPES, check, check_pair, check_sdk, grouped_plan, materialize, measure, packed_bytes, row_indexes, trace,
 )
-from shared_decode import plan_step, role
+from shared_decode import payload, plan_step, role
 from replay_gc import ReplayGC, coincidence, policy
 
 
@@ -28,6 +28,56 @@ class Rows(unittest.TestCase):
             expected_plan = [item for plan in plans for item in plan]
             self.assertEqual(grouped_plan(sources, rows, False), expected_plan)
             self.assertEqual(grouped_plan(local, rows, True), expected_plan)
+
+    def test_storage_layout_preserves_logical_rows_and_intervals(self):
+        for layout, (height, size, segments) in LAYOUTS.items():
+            page = payload(3, 19, layout)
+            self.assertEqual(len(page), size)
+            original = payload(3, 19, "c4")
+            for i in range(height):
+                raw = b"".join(page[start + i * stride:start + i * stride + length]
+                               for start, stride, length in segments)
+                self.assertEqual(raw, original[i * 576:i * 576 + 576] + original[36864 + i * 8:36872 + i * 8])
+            # The joint period of six shapes and 128 page offsets includes crossing Extent boundaries.
+            for step in range(384):
+                n, misses = SHAPES[step % len(SHAPES)]
+                rows, _ = trace(128, n, misses, step)
+                ranges = []
+                for slot, logical, _ in rows.tolist():
+                    page_id, row = divmod(logical, height)
+                    parent, index = divmod(page_id, 64)
+                    for start, stride, length in segments:
+                        offset = index * size + start + stride * row
+                        ranges.append((slot, parent, offset, offset + length))
+                prev, count = None, 0
+                for slot, parent, start, end in sorted(ranges):
+                    count += (slot, parent, start) != prev
+                    prev = slot, parent, end
+                self.assertEqual(count, n * misses * (1 if layout == "interleaved" else 2))
+
+    def test_interleaved_policy_checks_actual_segments_without_fixing_wr_count(self):
+        args = SimpleNamespace(mode="client", arm="indexed", profile=False, table="local", layout="interleaved",
+                               page_bytes=37376, depth=1, chain=8, issuer_trace=False, compact_plan=True,
+                               check_compact_plan=True, dst_sge=2, planes=False)
+        sdk = dict(read_index_batches=1, read_native_row_batches=1, read_index_bytes=2336, read_index_scopes=4,
+                   read_index_keys=4, read_index_pages=4, read_index_misses=4, read_index_intervals=4,
+                   read_native_client_calls=1, read_native_ns=20)
+        native = dict(batches=1, intervals=4, bytes=2336, wrs=5, completed=5, dst_sges=5, compact_plan_keys=4,
+                      compact_plan_batches=1, compact_plan_ranges=4)
+        sample = dict(step=1, requests=4, rows=1, table="local", bytes=2336, layout="interleaved", cap=1, chain=8,
+                      peak_chains=1, peak_rails=1, calls=1, sdk=sdk, native=native, wall_ns=40, plan_ns=0, acquire_ns=40,
+                      release_ns=2, wall_plus_release_ns=42, cpu_plus_release_ns=20, cpu_ns=18, release_cpu_ns=2)
+        check(args, sample)
+        args.planes = True
+        with self.assertRaisesRegex(RuntimeError, "destination plan"):
+            check(args, sample)
+        native.update(c4_plane_batches=1, dst_sges=10)
+        check(args, sample)
+        for target, updates in ((sample, dict(cap=4, chain=16, layout="c4")),
+                                (native, dict(intervals=8, dst_sges=5, bytes=37376, compact_plan_ranges=8))):
+            for key, value in updates.items():
+                with patch.dict(target, {key: value}), self.assertRaises(RuntimeError):
+                    check(args, sample)
 
     def test_local_table_expands_once_and_preserves_scope(self):
         scope, ticket, ref = object(), object(), object()

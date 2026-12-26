@@ -17,12 +17,17 @@ from cold_decode import role
 from compare_extents import quantiles
 from probe_pd import PAGE, delta, require
 from replay_gc import ReplayGC, coincidence, policy
+from row_tails import check_events, slow_windows, tail, validate_trace
 from shared_decode import check_step, marker, prepare, retire, run_config
 
 ARMS = ("grouped", "native_rows", "indexed")
 PAIRS = {"grouped": ("grouped", "native_rows"), "indexed": ("native_rows", "indexed")}
 TABLES = ("local", "compact")
 SOURCE = (64, PAGE, [(0, 576, 576), (36864, 8, 8)])
+LAYOUTS = {
+    "c4": SOURCE,
+    "interleaved": (64, 64 * 584, [(0, 584, 576), (576, 584, 8)]),
+}
 DESTINATION = (1, 584, [(0, 576, 576), (576, 8, 8)])
 TIMINGS = ("wall_ns", "cpu_ns", "plan_ns", "acquire_ns", "release_ns", "release_cpu_ns",
            "wall_plus_release_ns", "cpu_plus_release_ns")
@@ -87,12 +92,13 @@ def row_indexes(d, arm, sources):
         stats.update(index_clear_ns=now() - started, index_clear_cpu_ns=cpu() - started_cpu)
 
 
-def grouped_plan(sources, rows, local):
+def grouped_plan(sources, rows, local, layout="c4"):
     plan = [None] * len(rows)
     for slot, logical, dst in rows.tolist():
         scope, table, _ = sources[slot]
         page, row = divmod(logical, 64)
-        plan[dst] = (scope, table[page if local else role(page)], ((row * 576, 576), (36864 + row * 8, 8)))
+        ranges = ((row * 576, 576), (36864 + row * 8, 8)) if layout == "c4" else ((row * 584, 584),)
+        plan[dst] = (scope, table[page if local else role(page)], ranges)
     return plan
 
 
@@ -111,18 +117,19 @@ def packed_bytes(lease, size):
     return result
 
 
-def measure(d, arm, sources, rows, local, indexes=None, observer=None):
+def measure(d, arm, sources, rows, local, indexes=None, observer=None, layout="c4"):
+    source = LAYOUTS[layout]
     n = len(rows)
     leases = ()
     try:
         start_cpu, start = cpu(), now()
         if arm == "grouped":
-            plan = grouped_plan(sources, rows, local)
+            plan = grouped_plan(sources, rows, local, layout)
             ready = now()
             leases, _ = d.acquire_scoped_sparse_reads(plan)
         elif arm == "indexed":
             ready = start
-            lease = d.acquire_indexed_rows(rows, indexes, SOURCE, DESTINATION, [584 * n], n)
+            lease = d.acquire_indexed_rows(rows, indexes, source, DESTINATION, [584 * n], n)
             require(lease is not None, "indexed row plan declined before transport")
             leases = (lease,)
         else:
@@ -130,7 +137,7 @@ def measure(d, arm, sources, rows, local, indexes=None, observer=None):
             pages = [(sources[slot][0], sources[slot][1][page if local else role(page)])
                      for slot, page, *_ in selection.pages]
             ready = now()
-            lease = d.acquire_native_rows(selection, pages, SOURCE, DESTINATION, [584 * n])
+            lease = d.acquire_native_rows(selection, pages, source, DESTINATION, [584 * n])
             require(lease is not None, "native row plan declined before transport")
             leases = (lease,)
         stop, spent = now(), cpu() - start_cpu
@@ -152,7 +159,7 @@ def measure(d, arm, sources, rows, local, indexes=None, observer=None):
     return sample, raw
 
 
-def check_sdk(arm, mode, requests, misses, sdk):
+def check_sdk(arm, mode, requests, misses, sdk, ranges_per_row=2):
     count = requests * misses
     indexed = arm == "indexed"
     packed = arm != "grouped"
@@ -161,14 +168,14 @@ def check_sdk(arm, mode, requests, misses, sdk):
             and sdk.get("read_index_batches", 0) == int(indexed), "grouped, row or indexed path fell back")
     if indexed:
         require(sdk.get("read_index_pages") == count and sdk.get("read_index_bytes") == count * 584
-                and sdk.get("read_index_intervals") == count * 2 and sdk.get("read_index_misses") == count
+                and sdk.get("read_index_intervals") == count * ranges_per_row and sdk.get("read_index_misses") == count
                 and sdk.get("read_index_scopes") == requests
                 and 0 < sdk.get("read_index_keys", 0) <= 2 * requests, "wrong indexed plan")
     elif packed:
         require(sdk.get("read_native_row_pages") == count and sdk.get("read_native_row_bytes") == count * 584
-                and sdk.get("read_native_row_intervals") == count * 2, "wrong compact plan")
+                and sdk.get("read_native_row_intervals") == count * ranges_per_row, "wrong compact plan")
     else:
-        require(sdk.get("read_native_group_ranges") == count * 2, "wrong grouped plan")
+        require(sdk.get("read_native_group_ranges") == count * ranges_per_row, "wrong grouped plan")
     require(sdk.get(f"read_native_{mode}_calls") == 1 and sdk.get("read_native_ns", 0) > 0,
             "missing SDK profile or wrong initiator")
 
@@ -177,18 +184,36 @@ def check(args, sample):
     n, misses = SHAPES[sample["step"] % len(SHAPES)]
     require((n, misses) == (sample["requests"], sample["rows"]), "changed trace")
     require(sample["table"] == args.table, "changed table within a run")
+    layout = getattr(args, "layout", "c4")
+    require(layout in LAYOUTS and sample.get("layout", "c4") == layout
+            and getattr(args, "page_bytes", PAGE) == LAYOUTS[layout][1], "inconsistent C4 storage layout")
+    ranges_per_row = 2 if layout == "c4" else 1
     sdk, native = sample["sdk"], sample["native"]
     check_step(SimpleNamespace(mode=args.mode, schedule="batch", requests=n, rows=misses, limit=1),
-               sample, native)
-    check_sdk(args.arm, args.mode, n, misses, sdk)
+               sample, native, ranges_per_row=ranges_per_row)
+    check_sdk(args.arm, args.mode, n, misses, sdk, ranges_per_row)
     if getattr(args, "check_compact_plan", False):
         expected = int(args.compact_plan and args.arm != "grouped")
         require(native.get("compact_plan_batches", 0) == expected
-                and native.get("compact_plan_ranges", 0) == 2 * n * misses * expected
+                and native.get("compact_plan_ranges", 0) == ranges_per_row * n * misses * expected
                 and bool(native.get("compact_plan_keys", 0)) == bool(expected),
                 "compact plan counters differ from requested mode")
-    require(sample["cap"] == 4 and sample["chain"] == 16 and not native.get("auto_batches")
-            and 0 < sample["peak_chains"] <= 4 * sample["peak_rails"], "expected fixed deep READ policy")
+    planes = getattr(args, "planes", False)
+    if planes:
+        require(layout == "interleaved" and args.arm != "grouped" and args.compact_plan and args.dst_sge == 2,
+                "two-plane destination requires interleaved compact row READ and DST_SGE=2")
+    require(native.get("c4_plane_batches", 0) == int(planes), "unexpected C4 destination plan")
+    if layout == "interleaved":
+        require(native.get("dst_sges") == native["wrs"] * (2 if planes else 1),
+                "unexpected interleaved destination SGE count")
+    depth, chain = getattr(args, "depth", 4), getattr(args, "chain", 16)
+    require(1 <= depth <= 4 and 1 <= chain <= 32 and sample["cap"] == depth and sample["chain"] == chain
+            and not native.get("auto_batches") and 0 < sample["peak_chains"] <= depth * sample["peak_rails"],
+            "wrong READ depth or chain, check issuer startup environment")
+    if hasattr(args, "issuer_trace"):
+        validate_trace(native, args.issuer_trace, True)
+        if args.issuer_trace and hasattr(args, "events"):
+            check_events(native, args.events, args.metrics, large=(n, misses) == (4, 64) and chain > 1)
     require(native.get("profile_batches", 0) == int(args.profile), "wrong DS_NATIVE_READ_PROFILE")
     if args.profile:
         route = "client_proxy_rpc_ns" if args.mode == "worker" else "client_direct_execute_ns"
@@ -206,7 +231,7 @@ def run(p, d, args, journal):
             "native rows unavailable in this B089 wheel or configuration")
     config = policy()
     observer = None
-    sources = prepare(p, d, args, journal)
+    sources = prepare(p, d, args, journal, layout=args.layout)
     require(d.native_read_stats()["held_keys"] == args.requests * args.pages // 64, "incomplete admission")
     tables, admission = materialize(sources, args.pages, args.table)
     admitted = d.native_read_stats()
@@ -224,13 +249,14 @@ def run(p, d, args, journal):
                 n, misses = SHAPES[step % len(SHAPES)]
                 rows, expected = trace(args.pages, n, misses, step + args.warmup)
                 before, snapshot = d.native_read_stats(), d.profile_snapshot()
-                sample, actual = measure(d, args.arm, tables, rows, args.table == "local", indexes, observer)
+                sample, actual = measure(d, args.arm, tables, rows, args.table == "local", indexes, observer, args.layout)
                 end = d.native_read_stats()
                 sdk, native = delta(snapshot, d.profile_snapshot()), delta(before, end)
                 require(expected == actual and not d.window_used, "wrong C4 bytes, order or outstanding lease")
                 require(end["peak_inflight"] == end["concurrency_limit"] == 1 and not end["inflight"],
                         "unexpected host concurrency")
                 sample.update(step=step, requests=n, rows=misses, table=args.table, bytes=len(actual),
+                              layout=args.layout,
                               calls=sdk.get("read_native_calls", 0),
                               cap=end.get("pipeline_cap"), chain=end.get("chain_limit"), peak_chains=end["peak_chains"],
                               peak_rails=end["rails"], sdk={k: v for k, v in sdk.items() if v},
@@ -243,8 +269,12 @@ def run(p, d, args, journal):
                     dst.write(line)
                     raw.update(line)
     retire(p, d, sources)
-    require(end["peak_chains"] > end["rails"], "no evidence for multiple chains per rail")
+    if args.depth > 1:
+        require(end["peak_chains"] > end["rails"], "no evidence for multiple chains per rail")
     return dict(status="pass", arm=args.arm, mode=args.mode, profile=args.profile, pages=args.pages,
+                layout=args.layout, page_bytes=LAYOUTS[args.layout][1], chain=args.chain, depth=args.depth,
+                issuer_trace=args.issuer_trace, planes=args.planes, dst_sge=args.dst_sge,
+                events=args.events, metrics=args.metrics,
                 gc_policy=config, gc_summary=observer.summary() if observer else None,
                 compact_plan=args.compact_plan, check_compact_plan=args.check_compact_plan,
                 warmup=args.warmup, steps=args.steps, inputs=inputs.hexdigest(), digest=payloads.hexdigest(),
@@ -263,6 +293,9 @@ def check_pair(reference, candidate):
     require(reference.get("gc_policy") == candidate.get("gc_policy"), "different GC settings")
     require(all(candidate.get(k) == reference.get(k) for k in ("compact_plan", "check_compact_plan")),
             "different compact plan settings")
+    keys = ("layout", "page_bytes", "chain", "depth", "issuer_trace", "planes", "dst_sge", "events", "metrics")
+    require(all(candidate.get(k) == reference.get(k) for k in keys),
+            "different storage layout or issuer policy")
     require(all(candidate[k] == reference[k]
                 for k in ("mode", "profile", "steps", "warmup", "requests", "pages", "inputs", "digest")),
             "unpaired run")
@@ -307,6 +340,7 @@ def compare(directory, pair="grouped"):
         for arm, group in by_arm.items():
             timings = {k: quantiles([s[k] for s in group]) for k in TIMINGS}
             entry[arm] = dict(n=len(group), **timings, sdk=counters(group, "sdk"), native=counters(group, "native"))
+            entry[arm]["tail"] = tail(group, by_arm[candidate if arm == baseline else baseline])
             if "gc" in group[0]:
                 entry[arm]["gc_coincidence"] = coincidence(group, "wall_ns")
         pairs = list(zip(by_arm[candidate], by_arm[baseline], strict=True))
@@ -314,11 +348,12 @@ def compare(directory, pair="grouped"):
         result[f"{n}x{rows}"] = entry
     for arm, info in records.items():
         active = sum(s["wall_plus_release_ns"] for s in samples[arm])
+        info["slow_windows"] = slow_windows(samples[arm], SHAPES)
         info["read_release_sum_ns"] = active
         info["with_setup_sum_ns"] = (active + info["materialize_ns"] + info.get("index_build_ns", 0)
                                      + info.get("index_clear_ns", 0))
     return dict(table=reference["table"], baseline=baseline, candidate=candidate, delta_key=delta_key,
-                runs=records, by_shape=result)
+                full_512=reference["steps"] == 512 * len(SHAPES), runs=records, by_shape=result)
 
 
 def main():
@@ -327,6 +362,7 @@ def main():
     pair = sub.add_parser("compare")
     pair.add_argument("directory", type=Path)
     pair.add_argument("--pair", choices=PAIRS, default="grouped")
+    pair.add_argument("--require-512", action="store_true")
     one = sub.add_parser("run")
     one.add_argument("--arm", choices=ARMS, required=True)
     one.add_argument("--mode", choices=("worker", "client"), required=True)
@@ -336,7 +372,9 @@ def main():
     one.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "compare":
-        print(json.dumps(compare(args.directory, args.pair), separators=(",", ":")))
+        report = compare(args.directory, args.pair)
+        require(not args.require_512 or report["full_512"], "expected 512 samples per shape")
+        print(json.dumps(report, separators=(",", ":")))
         return
     require((args.mode == "client") == args.trusted_client, "wrong trust mode")
     require(1 <= args.cycles <= 512 and args.output.name == f"{args.arm}.json", "invalid cycles or filename")
@@ -348,6 +386,24 @@ def main():
     require(compact in ("0", "1") and verify_compact in ("0", "1"), "expected 0 or 1 for compact plan settings")
     args.compact_plan = compact == "1"
     args.check_compact_plan = verify_compact == "1"
+    args.layout = os.getenv("HISPARSE_ROWS_LAYOUT", "c4")
+    args.depth = int(os.getenv("DS_NATIVE_READ_PIPELINE", "4"))
+    args.chain = int(os.getenv("DS_NATIVE_READ_CHAIN", "16"))
+    issuer = os.getenv("DS_NATIVE_READ_TRACE", "0")
+    require(args.layout in LAYOUTS and 1 <= args.depth <= 4 and 1 <= args.chain <= 32 and issuer in ("0", "1"),
+            "invalid HISPARSE_ROWS_LAYOUT, DS_NATIVE_READ_PIPELINE, CHAIN or TRACE")
+    args.issuer_trace = issuer == "1"
+    args.page_bytes = LAYOUTS[args.layout][1]
+    args.events = int(os.getenv("DS_NATIVE_READ_EVENTS", "0"))
+    args.metrics = int(os.getenv("DS_NATIVE_READ_WR_METRICS", "1"))
+    require(args.events in (0, 1, 2) and args.metrics in (0, 1), "invalid native READ events or WR metrics")
+    planes = os.getenv("DS_NATIVE_READ_C4_PLANES", "0")
+    args.dst_sge = int(os.getenv("DS_NATIVE_READ_DST_SGE", "1"))
+    require(planes in ("0", "1") and args.dst_sge in (1, 2), "invalid C4_PLANES or DST_SGE")
+    args.planes = planes == "1"
+    if args.planes:
+        require(args.layout == "interleaved" and args.compact_plan and args.arm != "grouped" and args.dst_sge == 2,
+                "use interleaved compact rows and DST_SGE=2 with C4_PLANES=1")
     args.table = os.getenv("HISPARSE_ROWS_TABLE", "local")
     require(args.table in TABLES, "HISPARSE_ROWS_TABLE must be local or compact")
     require(args.arm != "indexed" or args.table == "local", "indexed requires HISPARSE_ROWS_TABLE=local")

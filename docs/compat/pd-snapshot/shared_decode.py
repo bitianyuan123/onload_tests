@@ -21,13 +21,16 @@ def marker(rank, idx, row):
     return struct.pack("<IHH", idx, rank, row)
 
 
-def payload(rank, idx):
+def payload(rank, idx, layout="c4"):
     tags = [marker(rank, idx, row) for row in range(64)]
+    if layout == "interleaved":
+        return b"".join(tag * 72 + marker(rank, idx, row + 64) for row, tag in enumerate(tags))
+    require(layout == "c4", "unsupported replay layout")
     scales = b"".join(marker(rank, idx, row + 64) for row in range(64))
     return b"".join(tag * 72 for tag in tags) + scales + bytes(64)
 
 
-def prepare(p, d, args, journal):
+def prepare(p, d, args, journal, *, layout="c4"):
     sources = []
     for rank in range(args.requests):
         ticket = uuid4().hex
@@ -35,9 +38,12 @@ def prepare(p, d, args, journal):
         owner = p.private_request()
         entries = {}
         for start in range(0, args.pages, 64):
-            refs = owner.put_extent(role(start), [payload(rank, i) for i in range(start, start + 64)])
+            refs = owner.put_extent(role(start), [payload(rank, i, layout) for i in range(start, start + 64)])
             entries.update((role(i), (owner.store, ref)) for i, ref in enumerate(refs, start))
         meta = metadata(rank, args.pages)
+        if layout == "interleaved":
+            meta.update(layout="C4/64/interleaved", page_bytes=64 * 584)
+        require(all(ref.size == meta["page_bytes"] for _, ref in entries.values()), "wrong storage page size")
         p.publish_request(ticket, entries, meta)
         owner.close()
         claim = d.claim_request(ticket, uuid4().hex, expected_metadata=meta)
@@ -111,11 +117,11 @@ def measure(store, plans, pool):
     return metrics, raw
 
 
-def check_step(args, measured, counts):
+def check_step(args, measured, counts, *, ranges_per_row=2):
     calls = measured["calls"]
     expected = 584 * args.rows * args.requests
     require(measured["bytes"] == counts.get("bytes") == expected, "read amplification")
-    require(calls == counts.get("batches") and counts.get("intervals") == 2 * args.rows * args.requests,
+    require(calls == counts.get("batches") and counts.get("intervals") == ranges_per_row * args.rows * args.requests,
             "packed read count changed")
     require(counts.get("wrs", 0) > 0 and counts["wrs"] == counts.get("completed"), "unresolved completion")
     require(not counts.get("binds") and not counts.get("refreshes"), "unexpected rebind")

@@ -10,27 +10,11 @@ from compare_extents import quantiles
 from probe_pd import require
 from replay_gc import coincidence
 from row_decode import SHAPES, TIMINGS, check, counters
+from row_tails import slow_windows, tail, validate_trace
 from shared_decode import check_step
 
 
-def validate_trace(data, enabled, serial):
-    def value(key):
-        return data.get(key, 0)
-
-    if not enabled:
-        require(not any(v for k, v in data.items() if k.startswith("trace_")), "instrumented issuer in timing run")
-        return
-    posts = value("posts")
-    require(value("trace_batches") == value("batches") > 0 and value("trace_chains") == posts > 0,
-            "incomplete issuer trace, check A Worker / direct client and protocol")
-    require(value("trace_wait_ready") + value("trace_wait_pending") == posts, "missing wait observation")
-    require(value("trace_pending_ns") + value("trace_notify_to_return_ns") == value("wait_ns"),
-            "wait accounting mismatch")
-    require(value("trace_windows") <= min(posts, 16 * value("trace_batches"))
-            and value("trace_overlap_batches") <= min(value("trace_windows"), value("trace_batches"))
-            and bool(value("trace_overlap_batches")) == bool(value("trace_overlap_ns")),
-            "invalid overlap evidence")
-    require(not serial or not value("trace_overlap_batches"), "overlap on serial control")
+ISSUER_AXES = ("chain", "depth", "events", "metrics")
 
 
 def shared(path):
@@ -57,12 +41,14 @@ def load(directory, enabled):
     samples = [json.loads(line) for line in raw.splitlines()]
     args = SimpleNamespace(**info)
     require(len(samples) == args.steps > 0 and not args.steps % len(SHAPES), "partial trace")
+    require(info.get("issuer_trace", enabled) == enabled, "wrong trace group")
     require(args.index_slots == args.requests and args.indexed_pages == args.pages * args.requests
             and args.index_build_ns > 0 and args.index_clear_ns > 0, "incomplete table")
     for i, sample in enumerate(samples):
         require(i == sample["step"] and args.gc_policy["trace"] == ("gc" in sample), "step or GC trace mismatch")
         check(args, sample)
-        validate_trace(sample["native"], enabled, True)
+        if "issuer_trace" not in info:
+            validate_trace(sample["native"], enabled, True)
         expected = sample["sdk"]["read_index_keys"] if args.compact_plan else 0
         require(sample["native"].get("compact_plan_keys", 0) == expected, "wrong compact key count")
     return info, samples
@@ -72,7 +58,24 @@ def verify_conditions(info, axis, candidate, ref):
     for key in ("mode", "profile", "inputs", "digest", "warmup", "steps", "pages", "requests"):
         require(ref[key] == info[key], f"unpaired {key}")
     policy, base = info["gc_policy"], ref["gc_policy"]
-    require(info["compact_plan"] == (candidate or axis == "gc"), "wrong plan arm")
+    require(info["compact_plan"] == (candidate or axis != "compact"), "wrong plan arm")
+    if axis in ISSUER_AXES:
+        require(axis in info and axis in ref, "missing issuer configuration")
+    defaults = dict(layout="c4", planes=False, dst_sge=1, chain=16, depth=4, issuer_trace=False,
+                    events=0, metrics=1)
+    for key, default in defaults.items():
+        require((key in info) == (key in ref), f"missing paired {key}")
+        value, baseline = info.get(key, default), ref.get(key, default)
+        if key != axis:
+            require(value == baseline, f"unpaired {key}")
+        elif axis == "layout":
+            require(value == ("interleaved" if candidate else "c4") and not info.get("planes"),
+                    "layout arm mismatch")
+        elif axis == "planes":
+            require(value == candidate and info.get("layout") == "interleaved" and info.get("dst_sge") == 2,
+                    "two-plane arm mismatch")
+        else:
+            require((value != baseline) == candidate, f"wrong {axis} arm")
     require(policy["enabled"] and not policy["frozen"] and policy["override"] == (candidate and axis == "gc"),
             "unexpected GC intervention")
     require(all(policy[k] == base[k] for k in ("python", "trace", "enabled", "frozen")), "GC runtime mismatch")
@@ -80,14 +83,20 @@ def verify_conditions(info, axis, candidate, ref):
             "wrong GC thresholds")
 
 
-def compare(directory, axis, enabled):
+def compare(directory, axis, enabled, require_512=False):
     ref = None
+    first_values = {}
     for order in ("ab", "ba"):
         summary, samples = {}, {}
         for arm in ("a", "b"):
             info, group = load(directory / order / arm, enabled)
             ref = ref or info
             verify_conditions(info, axis, arm == "b", ref)
+            if require_512:
+                require(info["steps"] == 512 * len(SHAPES), "expected 512 samples per shape")
+            if axis in ISSUER_AXES:
+                require(first_values.setdefault(arm, info[axis]) == info[axis], "configuration changed on reversal")
+            info["slow_windows"] = slow_windows(group, SHAPES)
             summary[arm], samples[arm] = info, group
         shapes = {}
         for i, (n, m) in enumerate(SHAPES):
@@ -96,24 +105,27 @@ def compare(directory, axis, enabled):
             for arm, group in parts.items():
                 item[arm] = dict(n=len(group), **{key: quantiles([s[key] for s in group]) for key in TIMINGS},
                                  sdk=counters(group, "sdk"), native=counters(group, "native"))
+                item[arm]["tail"] = tail(group, parts["b" if arm == "a" else "a"])
                 if "gc" in group[0]:
                     item[arm]["gc_coincidence"] = coincidence(group, "wall_ns")
             pairs = list(zip(parts["a"], parts["b"], strict=True))
             item["paired_b_minus_a_ns"] = {k: quantiles([b[k] - a[k] for a, b in pairs]) for k in TIMINGS}
-        yield dict(order=order, axis=axis, issuer_trace=enabled, runs=summary, by_shape=shapes)
+        yield dict(order=order, axis=axis, issuer_trace=enabled, full_512=ref["steps"] == 512 * len(SHAPES),
+                   runs=summary, by_shape=shapes)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("axis", choices=("compact", "gc", "shared"))
+    parser.add_argument("axis", choices=("compact", "gc", "layout", "planes", "shared", *ISSUER_AXES))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--require-512", action="store_true", help="require 512 observations for each shape")
     args = parser.parse_args()
     if args.axis == "shared":
         paths = sorted(args.directory.glob("[0-9][0-9][0-9][0-9]-*.json"))
         require(paths, "missing shared runs")
         reports = map(shared, paths)
     else:
-        reports = compare(args.directory, args.axis, args.trace)
+        reports = compare(args.directory, args.axis, args.trace, args.require_512)
     for record in reports:
         print(json.dumps(record, separators=(",", ":")))

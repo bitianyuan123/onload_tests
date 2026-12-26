@@ -48,15 +48,19 @@ struct ObjectClientImpl {
                     [](const auto &r) { return r.size; });
     }
 
+    template <typename Plan>
+    static auto Planes(const Plan &plan, int) -> decltype(plan.c4Planes) { return plan.c4Planes; }
+    template <typename Plan> static bool Planes(const Plan &, long) { return false; }
+
     Status ReadNativePlan(const std::string &mode, const native_rows::Plan &plan, object_cache::native_read::Window &window)
     {
         return Read(mode, plan.ranges, window, [&](const auto &r) -> const auto & { return plan.keys.at(r.key); },
-                    [](const auto &r) { return r.length; });
+                    [](const auto &r) { return r.length; }, Planes(plan, 0));
     }
 
     template <class Ranges, class Key, class Size>
     Status Read(const std::string &mode, const Ranges &params, object_cache::native_read::Window &window,
-                Key keyOf, Size sizeOf)
+                Key keyOf, Size sizeOf, bool planes = false)
     {
         if (PyGILState_Check()) {
             throw std::runtime_error("GIL held during transport");
@@ -80,6 +84,19 @@ struct ObjectClientImpl {
                 if (p.offset + size > src.size())
                     throw std::runtime_error("bound");
                 bytes->insert(bytes->end(), src.begin() + p.offset, src.begin() + p.offset + size);
+            }
+        }
+        if (planes) {
+            std::vector<uint8_t> wire(*bytes);
+            size_t base = 0;
+            for (auto size : window.sizes) {
+                if (size % 584) throw std::runtime_error("unaligned plane");
+                for (size_t i = 0; i < size / 584; ++i) {
+                    const auto *row = wire.data() + base + i * 584;
+                    memcpy(bytes->data() + base + i * 576, row, 576);
+                    memcpy(bytes->data() + base + size / 584 * 576 + i * 8, row + 576, 8);
+                }
+                base += size;
             }
         }
         window.data = bytes->data();

@@ -1,6 +1,10 @@
 # NR 现场结果复核与 P/D 版本验收
 
-## 先读 512 周期的现场结果
+## 常驻索引正式结果与当前版本
+
+[双机 512 周期实测、计时口径与 C4 设计](pd-512-results.md) 记录 `delivery-b089-512.log`。正式 indexed 代理 p50 约 1.178 ms，直读 0.930 / 0.943 ms。新事件表、代理组装和 C4 布局另待现场复测。现场按第 3 节和 [任务书](field.md) 检出。
+
+## 历史自适应流水 512 周期
 
 [完整对照、时延拆解与新版实现](pd-adaptive-results.md) 取代早期 8 周期判断。B089 4×64 的 auto 代理读两轮 wall p50 为 2.974 / 3.083 ms，p99 为 10.061 / 9.527 ms。GC 干预有明显改善，仍需独立验证。此处记录的历史结果均保留其版本、调用边界和适用范围。现场只按下文第 3 节版本表和 [现场任务](field.md) 检出。
 
@@ -146,18 +150,18 @@ flowchart TB
 | CQE | `DS_NATIVE_READ_GROUP_WAIT=1` 默认开启。每个 WR 保留独立事件与完成检查。32 位完成位和 32 位错误位在一个原子字中更新，最后一个完成唤醒整组。错误、超时和部分提交回到逐项核查 | `completion_groups`、`wrs==completed`、唤醒次数、单批 p99。减少软件等待次数，不改变硬件 CQE 数量 |
 | 写回 | 新页归 D。继承尾页首次追加可指定 `base_store`。索引页按块批量写或多层流水。可选异步封页仍要排空后公布 | 首次 CoW、非边界 mirror、封页、交接末端、回收分别计时。未写完的页不可作为完整公共前缀 |
 
-上述控制项在发起 READ 的进程中读取。改代理路径时重启隔离 A Worker，改直读时重新启动 D 进程，不能只修改控制脚本的 shell 变量就宣称已切换。原子操作只用于组完成状态。真实 ARMv9 上须验证 cache line 争用和调度延迟，当前没有绑核收益证据。
+上述控制项在发起 READ 的进程中读取。改代理路径时重启隔离 A Worker，改直读时重新启动 D 进程，不能只修改控制脚本的 shell 变量就宣称已切换。组完成用原子位图，事件槽索引按组加锁，额度和活动计数另外维护。真实 ARMv9 上须验证 cache line 争用和调度延迟，当前没有绑核收益证据。
 
 ## 3　版本与本地验证
 
-当前配套特性为紧凑父键提交、独占窗口、按链保活对端信息、可选完成计时、等长缺行导出和异常屏蔽。agent 在现场只检出 B089。主线同步到官方上游 `e91c6b36c`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新数字见 [双机与开发机复测](pd-adaptive-results.md)。
+当前配套特性为常驻索引、C4 私有交错页、双目的接收、按链事件、代理窗口与 CPU 分段计时。agent 在现场只检出 B089。主线同步到官方上游 `43f1bce60`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新数字见 [双机与开发机复测](pd-512-results.md)。
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `527f0c5f3c04` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `f8a014d6a071` | 开发机兼容验证，基于上游 `e91c6b36c` |
+| DataSystem B089 | `codex/hisparse-extent-lease-b089` | `c0ae69522cac` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-lease-mainline` | `1a84e45eca58` | 开发机兼容验证，基于上游 `43f1bce60` |
 | vLLM | `codex/hisparse-extent-lease` | `0cff5c44bcd8` | 联合页源与调度 |
-| SGLang | `codex/hisparse-extent-lease` | `b66c7440afce` | DSA disaggregation |
+| SGLang | `codex/hisparse-extent-lease` | `ef41f2350130` | 常规 DSA 与私有 C4 |
 | hisparse-lab | `codex/hisparse-native-read` | `c305714a1ea6` | 缺行快照、按步核验和配对回放 |
 | onload_tests | `codex/hisparse-extent-lease` | 本文所在提交 | 共享适配、验证和现场任务 |
 
