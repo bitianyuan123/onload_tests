@@ -62,6 +62,8 @@ def summarize(result, reference):
                 million_wrs_per_second=computed["million_wrs_per_second"],
                 per_batch={k: counts.get(k, 0) / batches for k in
                            ("bytes", "wrs", "posts", "batches", "rpc_calls", "credit_stalls", "ready_reaps",
+                            "selected_jetty_sum", "observed_jetty_sum", "effective_chain_sum", "multi_jetty_groups",
+                            "parallel_post_groups", "parallel_posts", "parallel_overlap_groups",
                             "rpc_write_batches", "rpc_write_ns", "rpc_write_plan_ns", "rpc_write_spans")},
                 summed_ns_per_wr={k: counts.get(k, 0) / counts["wrs"] for k in ("post_ns", "wait_ns", "read_ns")},
                 logical_rails={k: v for k, v in counts.items() if k.startswith("rail_") and k.endswith("_bytes")},

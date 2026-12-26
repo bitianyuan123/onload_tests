@@ -13,6 +13,8 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
+    "pd-jetty": "单批多 Jetty 与并行提交",
+    "kvaf-jetty": "KVAF 单批调度与大页证据",
     "pd-c0ae-results": "C4 双机结果与按链登记完成事件",
     "pd-bandwidth": "高并发读取与 URMA 带宽",
     "native-write-reference": "原生 WRITE 与 UMDK 实现",
@@ -46,7 +48,8 @@ CHAPTERS = {
     "README": "版本与复现方法",
 }
 GROUPS = {
-    "pd-c0ae-results": "本次交付",
+    "pd-jetty": "本次交付",
+    "pd-c0ae-results": "传输设计与验证",
     "design": "NR 历史基线",
     "catalog": "查表与调用栈",
     "walkthrough": "验证与性能",
@@ -380,7 +383,7 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         samples = ["adaptive-formal.csv", "audit_adaptive.py"] if key == "pd-adaptive-results" else []
         if key == "pd-c0ae-results":
             samples = ["rows-c0ae.csv", "audit_c0ae.py", "plan-c0ae.csv"]

@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+[单批多 Jetty 调度与并发提交](pd-jetty.md) · [KVAF 源码、远端 FE 与 1 GiB 大页](kvaf-jetty.md) · [现场接续任务 2J](field.md)
+
 [高并发读取与带宽](pd-bandwidth.md) · [原生 WRITE 与 UMDK 实现对照](native-write-reference.md) · [B089 单口、bonding、多口和远端 WRITE 验证](field.md)
 
 [双机实测、C4 写读成本和完成事件](pd-c0ae-results.md) · [上轮常驻索引、长尾与 C4 设计](pd-512-results.md) · [早期流水实测](pd-adaptive-results.md) · [B089 复测步骤](field.md)

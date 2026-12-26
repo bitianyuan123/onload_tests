@@ -174,6 +174,24 @@ class IndexedBandwidth(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check(args, tasks, native | mutation, sdk, state)
 
+    def test_indexed_8192_misses_one_sdk_call_and_queue_evidence(self):
+        args = settings(mode="client", requests=1, rows=8192, pages=2048, plan_rows=8192, submitters=1, burst=1,
+                        require_rails=1, require_jetties=3, jetties=4, posters=2)
+        tasks = plans(args, 0, hashlib.sha256())[0]
+        self.assertEqual(len(tasks), 1)
+        size = 8192 * ROW
+        sdk = dict(read_index_batches=1, read_native_calls=1, read_index_misses=8192, read_index_bytes=size,
+                   read_native_client_bytes=size, read_index_intervals=8192, read_index_keys=32, read_index_pages=2048)
+        native = dict(bytes=size, batches=1, posts=512, wrs=8192, completed=8192, intervals=8192,
+                      event_mode_3_batches=1, rail_0_bytes=size, selected_jetty_sum=4, observed_jetty_sum=3,
+                      parallel_posts=512, parallel_overlap_groups=1)
+        state = dict(concurrency_limit=4, chain_limit=16, pipeline_cap=8, peak_inflight=1, jetty_limit=4)
+        check(args, tasks, native, sdk, state)
+        with self.assertRaisesRegex(RuntimeError, "insufficient mean"):
+            check(args, tasks, dict(native, observed_jetty_sum=1), sdk, state)
+        with self.assertRaisesRegex(RuntimeError, "Jetty setting mismatch"):
+            check(args, tasks, native, sdk, dict(state, jetty_limit=2))
+
     def test_remote_write_ack_and_no_silent_path_change(self):
         args = settings(mode="worker", transport="write", write_chain=20, burst=1)
         tasks = [t for lane in plans(args, 0, hashlib.sha256()) for t in lane]

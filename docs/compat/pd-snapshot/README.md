@@ -1,6 +1,8 @@
 # P/D 交接的验证工具
 
-本轮新增[带宽分析和执行路径](../native-read/pd-bandwidth.md)与[B089 现场指南第 2BW 节](../native-read/field.md)。正式计时使用同一个会话内各调用的共同墙钟区间。
+当前版本先读[同一批次的多 Jetty 调度](../native-read/pd-jetty.md)和[现场指南第 2J 节](../native-read/field.md)。`indexed_bandwidth.py` 可检查计时窗口内多队列、并行提交和 8192 行单计划。`hugepage_probe.py` 只读核对页池、进程页型和 UMMU 事件。
+
+前轮新增[带宽分析和执行路径](../native-read/pd-bandwidth.md)与[B089 现场指南第 2BW 节](../native-read/field.md)。正式计时使用同一个会话内各调用的共同墙钟区间。
 
 当前版本先看[512 周期结论与紧凑 READ](../native-read/pd-adaptive-results.md)、[常驻页表设计](../native-read/pd-index.md)和[按批配对步骤](ROWS.md)。真实链路只验收 B089。
 

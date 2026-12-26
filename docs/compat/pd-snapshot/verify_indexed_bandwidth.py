@@ -14,7 +14,7 @@ from probe_pd import delta, require
 from test_adaptive_decode import Endpoint, LocalEndpoint
 
 
-def verify(sdk, client, mode, layout, large):
+def verify(sdk, client, mode, layout, large, single=False):
     objects = {}
     endpoint = Endpoint(objects, "deep")
     for method in ("native_read_groups", "native_read_intervals", "native_row_backend", "select_native_rows",
@@ -26,6 +26,8 @@ def verify(sdk, client, mode, layout, large):
     d = sdk.HiSparseStore(endpoint, 64 << 20, native_read_prebind="all", **opts)
     args = SimpleNamespace(mode=mode, layout=layout, requests=1 if large else 4, pages=1024 if large else 128,
                            submitters=8 if large else 4, burst=1 if large else 4, plan_rows=4096)
+    if single:
+        args.submitters, args.pages, args.plan_rows = 1, 2048, 8192
     sources = []
     count = 0
     try:
@@ -36,7 +38,7 @@ def verify(sdk, client, mode, layout, large):
         with row_indexes(d, "indexed", local) as (indexes, _), ThreadPoolExecutor(args.submitters) as pool:
             for args.schedule in (("split",) if large else ("batches", "split")):
                 for args.pattern in (("scatter",) if large else PATTERNS):
-                    for args.rows in ((65536,) if large else (64, 512)):
+                    for args.rows in ((8192 if single else 65536,) if large else (64, 512)):
                         jobs = plans(args, 7, hashlib.sha256())
                         before = d.profile_snapshot()
                         measure(pool, d, indexes, jobs, {}, layout)
@@ -47,8 +49,9 @@ def verify(sdk, client, mode, layout, large):
                                     "incorrect indexed " + key)
                         require(not d.window_used, "live receive window")
                         if large:
-                            require(profile["read_index_intervals"] == 65536 and profile["read_index_batches"] == 16
-                                    and profile["read_index_bytes"] == 65536 * ROW, "single-request scatter changed")
+                            require(profile["read_index_intervals"] == args.rows
+                                    and profile["read_index_batches"] == (1 if single else 16)
+                                    and profile["read_index_bytes"] == args.rows * ROW, "single-request scatter changed")
                         count += 1
     finally:
         if sources:
@@ -71,4 +74,5 @@ if __name__ == "__main__":
     for mode in ("worker", "client"):
         for layout in ("c4", "interleaved"):
             verify(hisparse, client, mode, layout, False)
+        verify(hisparse, client, mode, "interleaved", True, single=True)
     verify(hisparse, client, "client", "interleaved", True)

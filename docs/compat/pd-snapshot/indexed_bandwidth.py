@@ -22,6 +22,7 @@ from shared_decode import marker, prepare, retire, run_config
 
 ROW = 584
 PEAKS = ("rails", "peak_inflight", "peak_chains", "peak_outstanding_wrs", "peak_depth", "peak_active_reads",
+         "peak_selected_jetties", "peak_jetties", "jetty_limit", "peak_posters",
          "peak_keys", "concurrency_limit", "pipeline_cap", "chain_limit")
 
 
@@ -213,6 +214,16 @@ def check(args, tasks, native, sdk, state):
             and native.get("auto_batches", 0) == (calls - writes) * args.adaptive, "issuer trace or AUTO mismatch")
     rails = [native.get(f"rail_{i}_bytes", 0) for i in range(4)]
     require(sum(rails) == size, "logical rail accounting mismatch")
+    if getattr(args, "jetties", 0) and not writes:
+        require(state.get("jetty_limit") == args.jetties, "issuer Jetty setting mismatch")
+        selected = native.get("selected_jetty_sum", 0)
+        observed = native.get("observed_jetty_sum", 0)
+        require(calls <= selected <= calls * args.jetties and calls <= observed <= calls * args.jetties,
+                "invalid selected or observed SQ count")
+        require(args.posters > 1 or not native.get("parallel_posts"), "unexpected parallel submission")
+    if getattr(args, "require_jetties", 0):
+        require(native.get("observed_jetty_sum", 0) >= calls * args.require_jetties,
+                "insufficient mean distinct Jettys in this timed window")
     if args.require_rails:
         require(sum(v > 0 for v in rails) >= args.require_rails, "requested logical rails not observed")
 
@@ -271,12 +282,16 @@ def replay(d, args, sources, ports):
                 sample["sdk_ns"] = {k: v for k, v in sdk.items() if k.startswith("read_index_") and k.endswith("_ns")}
                 samples.append(sample)
     result = totals(samples)
+    if args.require_parallel:
+        require(result["totals"].get("parallel_overlap_groups", 0) > 0,
+                "no overlapping native PostNativeReads calls during timed windows")
     if args.require_overlap:
         require(result["totals"].get("trace_overlap_batches", 0) > 0, "no measured issuer overlap")
     run_keys = ("mode", "transport", "write_chain", "layout", "pattern", "requests", "pages", "rows", "submitters", "schedule", "burst",
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
     policies = ("JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
-                "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED")
+                "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
+                "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS")
     result["client_settings"] = {key: int(os.environ["DS_NATIVE_READ_" + key]) for key in policies
                                  if os.getenv("DS_NATIVE_READ_" + key)}
     result.update(status="pass", config={k: getattr(args, k) for k in run_keys}, trace_sha256=digest.hexdigest(),
@@ -378,6 +393,9 @@ def main():
     parser.add_argument("--windows", type=int, default=64)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--burst", type=int, default=1)
+    parser.add_argument("--require-jetties", type=int, choices=range(1, 9),
+                        help="minimum mean distinct outstanding SQ count per call in every window")
+    parser.add_argument("--require-parallel", action="store_true", help="require timed C++ post overlap")
     parser.add_argument("--require-overlap", action="store_true")
     parser.add_argument("--require-rails", type=int, choices=range(1, 5))
     for direction in ("rx", "tx"):
@@ -386,6 +404,13 @@ def main():
     require((args.mode == "client") == args.trusted_client, "wrong trust setting")
     require(args.transport == "read" or (args.mode == "worker" and not args.require_overlap),
             "RPC WRITE requires a Worker and does not report READ overlap")
+    args.jetties = int(os.getenv("DS_NATIVE_READ_JETTIES", "0"))
+    args.posters = int(os.getenv("DS_NATIVE_READ_SUBMITTERS", "1"))
+    require(0 <= args.jetties <= 8 and 1 <= args.posters <= max(1, args.jetties), "invalid queue or poster limit")
+    require(not args.require_parallel or (args.posters > 1 and args.transport == "read"),
+            "parallel post proof requires READ and multiple CPU submitters")
+    require(not args.require_jetties or (args.jetties >= args.require_jetties and args.transport == "read"),
+            "configure sufficient issuer Jettys for the READ check")
     args.limit = int(os.getenv("DS_NATIVE_READ_CONCURRENCY", "1"))
     args.chain = int(os.getenv("DS_NATIVE_READ_CHAIN", "16"))
     args.depth = int(os.getenv("DS_NATIVE_READ_PIPELINE", "4"))
@@ -400,7 +425,7 @@ def main():
             and 1 <= args.rows <= args.pages * 64 and args.requests * args.rows <= 65536,
             "use power-of-two pages and at most 65536 rows per logical batch")
     require(1 <= args.windows <= 1024 and 1 <= args.warmup <= 64 and 1 <= args.burst <= 64
-            and args.requests * args.rows * args.burst <= 262144 and 1 <= args.plan_rows <= 5000,
+            and args.requests * args.rows * args.burst <= 262144 and 1 <= args.plan_rows <= (10000 if args.layout == "interleaved" else 5000),
             "invalid measurement dimensions")
     require((args.requests * args.rows if args.schedule == "split" else args.burst) >= args.submitters,
             "not enough work for all submitters")

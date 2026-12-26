@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>从 KVAF 的单批并行到 DataSystem 的多队列与大页实验</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#kvaf-jetty-0">1　一个 BatchGet 如何使用多个发送队列</a><a class="section" href="#kvaf-jetty-1">2　实测能支持哪些结论</a><a class="section" href="#kvaf-jetty-2">3　为什么还需显式多设备对照</a><a class="section" href="#kvaf-jetty-3">4　1 GiB HugeTLB 的适用范围</a></nav><article><section id="kvaf-jetty"><h1>从 KVAF 的单批并行到 DataSystem 的多队列与大页实验</h1>
+<h2 id="kvaf-jetty-0">1　一个 BatchGet 如何使用多个发送队列</h2>
+<p>KVAF 的 Direct BatchGet 由 NPU 发起 READ，载荷从远端 CPU DDR 进入本卡 HBM。DataSystem 的 staged 路径由 CPU 发起 READ，载荷先进入本地 DRAM，随后才由 GPU 取走。前者可参考的部分是多路径初始化、单批工作分配、有界在途窗口和完成确认。两者的提交开销、目的内存、计时起点均不同。</p>
+<p>以下源码基于 <code>kvaf_boostkit</code> 的 <code>main1@7209193</code>。性能数字来自该仓库合并提交的测试记录。原记录标为远端 A+K，未注明具体 950PR 型号。<code>docs/aiv_gather_scatter_performance.md:100–102</code> 提及 950DT 的周期换算，不能据此确定整组测试的 SKU。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>源码与数据流</th>
+<th>对应到单 Worker 的一个 batch</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>建链</td>
+<td><code>runtime/peer/peer_link.cc:671–750</code> 选择远端 CPU FE，即提供 URMA 访问的前端设备。默认最多选两个候选，受有效设备和 worker 数限制。<code>runtime/src/npu_runtime.cc:265–317</code> 用 <code>cores × jettys</code> 确定 Direct 的 worker 数</td>
+<td>握手时核对可达设备、EID、段及实例代际。不能在访问每一行时注册或协商</td>
+</tr>
+<tr>
+<td>分配队列</td>
+<td><code>access_operator/algorithms/get/direct/urma_aiv/host/batch_get_host.cpp:513–580</code> 按路径载入远端 DDR 注册信息，创建 context、绑定、CQ 和 Jetty。<code>access_operator/include/direct_hccp/direct_hccp_remote_transport.h:106–110</code> 对多 FE 使用 <code>entity_index % remote_fes</code></td>
+<td>单端多 Jetty 与多个物理设备分别配置。一个 FE 上的多队列仍可能共享物理链路</td>
+</tr>
+<tr>
+<td>分配工作</td>
+<td>同目录下 <code>kernel/execute_batch_get_aiv.asc:604–648,681–705</code> 读取有效前缀 <code>miss_count=M</code>，核 c 处理 <code>[floor(M×c/C), floor(M×(c+1)/C))</code>。各核持有独立队列状态</td>
+<td>保持一次 SDK 调用，在原生计划形成后分配链。Tensor 行数只表示需求量，合并后的 WR 数与字节更直接反映传输工作量</td>
+</tr>
+<tr>
+<td>限制在途量</td>
+<td><code>include/batch_get_schedule.h:16–68,77–109</code> 将预算按核分摊。每核最多两个在途组，各 Jetty 单独检查未退休量、SQ 和 CQ 容量。每次 doorbell 至多 128 个 WQE，跨组轮转 Jetty</td>
+<td>先按整个调用控制在途预算，再受单 SQ 和共用 JFC 额度限制。避免将队列数与总在途深度同时成倍扩大</td>
+</tr>
+<tr>
+<td>流水与完成</td>
+<td><code>kernel/execute_batch_get_aiv.asc:326–333,444–512,714–815</code> 双缓冲准备 WQE，写 SQ 后敲门铃，组内每条参与 Jetty 的尾 WQE 申请完成并设置 <code>place_order=2</code>。必须收齐该组所有参与 Jetty 的完成。出错时未排空队列禁止复用</td>
+<td>可并行挂起不同队列上的链，在全部必要完成确认后发布目标窗口。特定设备的 WQE 编码、128 条 doorbell 上限和尾 CQE 语义不可直接移植</td>
+</tr>
+</tbody>
+</table>
+</div><p>例如 <code>M=8192, C=4, J=1, W=2048</code> 时，四核各处理 2048 行，各有 512 个在途名额，按两个 256 行组滚动推进。依据当前调度代码，满组需两次 128 WQE 提交。无额外切分时全批共 64 次 doorbell、32 个组尾 CQE。该值是代码推算。对于 <code>M=256</code>，每核仅有 64 行，若仍按 128 行一块，同核再增加 Jetty 也无法让该块同时走多条队列。这解释了为什么需要按实际工作量控制活跃队列数。</p>
+<h2 id="kvaf-jetty-1">2　实测能支持哪些结论</h2>
+<p>下表来自 <code>git -C kvaf_boostkit show -s --format=%B e71eb4d</code> 的远端 A+K、Graph、Direct BatchGet。请求长度 32,768，缺行 8,192，块含 128 token，总在途预算 2,048。带宽按总有效字节除以对应耗时，单位为十进制 GB/s。P99 为图模式端到端时延，单位 µs。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th style="text-align:right">行宽 B</th>
+<th style="text-align:right">核 × Jetty/核</th>
+<th style="text-align:right">远端 FE</th>
+<th style="text-align:right">端到端平均 GB/s</th>
+<th style="text-align:right">kernel 平均 GB/s</th>
+<th style="text-align:right">端到端 p99 µs</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">1</td>
+<td style="text-align:right">30.29</td>
+<td style="text-align:right">34.24</td>
+<td style="text-align:right">182.81</td>
+</tr>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">40.93</td>
+<td style="text-align:right">48.75</td>
+<td style="text-align:right">141.46</td>
+</tr>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">3</td>
+<td style="text-align:right">40.94</td>
+<td style="text-align:right">48.65</td>
+<td style="text-align:right">135.19</td>
+</tr>
+<tr>
+<td style="text-align:right">656</td>
+<td style="text-align:right">2 × 2</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">38.46</td>
+<td style="text-align:right">45.10</td>
+<td style="text-align:right">145.68</td>
+</tr>
+<tr>
+<td style="text-align:right">1968</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">1</td>
+<td style="text-align:right">58.45</td>
+<td style="text-align:right">63.14</td>
+<td style="text-align:right">286.38</td>
+</tr>
+<tr>
+<td style="text-align:right">1968</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">61.04</td>
+<td style="text-align:right">66.81</td>
+<td style="text-align:right">286.42</td>
+</tr>
+<tr>
+<td style="text-align:right">1968</td>
+<td style="text-align:right">4 × 1</td>
+<td style="text-align:right">3</td>
+<td style="text-align:right">62.56</td>
+<td style="text-align:right">67.97</td>
+<td style="text-align:right">272.82</td>
+</tr>
+</tbody>
+</table>
+</div><p>固定四个 Jetty 及四核，656 B 时第二个 FE 的平均带宽增益为 35.1%，第三个 FE 收益很小。1968 B 时第二个 FE 的平均带宽只提高 4.4%，p99 基本持平。两个 FE、同样四 Jetty 下，四核各一条队列优于两核各两条队列，说明发起端并行度也值得单独观察。以上没有把提交核数和队列数混成一个变量。</p>
+<p>另外两组记录可交叉检验。</p>
+<ul>
+<li><code>b88c2b4</code> 中固定 656 B、4 核 × 1 Jetty，AIV Direct 的缺行数 2048、4096、8192 分别得到 23.14、28.15、40.11 GB/s。运行规模本身就能改变吞吐。</li>
+<li><code>3db2d97</code> 中 8192 × 656 B，AIV 多源 WRITE 后 Scatter 平均 41.16 GB/s，CPU 先 Gather 再流水 WRITE 和 Scatter 为 47.42 GB/s，AIV Gather Read 为 33.41 GB/s。不同方案动用了不同核数。多一次 CPU 连续化有时可以换取更少的 WR 或更好的流水，是否值得要同时报告两端 CPU、实际字节、内存占用和整批 p99。</li>
+</ul>
+<p>8192 × 656 B 的有效载荷是 4 × 64 × 584 B 的 35.95 倍。Graph 端到端以 stream 上两次 NPU Event 为边界，详见 <code>docs/batch_get_performance.md:87–96</code>。DataSystem 的 SDK wall 含调用、租约及返回处理，不含后续 CUDA Gather。不能将两个数字直接相除作为可获得的提速倍数。</p>
+<h2 id="kvaf-jetty-2">3　为什么还需显式多设备对照</h2>
+<p>现场档案 <code>RH2D-final-delivery-v2-20261217/10_urma/00_usage_perf_summary.md</code> 第 242–267、383–391、412–429 行给出了不同的实测窗口。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>实验</th>
+<th>结果与解释</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>同进程 bonding，perftest 增加 Jetty</td>
+<td><code>-J 4</code> 约 46.7 GB/s，<code>-J 16</code> 约 30.1 GB/s。该窗口未证明多链路聚合</td>
+</tr>
+<tr>
+<td>独立双流，1 MiB READ</td>
+<td>同一裸口约 49.0 GB/s，bonding 约 67.9 GB/s。另一个窗口的 bonding 只有 27.8 GB/s</td>
+</tr>
+<tr>
+<td>双物理设备独立进程对，2 MiB READ</td>
+<td>历史报告标为 92.2 GB/s。比较前核对 perftest 表头的 MB/s 或 MiB/s</td>
+</tr>
+</tbody>
+</table>
+</div><p>因此先做同一进程、同一会话、同一 batch、一名调用者的配对。固定 CHAIN 与全局在途预算，分别在裸口、bonding 和显式双设备上比较 1/2/4/8 条 Jetty，再独立改变预算。每组核对成功提交的不同 SQ 数、每个 SQ 的 WR/字节、共享 JFC 峰值和两端物理口差值。某一 SQ 变少、某一物理口仍无流量时，不能据 Jetty 数判定带宽已叠加。额外进程只用于检查多流上限。</p>
+<h2 id="kvaf-jetty-3">4　1 GiB HugeTLB 的适用范围</h2>
+<h3>4.1 已有证据</h3>
+<p>上述档案第 317–345 行 R22 使用 2 MiB 消息、深度 64、单 SGE、2000 次迭代。下表保留原始 MB/s 标签。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>远端注册段</th>
+<th>发起端注册段</th>
+<th style="text-align:right">WRITE</th>
+<th style="text-align:right">READ</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>4 KiB</td>
+<td>4 KiB</td>
+<td style="text-align:right">31,971</td>
+<td style="text-align:right">16,633</td>
+</tr>
+<tr>
+<td>4 KiB</td>
+<td>2 MiB</td>
+<td style="text-align:right">32,842</td>
+<td style="text-align:right">16,825</td>
+</tr>
+<tr>
+<td>2 MiB</td>
+<td>4 KiB</td>
+<td style="text-align:right">50,006</td>
+<td style="text-align:right">49,460</td>
+</tr>
+<tr>
+<td>2 MiB</td>
+<td>2 MiB</td>
+<td style="text-align:right">50,279</td>
+<td style="text-align:right">49,357</td>
+</tr>
+</tbody>
+</table>
+</div><p>远端段改为 2 MiB 后，发起端仍用 4 KiB，READ 提升约 2.97 倍。这里只比较了 4 KiB 和 2 MiB。远端 target 是被访问的注册段，READ 时为 B 上的源，B 发起 WRITE 时则为 A 上的接收区。现场还记录了大页服务端退出时的崩溃，验收应覆盖注销、关闭、重建和资源归还。该组数据既没有证明 1 GiB 会比 2 MiB 快，也不能定量归因到设备 TLB。</p>
+<h3>4.2 源码边界</h3>
+<ul>
+<li>KVAF <code>runtime/memory/cpu_ddr_allocation.cc:84–140</code> 显式指定页大小，溢出检查后按物理页取整映射，在 NUMA 策略生效时预触页，退出按真实映射长度解除。<code>runtime/memory/execution_cpu_backend.cc:128–162</code> 和 <code>runtime/memory/cpu_ddr_registration.h:29–38</code> 保留逻辑长度，注册和授权不会自动扩大到整页尾部。THP 使用 <code>MADV_HUGEPAGE</code>，不保证最终页型。</li>
+<li>DataSystem 改造前 B089 <code>9acaef6a3</code>、主线 <code>73a71aed1</code> 的 <code>src/datasystem/common/shared_memory/mmap/mem_mmap.cpp:69–107</code> 通过 <code>MFD_HUGETLB</code> 创建共享映射，未显式选定 1 GiB。两版 <code>common/shared_memory/arena.cpp:379–409 / 449–509</code> 的对齐常量为 2 MiB。代理接收区落在 A Worker arena，Client 直读的接收池则在 <code>common/rdma/urma_manager.cpp:415–453 / 680–750</code> 单独创建匿名映射。Worker 的大页开关不能代表直读接收池已使用大页。<code>native_read_pool_mb</code> 是物理固定额度，不能据此推断 arena 的页型或实际容量。</li>
+<li>本地内核 <code>b348f069274e</code> 中 <code>drivers/ub/urma/hw/udma/udma_segment.c:570–590</code> 根据 <code>sva_sep_mode_en</code> 选择用户态注册流程。分离模式经 <code>udma_common.c:242–252</code>、<code>drivers/iommu/hisilicon/ummu-core/core_matt.c:65–96,120–146</code> 调用 <code>iommu_map_sgtable</code>。<code>drivers/iommu/iommu.c:2448–2488,2540</code> 按域支持的页大小、映射长度和虚实地址共同对齐选择映射粒度。<code>drivers/iommu/hisilicon/ummu_main.c:290–304</code> 中 4 KiB granule 的能力位含 1 GiB，16 KiB 和 64 KiB 的能力组合不同。必须核实现场内核、硬件及实际注册模式。CPU 进程的 HugeTLB 只证明 backing 类型。</li>
+<li>UMDK <code>cc31636d</code> 的 <code>src/urma/tools/urma_perftest/perftest_parameters.c:1049–1057</code> 支持 <code>--hugepage_size 2MB</code> 或 <code>1GB</code>，<code>src/urma/common/ub_util.c:127–155</code> 显式选择对应的 MAP_HUGE 标志，失败返回空。按 <code>perftest_resources.c:884–930</code> 和 <code>perftest_resources.h:21</code>，当消息小于 1 GiB，选择 1 GiB 页时，该工具每端缓冲预算至少为 <strong>2 GiB × Jetty 数</strong>，单端 8 Jetty 即 16 GiB。先核实安装版和页池容量。</li>
+</ul>
+<h3>4.3 现场归因方法</h3>
+<ol>
+<li>先单 Jetty 复现 4 KiB 与 2 MiB 对照，再试 1 GiB。保持对象、逻辑授权、设备、NUMA、实际工作集和提交节奏不变。用已有合规的独立 HugeTLB 页池，准备不足时标记未测。分别测远端段和发起端段，不能同时改两端后只报告一个收益。</li>
+<li>在 A 和 B 核对每个实际 VMA 的 <code>KernelPageSize</code>、<code>MMUPageSize</code>、<code>Private_Hugetlb</code>、<code>Shared_Hugetlb</code>、<code>AnonHugePages</code>、<code>VmFlags</code>、映射长度及 NUMA 页池变化。保留脱敏汇总，禁止导出原始地址。CPU dTLB 和 SPE 反映 CPU 访问。设备侧优先查 UMMU PMU。</li>
+<li>将 584 B 单行离散、连续小组和 2 MiB 连续请求分开，分别遍历小工作集及跨 10 GiB 的随机源。多次重复同一小片段不能检验大工作集的 TLB 压力。10 GiB 若无碎片，4 KiB、2 MiB、1 GiB 映射分别覆盖 2,621,440、5,120、10 个页面，不能直接推导硬件 TLB miss 率。</li>
+<li>如运行内核导出下列事件，用独立诊断组覆盖长时间稳定发流区间，按机器及 PMU 分别记录。需事先确认 PMU 实例与被测设备拓扑对应。下例只读现有计数器，每次传入一个本机已核实的实例名。</li>
+</ol>
+<pre><code class="language-bash">pmu=${PMU:?set the verified ummu_pmcg_N name}
+base=/sys/bus/event_source/devices/$pmu
+cpu=$(cat "$base/cpumask")
+events=()
+for event in tbu_tlb_cache_hit_rate tcu_tptw_cache_hit_rate tbu_ptw_pack_rate tbu_ptw_latency ummu_req_average_latency; do
+    if test -r "$base/events/$event"; then events+=(-e "$pmu/$event/"); fi
+done
+if (( ${#events[@]} )); then
+    perf stat -a -C "$cpu" "${events[@]}" -- sleep 10
+fi
+</code></pre>
+<p>本地内核 <code>Documentation/admin-guide/perf/ummu-pmu.rst:16–27</code> 和 <code>drivers/perf/hisilicon/ummu_pmu.c:115,164–190,492–533,669–711</code> 规定最多 8 个同时事件，不能按 PID 采样。该版本对命中率等指标用 <code>cnt0 × 100 / cnt1</code> 写入当前结果。零分母也返回零。不要对比例做前后差分、跨 PMU 求和，也不要在未核实单位时把延迟原值写成 ns。若无法排除共用设备的背景负载，或 PMU 未导出，结论仅限于页型与性能的关联。</p>
+</section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

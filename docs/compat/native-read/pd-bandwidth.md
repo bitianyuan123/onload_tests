@@ -70,7 +70,7 @@ flowchart LR
 
 ### 从多个提交者到多条硬件队列
 
-B089 `UrmaManager::PostNativeReads → GetJettyFromConnection → UrmaConnection::GetJetty` 复用连接上的发送 Jetty。一个进程向同一个 B、同一 rail 提交的 8 个线程仍可能争用同一 SQ。主线有独立的发送 lane 池。多线程是否有效，取决于 CPU 准备、共享发送锁、硬件队列和 CQ 处理的占比。
+B089 基线 `9acaef6a3` 及当前默认单队列配置下，`UrmaManager::PostNativeReads → GetJettyFromConnection → UrmaConnection::GetJetty` 复用连接上的发送 Jetty。一个进程向同一个 B、同一 rail 提交的 8 个线程仍可能争用同一 SQ。主线有独立的发送 lane 池。当前 B089 另支持在同一连接内配置[多 Jetty 并发提交](pd-jetty.md)。多线程是否有效，取决于 CPU 准备、共享发送锁、硬件队列和 CQ 处理的占比。
 
 `indexed_bandwidth.py --processes N` 在同一台机器使用 spawn 创建 N 个 D 进程。每个 D 在自己的命名空间发布相同规模的 KV，独立连接、预绑定和读取。各进程准备完成后同步起跑，所有调用完成后才校验，只有进程 0 读取物理端口计数器。直读时据实检查不同连接与 Jetty。代理时多个 D 仍可能共用 A→B 的发送资源。不要把 D 进程数解释成 A→B 连接数。
 
