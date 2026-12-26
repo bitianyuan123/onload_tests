@@ -52,6 +52,16 @@ class TestFieldCampaign(unittest.TestCase):
         self.args.gate = Path(report["report"])
         return report
 
+    def test_pd_and_immutable_policies_change_capture_identity(self):
+        for key, value in (("HISPARSE_PD_EXTENT_PAGES", "16"), ("HISPARSE_PD_PUBLIC_PAGES", "2"),
+                           ("HISPARSE_PD_PIPELINE", "1"), ("DATASYSTEM_IMMUTABLE_GROUP_MODE", "batch"),
+                           ("DATASYSTEM_IMMUTABLE_BATCH_WORKERS", "4")):
+            with self.subTest(key=key), patch.dict(os.environ, {}):
+                os.environ.pop(key, None)
+                prior = campaign.conditions(self.args)
+                os.environ[key] = value
+                self.assertNotEqual(campaign.conditions(self.args), prior)
+
     def test_missing_required_still_measures_staged_and_never_launches_paired_sweep(self):
         def missing(directory, label, module, flags):
             if label == "required-preflight":
