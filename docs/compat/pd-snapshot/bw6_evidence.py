@@ -21,6 +21,8 @@ def endpoint(path):
     report = json.loads(original)
     evidence = dict(summary_sha256=sha256(original).hexdigest(), binary_sha256=report["binary_sha256"],
                     results=report["results"], issuer=report["issuer"], streams=[])
+    if "private_build" in report:
+        evidence["private_build"] = report["private_build"]
     for i in range(report["flows"]):
         raw = (path/f"local-{i}.log").read_bytes()
         stream = dict(log_sha256=sha256(raw).hexdigest())

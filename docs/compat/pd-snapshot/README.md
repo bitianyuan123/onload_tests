@@ -1,6 +1,8 @@
 # P/D 交接的验证工具
 
-本轮先读 [BW7 连续发流](../native-read/bw7-design.md)、[KVAF 证据](../native-read/bw7-kvaf.md) 和 [现场任务 2H](../native-read/field.md)。原生配对使用 bw7_abba.py，DS 的 WR_TEMPLATE 使用 bw6_abba.py。
+从 [BW8 设计](../native-read/bw8-design.md)、[双机端口校准](../native-read/bw8-ports.md)、[隔离 provider](../native-read/bw8-provider.md)和[现场任务 2I](../native-read/field.md)开始。仅专用裸口基准可使用固定 WQE 与组尾通知。现场只测 DS B089。
+
+前轮参考 [BW7 连续发流](../native-read/bw7-design.md)、[KVAF 证据](../native-read/bw7-kvaf.md) 和 [现场任务 2H](../native-read/field.md)。原生配对使用 bw7_abba.py，DS 的 WR_TEMPLATE 使用 bw6_abba.py。
 
 前一轮看 [BW5 复算](../native-read/bw5-results.md)、[BW6 设计](../native-read/bw6-design.md)和[现场指南 2G](../native-read/field.md)。双端用 bw6_matrix.py，合验用 bw6_evidence.py。B089 用 bw5_env.sh、bw5_ds.sh 和 bw6_abba.py，按进程与计时窗口核实相同轨数与字节分布。
 

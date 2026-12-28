@@ -8,7 +8,7 @@
 #include "urma_api.h"
 #include "urma_provider.h"
 #include "perftest_resources.h"
-#include "perftest_communication.h"
+#include "bw8_perftest.h"
 
 enum { ROW = 584, STRIDE = 640, SOURCE_ROWS = 64, WIDTH = 32, WARMUP = 32, MAX_CHAINS = 32768 };
 enum policy { PLAIN, ORDERED, TAIL };
@@ -177,10 +177,10 @@ int main(int argc, char **argv)
     int mode = 0;
     while (mode <= TAIL && (!style || strcmp(names[mode], style)))
         mode++;
-    if (mode > TAIL || perftest_parse_args(argc, argv, &cfg) || check_local_cfg(&cfg) ||
+    if (mode > TAIL || perftest_parse_args(argc, argv, &cfg) || check_local_cfg(&cfg) || !HS_TCP(cfg) ||
         cfg.cmd != PERFTEST_READ_BW || cfg.jetty_mode != PERFTEST_JETTY_DUPLEX ||
         cfg.jettys != 1 || cfg.pair_num != 1 || cfg.trans_mode != URMA_TM_RM || !cfg.use_ctp ||
-        cfg.use_bonding || !cfg.single_path || cfg.use_jfce || cfg.bidirection || cfg.enable_write_dirty ||
+        cfg.use_bonding || !HS_RAW(cfg) || cfg.use_jfce || cfg.bidirection || cfg.enable_write_dirty ||
         cfg.use_flat_api || cfg.enable_credit || cfg.enable_user_tp || cfg.sge_num != 1 || cfg.all ||
         cfg.size != 65536 || !cfg.time_type.bs.iterations || cfg.iters > MAX_CHAINS || cfg.iters < 64 ||
         !cfg.jfs_post_list || cfg.jfs_post_list > WIDTH || cfg.jfs_depth < WIDTH ||
@@ -192,15 +192,15 @@ int main(int argc, char **argv)
         stop("require_raw_udma", 0, -1);
     char marker[80];
     snprintf(marker, sizeof(marker), "TAIL1-%d-%02u-%08u", mode, cfg.jfs_post_list, (unsigned)cfg.iters);
-    if (cfg.comm.server_ip == NULL) {
+    if (HS_TARGET(cfg) == NULL) {
         make_source(ctx.local_buf[0]);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
-    if (sync_time(cfg.comm.sock_fd[0], marker))
+    if (HS_SYNC(HS_CONTROL(cfg), marker))
         stop("config_sync", 0, -1);
-    if (cfg.comm.server_ip != NULL)
+    if (HS_TARGET(cfg) != NULL)
         run_chains(&ctx, (enum policy)mode, cfg.jfs_post_list, (unsigned)cfg.iters);
-    if (sync_time(cfg.comm.sock_fd[0], "TAIL1-done"))
+    if (HS_SYNC(HS_CONTROL(cfg), "TAIL1-done"))
         stop("peer", 0, -1);
     destroy_ctx(&ctx, &cfg);
     close_connection(&cfg);

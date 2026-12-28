@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# Compile an isolated B089 diagnostic against the existing URMA installation.
+# Compile an isolated B089/B131 diagnostic against the existing URMA installation.
 set -euo pipefail
-root=${1:?usage: bash build_urma_tail_probe.sh PREPARED_B089_SOURCE NEW_OUTPUT_DIRECTORY}
+root=${1:?usage: bash build_urma_tail_probe.sh PREPARED_UMDK_SOURCE NEW_OUTPUT_DIRECTORY}
 out=${2:?please specify a new output directory}
 here=$(cd "$(dirname "$0")" && pwd)
 u=$(cd "$root/src/urma" && pwd)
 pt=$u/tools/urma_perftest
+if [[ -f $pt/perftest_mgmt_tcp.c ]]; then
+    (cd "$pt" && sha256sum --check "$here/bw8_b131.sha256")
+    frontend=(-DHS_PERFTEST_B131 -ffunction-sections -Wl,--gc-sections)
+    mgmt=("$pt"/perftest_{mgmt,mgmt_tcp,mgmt_ub,log}.c "$here/bw8_b131_mgmt.c")
+else
+    frontend=()
+    mgmt=("$pt/perftest_communication.c")
 (
     cd "$pt"
     sha256sum --check <<'SHA'
@@ -17,6 +24,7 @@ bcf2839822d5707a256e89e8a6927b5e01551f2b025152be6f330865072f091b  perftest_param
 ec1f95bc78b565c5b2e961d84d0a6649de71167a001ba9b73b0a032d12425de1  perftest_resources.h
 SHA
 )
+fi
 core="$u/lib/urma/core/include"
 inc=(-I"$pt")
 if [[ -v URMA_INSTALLED_INCLUDE ]]; then
@@ -47,7 +55,7 @@ case "${HS_BUILD_PROVIDER:-0}" in
 esac
 inc+=(-I"$u/lib/urma/bond/include" -I"$u/common/include" -I"$core")
 mkdir -m 700 "$out"
-opts=(-std=gnu99 -O2 -fno-strict-aliasing -Wall -Werror)
+opts=("${frontend[@]}" -std=gnu99 -O2 -fno-strict-aliasing -Wall -Werror)
 "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -DCPU_TAIL_TEST "$here/urma_tail_probe.c" -o "$out/feedback_test"
 if [[ ${HS_BUILD_PROVIDER:-0} == 1 ]]; then
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" "$here/urma_sparse_dispatch_test.c" -o "$out/dispatch_test"
@@ -72,10 +80,11 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
+    unset HS_BW8_EXCLUSIVE HS_BW8_PROVIDER_SO HS_CQE_GROUP HS_ORDER_GROUP HS_DB_GROUP HS_WQE_REPLAY
     unset HS_SOURCE_SEED HS_REG_MIB HS_ISSUERS HS_STREAM HS_HUGE_MIB HS_MEMORY HS_DISPATCH HS_WORKSET HS_OFFSET HS_STRIDE HS_SLOTS
     unset HS_PERF_CTL_FD HS_PERF_ACK_FD HS_REPLAY HS_BACKOFF HS_JETTYS HS_CPUS HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH HS_REQUESTS HS_PAGES
     unset HS_BURST HS_POLL HS_STEPS HS_REUSE HS_GAP HS_WINDOWS HS_TRACE HS_PATTERN HS_START_NS HS_TRIAL HS_PROVIDER_PERF
-    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread -DSPARSE_FAKE "$here/urma_sparse_probe.c" -o "$out/sparse_test"
+    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread -DSPARSE_FAKE "$here/urma_sparse_probe.c" -ldl -o "$out/sparse_test"
     "$out/sparse_test" read ok
     if HS_PROVIDER_PERF=1 "$out/sparse_test" read ok >"$out/no-provider.txt" 2>&1; then exit 1; fi
     grep -q 'stage=provider_perf_start ' "$out/no-provider.txt"
@@ -179,7 +188,7 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
     grep -q 'stage=shape ' "$out/overflow.txt"
     if HS_START_NS=1 "$out/sparse_test" read ok > "$out/expired.txt" 2>&1; then exit 1; fi
     grep -q 'stage=start_time ' "$out/expired.txt"
-    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread "$here/urma_sparse_peer_test.c" -o "$out/sparse_peer_test"
+    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread "$here/urma_sparse_peer_test.c" -ldl -o "$out/sparse_peer_test"
     for op in read write; do
         HS_TRIAL=4294967295 "$out/sparse_peer_test" "$op" ok > "$out/peer-$op.txt"
         test "$(grep -c '"trial":4294967295' "$out/peer-$op.txt")" = 2
@@ -274,6 +283,67 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
         if "$out/sparse_peer_test" write stream_mismatch > "$out/stream-mismatch.txt" 2>&1; then exit 1; fi
         grep -q 'stage=sync ' "$out/stream-mismatch.txt"
     )
+    (
+        export HS_STREAM=1 HS_REPLAY=1 HS_REUSE=1 HS_BURST=3 HS_STEPS=16 HS_CHAIN=4
+        export HS_JETTYS=4 HS_ISSUERS=2 HS_POLL=7 HS_DEPTH=128 HS_ROWS=745 HS_TRACE=1
+        export HS_BW8_EXCLUSIVE=1
+        log="$out/group-control.txt"
+        HS_ORDER_GROUP=4 "$out/sparse_test" read rotate > "$log"
+        grep -Fq '"wrs":35760,"completed":35760,"cqes":35760,"posts":8976' "$log"
+        grep -Fq '"order_group":4,"per_wr_status":true' "$log"
+        grep -Fq '"private_provider":false,"wqe_stats":null' "$log"
+        HS_CQE_GROUP=4 "$out/sparse_test" read rotate > "$out/group-stock.txt"
+        grep -Fq '"wrs":35760,"completed":35760,"cqes":2304,"posts":8976' "$out/group-stock.txt"
+        grep -Fq '"lane_cqes":[576,576,576,576],"inferred_wrs":33456' "$out/group-stock.txt"
+        for item in 0:35760 1:8976 2:4560 4:2304 8:1152; do
+            for db in 1:11781 2:5985 4:3024 8:1512; do
+                log="$out/group-${item%:*}-db-${db%:*}.txt"
+                HS_WQE_REPLAY=1 HS_CQE_GROUP=${item%:*} HS_DB_GROUP=${db%:*} "$out/sparse_test" read rotate > "$log"
+                grep -Fq "\"completed\":35760,\"cqes\":${item#*:},\"posts\":8976" "$log"
+                grep -Fq "\"wqe_stats\":{\"prepared\":2235,\"posts\":${db#*:},\"wrs\":46935,\"doorbells\":${db#*:}," "$log"
+                grep -Fq '"final_verified":true,"verified":false' "$log"
+            done
+        done
+        HS_STEPS=3 HS_WQE_REPLAY=1 HS_CQE_GROUP=2 HS_DB_GROUP=4 HS_JETTYS=1 HS_ISSUERS=1 HS_ROWS=8192 HS_CHAIN=256 HS_DEPTH=2048 \
+            "$out/sparse_test" read rolling > "$out/group-large.txt"
+        grep -Fq '"completed":73728,"cqes":144,"posts":288' "$out/group-large.txt"
+        HS_ROWS=17 HS_CQE_GROUP=64 HS_DEPTH=32 HS_CHAIN=4 HS_STEPS=3 HS_POLL=1 "$out/sparse_test" read rolling > "$out/group-ragged.txt"
+        grep -Fq '"completed":153,"cqes":36,"posts":45' "$out/group-ragged.txt"
+        for item in non_tail:group_completion prefix_error:status tail_duplicate:group_completion late_error:late_completion \
+                    out_of_order:group_completion old_replay:group_completion stream_future:group_completion \
+                    cross:group_completion error:status foreign:completion partial:partial poll:poll \
+                    final_guard:guard no_replay:content no_postflight:content; do
+            log="$out/group-fault-${item%:*}.txt"
+            if HS_CQE_GROUP=2 "$out/sparse_test" read "${item%:*}" >"$log" 2>&1; then exit 1; fi
+            grep -q "stage=${item#*:} " "$log"
+            if grep -q SPARSE_RESULT "$log"; then exit 1; fi
+        done
+        if HS_ORDER_GROUP=2 "$out/sparse_test" read out_of_order > "$out/group-order-error.txt" 2>&1; then exit 1; fi
+        grep -q 'stage=order_completion ' "$out/group-order-error.txt"
+        for item in load_fail:wqe_load prepare_fail:wqe_prepare post_fail:wqe_post release_fail:wqe_release \
+                    bad_db:wqe_stats deferred:wqe_stats; do
+            log="$out/wqe-fault-${item%:*}.txt"
+            if HS_CQE_GROUP=2 HS_WQE_REPLAY=1 HS_DB_GROUP=4 "$out/sparse_test" read "${item%:*}" >"$log" 2>&1; then exit 1; fi
+            grep -q "stage=${item#*:} " "$log"
+            if grep -q SPARSE_RESULT "$log"; then exit 1; fi
+        done
+        for item in HS_CQE_GROUP=3 HS_CQE_GROUP=16 HS_DB_GROUP=3 HS_ORDER_GROUP=1 HS_SPLIT=1 HS_STREAM=0 \
+                    HS_BW8_EXCLUSIVE=0 HS_BURST=1 HS_PROVIDER_PERF=1 HS_DISPATCH=1; do
+            if HS_CQE_GROUP=2 env "$item" "$out/sparse_test" read ok >"$out/group-refuse.txt" 2>&1; then exit 1; fi
+            grep -q '^SPARSE_FAILURE ' "$out/group-refuse.txt"
+        done
+        if HS_CQE_GROUP=1 "$out/sparse_test" write ok >"$out/group-write.txt" 2>&1; then exit 1; fi
+        grep -q 'stage=exclusive_read ' "$out/group-write.txt"
+        HS_CQE_GROUP=2 HS_DB_GROUP=4 "$out/sparse_peer_test" read rotate > "$out/group-stock-merged.txt"
+        grep -Fq '"submit_calls":768' "$out/group-stock-merged.txt"
+        HS_CQE_GROUP=4 HS_WQE_REPLAY=1 HS_DB_GROUP=2 "$out/sparse_peer_test" read rotate > "$out/group-peer.txt"
+        test "$(grep -c '"wqe_replay":true,"db_group":2,"cqe_group":4,"order_group":0,"per_wr_status":false' "$out/group-peer.txt")" = 2
+        for fault in group_mismatch db_mismatch wqe_mismatch; do
+            if HS_CQE_GROUP=2 "$out/sparse_peer_test" read "$fault" >"$out/group-$fault.txt" 2>&1; then exit 1; fi
+            grep -q 'stage=sync ' "$out/group-$fault.txt"
+        done
+    )
+    echo 'Isolated group-tail checks passed (ordered control, mock replay, CQ/DB combinations, uneven tails and fault cases)'
     echo 'Sparse feedback passed (full, replay and stream, single, 2/4/8 SQ and 1/2 issuers, bad shapes, completion faults, paired READ and WRITE)'
 )
 read -r -a extra <<< "${TAIL_CFLAGS:-}"
@@ -282,6 +352,10 @@ read -r -a link <<< "${TAIL_LDFLAGS:--L/usr/lib64/urma}"
 # The sparse probe always addresses one remote range and posts no receives.
 resources="$out/sparse_resources.c"
 # Private send JFC per Jetty. The shared segment carries one batch split across all SQs.
+if [[ -f $pt/perftest_mgmt_tcp.c ]]; then
+    python3 -B "$here/bw8_b131.py" "$pt/perftest_resources.c" "$resources"
+    grep -Fq 'uint32_t max_rsge = 1u + (cfg->enable_notify ? 1 : 0);' "$resources"
+else
 sed -e '316,318d' -e '355,363d' -e '773,774c\
     extern uint64_t sparse_registered_bytes(uint64_t);\
     ctx->buf_len = sparse_registered_bytes(ctx->buf_size * PERFTEST_BUF_NUM);' \
@@ -293,6 +367,7 @@ sed -e '316,318d' -e '355,363d' -e '773,774c\
     -e 's/\.bonding_level = cfg->single_path ?/.bonding_level = (cfg->single_path || (getenv("HS_LEVEL") \&\& !strcmp(getenv("HS_LEVEL"), "port"))) ?/' \
     "$pt/perftest_resources.c" > "$resources"
 grep -q 'bonding_level = .*getenv("HS_LEVEL")' "$resources"
+fi
 if grep -Fq 'ctx->jfc_s[i] = ctx->jfc_s[0]' "$resources"; then exit 1; fi
 grep -Fq 'ctx->buf_len = sparse_registered_bytes(ctx->buf_size * PERFTEST_BUF_NUM);' "$resources"
 sha256sum "$resources"
@@ -303,7 +378,7 @@ for probe in urma_tail_probe urma_sparse_probe; do
         extra+=("${provider_opts[@]}")
     fi
     "${CC:-cc}" "${opts[@]}" "${extra[@]}" -DUB_ARCH_ARM64 -march=armv8-a+crc "${inc[@]}" \
-        "$here/$probe.c" "$pt"/perftest_{parameters,communication}.c "$source_file" \
+        "$here/$probe.c" "$pt/perftest_parameters.c" "${mgmt[@]}" "$source_file" \
         "${link[@]}" -l:liburma.so.0 -l:liburma_common.so.0 -pthread -ldl -lm -lrt -o "$out/$probe"
     sha256sum "$out/$probe"
 done

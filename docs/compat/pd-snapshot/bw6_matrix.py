@@ -54,6 +54,7 @@ def matrix():
     for size in (584, 656, 1968):
         cases[f"roll-{size}"] = (flow + f" --stream --bytes {size} --source-stride {size} "
                                 "--pool 268435456 --issuers 2")
+    cases["sq"] = cases["roll-584"] + " --exclusive --source-seed 1337 --steps 2048"
     for pitch in (584, 640, 4096, 65536, 65600, 262144):
         cases[f"pitch-{pitch}"] = (flow + f" --stream --pool 268435456 --source-reg-mib 2048 --source-slots 8192 --source-stride {pitch}")
     cases["span-10g"] = (flow + " --stream --source-seed 1337 --pool 268435456 "

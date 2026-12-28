@@ -13,7 +13,7 @@
 #include "urma_sparse_probe.c"
 #undef main
 
-int sync_time(int fd, char *tag)
+int mock_sync(int fd, char *tag)
 {
     char buffer[128];
     size_t n = strlen(tag);
@@ -34,7 +34,7 @@ int main(int argc, char **argv)
     fake_setup(argc, argv, &ctx, &s);
     s.group = s.write ? 13 : 1;
     s.nwr = (s.rows + s.group - 1) / s.group;
-    s.split = !s.write;
+    s.split = !s.write && !option("HS_BW8_EXCLUSIVE", 0, 0, 1);
     s.windows = option("HS_WINDOWS", 0, 0, 1);
     s.trace = option("HS_TRACE", 0, 0, 1);
     s.reuse = option("HS_REUSE", 0, 0, 1);
@@ -45,6 +45,8 @@ int main(int argc, char **argv)
     if (s.stream && !s.replay) fail("stream", 0, 0);
     s.backoff = option("HS_BACKOFF", 0, 0, 256);
     if (s.replay && (!s.reuse || s.steps < 2)) fail("replay", 0, 0);
+    experiment(&s);
+    check_group(&s);
     s.trial = option("HS_TRIAL", 0, 0, UINT32_MAX);
     uint64_t start = tick(CLOCK_REALTIME) + 1000000000;
     char ns[32];
@@ -60,6 +62,9 @@ int main(int argc, char **argv)
     if (!child && !strcmp(fault, "mode_mismatch")) s.replay ^= 1;
     if (!child && !strcmp(fault, "stream_mismatch")) s.stream ^= 1;
     if (!child && !strcmp(fault, "issuer_mismatch")) ++s.issuers;
+    if (!child && !strcmp(fault, "group_mismatch")) ++s.cqe_group;
+    if (!child && !strcmp(fault, "db_mismatch")) ++s.db_group;
+    if (!child && !strcmp(fault, "wqe_mismatch")) s.wqe_replay ^= 1;
     negotiate(fds[child == 0], s);
     run(&ctx, &s, fds[child == 0], child != 0);
     close(fds[child == 0]);

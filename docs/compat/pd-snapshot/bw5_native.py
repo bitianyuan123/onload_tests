@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import signal
 from contextlib import ExitStack
 import time
@@ -37,6 +38,13 @@ def arguments(argv=None):
     p.add_argument("--trace", action="store_true")
     p.add_argument("--issuers", type=int, help="round-robin SQ owners (default one thread per SQ)")
     p.add_argument("--stream", action="store_true", help="fixed-plan ring with a single timed interval")
+    p.add_argument("--exclusive", action="store_true", help="dedicated raw CTP SQ experiment, synthetic READ only")
+    p.add_argument("--private-provider", action="store_true", help="use paired private provider on issuing endpoint")
+    p.add_argument("--wqe-replay", action="store_true", help="pre-encode a fixed plan in the matched private provider")
+    for key in ("order-group", "cqe-group"):
+        p.add_argument("--"+key, choices=(0,1,2,4,8,16,32,64), type=int, default=0,
+                       help="ordered chains per SQ group, with all notifications or tail-only")
+    p.add_argument("--db-group", choices=(1,2,4,8), type=int, default=1, help="template chains per doorbell")
     p.add_argument("--memory", action="store_true", help="record backing and first-plan host page footprint")
     p.add_argument("--dispatch", choices=("api","provider"), default="api")
     for name in ("source-huge-mib", "dest-huge-mib"):
@@ -59,6 +67,7 @@ def arguments(argv=None):
         p.add_argument("--" + key, type=int, default=default)
     args = p.parse_args(argv)
     args.issuers = args.jettys if args.issuers is None else args.issuers
+    args.private_provider |= args.wqe_replay
     args.replay |= args.stream
     args.reuse |= args.replay
     args.memory |= bool(args.source_stride or args.source_slots or args.source_reg_mib or args.source_seed or args.source_huge_mib or
@@ -94,6 +103,42 @@ def source_layout(args):
     return slots, stride
 
 
+def experiment(args):
+    enabled = getattr(args, "exclusive", False)
+    check(enabled or (not any(getattr(args, name, 0) for name in
+          ("private_provider", "wqe_replay", "order_group", "cqe_group"))
+          and getattr(args, "db_group", 1) == 1), "BW8 options require --exclusive")
+    if not enabled:
+        return False
+    check(args.tool == "sparse" and args.stream and args.route == "ctp" and args.op == "read"
+          and args.dispatch == "api" and not (args.gap or args.split or args.provider_perf)
+          and args.group == 1, "exclusive mode requires raw CTP stream READ with one SGE")
+    check(not (args.order_group and args.cqe_group), "use only one completion policy")
+    check(not args.wqe_replay or args.private_provider, "templates require the matching private provider")
+    group = max(1, args.cqe_group, args.order_group, args.db_group)
+    chains = math.ceil(args.rows/args.chain)
+    cuts = [min(args.rows, chains*i//args.jettys*args.chain) for i in range(args.jettys+1)]
+    span = max(end-start for start,end in zip(cuts,cuts[1:]))
+    check(args.depth//args.jettys >= min(span, group*args.chain),
+          "one queue cannot hold an entire group")
+    return True
+
+
+def private_env(cfg):
+    root = Path(cfg["bw8_provider"]).resolve(strict=True)
+    check(root.is_dir() and ":" not in str(root) and ";" not in str(root), "private provider directory")
+    subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("bw8_provider.py")),
+                    "check", "--out", str(root)], stdout=subprocess.DEVNULL, check=True)
+    lib = root / "lib"
+    manifest = json.loads((root/"manifest.json").read_bytes())
+    identity = {k: manifest[k] for k in ("provider_sha256", "core_sha256", "stock_provider_sha256", "patch_sha256")}
+    check(all(re.fullmatch("[a-f0-9]{64}", digest) for digest in identity.values()), "private build identity")
+    provider = lib / "urma" / "liburma-udma.so"
+    check(hashlib.sha256(provider.read_bytes()).hexdigest() == identity["provider_sha256"], "changed provider")
+    old = os.environ.get("LD_LIBRARY_PATH", "")
+    return dict(LD_LIBRARY_PATH=str(lib) + (":" + old if old else ""), HS_BW8_PROVIDER_SO=str(provider)), identity
+
+
 def prepare(args, cfg):
     aliases = args.paths.split(",")
     check(args.issuers == args.jettys or (args.stream and 0 < args.issuers < args.jettys and
@@ -118,6 +163,7 @@ def prepare(args, cfg):
     check(not args.stream or args.burst >= 2, "stream needs two or more immutable batches")
     check(args.dispatch == "api" or (not bond and not args.provider_perf and args.replay),
           "provider experiment requires raw replay and no provider instrumentation")
+    experiment(args)
     huge = args.source_huge_mib if args.side == "B" else args.dest_huge_mib
     if args.memory:
         check(not args.source_reg_mib or (args.source_slots and args.reuse), "explicit registration needs fixed slots")
@@ -185,6 +231,9 @@ def prepare(args, cfg):
             if args.memory:
                 env.update(MEMORY=1, SOURCE_SEED=args.source_seed, ISSUERS=args.issuers, STRIDE=args.source_stride, SLOTS=args.source_slots, HUGE_MIB=huge,
                            DISPATCH=int(args.dispatch == "provider"), STREAM=int(args.stream))
+            if args.exclusive:
+                env.update(BW8_EXCLUSIVE=1, WQE_REPLAY=int(args.wqe_replay), ORDER_GROUP=args.order_group,
+                           CQE_GROUP=args.cqe_group, DB_GROUP=args.db_group)
             if args.source_reg_mib and args.side == "B":
                 env["REG_MIB"] = args.source_reg_mib
             if issuer and args.issuers > 1:
@@ -225,6 +274,8 @@ def signature(args):
         keys.append("iterations")
     if getattr(args, "memory", False):
         keys += ["memory","stream","issuers","source_seed","source_reg_mib","source_stride","source_slots","source_huge_mib","dest_huge_mib","dispatch"]
+    if getattr(args,"exclusive",False):
+        keys += ["exclusive","private_provider","wqe_replay","order_group","cqe_group","db_group"]
     plan = {k: getattr(args, k) for k in keys}
     if args.tool == "sparse" and args.pattern in ("packed", "strided"):
         plan["pages"] = 0
@@ -263,6 +314,14 @@ def provider_stats(lines, args, result):
 
 
 def verification(r, args):
+    if experiment(args):
+        check(r.get("exclusive") is True and r.get("wqe_replay") is args.wqe_replay
+              and r.get("cqe_group") == args.cqe_group and r.get("order_group") == args.order_group
+              and r.get("db_group") == args.db_group and r.get("per_wr_status") is (args.cqe_group == 0),
+              "unconfirmed exclusive mode or completion policy")
+    else:
+        check(not any(r.get(k) for k in ("exclusive", "wqe_replay", "private_provider", "cqe_group", "order_group"))
+              and r.get("db_group", 1) == 1 and r.get("per_wr_status", True) is True, "unexpected BW8 mode")
     check(r.get("issuers",args.jettys) == getattr(args,"issuers",args.jettys), "issuer count differs")
     check(r.get("stream", 0) == getattr(args,"stream",False), "unexpected stream mode")
     check(r.get("verified") is (not args.replay) and r.get("final_verified") is True
@@ -271,6 +330,31 @@ def verification(r, args):
           and r["postflight_steps"] == int(args.replay), "inconsistent verification or replay policy")
     for key in ("final_verify_ns", "postflight_verify_ns"):
         check(r[key] > 0 if args.replay and args.side == "A" else r[key] == 0, "wrong destination checks")
+
+
+def group_accounting(args, r, w, cuts):
+    batches = args.steps * args.burst
+    counts = [end-start for start,end in zip(cuts,cuts[1:])]
+    observed = ([math.ceil(count/args.cqe_group)*batches for count in counts] if args.cqe_group
+                else r["lane_wrs"])
+    check(r.get("private_provider") is args.private_provider, "wrong loaded provider")
+    for data in (w,r):
+        check(data["lane_cqes"] == observed and data["cqes"] == sum(observed)
+              and data["inferred_wrs"] == data["wrs"]-data["cqes"], "wrong SQ completion count")
+    if args.trace:
+        check([lane["cqes"] for lane in w["lanes"]] == observed, "wrong traced SQ completion count")
+    bells = sum(math.ceil(n/args.db_group) for n in counts)
+    check(w["submit_calls"] == r["submit_calls"] == bells*batches, "wrong actual submission count")
+    check(r["encode_ns"] > 0 if args.wqe_replay else r["encode_ns"] == 0, "invalid setup time")
+    if not args.wqe_replay:
+        check(r.get("wqe_stats") is None, "unexpected WQE counters")
+        return
+    stats = r["wqe_stats"]
+    runs = (args.steps + r["warmup_steps"] + r["postflight_steps"]) * args.burst
+    check(isinstance(stats, dict), "missing provider counters")
+    check(stats["prepared"] == args.rows*args.burst and stats["wrs"] == args.rows*runs
+          and stats["posts"] == stats["doorbells"] == bells*runs and stats["wraps"] >= 0
+          and stats["rejected"] == stats["deferred"] == 0, "incomplete template or doorbell accounting")
 
 
 def validate_lanes(w, args, issued):
@@ -345,8 +429,10 @@ def validate(args, text, issuer):
     config = configs[0]
     priority = int(config["priority"])
     check(0 <= priority <= 15 and args.priority in (None, priority), "actual priority differs")
+    pt_version = int(config.get("pt_version", 89))
+    check(pt_version in (89,131), "unrecognized resource front-end")
     check(int(config["ctp"]) == (args.route != "rtp")
-          and int(config["multi_path"]) == (bond_mode(args) != "none")
+          and int(config["multi_path"]) == (pt_version == 89 and bond_mode(args) != "none")
           and config["level"] == bond_level(args) and config["bond_mode"] == bond_mode(args),
           "actual transport differs from requested route")
     check(int(config["jfs"]) >= args.jfs and int(config["jfc"]) >= args.jfc
@@ -411,7 +497,8 @@ def validate(args, text, issuer):
     check(r["jfs_depth"] >= args.jfs and r["jfc_depth"] >= args.jfc, "queue depth reduced by provider")
     check(r["verified_series_ns"] >= r["series_ns"] == r["end_monotonic_ns"] - r["begin_monotonic_ns"],
           "inconsistent verified timing")
-    check(r["completed"] == r["cqes"] == r["wrs"], "missing completion")
+    check(r["completed"] == r["wrs"] and (getattr(args,"cqe_group",0) or r["cqes"] == r["wrs"]),
+          "missing completion")
     check(r["jettys"] == args.jettys and r["lane_depth"] * args.jettys == args.depth, "wrong Jetty partition")
     if args.jettys > 1:
         for total in ("wrs", "posts"):
@@ -429,6 +516,8 @@ def validate(args, text, issuer):
     issued = [min(wrs, v*args.chain) for v in cuts]
     for field, bounds in (("lane_posts", cuts), ("lane_wrs", issued)):
         check(r[field] == [(b-a)*batches for a,b in zip(bounds, bounds[1:])], "uneven lane assignment")
+    if getattr(args, "exclusive", False):
+        group_accounting(args, r, windows[0], cuts)
     check(r["overlap_windows"] == sum(w["all_lanes_ns"] > 0 for w in windows), "wrong lane overlap")
     last = r["begin_monotonic_ns"]
     repeat = args.steps if stream else 1
@@ -519,6 +608,16 @@ def combined(records):
         data.update(issuer_overlap_fraction=sum(r["all_issuers_ns"] for r,_ in records)/sum(durations),
                     window_p50_ns=None, window_p95_ns=None, window_p99_ns=None, min_crossing_fraction=min(rates),
                     slot_stalls=sum(r["slot_stalls"] for r,_ in records))
+    if any(r.get("exclusive") for r,_ in records):
+        check(all(r.get("exclusive") for r,_ in records), "mixed experimental modes")
+        cr = sum(r["cqes"] for r,_ in records)
+        data.update(observed_cr=cr, inferred_wrs=totals["wrs"]-cr, wrs_per_cr=totals["wrs"]/cr,
+                    series_million_cr_per_second=cr*1000/wall)
+        calls = sum(r["submit_calls"] for r,_ in records)
+        data.update(submit_calls=calls, wrs_per_submit=totals["wrs"]/calls,
+                    wrs_per_post=totals["wrs"]/calls, logical_chains=totals["posts"])
+        if all(r["wqe_replay"] for r,_ in records):
+            data.update(timed_template_doorbells=calls, wrs_per_doorbell=totals["wrs"]/calls)
     return data
 
 
@@ -570,6 +669,9 @@ def run(args):
     check(set(cfg["cpus"][:len(streams)*thread_count(args)]) <= os.sched_getaffinity(0), "CPUs outside local affinity")
     if issuer and args.start:
         check(0 < args.start - time.time() < min(300, args.timeout - 5), "start must be in the future and within timeout")
+    if args.private_provider and issuer:
+        env, common["private_build"] = private_env(cfg)
+        streams = [(cmd, opts | env) for cmd, opts in streams]
     args.out.mkdir(mode=0o700)
     paths = []
     procs = []

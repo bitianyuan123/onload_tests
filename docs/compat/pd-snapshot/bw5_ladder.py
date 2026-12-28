@@ -22,6 +22,13 @@ def load_pair(a, b):
     check(left["flows"] == len(args.paths.split(",")), "missing flows")
     for folder, report in ((a, left), (b, right)):
         args.side = report["side"]
+        check(("private_build" in report) == (getattr(args, "private_provider", False) and report["issuer"]),
+              "missing or unexpected private build record")
+        if "private_build" in report:
+            identity = report["private_build"]
+            check(set(identity) == {"core_sha256", "stock_provider_sha256", "provider_sha256", "patch_sha256"}
+                  and all(len(v) == 64 and all(c in "0123456789abcdef" for c in v) for v in identity.values()),
+                  "incomplete private provider identity")
         records = [validate(args, (folder/f"local-{i}.log").read_text(errors="replace"), report["issuer"])
                    for i in range(report["flows"])]
         check(report["results"] == [r for r, _ in records], "summary changed after capture")

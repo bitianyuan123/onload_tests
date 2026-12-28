@@ -57,6 +57,26 @@ def data(side, increments=((10, 10), (1010, 510), (1010, 510), (1010, 510), (10,
 
 
 class Inventory(unittest.TestCase):
+    def test_entity_name_is_not_a_port_number(self):
+        device = "udmac0d1e2"
+        with tempfile.TemporaryDirectory() as folder, patch.object(ut,"command",return_value="rx_pkt : 67"):
+            root = Path(folder)
+            ub = root / "sys/class/ubcore" / device
+            (ub / "eids").mkdir(parents=True)
+            (ub / "eids/eid7").write_text("2001:db8::3")
+            (ub / "eids/eid5").write_text("2001:db8::2")
+            (ub / "max_jfs_depth").write_text("1024")
+            other = root / "sys/class/uburma" / device / "eid7"
+            other.mkdir(parents=True)
+            (other / "eid").write_text("2001:db8::3")
+            info = ut.inventory(root, topology_text=TOPO.replace("udma2",device))
+            self.assertEqual(info["devices"][device]["capabilities"]["max_jfs_depth"],1024)
+            self.assertEqual(info["topology"]["bonds"][0]["members"][0]["ports"],{"1":[[device,7]]})
+            self.assertEqual(info["topology"]["bonds"][0]["members"][0]["primary_candidates"],[[device,5]])
+            self.assertEqual(ut.admin_packets(device,"rx"),67)
+            with self.assertRaises(ValueError):
+                ut.admin_packets("udmac0d1e2/other","rx")
+
     def test_inventory_redacts_addresses_and_reports_valid_ports(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "sys/class/ubcore/udma2"

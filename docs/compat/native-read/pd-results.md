@@ -4,7 +4,7 @@
 
 ## 最新大批量测试与配套代码
 
-[BW2 归档复核](bw2-results.md)分离有效行、间隙字节和活跃时间。[BW4 计划生成和读取策略](bw4-plan.md)包含两版开发机数据。已复核[BW4](bw4-results.md)与[BW5 双机归档](bw5-results.md)。[BW6](bw6-design.md) 的逐窗回放与[本轮 BW7 连续发流](bw7-design.md)共同构成下一轮实验。已核对[KVAF 的队列、发布与完成](bw7-kvaf.md)。最近一次双机记录仍为 BW5，新增开发机验证和未测项见 BW7。执行[现场指南 2H](field.md)。
+[BW2 归档复核](bw2-results.md)分离有效行、间隙字节和活跃时间。[BW4 计划生成和读取策略](bw4-plan.md)包含两版开发机数据。已复核[BW4](bw4-results.md)与[BW5 双机归档](bw5-results.md)。[BW6](bw6-design.md) 的逐窗回放与[BW7 连续发流](bw7-design.md)用于复现基线。已核对[KVAF 的队列、发布与完成](bw7-kvaf.md)。最近一次双机性能记录仍为 BW5。最新 `ubctl ls` 确认 worker1 本端四口 up，`urma_admin show topo` 也显示四个源端口和八条同号端口关联。两份输出均未记录 BW5 实际使用的口对或四口共同流量。见[BW8 队列试验](bw8-design.md)、[端口核验](bw8-ports.md)及[现场指南 2I](field.md)。
 
 ## 前期双机分层时延
 

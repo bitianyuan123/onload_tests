@@ -1,6 +1,8 @@
 # NR 基线的版本、证据与复现方法
 
-[BW7 设计与本地验证](bw7-design.md) · [KVAF 对照及原始记录](bw7-kvaf.md) · [现场任务 2H](field.md)
+[BW8 四口与 WQE 对照](bw8-design.md) · [端口校准](bw8-ports.md) · [隔离 provider](bw8-provider.md) · [现场任务 2I](field.md)
+
+[BW7 设计与本地验证](bw7-design.md) · [KVAF 对照及原始记录](bw7-kvaf.md) · [前轮任务 2H](field.md)
 
 [BW5 归档及口径复核](bw5-results.md) · [BW6 持续发流和 READ 争用](bw6-design.md) · [前轮现场指南 2G](field.md) · [数据复算](audit_bw5.py) · [原生](bw5-raw.csv) · [DS](bw5-summary.csv)
 

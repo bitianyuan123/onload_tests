@@ -22,7 +22,8 @@
 #pragma weak urma_get_perf_info
 #include "urma_ubagg.h"
 #include "perftest_resources.h"
-#include "perftest_communication.h"
+#include "bw8_perftest.h"
+#include "bw8_provider.h"
 
 #ifdef SPARSE_FAKE
 #define HS_BACKEND "cpu_mock"
@@ -35,6 +36,7 @@ enum { MAX_ROWS = 65536, MAX_WINDOW = 262144, MAX_PAGES = 4096, WARM = 4,
 typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
     unsigned stream, issuers, seed;
+    unsigned exclusive, cqe_group, order_group, wqe_replay, db_group;
     unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse, replay, backoff;
     unsigned jfs, jfc, lock_free, enabled, active, nwr, wire_rows, trial, bond, jettys;
     const char *level;
@@ -48,7 +50,7 @@ typedef struct sample {
     uint64_t start, elapsed, cpu, post_ns, poll_ns, reap_ns, polls, empty, reordered;
     uint64_t prepare_ns, verify_ns, sync_ns, overlap_ns, dispatch_ns;
     uint64_t stamp_ns, backoff_ns, backoff_events;
-    unsigned posts, peak, max_polled, completed;
+    unsigned posts, submissions, peak, max_polled, completed, cqes;
 } sample;
 
 static void fail(const char *stage, unsigned step, int detail)
@@ -56,6 +58,12 @@ static void fail(const char *stage, unsigned step, int detail)
     fprintf(stderr, "SPARSE_FAILURE stage=%s step=%u detail=%d\n", stage, step, detail);
     fflush(stderr);
     _Exit(2);
+}
+
+static void provider_error(const char *stage, unsigned step, unsigned rank, int rc)
+{
+    fprintf(stderr, "SPARSE_PROVIDER_ERROR lane=%u rc=%d\n", rank, rc);
+    fail(stage, step, rc);
 }
 
 static uint64_t tick(clockid_t clk)
@@ -79,6 +87,41 @@ static uint64_t number(const char *name, uint64_t def, uint64_t lo, uint64_t hi)
 static unsigned option(const char *name, unsigned def, unsigned lo, unsigned hi)
 {
     return (unsigned)number(name, def, lo, hi);
+}
+
+static void experiment(shape *s)
+{
+    s->exclusive = option("HS_BW8_EXCLUSIVE", 0, 0, 1);
+    s->wqe_replay = option("HS_WQE_REPLAY", 0, 0, 1);
+    s->cqe_group = option("HS_CQE_GROUP", 0, 0, 64);
+    s->order_group = option("HS_ORDER_GROUP", 0, 0, 64);
+    s->db_group = option("HS_DB_GROUP", 1, 1, 8);
+    if ((s->db_group & (s->db_group - 1)) || (!s->exclusive && s->db_group != 1))
+        fail("db_group", 0, s->db_group);
+    unsigned k = s->cqe_group | s->order_group;
+    if ((k & (k - 1)) || (s->cqe_group && s->order_group)) fail("cqe_group", 0, k);
+    if (!s->exclusive) {
+        if (k || s->wqe_replay || getenv("HS_BW8_PROVIDER_SO")) fail("exclusive", 0, 0);
+        return;
+    }
+    if (!s->stream || !s->replay || !s->reuse || s->burst < 2 || s->split || s->gap ||
+        s->group != 1 || getenv("HS_PROVIDER_PERF") || option("HS_DISPATCH", 0, 0, 1))
+        fail("exclusive_mode", 0, 0);
+}
+
+static void check_group(const shape *s)
+{
+    if (!s->exclusive) return;
+    if (s->write || s->bond) fail("exclusive_read", 0, 0);
+    unsigned k = s->cqe_group | s->order_group;
+    if (k < s->db_group) k = s->db_group;
+    unsigned count = (s->nwr + s->chain - 1) / s->chain;
+    for (unsigned i = 0; i < s->jettys; ++i) {
+        unsigned first = count * i / s->jettys * s->chain;
+        unsigned end = i + 1 == s->jettys ? s->nwr : count * (i + 1) / s->jettys * s->chain;
+        if (end - first > s->depth / s->jettys && k * s->chain > s->depth / s->jettys)
+            fail("group_depth", 0, i);
+    }
 }
 
 uint64_t sparse_registered_bytes(uint64_t minimum)
@@ -205,7 +248,7 @@ static void fill(unsigned char *p, size_t bytes)
 #endif
 
 typedef struct {
-    unsigned generation, pending;
+    unsigned generation, pending, first, count;
 } chain_slot;
 
 typedef struct {
@@ -224,9 +267,14 @@ typedef struct {
     chain_slot *chains;
     wr_slot *records;
     sample x;
-    uint64_t wrs_done, posts;
+    uint64_t wrs_done, posts, cqes;
+    void *wqe_plan;
+    unsigned expected_cqes;
     uint64_t issuer_start, issuer_end, issuer_cpu, turns;
 } __attribute__((aligned(128))) lane;
+
+static bw8_api api;
+static int private_provider;
 
 static uint64_t tag(unsigned step, unsigned rank)
 {
@@ -254,15 +302,20 @@ static unsigned rounds(const shape *s, unsigned step)
 static void allocate_ring(lane *l)
 {
     const shape *s = l->s;
-    unsigned chains = (l->span + s->chain - 1) / s->chain;
+    unsigned width = s->chain * (s->cqe_group > s->db_group ? s->cqe_group : s->db_group);
+    unsigned chains = (l->span + width - 1) / width;
+    unsigned cqe_width = s->cqe_group * s->chain;
+    l->expected_cqes = s->burst * (cqe_width ? (l->span + cqe_width - 1) / cqe_width : l->span);
     l->chains = calloc((size_t)chains * s->burst, sizeof(*l->chains));
     l->records = calloc((size_t)l->span * s->burst, sizeof(*l->records));
     if (!l->chains || !l->records) fail("ring", 0, l->rank);
     for (unsigned b = 0; b < s->burst; ++b) {
         for (unsigned i = 0; i < l->span; ++i) {
-            unsigned slot = b * chains + i / s->chain;
-            l->records[b * l->span + i].slot = slot;
-            l->chains[slot].pending = 0;
+            unsigned slot = b * chains + i / width;
+            unsigned id = b * l->span + i;
+            l->records[id].slot = slot;
+            if (!l->chains[slot].count) l->chains[slot].first = id;
+            ++l->chains[slot].count;
         }
     }
 }
@@ -279,6 +332,23 @@ static inline unsigned stream_completion(lane *l, uint64_t token, unsigned perio
     wr->completed = generation;
     --slot->pending;
     return id + ((generation / MAX_SQ) - 1 - WARM) * period;
+}
+
+// Isolated experiment only. A successful tail gives no individual status for its prefix.
+static inline unsigned retire_group(lane *l, unsigned step, uint64_t token, unsigned period,
+                                    unsigned done, unsigned issued)
+{
+    unsigned id = (uint32_t)token;
+    if (id >= period) fail("group_token", step, id);
+    chain_slot *g = l->chains + l->records[id].slot;
+    unsigned width = l->s->cqe_group * l->s->chain;
+    unsigned n = g->pending < width ? g->pending : width;
+    if (!n || done % period + n != id + 1 || g->generation != token >> 32 ||
+        token != tag(step + done / period, l->rank) + id ||
+        g->first + g->count - g->pending != done % period || n > issued - done)
+        fail("group_completion", step, id);
+    g->pending -= n;
+    return n;
 }
 
 typedef struct {
@@ -306,6 +376,7 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
 {
     const shape *s = l->s;
     const unsigned period = l->span * s->burst;
+    const unsigned max_post = s->chain * s->db_group;
     const unsigned count = period * rounds(s, step);
     const int stream = s->stream && step == WARM;
     uint64_t epoch = tag(step, l->rank);
@@ -334,10 +405,22 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
     }
     while (done < count) {
         while (issued < count) {
-            unsigned n = boundary - issued < s->chain ? boundary - issued : s->chain;
+            unsigned n = boundary - issued < max_post ? boundary - issued : max_post;
             if (issued - done + n > l->depth) break;
             const unsigned id = issued - base;
-            if (stream) {
+            if (s->cqe_group) {
+                chain_slot *g = l->chains + l->records[id].slot;
+                if (id == g->first) {
+                    if (issued - done + g->count > l->depth) break;
+                    if (g->pending) {
+                        ++x->slot_stalls;
+                        break;
+                    }
+                    if (stream && !id && issued > done) ++x->crossings;
+                    g->generation = epoch >> 32;
+                    g->pending = g->count;
+                }
+            } else if (stream) {
                 chain_slot *slot = &l->chains[l->records[id].slot];
                 if (slot->pending) {
                     ++x->slot_stalls;
@@ -349,7 +432,7 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
             }
             urma_jfs_wr_t *bad = NULL;
             uint64_t t = s->trace ? tick(CLOCK_MONOTONIC) : 0;
-            if (replay) {
+            if (replay && !l->wqe_plan) {
                 for (unsigned k = 0; k < n; ++k) l->wrs[pos + k].user_ctx = epoch + id + k;
                 if (s->trace) {
                     uint64_t now = tick(CLOCK_MONOTONIC);
@@ -357,7 +440,10 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                     t = now;
                 }
             }
-            if (post_list(jetty, l->wrs + pos, &bad) != URMA_SUCCESS || bad) {
+            if (l->wqe_plan) {
+                int rc = api.post(l->wqe_plan, id, n, epoch + id);
+                if (rc) provider_error("wqe_post", step, l->rank, rc);
+            } else if (post_list(jetty, l->wrs + pos, &bad) != URMA_SUCCESS || bad) {
                 for (unsigned i = pos; i < pos + n; ++i)
                     if (bad == l->wrs + i) fail("partial", step, i);
                 fail("post", step, issued);
@@ -366,7 +452,8 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                 x->last_post = tick(CLOCK_MONOTONIC);
                 x->post_ns += x->last_post - t;
             }
-            ++x->posts;
+            ++x->submissions;
+            x->posts += s->db_group == 1 ? 1 : (n + s->chain - 1) / s->chain;
             issued += n;
             pos += n;
             if (issued == boundary) {
@@ -386,7 +473,6 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
             uint64_t now = tick(CLOCK_MONOTONIC);
             x->pending_sum += issued - done;
             if (n > 0) {
-                x->drains += issued - done == (unsigned)n && issued < count;
                 x->full_polls += (unsigned)n == s->poll;
                 if (!done) x->first_cr = now;
                 x->last_cr = now;
@@ -396,12 +482,17 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
         }
         if (n < 0 || n > (int)s->poll) fail("poll", step, n);
         ++x->polls;
+        x->cqes += (unsigned)n;
         x->empty += n == 0;
         if ((unsigned)n > x->max_polled) x->max_polled = n;
         for (int j = 0; j < n; ++j) {
             if (cr[j].status != URMA_CR_SUCCESS) fail("status", step, cr[j].status);
             if (cr[j].flag.bs.s_r || !cr[j].flag.bs.jetty || cr[j].local_id != local_id)
                 fail("completion", step, j);
+            if (s->cqe_group) {
+                done += retire_group(l, step, cr[j].user_ctx, period, done, issued);
+                continue;
+            }
             uint64_t id;
             if (stream) {
                 id = stream_completion(l, cr[j].user_ctx, period);
@@ -410,10 +501,21 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                 if (id >= issued || seen[id]) fail("completion", step, j);
                 seen[id] = 1;
             }
+            if (s->order_group && id != done) fail("order_completion", step, j);
             x->reordered += id != done;
             ++done;
         }
-        if (s->trace) x->reap_ns += tick(CLOCK_MONOTONIC) - t;
+        if ((s->cqe_group || s->order_group) && n) {
+#if defined(__aarch64__)
+            __asm__ volatile("dmb oshld" ::: "memory");
+#else
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+        }
+        if (s->trace) {
+            x->drains += n && issued == done && issued < count;
+            x->reap_ns += tick(CLOCK_MONOTONIC) - t;
+        }
         if (!resume && s->backoff) poll_delay(s, x, &delay, n);
         if (!(x->polls & 1023)) {
             uint64_t now = tick(CLOCK_MONOTONIC);
@@ -435,6 +537,8 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
     x->elapsed = tick(CLOCK_MONOTONIC) - x->start;
     if (!resume) x->cpu = tick(CLOCK_THREAD_CPUTIME_ID) - cpu;
     x->completed = done;
+    if (x->cqes != (s->stream ? l->expected_cqes * rounds(s, step) : count))
+        fail("cqe_count", step, x->cqes);
     if (poll_cq(jfc, s->poll, cr) != 0) fail("residual", step, 0);
 }
 
@@ -578,11 +682,73 @@ static void stamp(const lane *lanes, const shape *s, unsigned step)
         for (unsigned b = 0; b < s->burst; ++b) {
             urma_jfs_wr_t *w = l->wrs + b * s->nwr + l->first;
             for (unsigned k = 0; k < l->span; ++k) {
-                if (!step) w[k].tjetty = l->ctx->import_tjetty[i];
+                if (!step) {
+                    w[k].tjetty = l->ctx->import_tjetty[i];
+                    if (s->db_group > 1 && !s->wqe_replay) {
+                        int link = k + 1 < l->span && (k + 1) % (s->chain * s->db_group);
+                        w[k].next = link ? &w[k + 1] : NULL;
+                    }
+                    unsigned width = (s->order_group | s->cqe_group) * s->chain;
+                    if (width) {
+                        int last = k + 1 == l->span || (k + 1) % width == 0;
+                        w[k].flag.bs.comp_order = 1;
+                        w[k].flag.bs.place_order = last ? URMA_STRONG_ORDER : URMA_RELAX_ORDER;
+                        w[k].flag.bs.fence = last && k % width != 0;
+                        w[k].flag.bs.complete_enable = !s->cqe_group || last;
+                    }
+                }
                 w[k].user_ctx = id++;
             }
         }
     }
+}
+
+static void prepare_wqes(lane *lanes, const shape *s)
+{
+    for (unsigned i = 0; i < s->jettys; ++i) {
+        lane *l = lanes + i;
+        unsigned count = l->span * s->burst;
+        urma_jfs_wr_t *w = malloc(count * sizeof(*w));
+        if (!w) fail("wqe_alloc", 0, i);
+        for (unsigned b = 0; b < s->burst; ++b)
+            memcpy(w + b * l->span, l->wrs + b * s->nwr + l->first, l->span * sizeof(*w));
+        for (unsigned j = 0; j < count; ++j) w[j].next = NULL;
+        int rc = api.prepare(l->ctx->jetty[i], w, count, &l->wqe_plan);
+        if (rc || !l->wqe_plan) provider_error("wqe_prepare", 0, i, rc ? rc : EPROTO);
+        free(w);
+    }
+}
+
+static bw8_stats finish_experiment(lane *lanes, const shape *s)
+{
+    bw8_stats total = {0};
+    for (unsigned i = 0; i < s->jettys; ++i) {
+        lane *l = lanes + i;
+        urma_cr_t cr[POLL];
+        if (poll_cq(l->ctx->jfc_s[i], s->poll, cr) != 0) fail("late_completion", 0, i);
+        if (!s->wqe_replay) continue;
+        bw8_stats t = {0};
+        unsigned n = l->span * s->burst;
+        unsigned width = s->chain * s->db_group;
+        unsigned posts = (l->span + width - 1) / width * s->burst;
+        unsigned runs = WARM + s->steps + 1;
+        int rc = api.stats(l->wqe_plan, &t);
+        if (rc) provider_error("wqe_stats", 0, i, rc);
+        if (t.prepared != n || t.wrs != n * runs ||
+            t.posts != posts * runs || t.doorbells != t.posts || t.rejected || t.deferred)
+            fail("wqe_stats", 0, i);
+        rc = api.release(l->wqe_plan);
+        if (rc) provider_error("wqe_release", 0, i, rc);
+        l->wqe_plan = NULL;
+        total.prepared += t.prepared;
+        total.posts += t.posts;
+        total.wrs += t.wrs;
+        total.doorbells += t.doorbells;
+        total.wraps += t.wraps;
+        total.rejected += t.rejected;
+        total.deferred += t.deferred;
+    }
+    return total;
 }
 
 static void dispatch(lane *lanes, unsigned step, sample *x)
@@ -625,10 +791,12 @@ static void dispatch(lane *lanes, unsigned step, sample *x)
             x->poll_ns += r->poll_ns;
             x->reap_ns += r->reap_ns;
             x->posts += r->posts;
+            x->submissions += r->submissions;
             x->polls += r->polls;
             x->empty += r->empty;
             x->reordered += r->reordered;
             x->completed += r->completed;
+            x->cqes += r->cqes;
             x->peak += r->peak;
             if (r->max_polled > x->max_polled) x->max_polled = r->max_polled;
         }
@@ -654,6 +822,7 @@ static void dispatch(lane *lanes, unsigned step, sample *x)
             lanes[i].turns += r->polls;
             lanes[i].wrs_done += r->completed;
             lanes[i].posts += r->posts;
+            lanes[i].cqes += r->cqes;
         }
     }
 }
@@ -661,7 +830,7 @@ static void dispatch(lane *lanes, unsigned step, sample *x)
 static void gate(int fd, char *tag)
 {
 #if !defined(SPARSE_FAKE) || defined(SPARSE_PEER)
-    if (sync_time(fd, tag)) fail("sync", 0, 0);
+    if (HS_SYNC(fd, tag)) fail("sync", 0, 0);
 #else
     (void)fd;
     (void)tag;
@@ -846,10 +1015,15 @@ static const char *bond_name(const shape *s)
 
 typedef struct {
     uint64_t final_ns, postflight_ns;
+    bw8_stats wqe;
+    uint64_t encode_ns;
 } checks;
 
 static void report_checks(const shape *s, checks verified)
 {
+    printf("\"exclusive\":%s,\"wqe_replay\":%s,\"db_group\":%u,\"cqe_group\":%u,\"order_group\":%u,\"per_wr_status\":%s,",
+           s->exclusive ? "true" : "false", s->wqe_replay ? "true" : "false", s->db_group,
+           s->cqe_group, s->order_group, s->cqe_group ? "false" : "true");
     printf("\"stream\":%u,\"issuers\":%u,", s->stream, s->issuers);
     printf("\"replay\":%u,\"backoff\":%u,\"warmup_steps\":%u,\"verified_steps\":%u,"
            "\"postflight_steps\":%u,\"final_verify_ns\":%" PRIu64 ",\"postflight_verify_ns\":%" PRIu64
@@ -864,7 +1038,9 @@ static void report_issuers(const shape *s, const lane *lanes, const sample *x)
     for (unsigned i = 0; i < s->issuers; ++i) printf("%s%" PRIu64, i ? "," : "", lanes[i].issuer_cpu);
     printf("],\"lane_turns\":[");
     for (unsigned i = 0; i < s->jettys; ++i) printf("%s%" PRIu64, i ? "," : "", lanes[i].turns);
-    putchar(']');
+    printf("],\"submit_calls\":%u,\"lane_cqes\":[", x->submissions);
+    for (unsigned i = 0; i < s->jettys; ++i) printf("%s%" PRIu64, i ? "," : "", lanes[i].cqes);
+    printf("],\"inferred_wrs\":%u", x->completed - x->cqes);
 }
 
 static void report(const shape *s, const sample *samples, uint64_t begin, uint64_t end, uint64_t wall,
@@ -901,10 +1077,12 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
         total.poll_ns += x->poll_ns;
         total.reap_ns += x->reap_ns;
         total.posts += x->posts;
+        total.submissions += x->submissions;
         total.polls += x->polls;
         total.empty += x->empty;
         total.reordered += x->reordered;
         total.completed += x->completed;
+        total.cqes += x->cqes;
         total.prepare_ns += x->prepare_ns;
         total.verify_ns += x->verify_ns;
         total.sync_ns += x->sync_ns;
@@ -927,6 +1105,7 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
                        s->steps, s->burst, x->crossings, x->slot_stalls);
                 printf(",\"issuer_begin_ns\":%" PRIu64 ",\"lane_begin_ns\":%" PRIu64,
                        x->issuer_begin, x->lane_begin);
+                printf(",\"cqes\":%u", x->cqes);
                 report_issuers(s, lanes, x);
             }
             if (x->lanes) {
@@ -945,6 +1124,7 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
                         printf(",\"issuer\":%u,\"crossed\":%" PRIu64 ",\"pending_sum\":%" PRIu64
                                ",\"drains\":%" PRIu64 ",\"full_polls\":%" PRIu64, j % s->issuers,
                                t->crossings, t->pending_sum, t->drains, t->full_polls);
+                        printf(",\"cqes\":%u", t->cqes);
                     }
                     putchar('}');
                 }
@@ -984,7 +1164,7 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
            s->write ? "write" : "read", s->rows, s->bytes, s->split, s->scatter, s->slots, s->stride, s->group,
            s->chain, s->depth, total.peak, s->steps, s->burst, s->pattern, s->gap, s->requests, s->pages, s->reuse,
            s->trace, s->jfs, s->jfc, s->lock_free, s->level, bond_name(s), s->enabled, s->active,
-           bytes, useful, total.completed, total.completed, total.completed, total.posts, total.polls,
+           bytes, useful, total.completed, total.completed, total.cqes, total.posts, total.polls,
            s->poll, total.empty, total.max_polled, total.reordered, total.elapsed, total.cpu, end - begin,
            acknowledged - begin, total.post_ns, total.poll_ns, total.reap_ns, total.prepare_ns, total.verify_ns,
            total.sync_ns, wall, finish, begin, end, p50, p99,
@@ -997,18 +1177,27 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
         report_issuers(s, lanes, &total);
         putchar(',');
     }
+    if (s->exclusive) printf("\"encode_ns\":%" PRIu64 ",", verified.encode_ns);
+    printf("\"private_provider\":%s,\"wqe_stats\":", private_provider ? "true" : "false");
+    if (s->wqe_replay) {
+        bw8_stats t = verified.wqe;
+        printf("{\"prepared\":%" PRIu64 ",\"posts\":%" PRIu64 ",\"wrs\":%" PRIu64
+               ",\"doorbells\":%" PRIu64 ",\"wraps\":%" PRIu64 ",\"rejected\":%" PRIu64
+               ",\"deferred\":%" PRIu64 "},", t.prepared, t.posts, t.wrs, t.doorbells, t.wraps, t.rejected, t.deferred);
+    } else printf("null,");
     report_checks(s, verified);
 }
 
 static void negotiate(int fd, shape s)
 {
     char marker[160];
-    snprintf(marker, sizeof(marker), "SP7-%u-%05u-%07u-%04u-%02u-%u-%u-%06u-%03u-%08u-%02u-%03u-%u-%02u-%04u-%u-%u-%010u-%u-%u-%03u",
+    snprintf(marker, sizeof(marker), "SP8-%u-%05u-%07u-%04u-%02u-%u-%u-%06u-%03u-%08u-%02u-%03u-%u-%02u-%04u-%u-%u-%010u-%u-%u-%03u",
              s.write, s.rows, s.bytes, s.steps, s.group, s.split, s.scatter, s.depth, s.chain, s.slots,
              s.burst, s.gap, s.pattern, s.requests, s.pages, s.reuse, 2 * s.bond + !strcmp(s.level, "port"), s.trial,
              s.jettys, s.replay, s.backoff);
     gate(fd, marker);
-    snprintf(marker, sizeof(marker), "stream-%u-%u", s.stream, s.issuers);
+    snprintf(marker, sizeof(marker), "stream-%u-%u-%u-%02u-%02u-%u-%u", s.stream, s.issuers,
+             s.exclusive, s.cqe_group, s.order_group, s.wqe_replay, s.db_group);
     gate(fd, marker);
 }
 
@@ -1024,6 +1213,16 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
 {
     static sample samples[MAX_STEPS];
     checks verified = {0};
+    if (s->exclusive && issuer && (s->wqe_replay || getenv("HS_BW8_PROVIDER_SO"))) {
+#ifdef SPARSE_FAKE
+        int rc = fake_provider(&api);
+#else
+        int rc = bw8_load(&api);
+#endif
+        if (rc || !api.prepare || !api.post || !api.stats || !api.release)
+            provider_error("wqe_load", 0, 0, rc ? rc : EPROTO);
+        private_provider = 1;
+    }
     perf_control control = perf_fds(issuer);
     size_t size = (size_t)s->slots * s->stride;
     unsigned count = s->nwr * s->burst;
@@ -1082,7 +1281,12 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
             uint64_t t = tick(CLOCK_MONOTONIC);
             unsigned phase = s->reuse ? 0 : (step < WARM ? WARM - step : step - WARM);
             if (!s->reuse || !step) prepare(c, s, &p, phase, !step, issuer);
-            if (issuer && !replay) stamp(lanes, s, step);
+            if (issuer && !replay && (!s->wqe_replay || !step)) stamp(lanes, s, step);
+            if (issuer && s->wqe_replay && !step) {
+                uint64_t start = tick(CLOCK_MONOTONIC);
+                prepare_wqes(lanes, s);
+                verified.encode_ns = tick(CLOCK_MONOTONIC) - start;
+            }
             if (check) poison(&p, s->burst);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (!replay) x->prepare_ns = tick(CLOCK_MONOTONIC) - t;
@@ -1131,6 +1335,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
             if (profile && urma_stop_perf() != URMA_SUCCESS) fail("provider_perf_stop", step, 0);
         }
     }
+    if (issuer && s->exclusive) verified.wqe = finish_experiment(lanes, s);
     gate(fd, "sparse-verified");
     if (issuer) report(s, samples, begin, end, wall, finish, tick(CLOCK_MONOTONIC), lanes, verified, !!control.command);
     if (profile) report_perf();
@@ -1195,6 +1400,7 @@ int main(int argc, char **argv)
     if ((s.seed && (!s.scatter || s.pattern)) || (s.pattern && (stride || slots)) || (slots & (slots - 1)) ||
         (stride && (!s.scatter || stride < s.bytes))) fail("source_layout", 0, 0);
     if (stride) s.stride = stride;
+    experiment(&s);
     unsigned dispatch = option("HS_DISPATCH", 0, 0, 1);
     unsigned huge = option("HS_HUGE_MIB", 0, 0, 1024);
     unsigned memory = option("HS_MEMORY", 0, 0, 1);
@@ -1208,28 +1414,30 @@ int main(int argc, char **argv)
     int fd = -1, issuer = 1;
 #ifndef SPARSE_FAKE
     perftest_config_t cfg = {0};
-    if (perftest_parse_args(argc, argv, &cfg) || !cfg.sge_num || check_local_cfg(&cfg) ||
+    if (perftest_parse_args(argc, argv, &cfg) || !cfg.sge_num || check_local_cfg(&cfg) || !HS_TCP(cfg) ||
         (cfg.cmd != PERFTEST_READ_BW && cfg.cmd != PERFTEST_WRITE_BW) || cfg.jetty_mode != PERFTEST_JETTY_DUPLEX ||
         cfg.jettys != s.jettys || cfg.seg_pre_jetty || cfg.pair_num != 1 || cfg.trans_mode != URMA_TM_RM || cfg.use_jfce || cfg.bidirection ||
         cfg.enable_write_dirty || cfg.use_flat_api || cfg.enable_credit || cfg.enable_user_tp || cfg.all ||
         cfg.sge_num > 13 || cfg.size > (1u << 28) || !cfg.time_type.bs.iterations || cfg.iters > 16384 ||
         !cfg.jfs_post_list || cfg.jfs_post_list > MAX_CHAIN || cfg.cq_mod != 1 ||
         (strncmp(cfg.dev_name, "udma", 4) && (strncmp(cfg.dev_name, "bonding_dev_", 12) ||
-         !cfg.enable_aggr_mode || !cfg.use_ctp || cfg.single_path))) fail("arguments", 0, 0);
+         !HS_MODE_SET(cfg) || !cfg.use_ctp || HS_RAW(cfg)))) fail("arguments", 0, 0);
     int bond = !strncmp(cfg.dev_name, "bonding_dev_", 12);
     if (getenv("HS_REG_MIB") && (!memory || !s.reuse || !slots ||
-        ((cfg.comm.server_ip != NULL) != (cfg.cmd == PERFTEST_WRITE_BW)))) fail("source_registration", 0, 0);
+        ((HS_TARGET(cfg) != NULL) != (cfg.cmd == PERFTEST_WRITE_BW)))) fail("source_registration", 0, 0);
     if (dispatch && bond) fail("provider_bond", 0, 0);
+    if (s.exclusive && (bond || cfg.use_bonding || !cfg.use_ctp || !HS_RAW(cfg) || cfg.cmd != PERFTEST_READ_BW))
+        fail("exclusive_device", 0, 0);
     if (cfg.use_huge_page != !!huge ||
         (huge && cfg.huge_page != (huge == 2 ? UB_HUGE_PAGE_SIZE_2MB :
                                    huge == 512 ? UB_HUGE_PAGE_SIZE_ANY : UB_HUGE_PAGE_SIZE_1GB)))
         fail("huge_config", 0, 0);
     const char *level = getenv("HS_LEVEL");
-    s.bond = bond ? (unsigned)cfg.aggr_mode + 1 : 0;
-    if (bond && cfg.aggr_mode == BONDP_BONDING_MODE_STANDALONE) {
+    s.bond = bond ? (unsigned)HS_BOND_MODE(cfg) + 1 : 0;
+    if (bond && HS_BOND_MODE(cfg) == BONDP_BONDING_MODE_STANDALONE) {
         if (level && strcmp(level, "iodie")) fail("bond_level", 0, 0);
         s.level = "iodie";
-    } else if (bond && cfg.aggr_mode == BONDP_BONDING_MODE_BALANCE) {
+    } else if (bond && HS_BOND_MODE(cfg) == BONDP_BONDING_MODE_BALANCE) {
         s.level = level ? level : "iodie";
         if (strcmp(s.level, "port") && strcmp(s.level, "iodie")) fail("bond_level", 0, 0);
     } else if (level || (!bond && getenv("HS_MIN_ACTIVE"))) fail("bond_level", 0, 0);
@@ -1237,8 +1445,8 @@ int main(int argc, char **argv)
     s.chain = cfg.jfs_post_list;
     s.steps = (unsigned)cfg.iters;
     if (establish_connection(&cfg) || check_remote_cfg(&cfg) || create_ctx(&ctx, &cfg)) fail("setup", 0, 0);
-    fd = cfg.comm.sock_fd[0];
-    issuer = cfg.comm.server_ip != NULL;
+    fd = HS_CONTROL(cfg);
+    issuer = HS_TARGET(cfg) != NULL;
     if (!ctx.urma_ctx || !ctx.urma_ctx->dev || strcmp(cfg.dev_name, ctx.urma_ctx->dev->name)) fail("device", 0, 0);
     if (!ctx.jetty || !ctx.jetty[0] || !ctx.jfc_s || !ctx.jfc_s[0] || !ctx.local_buf || !ctx.local_buf[0] ||
         !ctx.remote_seg || !ctx.import_tseg || !ctx.import_tseg[0] || !ctx.import_tjetty || !ctx.import_tjetty[0] ||
@@ -1250,6 +1458,7 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < s.jettys; ++i) {
         if (!ctx.jetty[i] || !ctx.jfc_s[i] || !ctx.import_tjetty[i]) fail("resources", 0, i);
         const urma_jfs_cfg_t *sq = &ctx.jetty[i]->jetty_cfg.jfs_cfg;
+        if (s.exclusive && (sq->flag.bs.outorder_comp || sq->flag.bs.multi_path)) fail("exclusive_sq", 0, i);
         if (sq->jfc != ctx.jfc_s[i] || sq->depth != j->depth || sq->jfc->jfc_cfg.depth != j->jfc->jfc_cfg.depth ||
             sq->depth < s.depth / s.jettys || sq->jfc->jfc_cfg.depth < s.depth / s.jettys ||
             sq->max_sge != j->max_sge || sq->max_rsge != j->max_rsge || sq->trans_mode != URMA_TM_RM ||
@@ -1269,9 +1478,9 @@ int main(int argc, char **argv)
     s.jfs = j->depth;
     s.jfc = j->jfc->jfc_cfg.depth;
     s.lock_free = j->flag.bs.lock_free;
-    printf("SPARSE_CONFIG ctp=%u priority=%u multi_path=%u jfs=%u jfc=%u max_sge=%u max_rsge=%u "
+    printf("SPARSE_CONFIG pt_version=%u ctp=%u priority=%u multi_path=%u jfs=%u jfc=%u max_sge=%u max_rsge=%u "
            "bond_mode=%s level=%s enabled_ports=%u active_ports=%u lock_free=%u\n",
-           cfg.use_ctp, j->priority, j->flag.bs.multi_path, s.jfs, s.jfc, j->max_sge, j->max_rsge,
+           HS_PT_VERSION, cfg.use_ctp, j->priority, j->flag.bs.multi_path, s.jfs, s.jfc, j->max_sge, j->max_rsge,
            bond_name(&s), s.level, s.enabled, s.active, s.lock_free);
     size_t pool = cfg.size;
 #else
@@ -1291,6 +1500,7 @@ int main(int argc, char **argv)
     s.nwr = s.gap ? 4224 : (s.rows + s.group - 1) / s.group;
     if (s.depth % s.jettys || s.depth / s.jettys < s.chain || (s.nwr + s.chain - 1) / s.chain < s.jettys)
         fail("shards", 0, s.jettys);
+    check_group(&s);
     s.wire_rows = s.gap ? 12160 : s.rows;
     int source = issuer == (int)s.write;
     size_t source_limit = slots && s.reuse ? (source ? ctx.buf_len : ctx.remote_seg[0].len) : pool;
@@ -1304,7 +1514,7 @@ int main(int argc, char **argv)
     if (s.slots < s.rows || (size_t)s.slots * s.stride > source_limit) fail("working_set", 0, 0);
     negotiate(fd, s);
     char layout[64];
-    snprintf(layout, sizeof(layout), "SP7-%07u-%u-%u-%010u", s.stride, dispatch, memory, s.seed);
+    snprintf(layout, sizeof(layout), "SP8-%07u-%u-%u-%010u", s.stride, dispatch, memory, s.seed);
     gate(fd, layout);
     if (memory) report_memory(&s, &ctx, source, huge, dispatch && issuer);
     run(&ctx, &s, fd, issuer);

@@ -74,7 +74,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 <main><nav aria-label="章节"><a class="section" href="#pd-results-0">最新大批量测试与配套代码</a><a class="section" href="#pd-results-1">前期双机分层时延</a><a class="section" href="#pd-results-2">上轮常驻索引正式结果</a><a class="section" href="#pd-results-3">历史自适应流水 512 周期</a><a class="section" href="#pd-results-4">上轮常驻索引与 667 µs 的来源</a><a class="section" href="#pd-results-5">旧版回放的实验边界</a><a class="section" href="#pd-results-6">1　早期 NR 现场已测到什么</a><a class="section" href="#pd-results-7">2　原生读取与调度配置</a><a class="section" href="#pd-results-8">3　版本与本地验证</a><a class="section" href="#pd-results-9">4　前版 P/D 单页验证基线</a></nav><article><section id="pd-results"><h1>NR 现场结果复核与 P/D 版本验收</h1>
 <p>配套版本已更新。历史测量沿用各表当时的版本。新增配置、指标和本地测试见高并发读取与带宽。</p>
 <h2 id="pd-results-0">最新大批量测试与配套代码</h2>
-<p>BW2 归档复核分离有效行、间隙字节和活跃时间。BW4 计划生成和读取策略包含两版开发机数据。已复核BW4与BW5 双机归档。BW6 的逐窗回放与本轮 BW7 连续发流共同构成下一轮实验。已核对KVAF 的队列、发布与完成。最近一次双机记录仍为 BW5，新增开发机验证和未测项见 BW7。执行现场指南 2H。</p>
+<p>BW2 归档复核分离有效行、间隙字节和活跃时间。BW4 计划生成和读取策略包含两版开发机数据。已复核BW4与BW5 双机归档。BW6 的逐窗回放与BW7 连续发流用于复现基线。已核对KVAF 的队列、发布与完成。最近一次双机性能记录仍为 BW5。最新 <code>ubctl ls</code> 确认 worker1 本端四口 up，<code>urma_admin show topo</code> 也显示四个源端口和八条同号端口关联。两份输出均未记录 BW5 实际使用的口对或四口共同流量。见BW8 队列试验、端口核验及现场指南 2I。</p>
 <h2 id="pd-results-1">前期双机分层时延</h2>
 <p>交错页与按链完成 复核 <code>delivery-b089-c0ae.log</code>。代理 4×64 的 indexed 原生页+模式 0 对交错页+模式 2，p50 下降 42.7% / 44.6%。新模式 3、写端净收益和 10 GiB 容量仍需现场。配套提交见第 3 节。</p>
 <h2 id="pd-results-2">上轮常驻索引正式结果</h2>

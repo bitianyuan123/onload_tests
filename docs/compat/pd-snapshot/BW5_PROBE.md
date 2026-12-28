@@ -1,4 +1,14 @@
-# BW5 / BW6 / BW7　原生 URMA 离散行基准
+# BW5 / BW6 / BW7 / BW8　原生 URMA 离散行基准
+
+## BW8 独占 SQ
+
+按[现场步骤 2I](../native-read/field.md)执行。[端口核验](../native-read/bw8-ports.md)通过双端逐口字节确认分流。[发送与完成](../native-read/bw8-design.md)列出各统计口径。仅在匹配的[私有 provider](../native-read/bw8-provider.md)中启用预构造。
+
+- `bw6_matrix.py --case sq` 限裸 UDMA CTP、RM、固定单源单目的 READ、独立 JFC，自动使用 `--exclusive --stream`。两端同版，先 B 再 A。
+- `--db-group D` 让每条 SQ 的 D 条逻辑链共用一次提交。普通 API 预连 next，模板组一次写入 SQ。逻辑链数 posts 与实际调用 submit_calls 分列。不得用普通 API 调用次数冒充物理门铃数。
+- `--order-group K` 和 `--cqe-group K` 互斥。前者有序逐项通知，后者只请求每 K 链的组尾成功通知。参数按每 SQ、每子批计算。后者没有逐项状态。
+- `--private-provider` 测同版私有库的普通路径，`--wqe-replay` 隐含前者。仅 A 的本地配置增加 bw8_provider 目录。B 不装。未命中预编码入口会拒收。用于固定数据合成实验，禁止用于生产。
+- `bw7_abba.py` 新增 wqe_replay、order_group、notification、db_group 等配对因素。notification 要求同样的 K，只切换有序逐项与组尾。BW8 保留对 BW5–7 旧格式的离线复算。
 
 ## BW7 连续发流
 

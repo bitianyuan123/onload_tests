@@ -42,30 +42,46 @@ def address(text):
         return None
 
 
+UDMA_NAME = r"udma(?:\d+|c\d+d\d+e\d+)"
+
+
 def parse_topo(text, eids):
     nodes = re.findall(r"show node (\d+) topo info", text, flags=re.I)
     check(len(nodes) <= 1, "expected one local topology map")
     result = dict(node=int(nodes[0]) if nodes else None, links=[], bonds=[])
-    die = port = ue = bond = None
+    pattern = re.compile(
+        r"\bIODie\s+(\d+)\s*:|\bPort\s+(\d+)\s*:\s*(Not\s+connected)?|"
+        r"\bConnected\s+to\s+(?:Node\s+(\d+),\s*)?IODie\s+(\d+),\s*Port\s+(\d+)", re.I)
+    die = port = None
+    for m in pattern.finditer(re.split(r"\bDev\s+\d+", text, maxsplit=1)[0]):
+        if m[1]:
+            die, port = int(m[1]), None
+        elif m[2]:
+            port = None if m[3] else int(m[2])
+        elif die is not None and port is not None:
+            result["links"].append(dict(local=[die, port], peer_node=int(m[4]) if m[4] else None,
+                                        peer=[int(m[5]), int(m[6])]))
+    ue = bond = None
+    primary = False
     for line in map(str.strip, text.splitlines()):
-        if m := re.fullmatch(r"IODie (\d+):", line):
-            die = int(m[1])
-            port = None
-        elif m := re.fullmatch(r"(?:Port (\d+): )?Connected to (?:Node (\d+), )?IODie (\d+), Port (\d+)", line):
-            if m[1]:
-                port = int(m[1])
-            if die is not None and port is not None:
-                result["links"].append(dict(local=[die, port], peer_node=int(m[2]) if m[2] else None,
-                                            peer=[int(m[3]), int(m[4])]))
-        elif m := re.match(r"Dev (\d+)(?: \((bonding_dev_\d+)\))?:", line):
+        if m := re.match(r"Dev (\d+)(?: \((bonding_dev_\d+)\))?:", line):
             bond = dict(index=int(m[1]), name=m[2], members=[])
             result["bonds"].append(bond)
-            die = port = ue = None
-        elif bond is not None and (m := re.fullmatch(r"UE (\d+)(?: \((udma\d+)\))?:", line)):
+            ue = None
+            primary = False
+        elif bond is not None and (m := re.fullmatch(rf"UE (\d+)(?: \(({UDMA_NAME})\))?:", line)):
             ue = dict(index=int(m[1]), device=m[2], ports={})
             bond["members"].append(ue)
+            primary = False
         elif ue is not None:
-            if m := re.fullmatch(r"(Chip|Die) id: (\d+)", line):
+            if line == "Primary eid:":
+                primary = True
+            elif primary and address(line):
+                ue["primary_candidates"] = eids.get(address(line), [])
+                primary = False
+            elif line == "Port eid:":
+                primary = False
+            elif m := re.fullmatch(r"(Chip|Die) id: (\d+)", line):
                 ue[m[1].lower()] = int(m[2])
             elif m := re.fullmatch(r"Port (\d+): ([\da-fA-F:.]+)", line):
                 key = address(m[2])
@@ -87,13 +103,13 @@ def locality(d):
     return None
 
 
-def inventory(root, admin=None):
+def inventory(root, admin=None, topology_text=None):
     sysfs = root / "sys/class"
     entries = {}
     eids = {}
     for name in ("ubcore", "uburma"):
         for d in sorted((sysfs / name).glob("*")):
-            if d.name in entries or not re.fullmatch(r"udma\d+|bonding_dev_\d+", d.name):
+            if not re.fullmatch(rf"{UDMA_NAME}|bonding_dev_\d+", d.name):
                 continue
             fields = ("max_jfs_depth", "max_jfc_depth", "max_jfs_sge", "max_jfs_rsge", "max_jfr_sge",
                       "max_jetty", "max_read_size", "max_write_size", "port_count", "transport_type")
@@ -110,13 +126,26 @@ def inventory(root, admin=None):
                 if key:
                     idx = int(re.search(r"eid(\d+)", str(eid.relative_to(d)))[1])
                     valid.append(idx)
-                    eids.setdefault(key, []).append([d.name, idx])
+                    if [d.name, idx] not in eids.setdefault(key, []):
+                        eids[key].append([d.name, idx])
+            old = entries.get(d.name, {})
+            valid.extend(old.get("eid_indexes", []))
+            for k, v in old.get("capabilities", {}).items():
+                if caps[k] is None:
+                    caps[k] = v
+            for name, values in old.get("ports", {}).items():
+                for k, v in values.items():
+                    if ports.setdefault(name, {}).get(k) is None:
+                        ports[name][k] = v
+            numa = locality(d)
             entries[d.name] = dict(kind="logical" if d.name.startswith("bond") else "candidate",
-                                   numa=locality(d), access_node=(root / "dev/uburma" / d.name).exists(),
+                                   numa=old.get("numa") if numa is None else numa, access_node=(root / "dev/uburma" / d.name).exists(),
                                    eid_indexes=sorted(set(valid)), ports=ports, capabilities=caps)
     fwctl = sorted(d.name for d in (root / "dev/fwctl").glob("fwctl*") if re.fullmatch(r"fwctl\d+", d.name))
     result = dict(devices=entries, fwctl=fwctl)
-    if admin:
+    if topology_text is not None:
+        result["topology"] = parse_topo(topology_text, eids)
+    elif admin:
         try:
             result["topology"] = parse_topo(command(admin, "show", "topo"), eids)
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -158,7 +187,7 @@ def pair(a, b):
 
 
 def admin_packets(device, direction):
-    check(re.fullmatch(r"udma\d+", device), "use a physical udma device for packet evidence")
+    check(re.fullmatch(UDMA_NAME, device), "use a physical udma device for packet evidence")
     report = command("urma_admin", "show_stats", "--dev", device, "--resource_type", "8", "--key", "0")
     matches = re.findall(r"^\s*" + direction + r"_pkt\s*:\s*(\d+)\s*$", report, flags=re.M)
     check(len(matches) == 1, "missing or ambiguous device packet counter")

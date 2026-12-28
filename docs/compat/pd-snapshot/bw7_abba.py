@@ -9,7 +9,7 @@ from bw5_native import check
 from bw6_evidence import collect
 
 FACTORS = ("stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
-           "dest_huge_mib","depth","chain","poll","lock_free","backoff","group")
+           "dest_huge_mib","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
 
 
 def analyze(rows, factor):
@@ -23,7 +23,13 @@ def analyze(rows, factor):
         check(trial not in trials, "repeated trial")
         trials.append(trial)
         arm = "ABBA"[i%4]
-        value = cfg.pop(factor)
+        if factor == "notification":
+            order, tail = cfg.pop("order_group"), cfg.pop("cqe_group")
+            check(bool(order) != bool(tail), "compare ordered all-signaled to ordered tail")
+            cfg["ordered_chains"] = order or tail
+            value = "tail" if tail else "each"
+        else:
+            value = cfg.pop(factor)
         check(settings.setdefault(arm,value) == value, "changed treatment")
         clocks = row["A" if cfg["op"] == "read" else "B"]["results"]
         check(min(r["begin_monotonic_ns"] for r in clocks) > end, "overlapping or out-of-order trials")
@@ -40,7 +46,9 @@ def analyze(rows, factor):
                     backing = None
                 queues = (result.get("jfs_depth"),result.get("jfc_depth"))
                 caps.append((result["actual_priority"],result["active_ports"],result["enabled_ports"],backing,queues))
-            actual[side] = peer["binary_sha256"], caps
+            check(not cfg.get("private_provider") or side != "A" or peer.get("private_build"),
+                  "private provider not identified")
+            actual[side] = peer["binary_sha256"], caps, peer.get("private_build")
         check(fixed.setdefault("capture",(cfg,actual)) == (cfg,actual), "different build, workload, or endpoint")
         agg = row["aggregate"]
         if i%4 == 0:
@@ -48,6 +56,9 @@ def analyze(rows, factor):
         samples[arm].append(dict(trial=trial,GBps=agg["series_GBps"],cpu_ns_wr=agg["cpu_ns_per_wr"],
                                  wr_mps=agg["series_million_wrs_per_second"],duty=agg["duty"],
                                  lane_fraction=agg["lane_overlap_fraction"],crossings=agg.get("min_crossing_fraction")))
+        if cfg.get("exclusive"):
+            samples[arm][-1].update(cr=agg["observed_cr"],inferred=agg["inferred_wrs"],
+                                    doorbells=agg.get("timed_template_doorbells"))
         if i%4 == 3:
             ratios = {key:sum(s[key] for s in samples["B"])/sum(s[key] for s in samples["A"])
                       for key in ("GBps","cpu_ns_wr","wr_mps")}
