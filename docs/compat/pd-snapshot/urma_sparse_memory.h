@@ -1,5 +1,95 @@
 // SPDX-License-Identifier: Apache-2.0
 // Report the first timed plan in units of host VM pages. Never log buffer addresses.
+#include <sys/syscall.h>
+#include <linux/mempolicy.h>
+
+static struct {
+    int cpu, target;
+    size_t page, pages;
+    uint64_t prepare_ns;
+} placement;
+
+void sparse_place_buffer(void *base, uint64_t length)
+{
+    if (!getenv("HS_PLACE_CPU")) {
+        if (getenv("HS_NUMA_NODE")) fail("HS_PLACE_CPU", 0, 0);
+        return;
+    }
+    uint64_t start = tick(CLOCK_MONOTONIC);
+    long page = sysconf(_SC_PAGESIZE);
+    if (placement.page || page <= 0 || !length || length > (16ULL << 30) || (uintptr_t)base % page)
+        fail("placement_range", 0, 0);
+    placement.cpu = (int)option("HS_PLACE_CPU", 0, 0, CPU_SETSIZE - 1);
+    placement.target = getenv("HS_NUMA_NODE") ? (int)option("HS_NUMA_NODE", 0, 0, 1023) : -1;
+    placement.page = page;
+    placement.pages = (length + page - 1) / page;
+    cpu_set_t previous, first;
+    if (sched_getaffinity(0, sizeof(previous), &previous) || !CPU_ISSET(placement.cpu, &previous))
+        fail("placement_cpu", 0, placement.cpu);
+    CPU_ZERO(&first);
+    CPU_SET(placement.cpu, &first);
+    if (sched_setaffinity(0, sizeof(first), &first) || sched_getcpu() != placement.cpu)
+        fail("placement_pin", 0, placement.cpu);
+    if (placement.target >= 0) {
+        enum { BITS = sizeof(unsigned long) * CHAR_BIT };
+        unsigned long nodes[1024 / BITS] = {0};
+        nodes[placement.target / BITS] = 1UL << (placement.target % BITS);
+        if (length % page) fail("bind_alignment", 0, page);
+        if (syscall(SYS_mbind, base, length, MPOL_BIND, nodes, sizeof(nodes) * CHAR_BIT + 1, 0))
+            fail("mbind", 0, errno);
+    }
+    for (size_t i = 0; i < length; i += page) ((volatile unsigned char *)base)[i] = 0;
+    if (sched_setaffinity(0, sizeof(previous), &previous)) fail("placement_restore", 0, errno);
+    placement.prepare_ns = tick(CLOCK_MONOTONIC) - start;
+}
+
+// Query only. Never migrate or rebind memory once it has been registered.
+static int observed_node(uintptr_t base, int *error)
+{
+    int node = -1;
+    for (size_t off = 0; off < placement.pages;) {
+        void *addresses[512];
+        int status[512];
+        unsigned n = placement.pages - off > 512 ? 512 : (unsigned)(placement.pages - off);
+        for (unsigned i = 0; i < n; ++i) addresses[i] = (void *)(base + (off + i) * placement.page);
+        long rc = syscall(SYS_move_pages, 0, (unsigned long)n, addresses, NULL, status, 0);
+        if (rc) {
+            *error = rc < 0 ? errno : EIO;
+            return -1;
+        }
+        for (unsigned i = 0; i < n; ++i) {
+            if (status[i] < 0) {
+                *error = -status[i];
+                return -1;
+            }
+            if (node == -1) node = status[i];
+            if (node != status[i]) node = -2;
+        }
+        off += n;
+    }
+    return node;
+}
+
+static void report_placement(uintptr_t base)
+{
+    if (!placement.page) return;
+    int error = 0, node = observed_node(base, &error);
+    if (placement.target >= 0 && node != placement.target)
+        fail("numa_residency", 0, error ? error : node);
+    printf(",\"placement\":{\"mode\":\"%s\",\"cpu\":%d,\"target_node\":%d,\"observed_node\":%d,"
+           "\"page_bytes\":%zu,\"pages\":%zu,\"prepare_ns\":%" PRIu64 ",\"query_errno\":%d,\"cpus\":[",
+           placement.target < 0 ? "first-touch" : "bind", placement.cpu, placement.target, node,
+           placement.page, placement.pages, placement.prepare_ns, error);
+    const char *cpus = getenv("HS_CPUS");
+    if (cpus) {
+        if (!*cpus || strspn(cpus, "0123456789,") != strlen(cpus)) fail("HS_CPUS", 0, 0);
+        fputs(cpus, stdout);
+    } else {
+        printf("%d", placement.cpu);
+    }
+    fputs("]}", stdout);
+}
+
 typedef struct {
     unsigned kernel_kib, mmu_kib, hugetlb;
     uint64_t anon_huge_kib;
@@ -64,9 +154,13 @@ static void report_memory(const shape *s, perftest_context_t *ctx, int source, u
     }
     printf("SPARSE_MEMORY {\"role\":\"%s\",\"dispatch\":%u,\"slots\":%u,\"stride\":%u,"
            "\"seed\":%u,\"region_bytes\":%zu,\"buffer_bytes\":%" PRIu64 ",\"kernel_kib\":%u,\"mmu_kib\":%u,"
-           "\"hugetlb\":%u,\"vma_anon_huge_kib\":%" PRIu64 ",\"plan_pages\":%zu,\"page_crossings\":%zu}\n",
+           "\"hugetlb\":%u,\"vma_anon_huge_kib\":%" PRIu64 ",\"plan_pages\":%zu,\"page_crossings\":%zu",
            source ? "source" : "destination", dispatch, s->slots, s->stride, s->seed, region, (uint64_t)ctx->buf_len,
            info.kernel_kib, info.mmu_kib, info.hugetlb, info.anon_huge_kib, count, crossings);
+    const char *orders[] = {"input", "sorted", "mapped"};
+    printf(",\"source_order\":\"%s\"", orders[s->source_order]);
+    report_placement(base);
+    puts("}");
     free(bitmap);
     free(pos);
 }

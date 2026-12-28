@@ -1,6 +1,8 @@
 # P/D 交接的验证工具
 
-从 [BW8 设计](../native-read/bw8-design.md)、[双机端口校准](../native-read/bw8-ports.md)、[隔离 provider](../native-read/bw8-provider.md)和[现场任务 2I](../native-read/field.md)开始。仅专用裸口基准可使用固定 WQE 与组尾通知。现场只测 DS B089。
+[电组网 BW8 复核](../native-read/bw9-results.md) · [BW9 实现](../native-read/bw9-design.md) · [两套环境共同协议](../native-read/bw9-common.md) · [电组网任务](../native-read/bw9-electric.md) · [光组网任务](../native-read/bw9-optical.md)
+
+上一轮见 [BW8 设计](../native-read/bw8-design.md)、[双机端口校准](../native-read/bw8-ports.md)、[隔离 provider](../native-read/bw8-provider.md)和[现场任务 2I](../native-read/field.md)开始。仅专用裸口基准可使用固定 WQE 与组尾通知。现场只测 DS B089。
 
 前轮参考 [BW7 连续发流](../native-read/bw7-design.md)、[KVAF 证据](../native-read/bw7-kvaf.md) 和 [现场任务 2H](../native-read/field.md)。原生配对使用 bw7_abba.py，DS 的 WR_TEMPLATE 使用 bw6_abba.py。
 

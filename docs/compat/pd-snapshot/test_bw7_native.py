@@ -38,7 +38,7 @@ class Controls(unittest.TestCase):
         for args in (["--stream"],["--source-seed","5"],["--source-stride","584"],["--dispatch","provider"],
                      ["--stream","--burst","2","--dispatch","provider","--provider-perf"],
                      ["--stream","--burst","2","--dispatch","provider","--route","iodie","--paths","b"],
-                     ["--issuers","1","--jettys","2"],["--pattern","packed","--source-stride","600"],
+                     ["--issuers","4","--jettys","2"],["--pattern","packed","--source-stride","600"],
                      ["--pattern","strided","--source-slots","9000"],["--pattern","strided","--source-stride","64"],
                      ["--stream","--burst","2","--issuers","3","--jettys","4"],
                      ["--tool","perftest","--memory"],["--source-huge-mib","512","--side","B"]):

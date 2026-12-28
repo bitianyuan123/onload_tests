@@ -8,7 +8,7 @@ from statistics import median
 from bw5_native import check
 from bw6_evidence import collect
 
-FACTORS = ("stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
+FACTORS = ("source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
            "dest_huge_mib","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
 
 
@@ -23,7 +23,15 @@ def analyze(rows, factor):
         check(trial not in trials, "repeated trial")
         trials.append(trial)
         arm = "ABBA"[i%4]
-        if factor == "notification":
+        node_side = {"source_node":"B","dest_node":"A"}.get(factor)
+        if node_side:
+            check(cfg.get("placement") == "bind", "NUMA controls require verified binding on both hosts")
+            value = [r["memory"]["placement"]["observed_node"] for r in row[node_side]["results"]]
+        elif factor == "source_order":
+            check(cfg["op"] == "read" and cfg["pattern"] == "strided" and cfg["source_seed"],
+                  "compare the same seeded READ set")
+            value = cfg.pop(factor, "input")
+        elif factor == "notification":
             order, tail = cfg.pop("order_group"), cfg.pop("cqe_group")
             check(bool(order) != bool(tail), "compare ordered all-signaled to ordered tail")
             cfg["ordered_chains"] = order or tail
@@ -45,7 +53,19 @@ def analyze(rows, factor):
                     check(fixed.setdefault((arm,side),backing) == backing, "backing changed within arm")
                     backing = None
                 queues = (result.get("jfs_depth"),result.get("jfc_depth"))
-                caps.append((result["actual_priority"],result["active_ports"],result["enabled_ports"],backing,queues))
+                locality = None
+                if cfg.get("placement") in ("bind","first-touch"):
+                    place = mem["placement"]
+                    check(place["mode"] == cfg["placement"], "inconsistent placement")
+                    if place["mode"] == "bind":
+                        check(place["target_node"] == place["observed_node"] >= 0 and not place["query_errno"],
+                              "unverified NUMA placement")
+                    cpus = place["cpus"]
+                    if factor == "issuers":
+                        check(fixed.setdefault((arm,side,len(caps)),cpus) == cpus, "issuer CPUs changed within arm")
+                        cpus = cpus[:1]
+                    locality = (cpus, None if node_side == side else place["observed_node"], place["query_errno"])
+                caps.append((result["actual_priority"],result["active_ports"],result["enabled_ports"],backing,queues,locality))
             check(not cfg.get("private_provider") or side != "A" or peer.get("private_build"),
                   "private provider not identified")
             actual[side] = peer["binary_sha256"], caps, peer.get("private_build")

@@ -1,5 +1,7 @@
 # NR 现场结果复核与 P/D 版本验收
 
+[电组网 BW8 复核](bw9-results.md) · [BW9 实现](bw9-design.md) · [两套环境共同协议](bw9-common.md) · [电组网任务](bw9-electric.md) · [光组网任务](bw9-optical.md)
+
 配套版本已更新。历史测量沿用各表当时的版本。新增配置、指标和本地测试见[高并发读取与带宽](pd-bandwidth.md)。
 
 ## 最新大批量测试与配套代码
@@ -155,21 +157,21 @@ flowchart TB
 | 设备映射 | 保留原 64 MiB 预算，`HISPARSE_DS_MAP_STRIDE_BYTES` 可改变单次注册覆盖范围，默认为 64 KiB 或更大的 OS 页。首次触及注册，之后命中复用 | `read_ds_map_register_ns` 包含在 prepare 内。关注 registrations、hits、evictions、fallback 及 pin 峰值。CUDA 不保证首批免注册 |
 | URMA 原池 | B 必须预注册。`DS_NATIVE_READ_REQUIRE_REGISTERED=1` 要求发起方已经注册对应目的段，未注册就拒绝。默认 0 可走原来的首次注册 | 查看首次和稳态注册、fallback、源与目标内存段身份。直读目标仍是主机窗口，后续 GPU 消费 mapped 内存，本轮没有 RH2D 直写 HBM |
 | 地址计划 | 保持会话锁保护，复用同键查找，借用只读授权，避免每区间复制实例字符串和 protobuf | `intervals`、冷键数、BIND 和查表 CPU 时间 |
-| 链与多路 | `DS_NATIVE_READ_CHAIN=1..32`，`DS_NATIVE_READ_PIPELINE=1..64`。默认 32 和 1。深度大于 1 时默认逐链补发，REFILL=0 恢复整波等待 | `posts/wrs`、`post_ns`、`wait_ns`、实际各端口计数。多条链不保证多口参与 |
+| 链与多路 | `DS_NATIVE_READ_CHAIN=1..128`，`DS_NATIVE_READ_PIPELINE=1..64`。默认 32 和 1。深度大于 1 时默认逐链补发，REFILL=0 恢复整波等待 | `posts/wrs`、`post_ns`、`wait_ns`、实际各端口计数。多条链不保证多口参与 |
 | SGE | `DS_NATIVE_READ_DST_SGE=1..6`，默认 1。实测目标 provider 的 READ 只编码首个远端源 SGE，连续同段源可散布到多个目的，跨空洞继续拆 WR | `dst_sges/wrs`、字节与原计划一致。目的原本连续时可能已合并，开大上限不能保证收益 |
-| CQE | `DS_NATIVE_READ_GROUP_WAIT=1` 默认开启。每个 WR 保留独立事件与完成检查。32 位完成位和 32 位错误位在一个原子字中更新，最后一个完成唤醒整组。错误、超时和部分提交回到逐项核查 | `completion_groups`、`wrs==completed`、唤醒次数、单批 p99。减少软件等待次数，不改变硬件 CQE 数量 |
+| CQE | `DS_NATIVE_READ_GROUP_WAIT=1` 默认开启。每个 WR 保留独立事件与完成检查。最多 32 个完成位与失败状态按段原子更新，长链汇合至多四段后唤醒整组。错误、超时和部分提交回到逐项核查 | `completion_groups`、`wrs==completed`、唤醒次数、单批 p99。减少软件等待次数，不改变硬件 CQE 数量 |
 | 写回 | 新页归 D。继承尾页首次追加可指定 `base_store`。索引页按块批量写或多层流水。可选异步封页仍要排空后公布 | 首次 CoW、非边界 mirror、封页、交接末端、回收分别计时。未写完的页不可作为完整公共前缀 |
 
 上述控制项在发起 READ 的进程中读取。改代理路径时重启隔离 A Worker，改直读时重新启动 D 进程，不能只修改控制脚本的 shell 变量就宣称已切换。组完成用原子位图，事件槽索引按组加锁，额度和活动计数另外维护。真实 ARMv9 上须验证 cache line 争用和调度延迟，当前没有绑核收益证据。
 
 ## 3　版本与本地验证
 
-当前配套版本支持[端口 EID、整行分片和批量派发](bw-streams.md)，保留[双机拓扑、跨设备并行与 CQ 轮询](bw-control.md)，沿用[单批多队列与大页](pd-jetty.md)，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 `7a235807c`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新现场带宽见[BW5 复核](bw5-results.md)，后续测量见[BW7 设计](bw7-design.md)，此前数据见 [双机与开发机复测](pd-c0ae-results.md)。
+当前配套版本支持[端口 EID、整行分片和批量派发](bw-streams.md)，保留[双机拓扑、跨设备并行与 CQ 轮询](bw-control.md)，沿用[单批多队列与大页](pd-jetty.md)，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 `7a235807c`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新现场带宽见[电组网 BW8 复核](bw9-results.md)，后续测量见[BW9 设计](bw9-design.md)，此前数据见 [双机与开发机复测](pd-c0ae-results.md)。
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `d3cc509f0191` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `769add406e5a` | 开发机兼容验证，基于上游 `7a235807c` |
+| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `d81f5533eca9` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `c3320b6a52b0` | 开发机兼容验证，基于上游 `7a235807c` |
 | vLLM | `codex/hisparse-extent-lease` | `0cff5c44bcd8` | 联合页源与调度 |
 | SGLang | `codex/hisparse-extent-lease` | `1d941164d002` | 常规 DSA 与私有 C4 |
 | hisparse-lab | `codex/hisparse-native-read` | `c305714a1ea6` | 缺行快照、按步核验和配对回放 |

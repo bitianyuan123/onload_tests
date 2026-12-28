@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // RAM transport with LIFO completions for the B089 sparse transfer probe.
-static unsigned char local_buf[256 << 20], peer_buf[256 << 20];
+static unsigned char local_buf[256 << 20] __attribute__((aligned(65536))), peer_buf[256 << 20];
 static const char *fault;
 static unsigned last_timed;
 static int rolling, check_rotation;
@@ -91,6 +91,8 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
             fail("sg_shape", 0, k);
         urma_sge_t *many = read ? w->rw.dst.sge : w->rw.src.sge;
         urma_sge_t *one = read ? w->rw.src.sge : w->rw.dst.sge;
+        if (s->source_order && w->next && one->addr >= w->next->rw.src.sge[0].addr)
+            fail("unsorted_source", 0, k);
         size_t off = 0;
         for (unsigned i = 0; i < (read ? w->rw.dst.num_sge : w->rw.src.num_sge); ++i) {
             unsigned char *a = (unsigned char *)(uintptr_t)one->addr + off;

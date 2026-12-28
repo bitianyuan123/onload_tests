@@ -24,6 +24,7 @@
 #include "perftest_resources.h"
 #include "bw8_perftest.h"
 #include "bw8_provider.h"
+#include "bw9_barrier.h"
 
 #ifdef SPARSE_FAKE
 #define HS_BACKEND "cpu_mock"
@@ -35,7 +36,7 @@ enum { MAX_ROWS = 65536, MAX_WINDOW = 262144, MAX_PAGES = 4096, WARM = 4,
        MAX_STEPS = 4096, GUARD = 64, POLL = 64, MAX_CHAIN = 256, MAX_SQ = 8 };
 typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
-    unsigned stream, issuers, seed;
+    unsigned stream, issuers, seed, source_order;
     unsigned exclusive, cqe_group, order_group, wqe_replay, db_group;
     unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse, replay, backoff;
     unsigned jfs, jfc, lock_free, enabled, active, nwr, wire_rows, trial, bond, jettys;
@@ -385,7 +386,7 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
     urma_jfc_t *jfc = l->ctx->jfc_s[l->rank];
     const unsigned local_id = jetty->jetty_id.id;
     unsigned char *seen = l->seen;
-    if (!stream) memset(seen, 0, count);
+    if (!stream && (!resume || !resume->issued)) memset(seen, 0, count);
     unsigned issued = 0, done = 0, boundary = l->span, pos = l->first, delay = 0;
     const int replay = s->replay && step >= WARM && step < WARM + s->steps;
     urma_cr_t cr[POLL];
@@ -552,7 +553,7 @@ static void run_issuer(lane *leader, unsigned step)
     const shape *s = leader->s;
     lane *lanes = leader - leader->rank;
     const unsigned k = s->issuers;
-    if (k == s->jettys || !s->stream || step != WARM) {
+    if (k == s->jettys || step < WARM || step >= WARM + s->steps) {
         for (unsigned i = leader->rank; i < s->jettys; i += k) {
             lanes[i].x = (sample){0};
             transfer(&lanes[i], step, &lanes[i].x);
@@ -576,7 +577,7 @@ static void run_issuer(lane *leader, unsigned step)
         for (unsigned i = leader->rank; i < s->jettys; i += k) {
             lane *l = lanes + i;
             sample *x = &l->x;
-            unsigned goal = l->span * s->burst * s->steps;
+            unsigned goal = l->span * s->burst * rounds(s, step);
             if (x->completed == goal) continue;
             unsigned before = x->completed;
             drive(l, step, x, &state[i]);
@@ -632,7 +633,7 @@ static void start_pool(lane *lanes, pthread_barrier_t *gate, const shape *s, per
     if (cpus && sched_getaffinity(0, sizeof(allowed), &allowed)) fail("affinity", 0, errno);
     if (!n || n > MAX_SQ || chains < n || s->depth % n || s->depth / n < s->chain)
         fail("shards", 0, n);
-    if (!k || k > n || n % k || (k != n && !s->stream)) fail("HS_ISSUERS", 0, k);
+    if (!k || k > n || n % k) fail("HS_ISSUERS", 0, k);
     if (k > 1 && pthread_barrier_init(gate, NULL, k)) fail("barrier_init", 0, k);
     for (unsigned i = 0; i < n; ++i) {
         unsigned first = (chains * i / n) * s->chain;
@@ -802,7 +803,7 @@ static void dispatch(lane *lanes, unsigned step, sample *x)
         }
         x->overlap_ns = first_done > latest ? first_done - latest : 0;
         x->dispatch_ns = x->elapsed - (last_done - earliest);
-        if (lanes->s->stream && step == WARM) {
+        if ((lanes->s->stream || k < n) && step >= WARM && step < WARM + lanes->s->steps) {
             uint64_t last_start = 0, first_stop = end;
             x->cpu = 0;
             for (unsigned i = 0; i < k; ++i) {
@@ -924,8 +925,19 @@ static void fill_source(const shape *s, unsigned char *base, size_t n)
 
 static void prepare(perftest_context_t *c, const shape *s, plan *p, unsigned phase, int init, int issuer)
 {
+    uint64_t *order = NULL;
+    if (issuer && s->source_order) {
+        order = malloc(sizeof(*order) * s->rows);
+        if (!order) fail("order_allocate", phase, 0);
+    }
     for (unsigned b = 0; b < s->burst; ++b) {
         positions(s, phase * s->burst + b, p->pos);
+        if (order) {
+            for (unsigned i = 0; i < s->rows; ++i) order[i] = ((uint64_t)p->pos[i] << 32) | i;
+            qsort(order, s->rows, sizeof(*order), cmp);
+            if (s->source_order == 1)
+                for (unsigned i = 0; i < s->rows; ++i) p->pos[i] = order[i] >> 32;
+        }
         unsigned cursor = 0, wire = 0;
         for (unsigned k = 0; k < s->nwr; ++k) {
             unsigned i = b * s->nwr + k;
@@ -947,7 +959,8 @@ static void prepare(perftest_context_t *c, const shape *s, plan *p, unsigned pha
             if (issuer) {
                 urma_sge_t *d = p->wr[i].rw.dst.sge;
                 d[0].tseg = s->write ? c->import_tseg[0] : c->local_tseg[0];
-                d[0].addr = p->to + off + wire * (s->split ? 576 : s->bytes);
+                unsigned dst = s->source_order == 2 ? (uint32_t)order[k] : wire;
+                d[0].addr = p->to + off + dst * (s->split ? 576 : s->bytes);
                 d[0].len = s->split ? 576 : len * s->bytes;
                 if (s->split) {
                     d[1].tseg = d[0].tseg;
@@ -959,7 +972,8 @@ static void prepare(perftest_context_t *c, const shape *s, plan *p, unsigned pha
                 size_t raw = (size_t)p->pos[cursor + j] * s->stride;
                 if (issuer) {
                     urma_sge_t *src = p->wr[i].rw.src.sge + j;
-                    src->addr = p->from + raw;
+                    // Mapped READ sorts only submissions. The golden destination stays in original request order.
+                    src->addr = p->from + (s->source_order == 2 ? (order[k] >> 32) * s->stride : raw);
                     src->tseg = s->write ? c->local_tseg[0] : c->import_tseg[0];
                     src->len = hole ? 3 * s->bytes : s->bytes;
                 }
@@ -981,6 +995,7 @@ static void prepare(perftest_context_t *c, const shape *s, plan *p, unsigned pha
         }
         if (cursor != s->rows || wire != s->wire_rows) fail("plan", phase, cursor);
     }
+    free(order);
 }
 
 static void poison(const plan *p, unsigned burst)
@@ -1120,6 +1135,7 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
                            j ? "," : "", t->start - x->start, t->last_post - x->start, t->first_cr - x->start,
                            t->last_cr - x->start, t->start + t->elapsed - x->start, cpu, t->peak,
                            t->polls, t->empty, t->completed);
+                    if (!s->stream && s->issuers < s->jettys) printf(",\"issuer\":%u", j % s->issuers);
                     if (s->stream) {
                         printf(",\"issuer\":%u,\"crossed\":%" PRIu64 ",\"pending_sum\":%" PRIu64
                                ",\"drains\":%" PRIu64 ",\"full_polls\":%" PRIu64, j % s->issuers,
@@ -1269,7 +1285,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     pthread_barrier_t barrier;
     if (issuer) start_pool(lanes, &barrier, s, c, p.wr);
     int profile = issuer && option("HS_PROVIDER_PERF", 0, 0, 1);
-    uint64_t begin = 0, wall = 0, end = 0, finish = 0;
+    uint64_t begin = 0, wall = 0, end = 0, finish = 0, cpu_begin = 0, cpu_end = 0;
     unsigned limit = WARM + s->steps;
     for (unsigned step = 0; step < limit + s->replay; step += rounds(s, step)) {
         int timed = step >= WARM && step < limit;
@@ -1299,9 +1315,14 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
         if (issuer) {
             if (first) {
                 if (s->stream && s->issuers > 1) meet(lanes);
+                bw9_enter(s->stream, s->steps);
                 if (profile) begin_perf();
                 wait_start();
                 if (control.command) toggle_perf(control, 1);
+            }
+            if (timed) bw9_wait(step - WARM);
+            if (first) {
+                cpu_begin = tick(CLOCK_PROCESS_CPUTIME_ID);
                 wall = tick(CLOCK_REALTIME);
                 begin = tick(CLOCK_MONOTONIC);
             }
@@ -1309,6 +1330,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
             if (replay && last) {
                 end = tick(CLOCK_MONOTONIC);
                 finish = tick(CLOCK_REALTIME);
+                cpu_end = tick(CLOCK_PROCESS_CPUTIME_ID);
                 if (control.command) toggle_perf(control, 0);
                 if (profile && urma_stop_perf() != URMA_SUCCESS) fail("provider_perf_stop", step, 0);
             }
@@ -1331,9 +1353,14 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
         if (issuer && last && !replay) {
             end = tick(CLOCK_MONOTONIC);
             finish = tick(CLOCK_REALTIME);
+            cpu_end = tick(CLOCK_PROCESS_CPUTIME_ID);
             if (control.command) toggle_perf(control, 0);
             if (profile && urma_stop_perf() != URMA_SUCCESS) fail("provider_perf_stop", step, 0);
         }
+    }
+    if (issuer) {
+        bw9_leave();
+        printf("SPARSE_PROCESS cpu_ns=%llu\n", (unsigned long long)(cpu_end - cpu_begin));
     }
     if (issuer && s->exclusive) verified.wqe = finish_experiment(lanes, s);
     gate(fd, "sparse-verified");
@@ -1386,7 +1413,7 @@ int main(int argc, char **argv)
     s.replay = option("HS_REPLAY", 0, 0, 1);
     s.stream = option("HS_STREAM", 0, 0, 1);
     s.issuers = option("HS_ISSUERS", s.jettys, 1, MAX_SQ);
-    if (s.jettys % s.issuers || (!s.stream && s.jettys != s.issuers)) fail("HS_ISSUERS", 0, s.issuers);
+    if (s.jettys % s.issuers) fail("HS_ISSUERS", 0, s.issuers);
     s.backoff = option("HS_BACKOFF", 0, 0, 256);
     s.pattern = option("HS_PATTERN", 0, 0, 2);
     s.gap = option("HS_GAP", 0, 0, 584);
@@ -1397,6 +1424,7 @@ int main(int argc, char **argv)
     unsigned stride = option("HS_STRIDE", 0, 0, 2u << 20);
     unsigned slots = option("HS_SLOTS", 0, 0, 1u << 22);
     s.seed = option("HS_SOURCE_SEED", 0, 0, UINT32_MAX);
+    s.source_order = option("HS_SOURCE_ORDER", 0, 0, 2);
     if ((s.seed && (!s.scatter || s.pattern)) || (s.pattern && (stride || slots)) || (slots & (slots - 1)) ||
         (stride && (!s.scatter || stride < s.bytes))) fail("source_layout", 0, 0);
     if (stride) s.stride = stride;
@@ -1485,10 +1513,14 @@ int main(int argc, char **argv)
     size_t pool = cfg.size;
 #else
     size_t pool = fake_setup(argc, argv, &ctx, &s);
+    sparse_place_buffer(ctx.local_buf[0], ctx.buf_len);
 #endif
     s.steps = option("HS_STEPS", s.steps, 1, MAX_STEPS);
     if (s.replay && (!s.reuse || s.steps < 2)) fail("replay", 0, 0);
     if (s.stream && (!s.replay || s.burst < 2)) fail("stream", 0, 0);
+    if (s.source_order && (!s.seed || !s.replay || !memory || s.write || s.split || s.group != 1 || s.gap))
+        fail("source_order", 0, s.source_order);
+    if (!memory && getenv("HS_PLACE_CPU")) fail("placement", 0, 0);
     if ((!s.write && s.group != 1) || (s.split && (s.write || s.bytes != 584)) ||
         s.chain > s.depth || !s.steps || s.steps > MAX_STEPS || !s.chain || ctx.buf_len < pool ||
         ctx.remote_seg[0].len < pool || s.rows * s.burst > MAX_WINDOW ||
@@ -1514,7 +1546,7 @@ int main(int argc, char **argv)
     if (s.slots < s.rows || (size_t)s.slots * s.stride > source_limit) fail("working_set", 0, 0);
     negotiate(fd, s);
     char layout[64];
-    snprintf(layout, sizeof(layout), "SP8-%07u-%u-%u-%010u", s.stride, dispatch, memory, s.seed);
+    snprintf(layout, sizeof(layout), "SP9-%07u-%u-%u-%010u-%u", s.stride, dispatch, memory, s.seed, s.source_order);
     gate(fd, layout);
     if (memory) report_memory(&s, &ctx, source, huge, dispatch && issuer);
     run(&ctx, &s, fd, issuer);

@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BW9 现场执行协议</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw9-common-0">开始前</a><a class="section" href="#bw9-common-1">双端发现、构建与命令</a><a class="section" href="#bw9-common-2">两套环境都要做的对照</a><a class="section" href="#bw9-common-3">性能分析、独立迭代和归档</a></nav><article><section id="bw9-common"><h1>BW9 现场执行协议</h1>
+<p>你是本轮获准操作专用双机环境的测试与性能工程师。按随附的电组网或光组网任务独立运行、分析、修改和复验。A 是读取方和 GPU 所在主机，B 存放合成 KV，主要数据方向 B→A。验证的是长上下文 HiSparse 真实缺行回载，生产路径为框架内 DS Client 直读或经 A Worker 代理，从 B 的预注册内存读到 A 已注册窗口。测试工具只负责发流与验数。原生 H2H、DS SDK、框架回放、真实模型分别列账。现场只测 DataSystem B089，不运行主线。当前系统的 UMDK 发布号独立确定，不要按 DS 分支猜测。</p>
+<h2 id="bw9-common-0">开始前</h2>
+<p>保留所有旧检出、原始数据和在用服务。仅使用批准的主机、目录、CPU、设备、端口、认证和合成数据。使用 HTTPS 拉取，仅在全新目录构建，不改系统驱动、全局库、全局 trace、固件、路由、页池、时钟、调频或他人进程。只准操作自己启动的专用实例。旧运行涉及自制 RPM 适配脚本、共享 venv 和 RocksDB 锁，禁止复用这些临时改动。两端先各自执行以下命令，脚本在仓库 <code>docs/compat/pd-snapshot</code>。若消息附有 ONLOAD_REV，务必使用。无固定值时先在一侧锁定本轮分支 SHA 并在两端使用同一值。</p>
+<pre><code class="language-bash">set -euo pipefail
+umask 077
+export WORK="$(mktemp -d "$PWD/bw9.XXXXXXXX")"
+export ONLOAD="$WORK/onload_tests" RUN="$WORK/run" RAW="$WORK/raw-bw9"
+mkdir -m 700 "$RUN" "$RAW"
+git clone --single-branch --branch codex/hisparse-extent-jetty \
+  https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
+export ONLOAD_REV="${ONLOAD_REV:-$(git -C "$ONLOAD" rev-parse HEAD)}"
+git -C "$ONLOAD" switch --detach "$ONLOAD_REV"
+test "$(git -C "$ONLOAD" rev-parse HEAD)" = "$ONLOAD_REV"
+export PD="$ONLOAD/docs/compat/pd-snapshot" GUIDE="$ONLOAD/docs/compat/native-read"
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export PYTHONPATH="$ONLOAD"
+python3 --version
+uname -r
+rpm -qa | grep -E '^(umdk-urma|libummu|ubctl)'
+</code></pre>
+<p>先读 <code>$GUIDE/bw9-results.md</code>、<code>bw9-design.md</code>、<code>bw8-ports.md</code>。<code>field.md</code> 是分节操作手册，按本任务引用的节执行，早期测试编号和历史提交不覆盖本轮版本。现场实测、推导、失败与未测分开。对照 A/B 的库、二进制、驱动、CPU/NUMA 以及应用实际加载的 .so。明确写下实验假设和能推翻它的观测，再开始测试。某项受阻时隔离原因，继续其余项目。</p>
+<h2 id="bw9-common-1">双端发现、构建与命令</h2>
+<p>两端设置本地 <code>SIDE=A</code> 或 <code>B</code> 和同一非敏感 <code>SESSION</code> 别名。按 <code>field.md</code> 第 2I.1、2G.1 节取得当前<strong>匹配发行版</strong>的 UMDK 源码和开发头。光侧若是 B131 使用该节对应路径。禁止将旧二进制与新探针混跑。现场软件栈只读，发布号不支持时保留 stock 结果和具体缺失项。两端分别运行以下代码。</p>
+<pre><code class="language-bash">python3 -B "$PD/bw8_ports.py" scan --side "${SIDE:?}" --session "${SESSION:?}" &gt;"$RUN/inventory-$SIDE.json"
+ubctl ls &gt;"$WORK/ubctl.private"
+urma_admin show topo &gt;"$WORK/topo.private"
+export URMA_INSTALLED_INCLUDE=/usr/include/ub/umdk/urma
+test -f "$URMA_INSTALLED_INCLUDE/urma_api.h"
+bash "$PD/build_urma_tail_probe.sh" "${UMDK_PROBE_SRC:?}" "$RAW/bin" &gt;"$RAW/build.private" 2&gt;&amp;1
+export PROBE="$RAW/bin/urma_sparse_probe" PT="$(command -v urma_perftest || true)"
+ldd "$PROBE"
+export CFG_RAW="$WORK/paths.private.json"
+bw9() { bash "$PD/bw9_run.sh" "$@"; }
+</code></pre>
+<p>在本机建立权限 0600 的 CFG_RAW。<code>paths</code> 每个短别名映射到本端实际设备名、EID <strong>索引</strong>二元数组。<code>peer</code> 为本端需要连接的对侧控制地址，WRITE 时 B 也要填，<code>bind</code> 可选。<code>cpus</code> 供旧入口，<code>path_cpus</code> 供本轮独立绑核，<code>path_nodes</code> 指定本端目标 NUMA。以下全是占位示例，核对允许的物理核、SMT、设备、实际 EID 和可达性后再运行。不能从设备名推断物理口。两机选择相同逻辑别名顺序，无需相同设备名。不得把配置写进归档。</p>
+<pre><code class="language-json">{"peer":"LOCAL_REPLACE","paths":{"u0":["udma0",0],"u1":["udma1",0],"bond":["bonding_dev_0",0]},
+ "cpus":[0,1,2,3],"path_cpus":{"u0":[0,1,2,3],"u1":[4,5,6,7],"bond":[8,9,10,11]},
+ "path_nodes":{"u0":0,"u1":1,"bond":0}}
+</code></pre>
+<p>设置并 export <code>SIDE PORT PRIORITY CFG_RAW RAW PROBE</code>。PORT 为获准的连续空闲控制端口起点，PRIORITY 以双端实际 CTP 握手为准。电侧早期曾为 6，光侧曾为 0，均需复核。链路未通先核对 EID、TP、priority、成员、接收队列和两端库。不要静默降级。多流同别名需要不同物理核，path_cpus 要足够。B 注册内存和 A 目的窗口受 RLIMIT_MEMLOCK、cgroup 和节点可用内存约束。先估算峰值，预留现有系统运行余量。</p>
+<p>每案先在两台机器上用 <code>bw9 plan 编号 别名列表 档位 选项</code> 检查 shape_sha256、总行数、总 SQ/线程/深度、每端总注册量。再用完全相同的参数把 plan 换成 run。READ 先 B，WRITE 先 A，等监听就绪再启动另一侧。要求两端完成、确认同一编号和内容后再开始下一次。不要先在一端跑完所有编号。每次重跑用全新编号和目录。默认 first-touch，升到 bind 后必须得到全段观测。没有查询权限仅保留 first-touch 结果。若系统无法启动，先减少独立上下文、jfs/jfc 或内存开销，明确限制，不能把失败计成零吞吐。</p>
+<h2 id="bw9-common-2">两套环境都要做的对照</h2>
+<p>以下命令是待运行合同。先逐条预演，然后双端配对执行。<code>N</code> 取本环境任务指定起始值。每次变更路由、布局、行宽、组宽、页型、模板、队列或并发前加一个短的逐窗正确性对照。checked 在合法情况下复用待测参数，独占 SQ、模板、重排和尾通知只允许对应的 replay 形状，另以相同地址族的普通 checked 及独占短程预热、末窗、重新污染后重放核对。错误、漏完成、越界、静默回退、过早释放直接作废。</p>
+<pre><code class="language-bash">bw9 plan "$((N+1))" u0 check --queues 1 --threads 1 --depth 512
+bw9 plan "$((N+2))" u0 rate
+bw9 plan "$((N+3))" u1 rate
+bw9 plan "$((N+4))" u0,u0 stock
+bw9 plan "$((N+5))" u0,u1 stock
+bw9 plan "$((N+6))" u0,u1 window --bytes 656
+bw9 plan "$((N+7))" u0,u1 stock --bytes 656
+bw9 plan "$((N+8))" u0,u1 stock --bytes 1968
+bw9 plan "$((N+9))" u0,u1 stock --bytes 656 --exclusive --order-group 2
+bw9 plan "$((N+10))" u0,u1 kvaf
+bw9 plan "$((N+11))" u0,u1 window --bytes 1968
+bw9 plan "$((N+12))" u0,u1 bulk
+</code></pre>
+<p>只有一个可达原生设备时用同设备多队列和同口重复别名，保留失败证据。区分 <code>rate</code> 每设备一套深度、<code>stock/window</code> 全局固定预算和 <code>bulk</code> 按进程扩容。多路 READ 默认做进程间局部对齐，另测 <code>--no-align</code>，求每轮起始偏差和同步 CPU。检查 <code>peak</code>、分 SQ 的 WR/post、在途均值、空轮询、slot stalls、重叠、跨批进度和内容。固定 replay 的 stream 用于持续吞吐，不从中计算逐批 p99。window 是固定输入逐批计时，checked 是变化输入。多进程 WRITE 不报告全批 p99。</p>
+<p>在获准的现场本地路径能同时读取原件时，用下列方法复算，RAW_A、RAW_B 分别指含 t编号-A、t编号-B 的根目录。禁止为此将任何文件传出现场。若两端不可合读，就在各端分别留存证据并明确标记未做合验。输出只能是本机摘要。编号列表按实际成功项填，速率组与短时功能组分开。</p>
+<pre><code class="language-bash">python3 -B "$PD/bw9_evidence.py" --a-root "$RAW_A" --b-root "$RAW_B" \
+  --trials "$((N+5))" "$((N+7))" "$((N+8))" --require-sustained --out "$RUN/sustained.jsonl"
+python3 -B "$PD/bw9_evidence.py" --a-root "$RAW_A" --b-root "$RAW_B" \
+  --trials "$((N+6))" "$((N+11))" --out "$RUN/latency.jsonl"
+</code></pre>
+<p>以总有效字节除以单台签发机最后结束减最早开始。保留 numerator、wall_ns、active_union、verified、流开始结束相对值、队列工作量和 coverage。<code>--require-sustained</code> 用于未插桩 replay，默认至少 1 秒，活跃、交叠和相关进度指标各至少 80%。秒数不足时增加 steps 至多 4096 或在内存允许时增加 burst，原样记录。拆分 CPU 占用与墙钟。禁止加总各流自己的速率、跨机时钟相减、把 64 窗最大值当稳定 p99 或把最大在途申请量当实际深度。</p>
+<h2 id="bw9-common-3">性能分析、独立迭代和归档</h2>
+<p>先做 A/A，代表点两组独立 ABBA，每次只改一个因素。冻结版本、布局、方向、频率、绑核、输入哈希、注册范围、页型、队列、额度和统计口径，最后在另一组种子及高低负载保留集复验。支持的对照用 <code>bw7_abba.py --a-root ... --b-root ... --trials 八个有序编号 --factor source_node</code> 等复算。短案先筛选，候选批次跨独立运行累计至少 1000 个有效窗口，保留每次及合并分布。收益超过 A/A 漂移、重复同向且不损害正确性、CPU 和重要时延后才升级基线。若有取舍明确给出适用范围。</p>
+<p>每轮基于同一负载另开诊断运行，不能拿采样运行排名。按 <code>field.md</code> 2G.4 和 6 分开做以下采集。</p>
+<ul>
+<li>原生逐个加 <code>--trace</code>、<code>--provider-perf</code>、<code>--perf stat</code>、<code>--perf record</code>、<code>--perf cache</code>、<code>--perf spe</code>。遵守组合限制，独占 SQ 不叠加 provider-perf。定位 plan、地址校验、stamp、post、poll、reap、最后完成至返回、线程等待、输入与校验的分布。保留每行 CPU、每 WR、每 post 及每次真实 doorbell 分母。样本太短单独延长。</li>
+<li>仅对本任务进程执行 <code>bash "$PD/profile_rows.sh" "$PID" 5 "$MODE" "$WORK"</code>，MODE 分别取 threads、stat、cpu、cache、wait、futex、sched、spe。对锁定的提交或轮询线程用 <code>python3 -B "$PD/bw9_sched.py" "$PID" "$TID" --seconds 3</code>。确认实例权限、丢样、实际 CPU 及调度。用获准的 perf/BPF/ftrace 关联系统调用、futex 用户栈、上下文切换、抢占和 wake 到 run，区分忙等、睡眠和迁核。禁止更改全局追踪状态。</li>
+<li>保留 task-clock、cycles、instructions、IPC、cache/TLB/分支 miss、CPU/NUMA、IRQ、频率及迁移。SPE 按访问延迟、页表/内存/缓存和函数分组。perf report、annotate 和匹配 build-id 的反汇编定位函数及热指令。偏移无法还原时写未解析；没有 UDMA 计数不能用 CPU dTLB 推断 UDMA miss。给计数器复用比例、样本数、丢样和不可用原因。</li>
+<li>至少依次处理三个有证据的候选瓶颈。每轮都做假设、反例、最小独立修改、异常与字节回归、无采样配对、保留或回滚、重新排序瓶颈。允许在专用工作树中改代码、补测试和构建私有实验库。禁止修改系统库和共享服务。无收益、负收益与被否定的假设也需记录。验证最优组合时逐项回退，最后在干净副本应用补丁复跑。记录未决项，不能用工具失败证明硬件饱和。</li>
+</ul>
+<p>现场禁止向外传输文件、上传日志或提交代码到 Git 托管。仅在授权环境内保留原始证据。每套最终交付目录最多 50 个纯文本文件，每个最多 5000 行，不含二进制、压缩包、perf.data、地址、IP、EID、服务配置、凭据、ticket、原始指针、真实业务或他人进程信息。修订补丁用相对路径、可重放的脱敏 unified diff，另列基线 SHA 和应用顺序。交付至少含复现命令、版本和拓扑、完整矩阵含失败、原始分子分母和时间边界、典型及最慢窗口前后样本、系统采样摘要、各轮结论和反证、补丁与校验清单。未裁剪原件只在现场另存。最终在会话内返回脱敏关键表、现场归档位置和待解决问题。</p>
+</section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

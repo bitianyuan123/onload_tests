@@ -29,12 +29,14 @@ def run(repo, include, compiler, baseline):
     old = extract(ref).replace("struct ReadWork", "struct OldReadWork", 1)
     new = extract((repo/unit).read_text())
     template = Path(__file__).with_suffix(".cpp.in").read_text()
+    header = (repo/unit.parent/"native_read_plan.h").read_text()
+    ids = "uint64_t firstId" in header and "uint64_t Key(" in header
     print(f"baseline={baseline}", flush=True)
     with TemporaryDirectory() as tmp:
         src = Path(tmp)/"bench.cpp"
         exe = Path(tmp)/"bench"
         src.write_text(template.replace("// INSERT_READ_WORK", old+"\n"+new))
-        subprocess.run([compiler, "-O2", "-std=gnu++17", "-pthread", "-UNDEBUG", "-I", repo/"src", "-I", include,
+        subprocess.run([compiler, "-O2", f"-DDS_CHAIN_IDS={int(ids)}", "-std=gnu++17", "-pthread", "-UNDEBUG", "-I", repo/"src", "-I", include,
                         src, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 

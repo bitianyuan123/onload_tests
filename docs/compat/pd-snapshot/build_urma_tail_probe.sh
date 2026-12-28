@@ -81,6 +81,7 @@ done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
     unset HS_BW8_EXCLUSIVE HS_BW8_PROVIDER_SO HS_CQE_GROUP HS_ORDER_GROUP HS_DB_GROUP HS_WQE_REPLAY
+    unset HS_PLACE_CPU HS_NUMA_NODE HS_SOURCE_ORDER HS_BW9_FILE HS_BW9_COUNT HS_BW9_RANK
     unset HS_SOURCE_SEED HS_REG_MIB HS_ISSUERS HS_STREAM HS_HUGE_MIB HS_MEMORY HS_DISPATCH HS_WORKSET HS_OFFSET HS_STRIDE HS_SLOTS
     unset HS_PERF_CTL_FD HS_PERF_ACK_FD HS_REPLAY HS_BACKOFF HS_JETTYS HS_CPUS HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH HS_REQUESTS HS_PAGES
     unset HS_BURST HS_POLL HS_STEPS HS_REUSE HS_GAP HS_WINDOWS HS_TRACE HS_PATTERN HS_START_NS HS_TRIAL HS_PROVIDER_PERF
@@ -260,8 +261,8 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
             if env "$item" "$out/sparse_test" read ok > "$out/stream-width.txt" 2>&1; then exit 1; fi
             grep -q 'stage=HS_ISSUERS ' "$out/stream-width.txt"
         done
-        if HS_ISSUERS=2 HS_STREAM=0 "$out/sparse_test" read ok > "$out/stream-serial.txt" 2>&1; then exit 1; fi
-        grep -q 'stage=HS_ISSUERS ' "$out/stream-serial.txt"
+        HS_ISSUERS=2 HS_REPLAY=0 HS_STREAM=0 "$out/sparse_test" read rotate > "$out/shared-checked.txt"
+        grep -q '^SPARSE_RESULT .*"issuers":2.*"verified":true' "$out/shared-checked.txt"
         if HS_ISSUERS=2 "$out/sparse_peer_test" write issuer_mismatch > "$out/stream-issuers.txt" 2>&1; then exit 1; fi
         grep -q 'stage=sync ' "$out/stream-issuers.txt"
         HS_ROWS=128 HS_STEPS=128 "$out/sparse_test" read held > "$out/stream-held.txt"
@@ -343,6 +344,27 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
             grep -q 'stage=sync ' "$out/group-$fault.txt"
         done
     )
+    (
+        export HS_MEMORY=1 HS_SOURCE_SEED=1337 HS_REPLAY=1 HS_REUSE=1 HS_JETTYS=4 HS_ROWS=745
+        export HS_DEPTH=128 HS_CHAIN=16 HS_BURST=3 HS_STEPS=3 HS_WINDOWS=1 HS_TRACE=1 HS_POLL=5
+        HS_PLACE_CPU=$(python3 -B -c "import os; print(min(os.sched_getaffinity(0)))")
+        export HS_PLACE_CPU
+        for order in 1 2; do
+            log="$out/ordered-$order.txt"
+            HS_SOURCE_ORDER=$order HS_ISSUERS=$order "$out/sparse_test" read rotate > "$log"
+            grep -q '"mode":"first-touch"' "$log"
+            test "$(grep -c '^SPARSE_WINDOW .*"issuer_cpu_ns":[1-9].*"cpu_ns":null.*"issuer":0' "$log")" = 3
+            grep -q '^SPARSE_RESULT .*"final_verified":true' "$log"
+        done
+        grep -q '"source_order":"sorted"' "$out/ordered-1.txt"
+        grep -q '"source_order":"mapped"' "$out/ordered-2.txt"
+        HS_SOURCE_ORDER=2 HS_ISSUERS=1 HS_STREAM=1 "$out/sparse_test" read rotate > "$out/stream-mapped.txt"
+        if HS_ISSUERS=1 HS_POLL=1 "$out/sparse_test" read stream_duplicate > "$out/replay-dup.txt" 2>&1; then exit 1; fi
+        grep -q 'stage=completion ' "$out/replay-dup.txt"
+        if HS_SOURCE_ORDER=2 HS_SOURCE_SEED=0 "$out/sparse_test" read ok > "$out/order-bad.txt" 2>&1; then exit 1; fi
+        grep -q 'stage=source_order ' "$out/order-bad.txt"
+    )
+    echo 'First-touch, ordered READ, per-window shared issuer rotation and duplicate rejection passed'
     echo 'Isolated group-tail checks passed (ordered control, mock replay, CQ/DB combinations, uneven tails and fault cases)'
     echo 'Sparse feedback passed (full, replay and stream, single, 2/4/8 SQ and 1/2 issuers, bad shapes, completion faults, paired READ and WRITE)'
 )
@@ -370,6 +392,17 @@ grep -q 'bonding_level = .*getenv("HS_LEVEL")' "$resources"
 fi
 if grep -Fq 'ctx->jfc_s[i] = ctx->jfc_s[0]' "$resources"; then exit 1; fi
 grep -Fq 'ctx->buf_len = sparse_registered_bytes(ctx->buf_size * PERFTEST_BUF_NUM);' "$resources"
+python3 -B - "$resources" <<'PYHOOK'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+source = path.read_text()
+marker = "    if (ctx->urma_ctx->dev->type == URMA_TRANSPORT_UB) {\n        ctx->token_id = calloc("
+if source.count(marker) != 1:
+    raise SystemExit("unrecognized pre-registration allocation")
+path.write_text(source.replace(marker, "    extern void sparse_place_buffer(void *, uint64_t);\n"
+                               "    sparse_place_buffer(ctx->local_buf[0], ctx->buf_len);\n" + marker))
+PYHOOK
 sha256sum "$resources"
 for probe in urma_tail_probe urma_sparse_probe; do
     source_file="$pt/perftest_resources.c"

@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>现场 Agent 接续任务 · BW8 四口归因、WQE 预编码、批量门铃与组尾完成</title>
+<title>现场 Agent 操作手册 · BW9 电组网和光组网</title>
 <style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
 main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
 article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
@@ -71,9 +71,11 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 </style></head>
 <body><header><div><small>现场测试仅限 B089</small>
 <strong>HiSparse × DataSystem</strong></div></header>
-<main><nav aria-label="章节"><a class="section" href="#field-0">0　本轮顺序</a><a class="section" href="#field-1">1　固定版本，隔离部署</a><a class="section" href="#field-2">2　配置和首轮验收</a><a class="section" href="#field-3">2I　BW8 主任务　先证明四口使用情况，再拆开编码、发布和通知</a><a class="section" href="#field-4">2H　BW7 配套对照　先测供给能力，再定位小包瓶颈</a><a class="section" href="#field-5">2G　BW6 复现　先持续发流，再解释代理降速</a><a class="section" href="#field-6">2F　BW5 复现参考</a><a class="section" href="#field-7">2E　BW4 复现实验　同一工作量下比较有效带宽和每层就绪时延</a><a class="section" href="#field-8">2D　配套实验　从单口小包到四口同窗</a><a class="section" href="#field-9">2C　配套实验　带宽和时延对照</a><a class="section" href="#field-10">2J　配套实验　让一次 SDK 调用使用多个发送 Jetty</a><a class="section" href="#field-11">2BW　补测与对照　并发 READ、实际多口和聚合 WRITE</a><a class="section" href="#field-12">2A　事件模式、布局与真实路径配对</a><a class="section" href="#field-13">3　连续首次触页与封页回授</a><a class="section" href="#field-14">3A　请求租约和真实容量矩阵</a><a class="section" href="#field-15">4　真实框架和故障矩阵</a><a class="section" href="#field-16">5　配对复测与性能归因</a><a class="section" href="#field-17">6　定位、迭代与归档</a></nav><article><section id="field"><h1>现场 Agent 接续任务 · BW8 四口归因、WQE 预编码、批量门铃与组尾完成</h1>
+<main><nav aria-label="章节"><a class="section" href="#field-0">0　前轮 BW8 顺序</a><a class="section" href="#field-1">1　固定版本，隔离部署</a><a class="section" href="#field-2">2　配置和首轮验收</a><a class="section" href="#field-3">2I　BW8 主任务　先证明四口使用情况，再拆开编码、发布和通知</a><a class="section" href="#field-4">2H　BW7 配套对照　先测供给能力，再定位小包瓶颈</a><a class="section" href="#field-5">2G　BW6 复现　先持续发流，再解释代理降速</a><a class="section" href="#field-6">2F　BW5 复现参考</a><a class="section" href="#field-7">2E　BW4 复现实验　同一工作量下比较有效带宽和每层就绪时延</a><a class="section" href="#field-8">2D　配套实验　从单口小包到四口同窗</a><a class="section" href="#field-9">2C　配套实验　带宽和时延对照</a><a class="section" href="#field-10">2J　配套实验　让一次 SDK 调用使用多个发送 Jetty</a><a class="section" href="#field-11">2BW　补测与对照　并发 READ、实际多口和聚合 WRITE</a><a class="section" href="#field-12">2A　事件模式、布局与真实路径配对</a><a class="section" href="#field-13">3　连续首次触页与封页回授</a><a class="section" href="#field-14">3A　请求租约和真实容量矩阵</a><a class="section" href="#field-15">4　真实框架和故障矩阵</a><a class="section" href="#field-16">5　配对复测与性能归因</a><a class="section" href="#field-17">6　定位、迭代与归档</a></nav><article><section id="field"><h1>现场 Agent 操作手册 · BW9 电组网和光组网</h1>
+<p>电组网 BW8 复核 · BW9 实现 · 两套环境共同协议 · 电组网任务 · 光组网任务</p>
+<p><strong>BW9 只执行共同协议和所分配的环境任务。</strong> 下文为按章节引用的部署、拓扑、脚本和历史复现实验。新任务、版本和编号优先，禁止直接顺序执行全部旧脚本。</p>
 <p>在授权专用环境独立完成原生 URMA 校准、B089 构建、正确性、性能剖析、源码优化、多轮回归及现场归档。仅 HTTPS 拉取。<strong>DataSystem 只检出和运行 B089，禁测主线。所有产物留在现场，禁止外传、上传、推送或向外部服务发送内容。</strong> 只用合成数据。保留旧版只读。禁止更改全机、生产服务、内核、固件、驱动或共享页池。</p>
-<h2 id="field-0">0　本轮顺序</h2>
+<h2 id="field-0">0　前轮 BW8 顺序</h2>
 <p>先读BW8 设计、四口校准、隔离 provider和BW5 复核。从第 2I 节进入，按 2G.1 构建探针，2G.2 定义函数，先逐口校准，再做 BW5–7 的关键对照与本次试验。原生实验无需等待 DS 和框架。随后完成第 1、2 节，按 2F.4 准备 CFG5，执行 2G.3–2G.4、2H.4 和第 4–6 节。其他旧节按需参考。冲突时按 2I 执行。所有测量注明是否双端核验、硬件路径、时钟和证据缺口。</p>
 <p>A 为推理侧、B 为数据侧，载荷 B→A。Lab 仅回放，staged 路径无独立 owner 或 issuer 服务。优先级为确认真实端口和小包上限、区分 provider 与 DS 开销、优化短批就绪和长批有效吞吐。14.22 M WR/s 不能用作停止条件。新设独立命名空间、端口和结果目录，禁止任何覆盖历史文件的脚本。</p>
 <h2 id="field-1">1　固定版本，隔离部署</h2>
@@ -576,7 +578,7 @@ bw5_raw 1110 read bond,bond,bond,bond port sparse --min-active 4 --depth 128 --b
 <pre><code class="language-bash">python3 -B "$PD/bw5_ladder.py" --a "${RAW_A:?}/t1005-A" --b "${RAW_B:?}/t1005-B"
 </code></pre>
 <h3>2F.4　再逐层接入 B089</h3>
-<p>按第 1、2 节验证 P/D、注册、Client 拒绝、Worker 代理、单一可信域授权与回收。DataSystem 必须为 d3cc509f019109efd722b1102275dc0c72c3b2e9。确认正式 Worker、客户端、pybind 的实际哈希。核对精确单口后才加多轨。DS_HISPARSE_UDMA_RAILS 与 DS_HISPARSE_CLIENT_UDMA_RAILS 各自独立，bond 使用专用配置。以两端真实物理增量为证。新脚本不替你启动服务，A Worker 和 D 的专用 shell 必须先 source bw5_env.sh，再覆盖本次唯一变化的开关。每次重新创建对应进程，确认开关实际生效。</p>
+<p>按第 1、2 节验证 P/D、注册、Client 拒绝、Worker 代理、单一可信域授权与回收。DataSystem 必须为 d81f5533eca9230323e89e846fdac7069e7c7141。确认正式 Worker、客户端、pybind 的实际哈希。核对精确单口后才加多轨。DS_HISPARSE_UDMA_RAILS 与 DS_HISPARSE_CLIENT_UDMA_RAILS 各自独立，bond 使用专用配置。以两端真实物理增量为证。新脚本不替你启动服务，A Worker 和 D 的专用 shell 必须先 source bw5_env.sh，再覆盖本次唯一变化的开关。每次重新创建对应进程，确认开关实际生效。</p>
 <pre><code class="language-bash">source "$PD/bw5_env.sh"
 python3 -B "$PD/check_bw5_positions.py" "$UMDK_B089_SRC"
 CFG5="$RUN/config-bw5.json"
@@ -890,7 +892,7 @@ fi
 <h3>2J.1　交接与单队列回归</h3>
 <ol>
 <li>核对上一轮归档和第 2BW 节的早期历史表。记录最好的原生 READ、RPC WRITE、裸口、bonding、显式设备、事件模式、链长、深度、页型、可用 NUMA 和测试未通过原因。冻结未经修改的旧版与获益补丁版，不能把未重放的现场补丁归入本次源码。现场仓库无输出权限，允许在新的本地检出修改、编译和生成文本补丁。</li>
-<li>使用第 1、2 节的全新 B089 检出，检查 <code>d3cc509f019109efd722b1102275dc0c72c3b2e9</code> 和实际加载库。按上轮相同条件做旧版与本版 J=1、S=1 的短对照。若旧集群不可用，记录历史差异，随后的配对仍以本版 J=1、S=1 为准。预热和旧的失败组不能混入正式计时。</li>
+<li>使用第 1、2 节的全新 B089 检出，检查 <code>d81f5533eca9230323e89e846fdac7069e7c7141</code> 和实际加载库。按上轮相同条件做旧版与本版 J=1、S=1 的短对照。若旧集群不可用，记录历史差异，随后的配对仍以本版 J=1、S=1 为准。预热和旧的失败组不能混入正式计时。</li>
 <li>用第 2BW.1 节确认 RM、实际 JFS/JFC 深度和物理口统计。未获授权不要改变共享设备设置。先单裸口，再同一 bonding 设备，最后在已有独立可达路径上补显式双设备。多 Jetty 需要 RM，资源不足或 RC 应明确失败。记录预绑定、首批、稳态、销毁重建分别用了多少时间和内存。禁止仅改 D 的环境推断 A 已生效。</li>
 </ol>
 <h3>2J.2　先隔离队列数，再隔离 CPU 并发</h3>
@@ -973,7 +975,7 @@ python -B "$PD/hugepage_probe.py" --process A="$A_PID" --process D="$D_PID" --po
 <li>先单 Jetty 后最佳组合，分开测小工作集、跨 10 GiB 的随机首次触页与热稳态、2 MiB 连续工具对照。10 GiB 用第 3A.2 节容量方案，记录实际触及历史范围，8,192 行短回放不能代替。按 <code>kvaf-jetty.md</code> 采 UMMU 命中率、页表遍历及延迟，CPU dTLB 和 SPE 另列。缺少可归属设备计数时只报告页型相关性。比较内存碎片、授权边界、P/D、注册耗时、退出可靠性和 p99，判断是否值得常开。</li>
 </ul>
 <h2 id="field-11">2BW　补测与对照　并发 READ、实际多口和聚合 WRITE</h2>
-<p>固定 B089 <code>d3cc509f019109efd722b1102275dc0c72c3b2e9</code>。第 1、2 节通过后执行。脚本以同一真实 SDK 会话读取双机合成 KV，计时边界为最早一次 acquire 进入至最后一次返回。内容检查、释放及 P/D 准入另计。它不模拟 GPU 并发或模型时延。最终候选须回到第 4 节验证框架和 CUDA。上轮交错 4×64 单批有效 READ 约 0.42–0.45 GB/s，缺少端口计数，严禁当作物理带宽基线。</p>
+<p>固定 B089 <code>d81f5533eca9230323e89e846fdac7069e7c7141</code>。第 1、2 节通过后执行。脚本以同一真实 SDK 会话读取双机合成 KV，计时边界为最早一次 acquire 进入至最后一次返回。内容检查、释放及 P/D 准入另计。它不模拟 GPU 并发或模型时延。最终候选须回到第 4 节验证框架和 CUDA。上轮交错 4×64 单批有效 READ 约 0.42–0.45 GB/s，缺少端口计数，严禁当作物理带宽基线。</p>
 <h3>2BW.1　确认设备、注册和原生上限</h3>
 <ol>
 <li>先执行第 2A.1 补充的 <code>check_rails.cpp</code>。记录设备能力、实际 JFS/JFC 创建深度、每个连接上的发送 Jetty 数、CQ 线程和 NUMA。双方逐一交叉验证口 0、口 1 可达，再试原生 <code>DS_UB_DEV_NAME=bonding_dev_0</code> 与对应 <code>DS_UB_DEV_EID</code>，最后试显式设备。使用双方现场真实索引。bonding 和单设备组均 unset 两种 RAILS。确认编译期有 BALANCE/PORT、运行期配置成功，缺少任一项单独标注。</li>

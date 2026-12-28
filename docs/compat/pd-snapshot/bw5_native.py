@@ -49,6 +49,10 @@ def arguments(argv=None):
     p.add_argument("--dispatch", choices=("api","provider"), default="api")
     for name in ("source-huge-mib", "dest-huge-mib"):
         p.add_argument("--"+name, type=int, choices=(0,2,512,1024), default=0)
+    p.add_argument("--placement", choices=("legacy","cpu","first-touch","bind"), default="legacy",
+                   help="use per-alias path_cpus; first-touch before registration; bind also enforces path_nodes")
+    p.add_argument("--source-order", choices=("input","sorted","mapped"), default="input",
+                   help="reorder seeded READs once; sorted packs destinations, mapped preserves output order")
     p.add_argument("--source-stride", type=int, default=0)
     p.add_argument("--source-seed", type=int, default=0, help="nonzero selects a reproducible slot permutation")
     p.add_argument("--source-reg-mib", type=int, default=0, help="explicit B registration, up to 16384 MiB")
@@ -71,7 +75,8 @@ def arguments(argv=None):
     args.replay |= args.stream
     args.reuse |= args.replay
     args.memory |= bool(args.source_stride or args.source_slots or args.source_reg_mib or args.source_seed or args.source_huge_mib or
-                        args.dest_huge_mib or args.stream or args.dispatch == "provider")
+                        args.dest_huge_mib or args.stream or args.dispatch == "provider" or
+                        args.placement in ("first-touch","bind") or args.source_order != "input" or args.issuers != args.jettys)
     return args
 
 
@@ -139,15 +144,37 @@ def private_env(cfg):
     return dict(LD_LIBRARY_PATH=str(lib) + (":" + old if old else ""), HS_BW8_PROVIDER_SO=str(provider)), identity
 
 
+def cpu_schedule(args, cfg):
+    aliases = args.paths.split(",")
+    count = thread_count(args)
+    check(1 <= len(aliases) <= 16 and 1 <= count <= 16, "invalid CPU count")
+    if args.placement == "legacy":
+        cpus = cfg["cpus"][:len(aliases) * count]
+    else:
+        cpus, offsets = [], Counter()
+        for alias in aliases:
+            cores = cfg.get("path_cpus", {}).get(alias)
+            start = offsets[alias]
+            check(isinstance(cores,list) and len(cores) >= start + count, "insufficient path_cpus for " + alias)
+            cpus.extend(cores[start:start+count])
+            offsets[alias] += count
+            if args.placement == "bind":
+                node = cfg.get("path_nodes", {}).get(alias)
+                check(type(node) is int and 0 <= node < 1024, "missing or invalid path_nodes for " + alias)
+    check(all(type(n) is int and 0 <= n < 1024 for n in cpus), "invalid CPU")
+    check(len(cpus) == len(set(cpus)) == len(aliases)*count,
+          "one distinct CPU per issuer thread and receiver stream")
+    return cpus
+
+
 def prepare(args, cfg):
     aliases = args.paths.split(",")
-    check(args.issuers == args.jettys or (args.stream and 0 < args.issuers < args.jettys and
-          args.jettys % args.issuers == 0), "issuers must divide stream Jettys")
+    check(0 < args.issuers <= args.jettys and args.jettys % args.issuers == 0, "issuers must divide Jettys")
+    check(args.source_order == "input" or
+          (args.replay and args.op == "read" and args.pattern == "strided" and args.source_seed
+           and not args.split and not args.gap and args.group == 1), "reordering requires seeded strided replay READ")
     ncpu = thread_count(args)
-    cpus = cfg["cpus"][:len(aliases) * ncpu]
-    check(1 <= len(aliases) <= 16 and len(cpus) == len(set(cpus)) == len(aliases)*ncpu,
-          "one distinct CPU per issuer thread and receiver stream")
-    check(all(type(n) is int and n >= 0 for n in cpus), "invalid CPU")
+    cpus = cpu_schedule(args, cfg)
     check(0 <= args.trial < 2**32, "invalid trial ID")
     check(1024 <= args.port <= 65536 - len(aliases) and 1 <= args.timeout <= 3600, "control port or timeout")
     check(1 <= args.chain <= 256 and args.chain <= args.jfs <= 15000 and args.jfs <= args.jfc <= 65536,
@@ -175,8 +202,6 @@ def prepare(args, cfg):
     check(args.perf == "off" or (not args.provider_perf and not args.trace), "profile one layer at a time")
     if args.tool == "sparse":
         check(args.cq_mod == 1 and args.jettys in (1, 2, 4, 8), "sparse requires Q=1 and J=1/2/4/8")
-        check(args.jettys == 1 or len(aliases) == 1 or args.stream,
-              "multiple processes with multiple SQs require stream")
         check(args.chain <= args.depth <= args.jfs*args.jettys and 1 <= args.poll <= 64, "sparse depth or poll")
         check(1 <= args.steps <= 4096 and 1 <= args.burst <= 64 and 1 <= args.rows <= 65536
               and args.burst * args.rows <= 262144, "window shape")
@@ -198,7 +223,8 @@ def prepare(args, cfg):
                   and args.requests * args.pages * 64 * args.bytes <= args.pool, "BW4 working set exceeds pool")
         else:
             check(args.requests == 1, "synthetic probe needs one request")
-        check(not issuer or len(aliases) == 1 or args.start, "concurrent issuers need a future --start Unix second")
+        check(not issuer or len(aliases) == 1 or args.start or (args.op == "read" and getattr(args,"bw9_sync",False)),
+              "concurrent issuers need a future --start Unix second or the local READ barrier")
     else:
         check(len(aliases) == 1 and args.group == 1 and not (args.split or args.gap or args.trace or args.provider_perf or args.reuse or args.backoff or args.perf != "off")
               and not args.start and args.burst == 1, "perftest is one unverified reference per run")
@@ -231,6 +257,12 @@ def prepare(args, cfg):
             if args.memory:
                 env.update(MEMORY=1, SOURCE_SEED=args.source_seed, ISSUERS=args.issuers, STRIDE=args.source_stride, SLOTS=args.source_slots, HUGE_MIB=huge,
                            DISPATCH=int(args.dispatch == "provider"), STREAM=int(args.stream))
+            if args.source_order != "input":
+                env["SOURCE_ORDER"] = {"sorted":1, "mapped":2}[args.source_order]
+            if args.placement in ("first-touch","bind"):
+                env["PLACE_CPU"] = cpus[index*ncpu]
+                if args.placement == "bind":
+                    env["NUMA_NODE"] = cfg["path_nodes"][name]
             if args.exclusive:
                 env.update(BW8_EXCLUSIVE=1, WQE_REPLAY=int(args.wqe_replay), ORDER_GROUP=args.order_group,
                            CQE_GROUP=args.cqe_group, DB_GROUP=args.db_group)
@@ -274,6 +306,12 @@ def signature(args):
         keys.append("iterations")
     if getattr(args, "memory", False):
         keys += ["memory","stream","issuers","source_seed","source_reg_mib","source_stride","source_slots","source_huge_mib","dest_huge_mib","dispatch"]
+    if getattr(args,"bw9_sync",False):
+        keys.append("bw9_sync")
+    if getattr(args,"placement","legacy") != "legacy":
+        keys.append("placement")
+    if getattr(args,"source_order","input") != "input":
+        keys.append("source_order")
     if getattr(args,"exclusive",False):
         keys += ["exclusive","private_provider","wqe_replay","order_group","cqe_group","db_group"]
     plan = {k: getattr(args, k) for k in keys}
@@ -364,8 +402,10 @@ def validate_lanes(w, args, issued):
     lanes = w["lanes"]
     check(len(lanes) == args.jettys, "missing SQ timeline")
     stream = getattr(args,"stream",False)
-    shared = stream and args.issuers < args.jettys
+    shared = getattr(args,"issuers",args.jettys) < args.jettys
     for i, lane in enumerate(lanes):
+        if shared:
+            check(lane["issuer"] == i % args.issuers, "wrong shared SQ issuer")
         if stream:
             check(lane["issuer"] == i % args.issuers and lane["polls"] == w["lane_turns"][i],
                   "wrong queue owner or service count")
@@ -408,6 +448,21 @@ def verify_memory(lines, args, issuer):
           and info["hugetlb"] in (0,1) and info["page_crossings"] >= 0
           and 1 <= info["plan_pages"] <= math.ceil(size/(info["kernel_kib"]*1024))+1, "bad mapping counters")
     check(not huge or (info["hugetlb"] and info["kernel_kib"] == huge * 1024), "hugetlb not observed")
+    check(info.get("source_order","input") == getattr(args,"source_order","input"), "wrong source order")
+    mode = getattr(args, "placement", "legacy")
+    check(("placement" in info) == (mode in ("first-touch","bind")), "missing or unexpected placement")
+    if "placement" in info:
+        loc = info["placement"]
+        check(loc["mode"] == mode and len(loc["cpus"]) == thread_count(args)
+              and len(set(loc["cpus"])) == len(loc["cpus"]) and loc["cpu"] == loc["cpus"][0]
+              and all(type(c) is int and 0 <= c < 1024 for c in loc["cpus"]) and loc["page_bytes"] > 0
+              and loc["pages"] == math.ceil(info["buffer_bytes"]/loc["page_bytes"]),
+              "missing registration pre-touch")
+        if mode == "bind":
+            check(loc["observed_node"] == loc["target_node"] >= 0 and loc["query_errno"] == 0,
+                  "unconfirmed NUMA placement")
+        else:
+            check(loc["target_node"] == -1, "unexpected NUMA policy")
     return {"memory":info}
 
 
@@ -422,6 +477,8 @@ def validate(args, text, issuer):
             check(data.get(field) == value, "perftest changed " + field)
         return data, []
     lines = text.splitlines()
+    check(sum(l.startswith("SPARSE_ALIGN ") for l in lines) == int(issuer and getattr(args,"bw9_sync",False)),
+          "unexpected or missing synchronization marker")
     check(lines.count("SPARSE_CLOSED") == 1 and not any("SPARSE_FAILURE" in l for l in lines),
           "probe failed or did not close")
     configs = [dict(i.split("=", 1) for i in l.split()[1:]) for l in lines if l.startswith("SPARSE_CONFIG ")]
@@ -463,6 +520,7 @@ def validate(args, text, issuer):
         return peer, []
     r = results[0] | memory
     if memory:
+        check(r.get("issuers",args.jettys) == args.issuers, "wrong number of SQ issuers")
         check((r["slots"],r["stride"]) == source_layout(args), "unexpected source shape")
     if stream:
         w, = windows
@@ -506,7 +564,7 @@ def validate(args, text, issuer):
             check(len(per_lane) == args.jettys and min(per_lane) > 0 and sum(per_lane) == r[total],
                   "one or more inactive Jettys")
         check(0 <= r["overlap_windows"] <= args.steps and 0 <= r["all_lanes_ns"] <= r["active_ns"]
-              and (stream or r["all_lanes_ns"] > 0), "invalid overlap on independent Jettys")
+              and (stream or getattr(args,"issuers",args.jettys) < args.jettys or r["all_lanes_ns"] > 0), "invalid overlap on independent Jettys")
     useful = args.rows * args.bytes * args.burst
     wire = useful + (3968 * args.burst * 584 if args.gap else 0)
     wrs = 4224 if args.gap else math.ceil(args.rows / args.group)
@@ -549,6 +607,11 @@ def validate(args, text, issuer):
         r["provider"] = provider_stats(lines, args, r)
     else:
         check("SPARSE_PERF_BEGIN" not in lines, "unexpected instrumentation")
+    process = [line for line in lines if line.startswith("SPARSE_PROCESS ")]
+    if process:
+        check(len(process) == 1 and re.fullmatch(r"SPARSE_PROCESS cpu_ns=[0-9]+", process[0]),
+              "invalid process CPU timing")
+        r["process_cpu_ns"] = int(process[0].split("=")[1])
     return r, windows
 
 
@@ -654,10 +717,20 @@ def stop_group(p, sig):
 
 def run(args):
     cfg = json.loads(args.config.read_text())
+    if cfg.get("bw9_sync"):
+        check(cfg["bw9_sync"] is True and args.op == "read" and args.tool == "sparse"
+              and "," in args.paths, "invalid alignment configuration")
+        args.bw9_sync = True
     issuer, streams = prepare(args, cfg)
     plan = signature(args)
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     common = dict(config=plan, shape_sha256=digest, side=args.side, issuer=issuer)
+    cpus = cpu_schedule(args, cfg)
+    if args.placement != "legacy":
+        count = thread_count(args)
+        common["path_placement"] = [
+            {"cpus":cpus[i*count:(i+1)*count], "target_node":int(opts.get("HS_NUMA_NODE",-1))}
+            for i, (_,opts) in enumerate(streams)]
     if args.plan_only:
         buf = registration(args, args.side == "B")
         return dict(**common, status="preview", flows=len(streams), pool_per_process=args.pool if
@@ -666,13 +739,17 @@ def run(args):
                     total_registered_bytes=buf*len(streams) if args.tool == "sparse" else None,
                     control_ports=[args.port, args.port + len(streams) - 1])
     check(args.binary.is_file() and args.out, "need executable and fresh output directory")
-    check(set(cfg["cpus"][:len(streams)*thread_count(args)]) <= os.sched_getaffinity(0), "CPUs outside local affinity")
+    check(set(cpus) <= os.sched_getaffinity(0), "CPUs outside local affinity")
     if issuer and args.start:
         check(0 < args.start - time.time() < min(300, args.timeout - 5), "start must be in the future and within timeout")
     if args.private_provider and issuer:
         env, common["private_build"] = private_env(cfg)
         streams = [(cmd, opts | env) for cmd, opts in streams]
     args.out.mkdir(mode=0o700)
+    align = getattr(args,"bw9_sync",False)
+    if issuer and args.tool == "sparse" and align:
+        from bw9_sync import configure
+        configure(args, streams, align)
     paths = []
     procs = []
     until = time.monotonic() + args.timeout
@@ -699,6 +776,11 @@ def run(args):
                 stop_group(p, signal.SIGKILL)
                 p.wait()
     records = [validate(args, path.read_text(errors="replace"), issuer) for path in paths]
+    if args.placement in ("first-touch","bind"):
+        for (result,_),plan in zip(records,common["path_placement"],strict=True):
+            observed = result["memory"]["placement"]
+            check(observed["cpus"] == plan["cpus"] and observed["target_node"] == plan["target_node"],
+                  "endpoint placement differs from plan")
     report = dict(**common, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                   status="local_complete", peer_confirmation_required=True, flows=len(records))
     report["results"] = [item for item, _ in records]

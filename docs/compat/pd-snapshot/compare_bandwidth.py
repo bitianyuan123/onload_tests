@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from indexed_bandwidth import ROW, active_processes, check_credits, oracle, plans, totals, workload
+from compare_extents import quantiles
+from indexed_bandwidth import (HARNESS_TIMES, ISSUER, MAX_READ_CHAIN, MAX_WR_BUDGET, ROW, active_processes,
+                               check_credits, check_issuer, oracle, plans, totals, workload)
 from probe_pd import require
 
 
@@ -46,7 +48,7 @@ def replay_input(result):
     bank = []
     for i, sample in enumerate(result["samples"]):
         if not cfg.cycle_windows or i < cfg.cycle_windows:
-            jobs = plans(cfg, cfg.burst * i, digest)
+            jobs = plans(cfg, cfg.burst * i, digest, vectorized=False)
             expected = oracle([t for lane in jobs for t in lane])
             if cfg.cycle_windows:
                 bank.append(expected)
@@ -91,6 +93,42 @@ def match_routes(results):
         require(signature == ref, "different route workload, topology settings, WRs or post count")
 
 
+def match_rails(results):
+    counts, reference = set(), None
+    for result in results:
+        cfg = result["config"]
+        n, splits = route_signature(result)
+        require(cfg.get("exact_rails") == n and cfg.get("transport") == "read" and cfg.get("evidence_version") == 2,
+                "rail comparison requires audited exact-rail READs")
+        counts.add(n)
+        settings = {k: v for k, v in result["client_settings"].items()
+                    if k not in {"URMA_MIN_ACTIVE_PORTS", "URMA_PORT_EIDS", "URMA_BALANCE_LEVEL", "URMA_REQUIRE_BALANCE"}}
+        signature = (result["trace_sha256"], result.get("processes", 1), settings,
+                     {k: v for k, v in cfg.items() if k != "exact_rails"},
+                     [(sample["oracle"], sample["native"]["wrs"], sample["call_step"], list(map(sum, ranks)))
+                      for sample, ranks in zip(result["samples"], splits, strict=True)])
+        if reference is None:
+            reference = signature
+        require(reference == signature, "different rail workload, WR count, issuer or scheduling")
+    require(len(counts) >= 2, "need at least two logical rail counts")
+
+
+def check_ack(result):
+    cfg, settings = result["config"], result["client_settings"]
+    peaks = result["lifetime_peaks"]
+    peaks = peaks if isinstance(peaks, list) else [peaks]
+    require(len(peaks) == result.get("processes", 1), "missing issuer snapshot")
+    budget = settings.get("WR_BUDGET", 0)
+    require(0 <= budget <= MAX_WR_BUDGET, "invalid WR budget")
+    for state in peaks:
+        check_issuer(state, budget, settings.get("SUBMITTERS", 1), settings.get("RAIL_PARALLEL", 0),
+                     cfg.get("require_issuer_config", False))
+        if any(k in state for k in ISSUER):
+            require(state.get("chain_limit") == cfg["chain"] and state.get("pipeline_cap") == cfg["depth"],
+                    "issuer chain or depth differs from captured configuration")
+            require(not budget or 0 < state.get("peak_outstanding_wrs", 0) <= budget, "invalid WR budget evidence")
+
+
 def issuer_profile(t):
     posts = t["posts"]
     waits = t.get("trace_credit_wait_calls", 0)
@@ -127,6 +165,8 @@ def summarize(result, reference, *, strict_pair=False):
         require(pair == reference.setdefault("pair", pair), "unpaired layout, timing, issuer, process or call shape")
     if audited:
         settings = result["client_settings"]
+        if cfg.get("transport") == "read":
+            check_ack(result)
         require(cfg["gap"] == settings.get("COALESCE_GAP", 0)
                 and cfg["extra_pct"] == settings.get("MAX_EXTRA_PCT", 0)
                 and cfg["plan_trace"] == settings.get("PLAN_TRACE", 0)
@@ -152,6 +192,13 @@ def summarize(result, reference, *, strict_pair=False):
                 "incomplete READ or unexpected RPC")
         writes = native.get("rpc_write_batches", 0)
         transport = cfg.get("transport", "read")
+        if "chain" in cfg:
+            require(1 <= cfg["chain"] <= MAX_READ_CHAIN and 1 <= cfg.get("write_chain", 1) <= 32,
+                    "invalid READ or WRITE chain")
+            limit = cfg["chain"] if not writes else cfg["write_chain"]
+            if 0 < writes < native["batches"]:
+                limit = max(cfg["chain"], cfg["write_chain"])
+            require(native["wrs"] <= limit * native["posts"], "impossible WR chain length")
         require(0 <= writes <= native["batches"] and (not writes or cfg["mode"] == "worker")
                 and (transport == "auto" or writes == (native["batches"] if transport == "write" else 0)),
                 "transfer route changed")
@@ -190,7 +237,24 @@ def summarize(result, reference, *, strict_pair=False):
         sdk_ns = Counter()
         for sample in samples:
             sdk_ns.update(sample["sdk_ns"])
-        extra.update(all_process_series_fraction=payload["sdk_process_ns"][-1] / wall,
+        busy = sum(payload["sdk_process_ns"][1:])
+        stages = {}
+        for key in HARNESS_TIMES:
+            if any(key in sample for sample in samples):
+                values = [sample.get(key) for sample in samples]
+                require(all(type(x) is int and x >= 0 for x in values), f"invalid or missing {key}")
+                stages[key] = quantiles(values)
+        for sample in samples:
+            require(sample.get("verify_ns", 0) + sample.get("release_ns", 0) <= sample["verify_release_ns"],
+                    "verify and release exceed enclosing duration")
+        extra.update(sdk_union_ns=busy, sdk_union_useful_GBps=payload["batch_unique_bytes"] / busy,
+                     sdk_union_fraction=busy / wall, per_window_summed_rank_ns=stages,
+                     template_build_ns_by_rank=[c.get("template_build_ns") for c in clock],
+                     admission=result.get("admission"), index=result.get("index"),
+                     tail_samples={key: dict(n=n, p99_is_max_rank=n < 100, at_least_1000=n >= 1000)
+                                   for key, n in (("window", len(samples)), ("batch", len(samples) * burst),
+                                                  ("call", computed["totals"]["batches"]))},
+                     all_process_series_fraction=payload["sdk_process_ns"][-1] / wall,
                      timed_series_ns=wall, timed_series_useful_GBps=payload["batch_unique_bytes"] / wall,
                      timed_series_cpu_cores=sum(c["timed_series_cpu_ns"] for c in clock) / wall,
                      summed_dispatch_ns=sum(s.get("dispatch_ns", 0) for s in samples),
@@ -271,6 +335,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path)
     parser.add_argument("--route-pair", action="store_true", help="only issuer changes, require both Client and Worker")
+    parser.add_argument("--rail-pair", action="store_true", help="matched work across different logical rail counts")
     parser.add_argument("--strict-pair", action="store_true", help="require matched process, issuer and call shape")
     parser.add_argument("--replay-input", action="store_true", help="rebuild every row and window oracle offline")
     parser.add_argument("--evidence", type=Path, help="write bounded JSONL window evidence to a new local file")
@@ -278,9 +343,11 @@ if __name__ == "__main__":
     reference = {}
     require(not args.strict_pair or len(args.runs) >= 2, "strict pairing needs at least two runs")
     results = [json.loads(path.read_text()) for path in args.runs]
+    require(args.route_pair + args.rail_pair + args.strict_pair <= 1, "use one pairing policy")
     if args.route_pair:
-        require(not args.strict_pair, "use one pairing policy")
         match_routes(results)
+    if args.rail_pair:
+        match_rails(results)
     reports = [summarize(result, reference, strict_pair=args.strict_pair) for result in results]
     if args.replay_input:
         for result in results:

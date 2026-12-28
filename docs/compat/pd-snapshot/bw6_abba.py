@@ -27,6 +27,10 @@ def active(result, factor, setting):
         require(t.get("lazy_wake_groups",0) == t["posts"] * setting, "need all grouped posts")
     if factor == "REAP_BURST":
         require(t.get("burst_batches",0) == (setting > 1) * t["batches"], "reap setting not observed")
+    if factor == "CHAIN":
+        peaks = result["lifetime_peaks"]
+        for peak in peaks if isinstance(peaks,list) else [peaks]:
+            require(peak.get("chain_limit") == setting, "chain limit not confirmed by issuer")
     if factor == "WR_BUDGET":
         peaks = result["lifetime_peaks"]
         for peak in peaks if isinstance(peaks,list) else [peaks]:
@@ -42,12 +46,14 @@ def analyze(results, factor, floor):
         cfg, settings = r["config"], dict(r["client_settings"])
         require(cfg.get("exact_rails") and not (cfg["traced"] or cfg["plan_trace"] or settings.get("PROFILE"))
                 and cfg["transport"] == "read", "need uninstrumented READ with verified topology")
-        value = settings.pop(factor)
+        fixed_cfg = dict(cfg)
+        value = fixed_cfg.pop("chain") if factor == "CHAIN" else settings.pop(factor)
         require(values.setdefault(arm, value) == value, "changed treatment within arm")
         active(r, factor, value)
         replay_input(r)
         summary = summarize(r,reference,strict_pair=True)
-        signature = (settings, cfg, route_signature(r), [(w["native"]["posts"], w["native"]["wrs"],
+        signature = (settings, fixed_cfg, route_signature(r), [(None if factor == "CHAIN" else w["native"]["posts"],
+                     w["native"]["wrs"],
                      w["call_step"]) for w in r["samples"]])
         require(reference.setdefault("same",signature) == signature, "changed workload, rails or other setting")
         clocks = r["clock"] if isinstance(r["clock"],list) else [r["clock"]]
@@ -62,9 +68,14 @@ def analyze(results, factor, floor):
                 return right/left
             pairs.append(dict(timed_ratio=ratio(lambda s:s["timed_series_useful_GBps"]),
                               busy_ratio=ratio(lambda s:s["workload"]["useful_GBps"]),
+                              sdk_union_ratio=ratio(lambda s:s["sdk_union_useful_GBps"]),
                               sdk_p99_ratio=ratio(lambda s:s["call_ns"]["p99"]),
                               window_p99_ratio=ratio(lambda s:s["workload"]["window_ns"]["p99"])))
     require(values["A"] != values["B"], "no treatment difference")
+    if factor == "CHAIN":
+        for r, _ in groups[max(values, key=values.get)]:
+            require(r["totals"]["wrs"] > r["totals"]["posts"] * min(values.values()),
+                    "no evidence for longer chains than the smaller setting")
     if factor == "REAP_BURST":
         require(1 in values.values(), "need a 1 vs N comparison to check activation")
     if factor == "WR_BUDGET":
@@ -84,6 +95,8 @@ def analyze(results, factor, floor):
             unit[name] = dict(count=len(ns),tail_sample_floor_met=len(ns)>=floor,**quantiles(ns))
         data[arm] = dict(latency_ns=unit, timed_GBps=[s["timed_series_useful_GBps"] for _,s in runs],
                          active_GBps=[s["workload"]["useful_GBps"] for _,s in runs],
+                         sdk_union_GBps=[s["sdk_union_useful_GBps"] for _,s in runs],
+                         wrs_per_post=[s["wrs_per_post"] for _,s in runs],
                          all_process_series_fraction=[s["all_process_series_fraction"] for _,s in runs],
                          issuer_policy=[s["issuer_policy"] for _,s in runs])
     return dict(factor=factor, settings=values, trace_sha256=results[0]["trace_sha256"], blocks=pairs,
@@ -93,7 +106,7 @@ def analyze(results, factor, floor):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--factor", required=True, choices=["WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
+    p.add_argument("--factor", required=True, choices=["CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
     p.add_argument("runs", nargs="+", type=Path)
     args = p.parse_args()
     result = analyze([json.loads(path.read_text()) for path in args.runs],args.factor,1000)

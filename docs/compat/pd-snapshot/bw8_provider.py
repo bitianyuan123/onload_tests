@@ -112,6 +112,12 @@ def optional_text(path):
         return None
 
 
+def source_rpm(path):
+    names = set(run("rpm", "-qf", "--qf", "%{SOURCERPM}\n", path).splitlines())
+    require(len(names) == 1 and next(iter(names)).endswith(".src.rpm"), "missing or ambiguous RPM source")
+    return names.pop()
+
+
 def installed(core):
     require(platform.machine() == "aarch64", "live provider requires an aarch64 host")
     core = core.resolve(strict=True)
@@ -119,15 +125,12 @@ def installed(core):
     common = (core.parent / "liburma_common.so.0").resolve(strict=True)
     ummu = (core.parent / "libummu.so.1").resolve(strict=True)
 
-    def rpm(path):
-        return run("rpm", "-qf", "--qf", "%{SOURCERPM}", path)
-
-    pkg = rpm(core)
-    require(pkg == rpm(provider) == rpm(common), "mixed core, provider or common RPMs")
+    pkg = source_rpm(core)
+    require(pkg == source_rpm(provider) == source_rpm(common), "mixed core, provider or common RPMs")
     match = re.fullmatch(r"umdk-25\.12\.0-(B089|B131)(?:\.[A-Za-z0-9_]+)*\.src\.rpm", pkg)
     require(match is not None, "unsupported installed UMDK: " + pkg)
     return dict(source_rpm=pkg, version=match[1], core_path=str(core), core_sha256=sha(core),
-                stock_provider_sha256=sha(provider), common_sha256=sha(common), ummu_rpm=rpm(ummu),
+                stock_provider_sha256=sha(provider), common_sha256=sha(common), ummu_rpm=source_rpm(ummu),
                 ummu_sha256=sha(ummu), kernel=platform.release(),
                 bios_version=optional_text("/sys/class/dmi/id/bios_version"),
                 udma=optional_text("/sys/module/udma/version"), ubcore=optional_text("/sys/module/ubcore/version"))

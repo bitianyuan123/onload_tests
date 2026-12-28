@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>电组网 BW8 复核与 BW9 性能目标</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw9-results-0">1　先校正吞吐和尾延迟</a><a class="section" href="#bw9-results-1">2　裸 URMA 做过哪些实验</a><a class="section" href="#bw9-results-2">3　与 KVAF、hisparse-host 和原厂工具的差异</a><a class="section" href="#bw9-results-3">4　DataSystem 端到端差距</a><a class="section" href="#bw9-results-4">5　下一步的决策顺序</a></nav><article><section id="bw9-results"><h1>电组网 BW8 复核与 BW9 性能目标</h1>
+<p><strong>电组网 B089 已经在单个裸 UDMA 设备上完成约 2000 万次 584 B 离散 READ/s。现有资料还无法确定单个物理口、四口或硬件的极限。</strong> 这次最明确的收益来自 B 端源内存的 NUMA 放置。最大的软件开销出现在 BALANCE 逐 WR 转发和 DataSystem 从 SDK 到完成返回的路径。两者需要分开优化。</p>
+<p>现场数据为 <code>electric-bw8-archive.log</code>，714 行，SHA-256 为 <code>11549c0d44df0a5fdc8f00bfbc4c5163a6899c7b562dac87a0a08e1644dfef89</code>。下文行号从空首行算起。现场运行 onload_tests <code>785f5d73</code>、DataSystem <code>d3cc509f</code>、UMDK 25.12.0 B089，AArch64、openEuler 24.03 SP3。以下 BW9 代码未在这次现场运行。可从<a href="#bw9-electric-csv">逐条数据</a>和<a href="#audit_electric_bw8-py">复算脚本</a>检查结论。</p>
+<h2 id="bw9-results-0">1　先校正吞吐和尾延迟</h2>
+<p>有效载荷以十进制 GB/s 计。READ 取 A、WRITE 取 B 的同一台签发主机的 CLOCK_MONOTONIC。取所有进程首次开始与最后结束之间的外包时间。不要用两台主机的绝对时钟拼接，也不要把 CPU 时间当墙钟。</p>
+<pre><code class="language-text">B_i     = rows_i × width × burst × steps
+series  = sum(B_i) / (max(end_i) - min(begin_i))
+active  = sum(B_i) / duration(union(all transfer windows))
+batch_k = max(end_i,k) - min(begin_i,k)       # 仅当所有 i 处理同一个 k
+</code></pre>
+<p>第 103–237 行共 97 条 READ、15 条 WRITE。另有 12 条原厂工具记录。第 292–616 行有 A、B 各 124 个非空 summary 的哈希。哈希可供原机核对，不能代替内容及时间戳。<strong>25 条多进程结果全部与各流速率之和相符，其中 20 条即使计入舍入误差也超过共同墙钟的条件上界。</strong> 这是交付摘要的风险。旧 <code>bw5_native.combined</code> 已有正确的 <code>series_GBps</code>，需要现场确认汇总脚本取了哪个字段。</p>
+<p>若每流完成相同字节且括号内是各自时段的速率，最慢流耗时已是共同跨度的下界。对 P 流，报告四舍五入到 0.01 时，共窗速率至多为 <code>P × (min(rate_i) + 0.005)</code>。列举的上界均为条件推算，尚未取得原始共窗实测。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>试验</th>
+<th>每流 GB/s</th>
+<th style="text-align:right">表列合计</th>
+<th style="text-align:right">共窗上界 GB/s</th>
+<th>复测意义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>9016，1 MiB</td>
+<td>33.46 / 34.64</td>
+<td style="text-align:right">68.10</td>
+<td style="text-align:right">66.93</td>
+<td>大包也有同类问题</td>
+</tr>
+<tr>
+<td>9025，584 B</td>
+<td>11.73 / 11.92</td>
+<td style="text-align:right">23.65</td>
+<td style="text-align:right">23.47</td>
+<td>每流一条 SQ</td>
+</tr>
+<tr>
+<td>9067，584 B</td>
+<td>11.58 / 13.12</td>
+<td style="text-align:right">24.70</td>
+<td style="text-align:right">23.17</td>
+<td>每流 4 SQ、2 线程，共 8 SQ</td>
+</tr>
+<tr>
+<td>9070，584 B</td>
+<td>11.71 / 13.00</td>
+<td style="text-align:right">24.71</td>
+<td style="text-align:right">23.43</td>
+<td>不能宣称模板把共窗推到 24.71</td>
+</tr>
+<tr>
+<td>9440，584 B</td>
+<td>11.44 / 7.57</td>
+<td style="text-align:right">19.00</td>
+<td style="text-align:right">15.15</td>
+<td>放置不均时，最慢流拖住整批</td>
+</tr>
+</tbody>
+</table>
+</div><p>9067 每流 <code>8192×584×4×2048 = 39,191,576,576 B</code>。两流的总量和较慢流的时间就足以排除 24.70 的整段口径。对于启动相错、受干扰或有空窗的长作业，实际值还会更低。两路速率和可作瞬时供给的线索。严禁直接用于计算端口利用率。CSV 的 width、SGE 分组按编号与原任务重建，缺失的命令、核绑定和执行顺序没有补造。</p>
+<p>另一处混用出现在 9037/9038。逻辑小批 256 行、大批 8192 行，表内全序列约 1.04/1.10 GB/s，活跃 WR 率却为 15.64/19.82 M/s。第 34–42、704–712 行可复核，活跃有效带宽为 9.13/11.57 GB/s。首窗前准备、逐窗生成输入、校验、进程空隙均会影响不同的时钟。64 窗 nearest-rank p99 就是最大值。连续模式一次计时只有一个样本，不能报告批 p99。</p>
+<h2 id="bw9-results-1">2　裸 URMA 做过哪些实验</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>归档定位</th>
+<th>负载与观测</th>
+<th>证据边界</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>279–290，9007–9012、9401–9406</td>
+<td>u0 原厂 READ，64 B 为 0.218，584 B 为 11.746，16 KiB 为 44.708，64 KiB 为 50.286，2 MiB 为 49.747 GB/s。u1 的 584 B 为 8.314</td>
+<td>以 MsgRate × 字节换算。参数中链长也在变化，原厂吞吐不提供本实验的逐行校验</td>
+</tr>
+<tr>
+<td>9022、9023、9436、9471–9478</td>
+<td>u0 11.38，u1 跨节点 7.63，调整放置后约 12。B 端交替两组中位数 7.4955 与 12.1865 GB/s，局部放置高 62.6%</td>
+<td>同一设备上的配对信号最强。缺老版本逐页物理放置、干扰记录和完整运行参数。A/A 只两点</td>
+</tr>
+<tr>
+<td>9024、9438、9031–9032</td>
+<td>u0 同设备双进程合计约 7.31 或 9.33。单进程 2 SQ / 2 线程、4 SQ / 2 线程为 11.13、11.20</td>
+<td>同设备上下文竞争值得查。不能用这几项证明 4 线程 4 口无效</td>
+</tr>
+<tr>
+<td>9407–9411、9421–9423</td>
+<td>64 B 20.414 M WR/s，584 B 约 19–20，1168 B 11.250，2320 B 6.952，4096 B 5.898。后者 24.16 GB/s</td>
+<td>64 B 到 584 B 呈相近的操作率，其后行宽、字节率和消息率一起变化。2320 B 不等于 4×584 B</td>
+</tr>
+<tr>
+<td>9060–9066</td>
+<td>系统库 11.33，私有空对照 11.46，WQE 模板 11.54，有序全通知 11.50，组尾 11.23，加双链门铃 11.20，改变深度等后 11.57 GB/s</td>
+<td>各项约在同一区间，缺独立 A/B 重复。尾通知约 1/256，空轮询接近 99.9%。不能推出 CPU 无关、WQE 无成本或异常语义等价</td>
+</tr>
+<tr>
+<td>9045–9049、9055–9059</td>
+<td>B 发 WRITE，单设备 G=1/2/4/8/13 有效带宽 11.68/11.81/11.73/11.52/11.30。BALANCE 同组 0.73/1.42/2.60/4.59/6.43</td>
+<td>G=13 时 8192 行需 631 WR，u0 每行 CPU 约 51.6 ns，G=1 为 49.9 ns。省 WR 未在裸设备上省出等比例 CPU。缺远端请求、排队、响应和完成可见性成本</td>
+</tr>
+<tr>
+<td>9013–9021、9026–9028、9033–9036</td>
+<td>1 MiB 的 STANDALONE/IODIE/PORT 为 33.33/43.97/44.75，584 B 为 3.90/0.72/0.71，多 SQ 的 BALANCE 约 0.44–0.45</td>
+<td>大包可以走聚合设备。小包的主要问题可在用户态观测</td>
+</tr>
+</tbody>
+</table>
+</div><p>对大包、小包、链长和流数的单次扫描可以排优先级。它们没有构成恒定总预算、相同源集合、绑定已验证且反复配对的饱和曲线。<strong>14.22 M WR/s</strong> 是历史 BW2 多进程 Client 允许间隙的结果。BW5 已测得单设备 stock 584 B 约 10 GB/s，BW8 在另一环境再次超过 14.22 M WR/s。不能把历史混合路径的数字当硬件上限，也不能跨机器按百分比发布软件加速比。</p>
+<h3>BALANCE 的损失能定位到哪一步</h3>
+<p>第 10–26 行的计数具有较强的判别力。BALANCE 上层 32,768 次 post 对应 4,194,304 次子 post，恰为每链 128 次。上层均值 88.059 µs，子调用均值 484 ns。若同一段串行累计，128 次约 61.95 µs。剩余约 26.11 µs 包含转换、路由、同步和插桩，不能全部归到锁。STANDALONE 的两层均为 32,768 次，父调用 5.811 µs，子调用 2.705 µs。原生单链约 2.689 µs。带插桩数据只解释调用关系。</p>
+<p>B089 <code>bondp_datapath.c:360–386</code> 多成员分支逐 WR 选路和转换，单成员分支可保留整链。第 239–277 行 t9459 的 ubagg 偏移 0xbe9c 占 51.92%，spin_lock 占 6.59%。未用同 build-id 符号和反汇编还原前不能给偏移起函数名。t9460 裸设备采样中 <code>udma_u_post_one_wr</code> 38.29%、<code>udma_u_poll_jfc</code> 33.52%、<code>transfer</code> 11.15%、<code>pthread_spin_lock</code> 8.50%。热函数占比与端到端可节省时间不同。减掉轮询工作后可能只是多轮空转。必须同时看在途、空 CQ、每行指令、每行 CPU 和完整墙钟。</p>
+<h3>物理拓扑仍未闭合</h3>
+<p>第 75–81、620–622 行支持电组网两端各两个有跨机映射的候选，分别为两个 IODie 的 Port1，设备别名 u0、u1。端口标签未对齐。<code>0xAAAA</code> 不适用，<code>0x1C</code> 被当前驱动环境拒绝。没有逐口净字节数据。光组网先前的两组 Port4、5 共四个 up 口是重要线索，不能代入电组网。光侧恢复后需要新一轮双端扫描。每个口能到达两个对端时，邻接关系数也不能代替物理口数。</p>
+<p>第 28–32 行 offset 的单位标为秒，文本却解释成约 60.6 秒，RTT 为 294–313 ms。即便按毫秒解释，半个 RTT 已约 147–157 ms。没有依据把物理口采样的误差压到 20 ms。应在各端本地用空闲、发流、空闲区间夹住计数，另做时钟校准和误差传播。得不到权限就保留逻辑轨结论。无需调整全机时钟或绕过设备限制。</p>
+<h2 id="bw9-results-2">3　与 KVAF、hisparse-host 和原厂工具的差异</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>实现</th>
+<th>一次提交与完成</th>
+<th>可比数字及缺口</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>urma_perftest</td>
+<td>预注册，循环复用地址或按工具规则轮转，调链长、并发、通知间隔。工具的多个 Jetty 不自动等于多个 CPU 提交线程</td>
+<td>584 B、20.113 M/s 是小包参照。没有 TopK 到地址计算和逐行语义保证</td>
+</tr>
+<tr>
+<td>CPU 稀疏探针</td>
+<td>预制源、目的和 WR，按链发 READ，轮转 SQ，调深度、通知、poll。B 端 WRITE 可将多个本地源聚到连续远端</td>
+<td>584 B 一条 READ 一行。连续固定计划会重复命中一小部分页，必须另测变化地址与稀疏大跨度</td>
+</tr>
+<tr>
+<td>DataSystem</td>
+<td>已绑定租约、索引计划、段界与实例校验、额度、注册事件、提交、共享 CQ 分发、撤销与错误收敛。Worker 模式另含本地控制 RPC</td>
+<td>大批 Client 2.09 GB/s，Worker 1.54。不能把 DS 的语义开销删掉后宣称生产达标</td>
+</tr>
+<tr>
+<td>KVAF Direct</td>
+<td>两颗 AIV 各两条 SQ，片上双缓冲，128 条 WQE 一组写入，按 SQ 轮转与组尾完成。远端 CPU DDR 到 NPU HBM，两个 FE 可并行</td>
+<td>8192×656 B 两 FE 图均值 139.717 µs 即 38.463 GB/s，算子均值 119.164 µs 即 45.097。1968 B 图 57.594，算子 62.170</td>
+</tr>
+<tr>
+<td>hisparse-host</td>
+<td>1 WR 连续段、链式 READ、SGE 与多进程实验有不同计时方法</td>
+<td>40.851 GB/s 是 256 KiB × 16。在 24×584 B 上是 3.067。744 行 sg2read 的 26–27 GB/s 缺离散远端内容证明，不能作为正确结果</td>
+</tr>
+</tbody>
+</table>
+</div><p>KVAF 来源为 <code>e71eb4d</code> 的表和测试脚本、<code>7209193</code> 的 <code>execute_batch_get_aiv.asc</code>。656 B 的算子目标是 68.746 M 行/s，图目标约 58.63 M 行/s。若两条独立路径各持续 20 M 行/s，哪怕同时工作并忽略所有间隙，也只相当于 26.24 GB/s 的 656 B。要达到 45.097 GB/s，两个对称路径各需 34.37 M 行/s，四个则各需 17.19 M 行/s。<strong>这是需求推导，不能把 CPU 584 B 的结果直接套到 656 B。</strong> 1968 B 的 62.17 GB/s 只要求 31.59 M 行/s。原始记录没有给出相同工作负载下单口 50 或 full mesh 300 GB/s 的证据。</p>
+<p>KVAF 这次 8192 行操作需要 64 次 128 项提交和 32 个组尾通知。CPU 可以模拟这个工作量，但设备发起者、DDR/HBM 落点、远端 FE、内存控制器、源表容量、地址映射和计时器仍有差异。KVAF 的源表容量近 100 GiB，输入在 Event 前准备。BW8 没跑 656/1968 的对等矩阵。下轮可判定 H2H 是否达到数值目标。要宣称复现 NPU 算子，仍需对应 NPU 与同一版本的图。详见KVAF 调度和计时源码、hisparse-host 原始表与校验问题、原生调用链。</p>
+<h2 id="bw9-results-3">4　DataSystem 端到端差距</h2>
+<p>下表来自 34–73、704–712 行。窗口 64 次，时间单位 µs，右列是活跃传输或 SDK 调用期间的有效 GB/s。DS 小批 4×64 行共 149,504 B，大批 8192 行共 4,784,128 B。先对齐输入轨迹，再分层看范围。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>路径</th>
+<th style="text-align:right">小批 p50 / 最大</th>
+<th style="text-align:right">小批 GB/s</th>
+<th style="text-align:right">大批 p50 / 最大</th>
+<th style="text-align:right">大批 GB/s</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>u0 裸设备传输窗口</td>
+<td style="text-align:right">16.4 / 16.7</td>
+<td style="text-align:right">9.13</td>
+<td style="text-align:right">413.4 / 416.4</td>
+<td style="text-align:right">11.57</td>
+</tr>
+<tr>
+<td>u0 Client</td>
+<td style="text-align:right">200 / 253</td>
+<td style="text-align:right">0.734</td>
+<td style="text-align:right">2280 / 2345</td>
+<td style="text-align:right">2.093</td>
+</tr>
+<tr>
+<td>u0 Worker</td>
+<td style="text-align:right">497 / 602</td>
+<td style="text-align:right">0.300</td>
+<td style="text-align:right">3094 / 3319</td>
+<td style="text-align:right">1.537</td>
+</tr>
+<tr>
+<td>双轨串行 Client</td>
+<td style="text-align:right">212 / 242</td>
+<td style="text-align:right">0.707</td>
+<td style="text-align:right">2322 / 2494</td>
+<td style="text-align:right">2.059</td>
+</tr>
+<tr>
+<td>双轨串行 Worker</td>
+<td style="text-align:right">561 / 907</td>
+<td style="text-align:right">0.248</td>
+<td style="text-align:right">3154 / 3472</td>
+<td style="text-align:right">1.509</td>
+</tr>
+<tr>
+<td>双轨并发 Client，待重验</td>
+<td style="text-align:right">244 / 307</td>
+<td style="text-align:right">0.607</td>
+<td style="text-align:right">5488 / 6299</td>
+<td style="text-align:right">0.869</td>
+</tr>
+<tr>
+<td>双轨并发 Worker，待重验</td>
+<td style="text-align:right">573 / 678</td>
+<td style="text-align:right">0.257</td>
+<td style="text-align:right">4101 / 4451</td>
+<td style="text-align:right">1.163</td>
+</tr>
+<tr>
+<td>BALANCE IODIE Client</td>
+<td style="text-align:right">799 / 852</td>
+<td style="text-align:right">0.187</td>
+<td style="text-align:right">20645 / 21484</td>
+<td style="text-align:right">0.232</td>
+</tr>
+<tr>
+<td>BALANCE IODIE Worker</td>
+<td style="text-align:right">953 / 1575</td>
+<td style="text-align:right">0.138</td>
+<td style="text-align:right">18727 / 19426</td>
+<td style="text-align:right">0.255</td>
+</tr>
+</tbody>
+</table>
+</div><ul>
+<li>小批 Client 与裸设备 p50 差 183.6 µs，Worker 再高 297 µs。大批分别相差 1866.6 和 814 µs。中位数之差只反映量级。Client 和 Worker 的提交者、CPU、共享 CQ、SDK 和等待路径都不同，没有成对分段样本支持把差值命名为 RPC 耗时。</li>
+<li>u0-b 大批 Client/Worker 表列 post 129/154 ns 每 WR，乘 8192 约 1057/1262 µs。这里有提交、并发和等待范围重叠的风险。需取 <code>trace_event_build_ns</code>、<code>trace_post_call_ns</code>、完成分发与唤醒等原值再定位。双轨并发 Client 表中为 335 ns/WR，摘要写 329。并发 Worker 在表中有通过项，摘要另称被拒，可能来自不同重试。两个结论都需按 trial 和实际配置复核。</li>
+<li>第 95–100、694–702 行说明 ready 判定失效、切轨后连接、新虚拟环境继承旧包路径和目录锁的问题。28 个 pass 行包含后来作废的 -b 处理组。75 个 DS 文件哈希中 29 个是空文件，包含拒绝用例及失败启动。不能只按存在文件统计成功。仅采用能对上编号且未被作废的观测作线索。</li>
+<li>生成器的 prepare 约 1.25/58 ms，发生在 SDK 前，影响整轮吞吐，不解释 SDK 内 200/2280 µs。预计算整组输入有助于分离该因素，必须同时报告含准备、校验的成本。</li>
+<li>第 83–89 行，4090D 在负载下 Gen4×8，连续 pinned→HBM 大批约 376.5 µs，12.71 GB/s，HBM gather 41.6 µs。将两个设备微基准串加到 SDK p50 无法预测真实 GPU-ready。大批 DS 当前低于 PCIe 参照，原生双路径以后可能反过来受到 PCIe 约束。需按层验证双缓冲与拷贝重叠。</li>
+<li>已观察到未授权直读被拒和批准后预绑定读取。未知项仍有多进程 streams、真实框架逐步 decode、每次封页后的授权、撤销与故障、1 GiB 页、端口归因及多轮优化的统计稳定性。不能据此宣称推理 TTFT/TPOT、持续免 RPC 或写回长尾已验收。</li>
+</ul>
+<h2 id="bw9-results-4">5　下一步的决策顺序</h2>
+<p>先确定各设备可持续的单流与并发速率、实际队列占用和物理映射，再用相同逻辑输入评估 SDK。电组网按BW9 电组网任务复核旧记录、NUMA 和 DS 路径。光组网按BW9 光组网任务测端口、656/1968 B、压力和通知。两边使用BW9 设计中的相同基准，分别保存环境信息。跨环境的结果用来判断规律能否重复，不直接计算改代码的收益。</p>
+<h2 id="audit_electric_bw8-py">audit_electric_bw8.py</h2><pre>"""Reproduce the sanitized evidence table from the specific electric BW8 delivery."""
+import argparse
+from collections import Counter
+import csv
+import hashlib
+import math
+from pathlib import Path
+import re
+from statistics import median
+
+ROW = re.compile(r"^(\d+)-\s+([\w,]+)\s+(\w+)\s+P=(\d+) J=(\d+) T=(\d+) D=(\d+) rows=(\d+) st=(\d+) b=(\d+) "
+                 r"\|\s+([\d.]+) GB/s\s+([\d.]+) MWr/s act=\s*([\d.]+)s cpu=\s*([\d.]+)ns/WR .*ver=(\w+).*\[(.*?)\]$")
+WIDTH = {**dict.fromkeys([*range(9013,9022),9434,9435],1048576),9411:64,9421:1168,9422:2320,9423:4096}
+
+
+def parse(lines):
+    section, seen = "", set()
+    for line_no, line in enumerate(lines,1):
+        if line.startswith("=== ./"):
+            section = line[6:-4]
+        if section not in ("native-matrix.tsv","native-matrix-B-write.tsv") or not re.match(r"^\d+-",line):
+            continue
+        if line.endswith("NO RESULT"):
+            continue
+        match = ROW.fullmatch(line)
+        if not match:
+            raise ValueError(f"unparsed trial at {line_no}")
+        num, paths, route, p, j, t, d, rows, st, b, rate, mwr, act, cpu, ver, rates = match.groups()
+        trial,p,j,t,d,rows,st,b=map(int,(num,p,j,t,d,rows,st,b))
+        write=9045 &lt;= trial &lt;= 9059
+        if trial in seen or write != ("-B-write" in section) or ver!="True":
+            raise ValueError(f"ambiguous issuer at {line_no}")
+        seen.add(trial)
+        width=WIDTH.get(trial,584)
+        group=(1,2,4,8,13)[(trial-9045)%5] if write else 1
+        wr_per_batch=math.ceil(rows/group)
+        payload=width*rows*st*b*p
+        parts=list(map(float,rates.split()))
+        if len(parts)!=(p if p&gt;1 else 0) or p!=len(paths.split(",")):
+            raise ValueError(f"missing flow at {line_no}")
+        bound=p*(min(parts)+.005) if parts else None
+        yield dict(line=line_no,trial=trial,op="WRITE" if write else "READ",aliases=paths,route=route,
+                   processes=p,total_SQ=p*j,total_threads=p*t,total_depth=p*d,rows_each=rows,steps=st,
+                   burst=b,width_inferred=width,group_inferred=group,total_scheduled_bytes=payload,
+                   reported_GBps=rate,reported_MWR_s=mwr,act_s=act,cpu_ns_wr=cpu,
+                   cpu_ns_row_est=round(float(cpu)*wr_per_batch/rows,3),flow_GBps=rates,
+                   wall_ceiling_if_equal_bytes=round(bound,4) if parts else "",
+                   exceeds_ceiling=int(float(rate)-.005 &gt; bound+1e-9) if parts else "",
+                   sum_matches=int(abs(sum(parts)-float(rate)) &lt;= .005*(p+1)+1e-9) if parts else "")
+
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("archive",type=Path)
+    ap.add_argument("--out",type=Path)
+    args=ap.parse_args()
+    raw=args.archive.read_bytes()
+    lines=raw.decode().splitlines()
+    results=list(parse(lines))
+    if not results or len(results)!=len(set(r["trial"] for r in results)):
+        raise ValueError("missing or duplicate trials")
+    if args.out:
+        with args.out.open("x",newline="") as file:
+            out=csv.DictWriter(file,list(results[0]),lineterminator="\n")
+            out.writeheader()
+            out.writerows(results)
+    print("archive",hashlib.sha256(raw).hexdigest(),len(lines),"lines")
+    print("sparse",len(results),Counter(r["op"] for r in results))
+    multi=[r for r in results if r["processes"]&gt;1]
+    print("multi",len(multi),"matches sum",sum(r["sum_matches"] for r in multi),
+          "violations",sum(r["exceeds_ceiling"] for r in multi))
+    for k in (9016,9025,9067,9070,9440):
+        item=next(r for r in results if r["trial"]==k)
+        print(k,item["reported_GBps"],item["flow_GBps"],item["wall_ceiling_if_equal_bytes"])
+    for side in ("A","B"):
+        pairs=re.findall(r"^([a-f0-9]{64})\s+"+("electric" if side=="A" else side)+r"-raw/t(\d+)-"+side+r"/summary.json$", "\n".join(lines),re.M)
+        print(side,len(pairs),"empty",sum(x==hashlib.sha256(b"").hexdigest() for x,_ in pairs),
+              "missing sparse",sorted({r["trial"] for r in results}-{int(v) for _,v in pairs}))
+    hashes=re.findall(r"^([a-f0-9]{64})  run/", "\n".join(lines),re.M)
+    print("DS hashes",len(hashes),"empty",hashes.count(hashlib.sha256(b"").hexdigest()))
+    sets=[list(map(float,x.split(", "))) for x in re.findall(r"^B-\w+ \[([\d., ]+)\] cv","\n".join(lines),re.M)]
+    cross,local=map(median,sets)
+    print("NUMA cross/local",cross,local,local/cross)
+    print("anchors",sum(bool(re.match(r"^t\d+-A dev=",s)) for s in lines),
+          "DS pass rows including superseded",sum(bool(re.search(" (worker|client) .* pass$",s)) for s in lines))
+
+
+if __name__ == "__main__":
+    main()
+</pre><h2 id="bw9-electric-csv">bw9-electric.csv</h2><pre>line,trial,op,aliases,route,processes,total_SQ,total_threads,total_depth,rows_each,steps,burst,width_inferred,group_inferred,total_scheduled_bytes,reported_GBps,reported_MWR_s,act_s,cpu_ns_wr,cpu_ns_row_est,flow_GBps,wall_ceiling_if_equal_bytes,exceeds_ceiling,sum_matches
+109,9045,WRITE,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.68,20.006,3.35,49.9,49.9,,,,
+110,9046,WRITE,u0,ctp,1,1,1,512,8192,2048,4,584,2,39191576576,11.81,10.114,3.32,98.7,49.35,,,,
+111,9047,WRITE,u0,ctp,1,1,1,512,8192,2048,4,584,4,39191576576,11.73,5.023,3.34,198.7,49.675,,,,
+112,9048,WRITE,u0,ctp,1,1,1,512,8192,2048,4,584,8,39191576576,11.52,2.466,3.40,404.7,50.587,,,,
+113,9049,WRITE,u0,ctp,1,1,1,512,8192,2048,4,584,13,39191576576,11.30,1.490,3.47,669.8,51.592,,,,
+114,9050,WRITE,"u0,u1",ctp,2,2,2,1024,8192,2048,4,584,1,78383153152,22.47,38.480,3.57,51.9,51.9,10.99 11.48,21.99,1,1
+115,9051,WRITE,"u0,u1",ctp,2,2,2,1024,8192,2048,4,584,2,78383153152,23.41,20.042,3.40,99.6,49.8,11.52 11.89,23.05,1,1
+116,9052,WRITE,"u0,u1",ctp,2,2,2,1024,8192,2048,4,584,4,78383153152,23.20,9.933,3.43,201.0,50.25,11.41 11.79,22.83,1,1
+117,9053,WRITE,"u0,u1",ctp,2,2,2,1024,8192,2048,4,584,8,78383153152,22.67,4.852,3.51,411.5,51.438,11.15 11.52,22.31,1,1
+118,9054,WRITE,"u0,u1",ctp,2,2,2,1024,8192,2048,4,584,13,78383153152,23.14,3.052,3.42,654.1,50.383,11.47 11.67,22.95,1,1
+119,9055,WRITE,bond,iodie,1,1,1,512,8192,2048,4,584,1,39191576576,0.73,1.257,53.38,794.0,794.0,,,,
+120,9056,WRITE,bond,iodie,1,1,1,512,8192,2048,4,584,2,39191576576,1.42,1.219,27.53,818.9,409.45,,,,
+121,9057,WRITE,bond,iodie,1,1,1,512,8192,2048,4,584,4,39191576576,2.60,1.115,15.05,895.4,223.85,,,,
+122,9058,WRITE,bond,iodie,1,1,1,512,8192,2048,4,584,8,39191576576,4.59,0.982,8.54,1016.1,127.013,,,,
+123,9059,WRITE,bond,iodie,1,1,1,512,8192,2048,4,584,13,39191576576,6.43,0.848,6.10,1177.6,90.706,,,,
+126,9002,READ,u1,ctp,1,1,1,512,256,8,1,584,1,1196032,1.11,11.154,0.00,91.5,91.5,,,,
+127,9003,READ,"u0,u1",ctp,2,2,2,1024,256,8,1,584,1,2392064,2.30,30.113,0.00,70.6,70.6,1.12 1.18,2.25,1,1
+128,9004,READ,bond,standalone,1,1,1,512,256,8,1,584,1,1196032,0.98,6.168,0.00,159.8,159.8,,,,
+129,9005,READ,bond,iodie,1,1,1,512,256,8,1,584,1,1196032,0.46,1.210,0.00,830.0,830.0,,,,
+130,9006,READ,bond,port,1,1,1,512,256,8,1,584,1,1196032,0.43,1.103,0.00,904.2,904.2,,,,
+131,9013,READ,u0,ctp,1,1,1,16,16,2048,4,1048576,1,137438953472,33.74,0.032,4.07,31016.6,31016.6,,,,
+132,9014,READ,u1,ctp,1,1,1,16,16,2048,4,1048576,1,137438953472,23.19,0.022,5.93,45130.7,45130.7,,,,
+133,9015,READ,"u0,u0",ctp,2,2,2,32,16,2048,4,1048576,1,274877906944,27.72,0.026,9.92,75479.1,75479.1,13.86 13.86,27.73,0,1
+134,9016,READ,"u0,u1",ctp,2,2,2,32,16,2048,4,1048576,1,274877906944,68.10,0.065,4.11,30728.2,30728.2,33.46 34.64,66.93,1,1
+135,9017,READ,bond,standalone,1,1,1,16,16,2048,4,1048576,1,137438953472,33.33,0.032,4.12,31403.2,31403.2,,,,
+136,9018,READ,bond,iodie,1,1,1,16,16,2048,4,1048576,1,137438953472,43.97,0.042,3.13,23808.3,23808.3,,,,
+137,9019,READ,bond,port,1,1,1,16,16,2048,4,1048576,1,137438953472,44.75,0.043,3.07,23389.1,23389.1,,,,
+138,9020,READ,"bond,bond",iodie,2,2,2,32,16,2048,4,1048576,1,274877906944,52.10,0.050,5.28,40151.6,40151.6,26.05 26.05,52.11,0,1
+139,9021,READ,"bond,bond",port,2,2,2,32,16,2048,4,1048576,1,274877906944,52.49,0.050,5.24,39851.7,39851.7,26.24 26.24,52.49,0,1
+140,9022,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.38,19.491,3.44,51.2,51.2,,,,
+141,9023,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,7.63,13.059,5.14,76.4,76.4,,,,
+142,9024,READ,"u0,u0",ctp,2,2,2,1024,8192,2048,4,584,1,78383153152,7.31,12.513,10.74,159.4,159.4,3.66 3.65,7.31,0,1
+143,9025,READ,"u0,u1",ctp,2,2,2,1024,8192,2048,4,584,1,78383153152,23.65,40.503,3.34,49.2,49.2,11.73 11.92,23.47,1,1
+144,9026,READ,bond,standalone,1,1,1,512,8192,2048,4,584,1,39191576576,3.90,6.672,10.06,149.5,149.5,,,,
+145,9027,READ,bond,iodie,1,1,1,512,8192,2048,4,584,1,39191576576,0.72,1.237,54.24,806.3,806.3,,,,
+146,9028,READ,bond,port,1,1,1,512,8192,2048,4,584,1,39191576576,0.71,1.212,55.35,822.8,822.8,,,,
+147,9029,READ,"bond,bond",iodie,2,2,2,1024,8192,2048,4,584,1,78383153152,1.44,2.464,54.84,809.7,809.7,0.71 0.72,1.43,1,1
+148,9030,READ,"bond,bond",port,2,2,2,1024,8192,2048,4,584,1,78383153152,1.42,2.426,55.60,822.2,822.2,0.70 0.71,1.41,1,1
+149,9031,READ,u0,ctp,1,2,2,1024,8192,2048,4,584,1,39191576576,11.13,19.053,3.52,104.7,104.7,,,,
+150,9032,READ,u0,ctp,1,4,2,2048,8192,2048,4,584,1,39191576576,11.20,19.177,3.50,102.7,102.7,,,,
+151,9033,READ,bond,iodie,1,2,2,1024,8192,2048,4,584,1,39191576576,0.44,0.754,89.06,2589.7,2589.7,,,,
+152,9034,READ,bond,iodie,1,4,2,2048,8192,2048,4,584,1,39191576576,0.45,0.762,88.01,2563.7,2563.7,,,,
+153,9035,READ,bond,port,1,2,2,1024,8192,2048,4,584,1,39191576576,0.44,0.752,89.20,2596.3,2596.3,,,,
+154,9036,READ,bond,port,1,4,2,2048,8192,2048,4,584,1,39191576576,0.44,0.755,88.89,2580.7,2580.7,,,,
+155,9037,READ,u0,ctp,1,1,1,512,256,64,1,584,1,9568256,1.04,15.639,0.00,66.4,66.4,,,,
+156,9038,READ,u0,ctp,1,1,1,512,8192,64,1,584,1,306184192,1.10,19.816,0.03,50.6,50.6,,,,
+157,9039,READ,u1,ctp,1,1,1,512,256,64,1,584,1,9568256,1.01,11.228,0.00,91.6,91.6,,,,
+158,9040,READ,u1,ctp,1,1,1,512,8192,64,1,584,1,306184192,1.08,14.191,0.04,70.6,70.6,,,,
+159,9041,READ,bond,iodie,1,1,1,512,256,64,1,584,1,9568256,0.45,1.235,0.01,811.8,811.8,,,,
+160,9042,READ,bond,iodie,1,1,1,512,8192,64,1,584,1,306184192,0.45,1.234,0.42,808.8,808.8,,,,
+161,9043,READ,bond,port,1,1,1,512,256,64,1,584,1,9568256,0.42,1.128,0.01,886.1,886.1,,,,
+162,9044,READ,bond,port,1,1,1,512,8192,64,1,584,1,306184192,0.45,1.230,0.43,811.6,811.6,,,,
+178,9060,READ,u0,ctp,1,4,2,2048,8192,2048,4,584,1,39191576576,11.33,19.399,3.46,101.5,101.5,,,,
+179,9061,READ,u0,ctp,1,4,2,2048,8192,2048,4,584,1,39191576576,11.46,19.625,3.42,100.3,100.3,,,,
+180,9062,READ,u0,ctp,1,4,2,2048,8192,2048,4,584,1,39191576576,11.54,19.752,3.40,99.8,99.8,,,,
+181,9063,READ,u0,ctp,1,4,2,2048,8192,2048,4,584,1,39191576576,11.50,19.689,3.41,100.1,100.1,,,,
+182,9064,READ,u0,ctp,1,4,2,2048,8192,2048,4,584,1,39191576576,11.23,19.229,3.49,103.5,103.5,,,,
+183,9065,READ,u0,ctp,1,4,2,2048,8192,2048,4,584,1,39191576576,11.20,19.172,3.50,103.8,103.8,,,,
+184,9066,READ,u0,ctp,1,4,2,8192,8192,2048,4,584,1,39191576576,11.57,19.818,3.39,100.6,100.6,,,,
+185,9067,READ,"u0,u1",ctp,2,8,4,4096,8192,2048,4,584,1,78383153152,24.70,42.290,3.38,93.1,93.1,11.58 13.12,23.17,1,1
+186,9068,READ,"u0,u1",ctp,2,8,4,4096,8192,2048,4,584,1,78383153152,24.59,42.101,3.38,93.6,93.6,11.59 13.00,23.19,1,1
+187,9069,READ,"u0,u1",ctp,2,8,4,4096,8192,2048,4,584,1,78383153152,24.50,41.952,3.41,94.1,94.1,11.50 13.00,23.01,1,1
+188,9070,READ,"u0,u1",ctp,2,8,4,4096,8192,2048,4,584,1,78383153152,24.71,42.311,3.35,93.3,93.3,11.71 13.00,23.43,1,1
+189,9071,READ,"u0,u1",ctp,2,8,4,4096,8192,2048,4,584,1,78383153152,24.50,41.955,3.38,95.1,95.1,11.58 12.92,23.17,1,1
+190,9072,READ,"u0,u1",ctp,2,8,4,4096,8192,2048,4,584,1,78383153152,24.39,41.765,3.38,95.4,95.4,11.60 12.80,23.21,1,1
+191,9073,READ,"u0,u1",ctp,2,8,4,16384,8192,2048,4,584,1,78383153152,24.26,41.534,3.35,96.1,96.1,11.70 12.56,23.41,1,1
+192,9074,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.31,19.369,3.46,51.5,51.5,,,,
+193,9075,READ,u0,ctp,1,2,2,1024,8192,2048,4,584,1,39191576576,10.96,18.775,3.57,106.2,106.2,,,,
+194,9076,READ,"u0,u1",ctp,2,2,2,1024,8192,2048,4,584,1,78383153152,23.04,39.453,3.44,50.6,50.6,11.41 11.63,22.83,1,1
+195,9077,READ,"u0,u1",ctp,2,4,4,2048,8192,2048,4,584,1,78383153152,23.92,40.967,3.58,97.4,97.4,10.95 12.97,21.91,1,1
+196,9078,READ,bond,iodie,1,1,1,512,8192,2048,4,584,1,39191576576,0.71,1.209,55.50,825.1,825.1,,,,
+197,9079,READ,bond,iodie,1,2,2,1024,8192,2048,4,584,1,39191576576,0.43,0.741,90.57,2637.9,2637.9,,,,
+198,9080,READ,bond,port,1,1,1,512,8192,2048,4,584,1,39191576576,0.71,1.211,55.42,824.0,824.0,,,,
+199,9081,READ,bond,port,1,2,2,1024,8192,2048,4,584,1,39191576576,0.45,0.768,87.34,2540.5,2540.5,,,,
+200,9301,READ,u0,ctp,1,1,1,512,256,8,1,584,1,1196032,1.18,15.476,0.00,67.7,67.7,,,,
+201,9407,READ,u0,ctp,1,1,1,2048,8192,2048,4,584,1,39191576576,11.60,19.866,3.38,50.2,50.2,,,,
+202,9408,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.57,19.814,3.39,50.4,50.4,,,,
+203,9409,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.67,19.991,3.36,49.9,49.9,,,,
+204,9410,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.28,19.323,3.47,51.6,51.6,,,,
+205,9411,READ,u0,ctp,1,1,1,512,8192,2048,4,64,1,4294967296,1.31,20.414,3.29,48.9,48.9,,,,
+206,9421,READ,u0,ctp,1,1,1,512,8192,2048,4,1168,1,78383153152,13.14,11.250,5.97,88.7,88.7,,,,
+207,9422,READ,u0,ctp,1,1,1,512,8192,2048,4,2320,1,155692564480,16.13,6.952,9.65,143.5,143.5,,,,
+208,9423,READ,u0,ctp,1,1,1,512,8192,2048,4,4096,1,274877906944,24.16,5.898,11.38,169.2,169.2,,,,
+209,9431,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,7.39,12.647,5.31,78.8,78.8,,,,
+210,9432,READ,u1,ctp,1,2,2,1024,8192,2048,4,584,1,39191576576,7.54,12.906,5.20,154.5,154.5,,,,
+211,9433,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,8.30,14.220,4.72,70.1,70.1,,,,
+212,9434,READ,u0,ctp,1,1,1,16,16,2048,4,1048576,1,137438953472,30.95,0.030,4.44,33768.4,33768.4,,,,
+213,9435,READ,u1,ctp,1,1,1,16,16,2048,4,1048576,1,137438953472,22.52,0.021,6.10,46417.0,46417.0,,,,
+214,9436,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.95,20.460,3.28,48.7,48.7,,,,
+215,9437,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,8.39,14.364,4.67,69.5,69.5,,,,
+216,9438,READ,"u0,u0",ctp,2,2,2,1024,8192,2048,4,584,1,78383153152,9.33,15.983,8.40,124.8,124.8,4.67 4.67,9.35,0,1
+217,9439,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,7.36,12.605,5.32,79.2,79.2,,,,
+218,9440,READ,"u0,u1",ctp,2,2,2,1024,8192,2048,4,584,1,78383153152,19.00,32.541,5.18,64.0,64.0,11.44 7.57,15.15,1,1
+219,9451,READ,u0,ctp,1,1,1,512,8192,16,4,584,1,306184192,11.20,19.185,0.03,52.0,52.0,,,,
+220,9452,READ,u0,ctp,1,1,1,512,8192,16,4,584,1,306184192,11.90,20.375,0.03,49.0,49.0,,,,
+221,9453,READ,u0,ctp,1,1,1,512,8192,16,4,584,1,306184192,11.19,19.174,0.03,52.0,52.0,,,,
+222,9456,READ,bond,iodie,1,1,1,512,8192,128,4,584,1,2449473536,0.67,1.142,3.67,873.7,873.7,,,,
+223,9457,READ,bond,standalone,1,1,1,512,8192,128,4,584,1,2449473536,3.65,6.245,0.67,159.7,159.7,,,,
+224,9458,READ,u0,ctp,1,1,1,512,8192,128,4,584,1,2449473536,11.23,19.235,0.22,51.9,51.9,,,,
+225,9459,READ,bond,iodie,1,1,1,512,8192,128,4,584,1,2449473536,0.72,1.240,3.38,801.9,801.9,,,,
+226,9460,READ,u0,ctp,1,1,1,512,8192,128,4,584,1,2449473536,11.29,19.338,0.22,51.1,51.1,,,,
+227,9461,READ,bond,standalone,1,1,1,512,8192,128,4,584,1,2449473536,3.82,6.537,0.64,151.4,151.4,,,,
+228,9462,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.44,19.584,3.43,50.9,50.9,,,,
+229,9463,READ,u0,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.66,19.959,3.36,50.0,50.0,,,,
+230,9471,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,7.59,12.996,5.16,76.8,76.8,,,,
+231,9472,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,12.20,20.882,3.21,47.7,47.7,,,,
+232,9473,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,12.18,20.853,3.22,47.8,47.8,,,,
+233,9474,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,7.32,12.535,5.35,79.6,79.6,,,,
+234,9475,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,7.57,12.961,5.18,77.0,77.0,,,,
+235,9476,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,11.93,20.433,3.28,48.8,48.8,,,,
+236,9477,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,12.22,20.917,3.21,47.7,47.7,,,,
+237,9478,READ,u1,ctp,1,1,1,512,8192,2048,4,584,1,39191576576,7.42,12.710,5.28,78.5,78.5,,,,
+</pre></section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

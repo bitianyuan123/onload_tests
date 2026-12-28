@@ -55,11 +55,12 @@ def layer(raw, result):
     check(probe["steps"] == cfg["windows"] and probe["burst"] == cfg["burst"]
           and probe["chain"] == cfg["chain"] and probe["gap"] == cfg["gap"]
           and (not probe["gap"] or cfg["extra_pct"] == 50)
-          and cfg["cycle_windows"] == int(probe["reuse"])
-          and raw["flows"] == result.get("processes", 1), "unmatched trace or concurrency")
+          and (cfg["cycle_windows"] == int(probe["reuse"])
+               or (not probe["reuse"] and cfg["cycle_windows"] == cfg["windows"])), "unmatched trace or chain")
+    check(raw["flows"] == result.get("processes", 1), "raw flow and D process counts differ")
     check(not (probe.get("source_huge_mib") or probe.get("dest_huge_mib")), "match host memory backing first")
     check(not probe["replay"] and probe["perf"] == "off", "replay or instrumented raw series")
-    check(route_signature(result)[0] == 1, "one path per raw process required")
+    check(route_signature(result)[0] == 1, "one path per raw process required, use --rail-pair for DS scaling")
     check(not (probe["trace"] or probe["provider_perf"] or cfg["traced"] or cfg["plan_trace"]
                or result["client_settings"].get("PROFILE")), "keep instrumentation out of the performance ladder")
     report = summarize(result, {})
@@ -72,7 +73,10 @@ def layer(raw, result):
           "different bytes, WR count or split calls")
     histogram = report["workload"]["sdk_process_ns"]
     busy = sum(histogram[1:])
-    return dict(mode=cfg["mode"], raw_posts=counts["posts"], ds_posts=result["totals"]["posts"],
+    return dict(mode=cfg["mode"], raw_route=probe["route"], ds_exact_rails=cfg.get("exact_rails"),
+                ds_sdk_union_fraction=report["sdk_union_fraction"], ds_tail_samples=report["tail_samples"],
+                raw_windows_per_flow=probe["steps"], raw_per_flow_p99_is_max_rank=probe["steps"] < 100,
+                ds_per_window_summed_rank_ns=report["per_window_summed_rank_ns"], raw_posts=counts["posts"], ds_posts=result["totals"]["posts"],
                 raw_live_depth=probe["depth"], raw_jettys=probe["jettys"],
                 ds_jettys=result["client_settings"].get("JETTIES"), ds_per_call_wr_budget=result["client_settings"].get("WR_BUDGET"),
                 ds_effective_chain_sum=result["totals"].get("effective_chain_sum"),

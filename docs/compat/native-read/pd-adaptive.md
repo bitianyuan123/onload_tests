@@ -102,7 +102,7 @@ F = 1                             if S < T
     min(P, S // max(1,T//2))      if S >= T and T > 0
     P                             if T == 0
 N = 分片合并后最长 rail 上的 piece 数
-C = DS_NATIVE_READ_CHAIN，1..32
+C = DS_NATIVE_READ_CHAIN，BW9 为 1..128，旧版 1..32
 H = DS_NATIVE_READ_PIPELINE，1..64，自动模式未指定时为 4
 A = 含当前调用的本进程自适应 READ 数
 W = 首轮实际提交中单口最大 WR 数

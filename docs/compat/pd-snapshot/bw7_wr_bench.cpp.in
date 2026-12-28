@@ -67,11 +67,18 @@ __attribute__((noinline)) uint64_t run(Piece *pieces, size_t count, size_t strid
         out.templatePost = mode == 2;
         assert(w.Prepare(pieces, count, c, &local, stride, UINT32_MAX, false, out).IsOk());
     }
+#if DS_CHAIN_IDS
+    out.firstId = seq;
+#endif
     for (size_t i = 0; i < w.numWr; ++i)
     {
-        w.wrs[i].user_ctx = seq + i;
-        w.wrs[i].tjetty = &target;
+#if DS_CHAIN_IDS
+        w.wrs[i].user_ctx = out.Key(i);
+#else
         out.keys[i] = seq + i;
+        w.wrs[i].user_ctx = out.keys[i];
+#endif
+        w.wrs[i].tjetty = &target;
     }
     scratch.BeforePost();
     post(w.wrs.data());
@@ -137,6 +144,18 @@ int bench()
     local.seg.len = 0x1000000;
     urma_target_jetty_t target{};
     checkScatter(connection, local);
+#if DS_CHAIN_IDS
+    std::array<Piece, MAX_CHAIN> extended;
+    for (size_t i = 0; i < extended.size(); ++i)
+        extended[i] = {0x100000, 0x100000 + i * 65536, 0x20000000 + i * 584, 584, 0};
+    for (size_t n : {33, 48, 64, 96, 127, 128})
+    {
+        assert(n <= extended.size());
+        auto expected = 585 * n;
+        assert(run<1>(extended.data(), n, 1, connection, local, target, 512) == expected);
+        assert(run<2>(extended.data(), n, 1, connection, local, target, 512) == expected);
+    }
+#endif
     for (size_t stride : {1, 2})
     {
         for (size_t i = 0; i < CHAIN; ++i)
