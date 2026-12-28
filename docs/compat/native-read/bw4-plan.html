@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BW4　减少计划生成开销，限制多读字节</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw4-plan-0">1　决策和范围</a><a class="section" href="#bw4-plan-1">2　从缺行到消费完成</a><a class="section" href="#bw4-plan-2">3　计划优化和开关</a><a class="section" href="#bw4-plan-3">4　开发机测量</a><a class="section" href="#bw4-plan-4">5　证据和验收</a></nav><article><section id="bw4-plan"><h1>BW4　减少计划生成开销，限制多读字节</h1>
+<h2 id="bw4-plan-0">1　决策和范围</h2>
+<p>BW2 归档中，8 个 D 进程同时发流能获得约 16 GB/s 的有效行吞吐。单 Worker 每层一次的 4×64 只需 149,504 B。该规模下，跨过空洞少发几个 WR，可能抵不过扫描、等待和多读的成本。保留精准读取为默认。先独立压缩计划生成时间，再对有足够同页邻近行的工作集评估受限合并。现场仅跑 B089，两个开发分支使用同一套算法与测试。</p>
+<p>本次修改位于 DataSystem SDK 与原生 C++ 行计划。vLLM、SGLang 共用已有的 indexed 接口。没有增加独立进程、跨机会话、远端对象、授权范围或每步元数据 RPC。Worker 代理仍有本地调用开销，可信 Client 直读在预绑有效时直接发 READ。Worker 故障、授权过期和首次建立租约须另计。BW3 的多 Jetty、负载均衡和物理链路实验继续独立验收。</p>
+<h2 id="bw4-plan-1">2　从缺行到消费完成</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>调用位置</th>
+<th>输入</th>
+<th>处理</th>
+<th>输出及生命周期</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>hisparse.py 中 HiSparseStore.acquire_indexed_rows</td>
+<td>rows 的每项为 slot、source、target，按层传入索引、布局、目的界限和槽容量</td>
+<td>检查信任域，绑定所选表，交给 pybind_register_kv.cpp 的 PlanIndexedRows</td>
+<td>本批输入副本，后续 C++ 计算可释放 GIL</td>
+</tr>
+<tr>
+<td>native_row_plan.h 中 Select</td>
+<td>请求槽和逻辑行</td>
+<td>page = source &gt;&gt; 6，row = source &amp; 63，按 slot、page 去重，检查目的槽冲突</td>
+<td>Selection.pages 与 items，保留原目标序号</td>
+</tr>
+<tr>
+<td>native_row_index.h 中 Lookup、Indexed::Snapshot</td>
+<td>每层的本地表、选择结果</td>
+<td>domain 锁内检验页、可见行和父对象，持有授权。锁外分离本地私有行，归并父键</td>
+<td>本批 grants，按层排列的 Slice，父键和长度，必要时 tails</td>
+</tr>
+<tr>
+<td>native_row_plan.h 中 BuildSorted</td>
+<td>parent 序号、切片偏移、行、目标槽</td>
+<td>检查界限，生成源位置，按键和字节偏移排序，去重、合并，反填两个目的段</td>
+<td>Plan.ranges 为 key、offset、length，spans 为接收偏移、目标偏移、长度</td>
+</tr>
+<tr>
+<td>reserve_plan、ReadIndexedRows、acquire_plan</td>
+<td>plan.size 与已固定父对象</td>
+<td>先预留窗口，再经原有代理或直读完成传输。检查返回长度</td>
+<td>只读 lease.view、lease.spans 和 copied，消费结束才释放窗口与 batch</td>
+</tr>
+</tbody>
+</table>
+</div><p>例子取同一交错页的第 2、4 行，目的槽 7 和 1。源相对页首偏移 1168、2336，精确读取两段各 584 B。若本批余下预算能容纳一行，则读 [1168,2920)，接收偏移 0、1168，跳过中间 584 B。目标仍为 4088、584，每行分别写 576 B 和 8 B。两行单独成批时须给 50% 预算才能发生这次合并。原生分平面源、未选行和目标槽语义不变。</p>
+<h2 id="bw4-plan-2">3　计划优化和开关</h2>
+<p>开关均为进程环境变量，以下省略 DS_NATIVE_READ_ 前缀。除已有默认开关外，新增选项默认关闭。进程首次使用后策略会缓存，切换时启动新 D。改原生提交、轮询或队列配置时也需重建相应签发端。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>设置</th>
+<th>生效条件与实现</th>
+<th>成本和退回条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>RADIX_SORT=1</td>
+<td>PackedPiece 的 64 位字按 14 位键、36 位偏移、14 位序号排列。1024 至 10000 项使用稳定的 10 位分桶，跳过恒定的位组。输入序号递增时保留等键顺序，省去序号排序</td>
+<td>每线程最多保留 80000 B 暂存和每轮 2 KiB 计数。已排序、逆序有快捷路径，小批和宽字段走比较排序</td>
+</tr>
+<tr>
+<td>DENSE_PLAN=1</td>
+<td>64 行页、至少 256 行，slot 与 page 的外接矩形不超过 4 倍输入行数时，用 uint16 数组索引页序号。目的严格递增时省掉冲突表</td>
+<td>稀疏编号仍走散列表，乱序和重复目标仍检查。连续 584 B 源到线性双段目标按切片校验一次，仍逐行检查行号和目标界限</td>
+</tr>
+<tr>
+<td>SPAN_VIEW=1</td>
+<td>只读 memoryview 持有 NativeRowPlan。每行两组三元组共 48 B，8192 行减少一次 384 KiB 的导出复制</td>
+<td>原 plan.spans 仍返回 bytes。视图会延长计划寿命，不替代接收窗口租约。须验证 GPU 消费与释放顺序</td>
+</tr>
+<tr>
+<td>PLAN_TRACE=1</td>
+<td>开启 SDK profile 后按阶段读单调时钟。无逐行打印</td>
+<td>诊断与正式性能组分开，同组使用相同开关</td>
+</tr>
+<tr>
+<td>COALESCE_GAP 和 MAX_EXTRA_PCT</td>
+<td>0 和 0 表示精确读取。可显式选择 584 或 1168 B 且百分比为 1 至 50，限制单个计划多读字节</td>
+<td>要求 COMPACT_PLAN=1、C4_PLANES=0。禁止以增大访存字节获得更高带宽作为上线依据</td>
+</tr>
+</tbody>
+</table>
+</div><p>单次计划可跳过的整行数上限为 floor(去重行数 × 百分比 / 100)，同时遵守原 64 MiB 计划上限。RowGapBudget 优先消耗一个空行的机会，再分配两个空行的机会。只有 indexed、同一父对象、同一完整授权的 64×584 B 交错页才允许跨空洞，连续相邻字节仍可直接连接。遇到部分可见页或私有尾行时全批关闭跨空洞。普通 native_rows 保持精确。接收区可能包含额外的已授权行，调用者若要求接收区也只能出现选中行，应保持零间隙。</p>
+<p>当额外字节使 reserve_plan 抛出 ReadWindowFull 时，释放尚未提交的计划，只重做一次 PlanIndexedRowsExact 并重新核验授权与尾页。若重新规划失败、出现尾页或窗口仍不够，退出该路径。已提交 READ 后的错误不能用重试覆盖，保留原有逐 WR 完成、超时隔离、延迟回收。更少的区间可能减少 WR、CQE 和门铃次数，实际数量取决于后续切分和链长。尚无依据取消中间 WR 的完成通知，见顺序语义。</p>
+<h2 id="bw4-plan-3">4　开发机测量</h2>
+<p>x86_64 虚拟机，固定 CPU 2，单进程。bench_indexed_plan.py 使用实际 C++ 行计划与独立 CPU pybind，单请求、单层、预建表，8 组输入轮换，8 次热身后每组 129 次。范围为进入 PlanIndexedRows 至导出 spans 并释放本批授权。未调用 READ、未处理载荷、未包括模型和网络。计划阶段计时开启，均为零间隙。表中三位依次为 RADIX_SORT、DENSE_PLAN、SPAN_VIEW，时间单位 µs。完整结果见<a href="#bw4-index-cpu-csv">分阶段样本</a>，时间列单位 ns。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>8192 行，2048 页 scatter</th>
+<th style="text-align:right">000</th>
+<th style="text-align:right">100</th>
+<th style="text-align:right">110</th>
+<th style="text-align:right">111</th>
+<th style="text-align:right">111 复跑</th>
+<th style="text-align:right">000 复跑</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>B089 p50</td>
+<td style="text-align:right">700.08</td>
+<td style="text-align:right">417.69</td>
+<td style="text-align:right">378.64</td>
+<td style="text-align:right">371.57</td>
+<td style="text-align:right">369.64</td>
+<td style="text-align:right">699.04</td>
+</tr>
+<tr>
+<td>B089 p95</td>
+<td style="text-align:right">718.73</td>
+<td style="text-align:right">428.85</td>
+<td style="text-align:right">498.68</td>
+<td style="text-align:right">383.96</td>
+<td style="text-align:right">384.68</td>
+<td style="text-align:right">716.73</td>
+</tr>
+<tr>
+<td>主线 p50</td>
+<td style="text-align:right">701.13</td>
+<td style="text-align:right">418.74</td>
+<td style="text-align:right">377.96</td>
+<td style="text-align:right">370.85</td>
+<td style="text-align:right">368.87</td>
+<td style="text-align:right">698.35</td>
+</tr>
+</tbody>
+</table>
+</div><p>B089 首次配对总 p50 下降约 46.9%。排序 346.94→70.02，选页 87.07→59.21，导出 10.94→0.49，建计划总计 551.70→263.70，其中合并仍为 43.25。批内快照约 30。剩余优先查建表、写 spans、选页和访存，结合 ARM 实机采样再判断线程数。64 行 7.54→7.38，256 行 16.81→16.00。主线小批有波动，未证明普遍改善。均匀随机 8192 行、4096 页 B089 首次为 818.04→527.85，跨轮变化较大。</p>
+<p><a href="#bw4-sort-cpu-csv">独立排序微测</a>用 bench_row_sort.cpp、GCC C++17 -O3，129 次计时并对照完整排序输出。B089 的 8192 项 BW2 输入，标准排序、复现现场固定 16 位分桶、新算法的 p50 分别为 323.62、194.79、66.29 µs。744 项上现场算法约 126.62，比较排序约 11.64，支持小批保留原算法。独立微测的绝对值不可直接替换整个 SDK 的时延。</p>
+<p>测试工具新增 --verify-compact，可用 bench_payload_check.py 复算校验器成本。按逻辑输入重建接收顺序、所有间隙字节和两段地址，循环回放时预生成，逐窗核对整段 uint64 数据和 int64 地址表。开发机固定同一模拟接收区，各自热身 4 次后交替 17 次，仅计校验器。8192 行精确组 p50 16.76→0.42 ms，额外 3968 行组 24.93→0.62 ms。模板构造、释放和跨窗调度另计。这项缩短的是测试间隔，不能归入推理提速。</p>
+<h2 id="bw4-plan-4">5　证据和验收</h2>
+<p>两版各完成 26 个 C++ 用例在开关关闭和开启下的回归、88 个 Python 测试、精确与受限读取三组策略 × 两种校验器各 69 个 RAM 回放、易失授权和窗口不足专项。vLLM 和 SGLang 适配器在 CPU 上按两种路径回放 128 步，覆盖私有尾页、封页和释放。ARM64 检查了 pybind、客户端、Worker 和客户端 API 的相关翻译单元。未做全量发行构建、实机 URMA 或 GPU 验收。</p>
+<p>现场按第 2E 节复测。read_index_plan_ns 包含 Python 装配和 C++ 计划，copy、select、snapshot、dedup、build 为内部阶段，lock_wait 属于 snapshot，sort 与 merge 属于 build。reserve_ns 在退回时含重算，native_ns 包含客户端调用至获得缓冲，result_ns 包含导出和组装。字段均以 read_index_ 开头。额外计数为 unique_bytes、extra_bytes、saved_intervals 和 exact_retries。按样本计算阶段占比，不能相加各阶段的 p99。</p>
+<p>正式对照按每批唯一有效字节、含窗间空隙吞吐、完整计时吞吐、调用与就绪 p99、CPU 秒和物理口流量决策。先做零间隙下的小批与大批对照，只有真实缺行分布下收益跨轮可复现且未损害尾时延、正确性与资源预算时再选择受限合并。小批默认精准，旧合成轨迹的最优值不能外推到模型。</p>
+<h2 id="bw4-index-cpu-csv">bw4-index-cpu.csv</h2><pre>repo,arm,pattern,pages,rows,cycles,COALESCE_GAP,DENSE_PLAN,MAX_EXTRA_PCT,PLAN_TRACE,RADIX_SORT,SPAN_VIEW,export_p50,extra_bytes_p50,intervals_p50,plan_p50,read_index_build_ns_p50,read_index_copy_ns_p50,read_index_dedup_ns_p50,read_index_lock_wait_ns_p50,read_index_merge_ns_p50,read_index_select_ns_p50,read_index_snapshot_ns_p50,read_index_sort_ns_p50,release_p50,total_p50,total_p95,total_p99
+B089,1,scatter,128,64,129,0,0,0,1,0,0,380,0,64,6880,2320,320,181,31,340,789,1030,520,269,7540,8229,11849
+B089,1,scatter,128,256,129,0,0,0,1,0,0,620,0,256,15860,8710,500,170,30,1290,2301,1880,2220,300,16810,18309,19860
+B089,1,random,2048,744,129,0,0,0,1,0,0,1480,0,740,63179,35649,1000,2269,30,4040,11579,9339,16669,400,65179,73699,74939
+B089,1,scatter,2048,8192,129,0,0,0,1,0,0,10939,0,8192,688424,551698,10750,2861,31,44499,87068,29060,346943,760,700075,718734,722064
+B089,1,random,4096,8192,129,0,0,0,1,0,0,11308,0,7931,805972,593457,11010,5069,31,46759,132588,54838,385421,851,818041,840122,949930
+B089,2,scatter,128,64,129,0,0,0,1,1,0,370,0,64,6839,2320,320,170,30,340,780,1020,520,269,7480,8220,8680
+B089,2,scatter,128,256,129,0,0,0,1,1,0,621,0,256,15959,8819,491,170,30,1350,2290,1870,2220,290,16879,18579,19910
+B089,2,random,2048,744,129,0,0,0,1,1,0,1490,0,740,61710,35789,978,2309,30,4090,10080,9459,16920,391,63599,72908,79989
+B089,2,scatter,2048,8192,129,0,0,0,1,1,0,10850,0,8192,406110,273615,10400,2240,40,42629,85907,28649,70708,671,417692,428850,437230
+B089,2,random,4096,8192,129,0,0,0,1,1,0,11140,0,7931,465640,259705,10650,4619,40,44030,129609,54599,54928,760,477620,490408,499799
+B089,3,scatter,128,64,129,0,1,0,1,1,0,351,0,64,6830,2310,330,170,30,350,809,1011,520,270,7461,8099,8710
+B089,3,scatter,128,256,129,0,1,0,1,1,0,610,0,256,15499,8499,520,160,30,1310,2120,1870,2200,290,16409,18270,19880
+B089,3,random,2048,744,129,0,1,0,1,1,0,1480,0,740,57378,33839,930,2460,30,4050,7800,9339,15400,380,59179,70378,75569
+B089,3,scatter,2048,8192,129,0,1,0,1,1,0,10950,0,8192,367182,261985,10779,2420,40,43039,58067,28150,70288,669,378642,498679,521400
+B089,3,random,4096,8192,129,0,1,0,1,1,0,10950,0,7931,413291,249055,10350,4590,40,44199,88559,54329,54060,691,424920,444730,452491
+B089,4,scatter,128,64,129,0,1,0,1,1,1,240,0,64,6860,2330,330,160,30,350,780,1020,520,289,7381,8010,8500
+B089,4,scatter,128,256,129,0,1,0,1,1,1,250,0,256,15460,8510,541,160,30,1290,2061,1870,2200,271,16000,17660,19079
+B089,4,random,2048,744,129,0,1,0,1,1,1,310,0,740,57527,33389,1350,2260,30,4069,7859,9629,14959,370,58137,69349,88667
+B089,4,scatter,2048,8192,129,0,1,0,1,1,1,490,0,8192,370562,263695,10619,2220,31,43250,59209,29649,70019,550,371571,383962,388612
+B089,4,random,4096,8192,129,0,1,0,1,1,1,1259,0,7931,525179,290074,16760,7110,40,53779,100989,79788,69068,1259,527849,588878,611667
+B089,5,scatter,128,64,129,0,1,0,1,1,1,260,0,64,6950,2339,341,170,31,350,781,1019,530,290,7501,7920,8580
+B089,5,scatter,128,256,129,0,1,0,1,1,1,261,0,256,15620,8530,570,160,30,1300,2101,1860,2210,290,16179,17889,19459
+B089,5,random,2048,744,129,0,1,0,1,1,1,320,0,740,58869,34199,1380,2330,30,4139,8520,9659,15530,381,59578,70018,74589
+B089,5,scatter,2048,8192,129,0,1,0,1,1,1,530,0,8192,368402,262594,10539,2210,31,42638,58019,29349,69589,591,369642,384682,392211
+B089,5,random,4096,8192,129,0,1,0,1,1,1,550,0,7931,418990,251594,11250,4539,40,44559,88748,55719,54789,661,420130,453030,552077
+B089,6,scatter,128,64,129,0,0,0,1,0,0,381,0,64,6880,2350,330,179,30,341,780,1019,520,269,7550,8021,8680
+B089,6,scatter,128,256,129,0,0,0,1,0,0,630,0,256,15810,8699,501,169,30,1290,2300,1860,2200,299,16759,18459,20291
+B089,6,random,2048,744,129,0,0,0,1,0,0,1449,0,740,61839,35849,980,2220,30,4030,10270,9380,17020,371,63789,73049,76087
+B089,6,scatter,2048,8192,129,0,0,0,1,0,0,11110,0,8192,687035,552808,10800,2829,40,44269,85319,28780,348023,780,699043,716734,758184
+B089,6,random,4096,8192,129,0,0,0,1,0,0,11310,0,7931,801092,592117,10880,5080,40,46459,130058,55229,384342,830,813411,836832,862310
+mainline,1,scatter,128,64,129,0,0,0,1,0,0,400,0,64,6880,2329,320,160,30,340,790,1011,520,270,7560,8160,8510
+mainline,1,scatter,128,256,129,0,0,0,1,0,0,619,0,256,15860,8731,510,170,30,1291,2291,1860,2219,290,16770,18430,20310
+mainline,1,random,2048,744,129,0,0,0,1,0,0,1470,0,740,64379,38169,1019,2369,30,3991,10450,9710,19301,390,66339,86828,93078
+mainline,1,scatter,2048,8192,129,0,0,0,1,0,0,10870,0,8192,689515,550858,10590,2830,31,44189,88798,29820,347403,800,701125,717934,729474
+mainline,1,random,4096,8192,129,0,0,0,1,0,0,11320,0,7931,808001,592826,10891,5140,40,46588,135556,56088,384962,909,820271,848132,1001799
+mainline,2,scatter,128,64,129,0,0,0,1,1,0,371,0,64,7019,2331,309,169,30,340,920,1020,520,270,7679,8230,8870
+mainline,2,scatter,128,256,129,0,0,0,1,1,0,600,0,256,15898,8759,490,160,30,1291,2289,1871,2210,300,16820,18429,19920
+mainline,2,random,2048,744,129,0,0,0,1,1,0,1459,0,740,61559,36190,1009,2280,30,4030,10139,9371,17199,381,63379,72999,82649
+mainline,2,scatter,2048,8192,129,0,0,0,1,1,0,11039,0,8192,407143,274823,10369,2280,40,42900,85197,29180,70648,660,418741,434661,527520
+mainline,2,random,4096,8192,129,0,0,0,1,1,0,11199,0,7931,466850,262284,10580,4580,40,44790,128037,54758,55190,741,478690,498609,574378
+mainline,3,scatter,128,64,129,0,1,0,1,1,0,360,0,64,6850,2320,320,160,30,340,800,1019,529,270,7480,8749,13050
+mainline,3,scatter,128,256,129,0,1,0,1,1,0,571,0,256,15390,8500,509,169,30,1290,2071,1860,2210,280,16288,18140,19779
+mainline,3,random,2048,744,129,0,1,0,1,1,0,1470,0,740,56489,33419,910,2379,30,4100,7800,9310,15110,370,58289,69519,78657
+mainline,3,scatter,2048,8192,129,0,1,0,1,1,0,11030,0,8192,366162,261603,10320,2291,40,42950,58539,28109,70798,710,377962,395771,501339
+mainline,3,random,4096,8192,129,0,1,0,1,1,0,11069,0,7931,416241,251264,10360,4600,40,44548,89558,54308,56429,809,427910,455119,554088
+mainline,4,scatter,128,64,129,0,1,0,1,1,1,250,0,64,6940,2340,341,169,30,349,790,1019,530,280,7480,7990,8650
+mainline,4,scatter,128,256,129,0,1,0,1,1,1,250,0,256,15699,8600,551,160,30,1300,2109,1910,2219,271,16239,17918,20021
+mainline,4,random,2048,744,129,0,1,0,1,1,1,340,0,740,58119,34099,1370,2251,30,4040,8139,9320,15688,380,58839,76468,79689
+mainline,4,scatter,2048,8192,129,0,1,0,1,1,1,539,0,8192,369801,263764,10560,2100,30,42889,59119,28949,70297,550,370852,381271,394582
+mainline,4,random,4096,8192,129,0,1,0,1,1,1,810,0,7931,443550,258645,15529,5030,40,46488,91619,54879,55598,830,445371,581507,596996
+mainline,5,scatter,128,64,129,0,1,0,1,1,1,390,0,64,10230,3090,530,280,40,540,1170,1539,690,470,11129,12310,12680
+mainline,5,scatter,128,256,129,0,1,0,1,1,1,250,0,256,15609,8620,540,160,30,1320,2090,1909,2229,280,16159,18130,19879
+mainline,5,random,2048,744,129,0,1,0,1,1,1,360,0,740,57708,34010,1350,2270,30,4120,8020,9301,15539,369,58450,69389,70138
+mainline,5,scatter,2048,8192,129,0,1,0,1,1,1,580,0,8192,367691,262444,10569,2160,31,42469,58379,28828,69839,541,368872,383582,389692
+mainline,5,random,4096,8192,129,0,1,0,1,1,1,549,0,7931,416500,251075,10771,4511,31,44058,89538,53729,54439,640,417741,434440,506029
+mainline,6,scatter,128,64,129,0,0,0,1,0,0,400,0,64,7070,2449,331,170,30,379,780,1010,520,280,7731,8409,8959
+mainline,6,scatter,128,256,129,0,0,0,1,0,0,600,0,256,15980,8760,530,170,30,1290,2290,1851,2211,309,16899,18421,19829
+mainline,6,random,2048,744,129,0,0,0,1,0,0,1470,0,740,61119,35370,1029,2271,30,4071,10449,9291,16520,390,62949,73109,74568
+mainline,6,scatter,2048,8192,129,0,0,0,1,0,0,10970,0,8192,686295,550577,10750,2910,30,44169,86579,28750,346782,789,698345,714164,715675
+mainline,6,random,4096,8192,129,0,0,0,1,0,0,11370,0,7931,802552,592478,11030,5110,40,46620,131817,54909,384961,940,815123,857571,1022328
+</pre><h2 id="bw4-sort-cpu-csv">bw4-sort-cpu.csv</h2><pre>repo,pattern,pieces,windows,std_p50_ns,std_p95_ns,bw2_p50_ns,bw2_p95_ns,adaptive_p50_ns,adaptive_p95_ns
+B089,bw2,256,129,3051,3680,3170,3661,3240,3650
+B089,random,256,129,3631,4230,3670,4240,3780,4389
+B089,hot,256,129,3619,4129,3590,4120,3760,4320
+B089,sorted,256,129,120,120,120,120,120,120
+B089,reverse,256,129,739,790,751,819,749,771
+B089,last_unordered,256,129,4170,4249,4140,4280,4090,4190
+B089,bw2,512,129,7489,8580,122007,134037,8549,9070
+B089,random,512,129,8060,9379,120219,134168,9490,10090
+B089,hot,512,129,8129,10140,62659,90437,9430,11110
+B089,sorted,512,129,331,390,350,380,340,380
+B089,reverse,512,129,1529,2749,93709,125217,1539,2720
+B089,last_unordered,512,129,9480,9570,89378,102468,9360,9670
+B089,bw2,744,129,11640,13528,126619,135477,13630,14439
+B089,random,744,129,12159,14549,124097,138087,14670,15510
+B089,hot,744,129,12020,14480,62679,69669,14410,15089
+B089,sorted,744,129,271,280,280,280,280,280
+B089,reverse,744,129,2710,2849,94738,104687,2830,3030
+B089,last_unordered,744,129,14269,14369,94389,104377,14040,14249
+B089,bw2,1024,129,19389,19960,128117,137417,7149,7310
+B089,random,1024,129,20929,21790,125318,134667,8151,8829
+B089,hot,1024,129,20450,21000,62729,70389,7020,7790
+B089,sorted,1024,129,360,371,360,371,360,371
+B089,reverse,1024,129,3469,3581,95488,105688,690,740
+B089,last_unordered,1024,129,20770,20959,93818,105098,4709,5901
+B089,bw2,2048,129,45199,47489,136917,146078,14440,14760
+B089,random,2048,129,49739,52428,133778,145076,12910,13660
+B089,hot,2048,129,48699,50648,68068,73888,13149,13680
+B089,sorted,2048,129,699,701,699,701,699,701
+B089,reverse,2048,129,7790,8000,97757,110837,1351,1390
+B089,last_unordered,2048,129,44889,47429,100758,111407,8579,8960
+B089,bw2,8192,129,323622,334802,194785,205526,66289,67939
+B089,random,8192,129,363752,374091,181656,195016,47810,50580
+B089,hot,8192,129,361172,371692,92448,98257,54508,57230
+B089,sorted,8192,129,2680,2691,2680,2691,2689,2691
+B089,reverse,8192,129,35739,36819,189457,202375,5370,8010
+B089,last_unordered,8192,129,424990,440200,194466,209276,55279,58377
+mainline,bw2,256,129,3150,4190,3249,4278,3339,4310
+mainline,random,256,129,3680,4220,3700,4269,3800,4380
+mainline,hot,256,129,3661,4139,3680,4230,3809,4369
+mainline,sorted,256,129,120,120,120,120,120,120
+mainline,reverse,256,129,740,819,751,779,740,779
+mainline,last_unordered,256,129,4209,4260,4160,4220,4140,4209
+mainline,bw2,512,129,7621,8720,122438,135357,8669,9409
+mainline,random,512,129,8320,9710,121066,135797,9660,10080
+mainline,hot,512,129,8160,9450,60210,68179,9430,9850
+mainline,sorted,512,129,200,200,200,200,200,200
+mainline,reverse,512,129,1600,1680,89249,101567,1520,1630
+mainline,last_unordered,512,129,9580,9659,89049,101428,9421,9530
+mainline,bw2,744,129,11860,13700,125157,137717,13730,14440
+mainline,random,744,129,12461,14850,123297,135287,14819,15739
+mainline,hot,744,129,12380,14660,62629,69188,14540,15150
+mainline,sorted,744,129,280,280,271,280,271,280
+mainline,reverse,744,129,2780,3000,94499,103317,2769,2939
+mainline,last_unordered,744,129,14319,23550,95157,131806,14090,21669
+mainline,bw2,1024,129,19900,20670,127938,140727,7020,7230
+mainline,random,1024,129,21590,22359,124058,135988,7590,8211
+mainline,hot,1024,129,20909,21590,63789,70397,6780,7340
+mainline,sorted,1024,129,360,371,369,371,360,371
+mainline,reverse,1024,129,3480,3730,91268,104938,690,760
+mainline,last_unordered,1024,129,20769,20891,92929,105148,4659,4940
+mainline,bw2,2048,129,46159,49489,135638,148066,14230,14489
+mainline,random,2048,129,51109,53639,133656,146897,12331,12900
+mainline,hot,2048,129,49709,51839,68048,74167,13280,13600
+mainline,sorted,2048,129,699,701,699,701,699,701
+mainline,reverse,2048,129,7669,7840,100067,111848,1351,1411
+mainline,last_unordered,2048,129,44778,51769,101428,113318,8249,8810
+mainline,bw2,8192,129,327233,365982,189317,264014,66399,83518
+mainline,random,8192,129,367173,387211,180466,241794,50260,64238
+mainline,hot,8192,129,363542,378251,92168,103499,55138,61908
+mainline,sorted,8192,129,2689,2700,2690,2691,2689,2700
+mainline,reverse,8192,129,35230,36649,193605,206066,5370,5440
+mainline,last_unordered,8192,129,424931,438160,197935,213195,57989,60908
+</pre></section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

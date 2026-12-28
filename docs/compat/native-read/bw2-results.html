@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BW2 复核　四请求大批读的有效吞吐</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw2-results-0">1　哪些结论可用</a><a class="section" href="#bw2-results-1">2　为什么 1168 B 看起来很快</a><a class="section" href="#bw2-results-2">3　调度与 CPU 的证据边界</a><a class="section" href="#bw2-results-3">4　复现前必须补齐的缺口</a><a class="section" href="#bw2-results-4">5　复算方式</a></nav><article><section id="bw2-results"><h1>BW2 复核　四请求大批读的有效吞吐</h1>
+<h2 id="bw2-results-0">1　哪些结论可用</h2>
+<p>BW2 归档提供了 DataSystem B089 <code>990cbd36ef9c</code> 加现场改动的 SDK 级双机结果。运行方式是 8 个 D 进程，各自持有会话，预绑定后直接单边 READ。每个合成批次有 4 个请求，每请求 8192 行，每行 584 B。结果说明了特定离散轨迹在高负载下的吞吐潜力。<strong>目前最强的增益证据为同一读放大倍率下，显式双设备相对单设备的逻辑吞吐提高约 49%–50%。</strong> 缺少双端物理口计数、逐窗数据和实际运行脚本的完整变更，不能认定已用满两个口、四个口或已达到系统带宽目标。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>归档摘要</th>
+<th style="text-align:right">传输字节率 GB/s</th>
+<th style="text-align:right">逻辑字节率 GB/s</th>
+<th style="text-align:right">每 8192 行的 WR 数</th>
+<th style="text-align:right">归档 D CPU 核数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>R3 单设备，两轮</td>
+<td style="text-align:right">13.073 / 13.234</td>
+<td style="text-align:right">8.807 / 8.915</td>
+<td style="text-align:right">4224</td>
+<td style="text-align:right">3.14 / 3.16</td>
+</tr>
+<tr>
+<td>R3 双设备，两轮</td>
+<td style="text-align:right">19.624 / 19.655</td>
+<td style="text-align:right">13.220 / 13.241</td>
+<td style="text-align:right">4224</td>
+<td style="text-align:right">5.11 / 5.44</td>
+</tr>
+<tr>
+<td>R4 原始组合，两轮</td>
+<td style="text-align:right">7.131 / 6.966</td>
+<td style="text-align:right">7.131 / 6.966</td>
+<td style="text-align:right">8192</td>
+<td style="text-align:right">4.08 / 4.06</td>
+</tr>
+<tr>
+<td>R4 优化组合，两轮</td>
+<td style="text-align:right">23.911 / 23.738</td>
+<td style="text-align:right"><strong>16.108 / 15.992</strong></td>
+<td style="text-align:right">4224</td>
+<td style="text-align:right">6.92 / 6.92</td>
+</tr>
+</tbody>
+</table>
+</div><p>数据来自 b089-bw2-archive.log 第 429–436 行。WR 数按总量、窗口、进程、burst 和请求数折算。十进制 GB/s 按 BW2 配套 onload_tests <code>fd64ae46d771</code> 的 indexed_bandwidth.py 第 233–258、352–384 行解释。现场未记录工具提交和原始计时，字段与该实现的一致性仍需现场确认。</p>
+<ul>
+<li><strong>传输字节率</strong>用原生 READ 字节总数除以各个活跃窗口墙钟之和。包含间隙字节，未含传输头。<strong>逻辑字节率</strong>用请求行数乘 584 除以同一时间。本次轨迹没有重复行，因此等于唯一有效数据率。换成有重复的热点轨迹还需另报去重后字节。两者均未计完整推理流程。</li>
+<li>每个窗口从最早一次 SDK 调用开始，到最晚一次返回结束。构造下一窗输入、检查输出、归还租约、跨轮空隙均可落在活跃窗口之外。缺少 series_GBps、duty_cycle 和采样时钟，持续吞吐以及 p50/p99 均无法由这份摘要恢复。</li>
+<li>以历史单流、2 MiB 连续 READ 的 47.32 GB/s 作参照，23.911 和 23.738 对应 50.53% 和 50.16%，但有效载荷仅为这一参考的 34.04% 和 33.80%。比较对象还从裸设备变成双逻辑设备。若实际有 4 条独立的 400 Gbit/s 链，16.108 GB/s 相当于名义 200 GB/s 的 8.05%。这只用于估算量级，物理利用率要按四口校准实测。</li>
+<li>R4 的传输倍率分别为 3.353 和 3.408，有效倍率分别为 <strong>2.259 和 2.296</strong>。两组同时改变了物理选择、合并策略、排序、流水深度、窗口数、每窗批数和 Python 并发，不能单独归因，也不能从两轮摘要推导统计置信区间。</li>
+</ul>
+<h2 id="bw2-results-1">2　为什么 1168 B 看起来很快</h2>
+<p>归档第 144–148 行对应 interleaved 和 scatter 默认参数。旧工具第 75–100 行生成如下逻辑位置。step 是合成批号，slot 是请求编号，i 是请求内第几行。</p>
+<pre><code class="language-python">page = (17 * step + 67 * i) % pages
+row = (step + slot + 13 * i + 31 * (i // pages)) % 64
+parent, offset = divmod(page, 64)
+source = (offset * 64 + row) * 584
+</code></pre>
+<p>2048 页时，每页访问四次。同一页在四次访问时的行号依次为 x、x+31、x−2、x+29，按 64 取模。因此每页通常形成两对相隔一行的访问。对每个父对象排序后，按允许的字节间隙连接相邻范围。复算所有 64 个起始相位都得到下表，未在不同 Extent 间合并。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>每请求 8192 行</th>
+<th>允许跳过的间隙 B</th>
+<th style="text-align:right">读取区间数</th>
+<th style="text-align:right">读取字节 B</th>
+<th style="text-align:right">放大</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2048 页</td>
+<td>0 / 580</td>
+<td style="text-align:right">8192</td>
+<td style="text-align:right">4,784,128</td>
+<td style="text-align:right">1</td>
+</tr>
+<tr>
+<td>2048 页</td>
+<td>584 / 1168 / 2048 / 3072</td>
+<td style="text-align:right">4224</td>
+<td style="text-align:right">7,101,440</td>
+<td style="text-align:right">1.484375</td>
+</tr>
+<tr>
+<td>4096 页</td>
+<td>以上所有值</td>
+<td style="text-align:right">8192</td>
+<td style="text-align:right">4,784,128</td>
+<td style="text-align:right">1</td>
+</tr>
+</tbody>
+</table>
+</div><p><strong>只需允许 584 B，已能获得这里全部合并机会。</strong> 1168 B 是现场测试点，无法由这些实验推导为通用最优值。额外读取 3968 行，少发 3968 个 WR，额外字节占传输量的 32.63%。改为 4096 页后每页仅两行，间距约 31 行，旧策略不再合并。此时 11.27 GB/s 的原因可能包含 WR 翻倍、工作集扩大、页表和缓存压力。应固定页数更改行间距，再固定行间距更改页数。</p>
+<p>第 443、448 行的 gap 1168 与 580 两次单点测量，传输字节率为 20.704 对 12.101，增幅 71.09%。逻辑字节率为 13.948 对 12.101，增幅只有 <strong>15.26%</strong>。由有效行数和 WR 计数反算的活跃速率从 20.72 降为 12.32 M WR/s。合并后每个 WR 携带更多有效行，传输字节率也被额外读取的空洞推高。保留受限合并的研究价值，同时对照零间隙和另一种地址分布。新增间隙必须位于同一代、同一有效授权范围内，对接收窗口做实际字节预留，返回行映射和原计划一致。</p>
+<h3>用独立分布验证收益能否迁移</h3>
+<p>若每请求从 N 行中等概率无放回选出 m 行，在同一 4096 行父对象内，两端命中、正中连续 h 行都未选中的概率为 P(h)。下式直接给出可合并的相邻对期望，不需要假设各对独立。</p>
+<pre><code class="language-text">P(0)   = (m / N) × ((m − 1) / (N − 1))
+P(h+1) = P(h) × (N − m − h) / (N − 2 − h)
+E(h)   = (N / 4096) × (4095 − h) × P(h)
+期望区间数 = m − Σ E(h)          0 ≤ h ≤ floor(gap / 584)
+期望读取行数 = m + Σ h × E(h)     同一求和范围
+</code></pre>
+<p>2048 页中抽 8192 行时，零间隙期望约 7680 个区间。放宽到 1168 B 为约 6751 个区间、1.168 倍传输，区间只减少约 12.1%。换到 128 页抽 64 行，相同期望约为 63.51 和 62.54 个区间，每请求平均少不到一个区间。这里沿用 BW2 同一 Extent 内可跨页的旧规则。BW4 只允许在同一完整授权页内跨间隙，实际次数应按每窗输入重算。这是均匀随机输入的数学对照，不预测具体模型的注意力分布或硬件吞吐。应保留旧轨迹作复现，再用无放回随机、实测缺行及多种热点分布独立验证。</p>
+<h2 id="bw2-results-2">3　调度与 CPU 的证据边界</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>观察</th>
+<th>复核</th>
+<th>对下一轮的影响</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>排序探针，归档 42–46、423–426 行</td>
+<td>8 进程 radix 开关的传输增益为 3.11% / 2.46%。缺逻辑字节和同一轨迹摘要。单进程只保留结论。若排序从 345 到 200 µs，与同一批 8442 到 7587 µs 确为同一调用，单次节省 145 µs 仍不能解释 855 µs 的变化</td>
+<td>请同时记录每批的调用数及所有排序耗时，按同一窗口拆分。copy、select、lookup 是同级阶段，lookup 包含 build，build 内含排序，避免嵌套相加</td>
+</tr>
+<tr>
+<td>双设备，归档 433–436 行</td>
+<td>两轮有效速率提高 50.11% / 48.52%，CPU 核数提高 62.74% / 72.15%。按报告核数归一化，有效 GB/s/核下降 7.76% / 13.72%</td>
+<td>固定总在途量、提交核数和轮询核预算，另跑允许增加资源的组，标明多口与增加 CPU 的贡献</td>
+</tr>
+<tr>
+<td>PIPELINE 16→32，归档 441–442 行</td>
+<td>有效速率高 2.43%，核数高 15.64%，每核效率下降约 11.43%</td>
+<td>吞吐优先和低 CPU 占用分别选取候选。48 回落只有一条说明</td>
+</tr>
+<tr>
+<td>1024 窗，burst 1→8，再加第二个 Python 提交线程，归档 437、439、443 行</td>
+<td>有效速率 13.948→15.208→16.005 GB/s，核数 6.00→6.54→6.90。每核约 2.32 GB/s</td>
+<td>增加供给能抬高窗口吞吐，单次调用收益未被证明。工具 burst 与原生每个并行任务多次 post 是不同层次</td>
+</tr>
+<tr>
+<td>顺序与并行，归档 444–446 行</td>
+<td>ORDERED 打开后有效速率单次降低 3.72%。probe-par2 只有逻辑设备数和 Python 线程数</td>
+<td>缺原生提交者数、parallel_overlap_groups、Jetty 和物理队列记录。无法据此认定跨口并行没有收益</td>
+</tr>
+</tbody>
+</table>
+</div><p>归档未给出 cpu_cores 的计算脚本。若沿用配套 compare_bandwidth.py，它是各 D 进程计时段的 CPU 时间之和除以联合活跃时间。8 个进程可以有更多线程，gap580 还报过 8.87 核，6.92 核本身不能证明 CPU 饱和。B Worker 的 8.7% 未说明分母、采样时长和 NUMA 位置，不能排除 B 侧内存与 I/O 受限。缺 perf、SPE、BPF 和调度原始摘要，现阶段只能给出待证实的热点。</p>
+<p>R4 每个 32768 行的逻辑批按 plan_rows=8192 分为四个 SDK 调用。基线 8 进程、每窗 1 批、512 窗，合计 16384 次调用。优化组 8 进程、每窗 8 批、1024 窗，合计 262144 次调用，逻辑工作量增加到 16 倍。按公布的逻辑速率反推，平均联合活跃窗口分别约为 21.47 / 21.98 ms 和 76.03 / 76.58 ms。前者每窗 32 次调用，后者 256 次。不能用整窗时延或整窗除以批数作为每个请求的实际完成时延。</p>
+<h3>带宽和请求率的约束</h3>
+<p>按 23.911 GB/s 和每批 4224 个 WR、7,101,440 B 计算，约为 14.22 M WR/s，平均每个 WR 携带约 1133 B 有效行。若四条物理链路合计可以传输 200 GB/s 的载荷，维持相同放大时有效载荷的上限约为 134.7 GB/s，且需约 119 M WR/s。精确读取完全离散的 584 B 行时，达到 200 GB/s 需约 342 M WR/s。以上均未扣包头、请求方向和流控成本，不能作为实测上限。</p>
+<p>固定总字节改变每 WR 的有效字节，固定 WR 数改变链长，再固定总在途量改变设备数和提交核数。若 M WR/s 平台不动而有效带宽随行长上升，先查提交、队列和完成成本。若连续长包也在同一 GB/s 停止扩展，先查端口流量、NUMA、DDR、UMMU 和链路。只有扩大窗口后物理流量上升且等待时间下降，才能支持在途请求不足的判断。长链减少应用 post 次数，不直接给出门铃或 CQE 数。</p>
+<h2 id="bw2-results-3">4　复现前必须补齐的缺口</h2>
+<ol>
+<li>两份现场补丁可对 B089 基线和后续 51a69c09 通过 git apply --check。其改动只涉及 native_row_plan.h、native_row_index.h 和 pybind_register_kv.cpp。BW2 配套脚本 indexed_bandwidth.py 第 206–210 行要求读取字节与准确区间完全相同，row_decode.py 第 252–269 行又要求源映射无孔洞，compare_bandwidth.py 第 15–26 行要求 scatter 的字节相等、比较组轨迹一致。仅应用两份补丁不能得到带空洞的 pass 结果。需补交实际运行脚本、diff、配置、模块哈希和逐窗校验记录。此处不能推定现场跳过了内容核验。</li>
+<li>第 137 行写 CHAIN 默认 32、EVENTS 默认 3。配套脚本第 477–496 行在未继承环境时写回 16、0，原生并发默认 1。若链长为 16，双路、每路深度 32 的单次调用上限为 1024 个在途 WR，与第 167 行的 1536 不一致。需区分另一次更深流水、实际继承参数、累计峰值和单次调用。CHAIN 上限 32、进程上限 8 均为软件约束。</li>
+<li>原生会话由 native_read.h 的 SessionAccess 管理。默认并发 1 时，同一会话需要先排空前批。Python 的两个线程可重叠计划生成和等待，不能直接推出原生 READ 重叠。第 159 行称四个提交者工作不足，脚本在 batches、burst=8 时允许四线程，需要保存失败命令。RAIL_PARALLEL=1 也需要原生多提交者及对应断言才能证明实际执行。</li>
+<li>该大形状每个 D 的 burst=8 有 146 MiB 逻辑数据，按合并后占用约 216.72 MiB 接收空间，窗口结束才统一校验回收。原工具的循环预生成上限为 128 MiB，连一窗都容纳不下。建议先以 burst=1/2/4 做同步持续采样，另测原条件及足额预留的变体，报告不同成本。</li>
+<li>归档第 75–81、121–123 行确认缺 bond 层次、持续负载、聚合 WRITE、多 Jetty 和大页对照。页型应区分 2 MiB 与 1 GiB。缺 A Worker 代理、单调用 4×64、真实框架 GPU、H2D、故障回收及端到端 p99 的新结果。BW2 没有覆盖后续调度改造，现场按最新接续任务取证。</li>
+</ol>
+<h2 id="bw2-results-4">5　复算方式</h2>
+<p>在 docs/compat/native-read 执行 <a href="#audit_bw2-py">audit_bw2.py</a>。无参数时独立重建工作集。提供现场文本时只解析两个 JSONL 表，核对 4 条排序和 20 条传输摘要的指纹及舍入误差，不运行归档中的代码。没有现场记录时仍能重算每种合并间隙的区间和字节。</p>
+<pre><code class="language-bash">python3 -B audit_bw2.py
+python3 -B audit_bw2.py /path/to/b089-bw2-archive.log
+</code></pre>
+<p>20 条传输摘要的 WR 数和字节倍率均符合这组几何关系。这个检查验证摘要内部一致，无法补回运行时每窗数据、每行内容、真实路径、计时分母或物理口证据。</p>
+<h2 id="audit_bw2-py">audit_bw2.py</h2><pre>"""Reconstruct BW2 scatter geometry. Optionally cross-check the private text summary, without executing patches."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import math
+from pathlib import Path
+
+WIDTH, ROWS, REQUESTS = 584, 8192, 4
+PAGE_ROWS = EXTENT_PAGES = 64
+GAPS = (0, 580, 584, 1168, 2048, 3072)
+DIGEST = "8cead8f72a32c0635d177a1b93ee38ebc264df6c2de0b35e1b17810d22439d32"
+
+
+def check(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def replay(pages):
+    """Generate one extent for every row phase. All extents repeat modulo 64 rows."""
+    check(pages in (2048, 4096), "unknown BW2 geometry")
+    extents = pages // EXTENT_PAGES
+    phases = set()
+    for phase in range(PAGE_ROWS):
+        positions = sorted((67 * i % pages) * PAGE_ROWS + (phase + 13 * i + 31 * (i // pages)) % PAGE_ROWS
+                           for i in range(ROWS) if (67 * i % pages) &lt; EXTENT_PAGES)
+        check(len(positions) == len(set(positions)) == ROWS // extents, "unexpected row duplication")
+        holes = Counter(b - a - 1 for a, b in zip(positions, positions[1:]))
+        phases.add(tuple((gap,
+                          ROWS - extents * sum(n for k, n in holes.items() if k * WIDTH &lt;= gap),
+                          ROWS + extents * sum(k * n for k, n in holes.items() if k * WIDTH &lt;= gap))
+                         for gap in GAPS))
+    check(len(phases) == 1, "phase-sensitive workload")
+    return {gap: {"ranges": count, "transfer_B": total * WIDTH, "amplification": total / ROWS}
+            for gap, count, total in phases.pop()}
+
+
+def uniform(pages, rows):
+    """Expected consecutive selected pairs, sampling distinct rows with equal probability."""
+    n, extent = pages * PAGE_ROWS, PAGE_ROWS * EXTENT_PAGES
+    probability = rows / n * (rows - 1) / (n - 1)
+    runs = payload = rows
+    result = {}
+    for holes in range(3):
+        pairs = (n // extent) * (extent - 1 - holes) * probability
+        runs -= pairs
+        payload += holes * pairs
+        result[holes * WIDTH] = dict(expected_ranges=runs, expected_amplification=payload / rows)
+        probability *= (n - rows - holes) / (n - 2 - holes)
+    return result
+
+
+def summaries(path):
+    sections = {"r2-radix-pair.jsonl": 4, "r3-r4-summary.jsonl": 20}
+    rows = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for name, count in sections.items():
+        marker = f"=== ./results/{name} ==="
+        check(lines.count(marker) == 1, "missing or duplicate summary section")
+        start = lines.index(marker) + 1
+        before = len(rows)
+        for line in lines[start:]:
+            if not line.strip() or line.startswith("==="):
+                break
+            rows.append(json.loads(line))
+        check(len(rows) - before == count, "unexpected summary count")
+    digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    check(digest == DIGEST, "summary changed, review the new records before using BW2 assumptions")
+    return {row["tag"]: row for row in rows}
+
+
+def inspect(records, geometry):
+    stats = {}
+    for tag, r in records.items():
+        check(r["status"] == "pass" and r["processes"] == 8, "unexpected run status")
+        if "wrs" not in r:
+            continue
+        precise = tag.endswith("-base") or tag == "probe-gap580"
+        shape = geometry[0 if precise else 1168]
+        calls = r["windows"] * r["processes"] * r["burst"] * REQUESTS
+        check(r["wrs"] == shape["ranges"] * calls, "unexpected number of WRs in " + tag)
+        rate = r["logical_GBps"]
+        amp = shape["amplification"]
+        # Both displayed rates are rounded to the nearest 0.001 GB/s.
+        check(math.isclose(rate * amp, r["GBps"], rel_tol=0, abs_tol=(1 + amp) * 0.0005),
+              "displayed rates disagree with scatter geometry in " + tag)
+        elapsed_ns = ROWS * WIDTH * calls / rate
+        stats[tag] = dict(reported_logical_GBps=rate, reported_transfer_GBps=r["GBps"],
+                          inferred_mean_window_ms=elapsed_ns / r["windows"] / 1e6,
+                          inferred_MWRps=r["wrs"] * 1000 / elapsed_ns,
+                          logical_GBps_per_reported_core=rate / r["cpu_cores"],
+                          expected_calls=calls, expected_transfer_B=calls * shape["transfer_B"])
+    pairs = {}
+    for t in (1, 2):
+        for prefix, baseline, variant in (("r2mp", "radix0", "radix1"), ("r3", "single", "dual"),
+                                          ("r4", "base", "opt")):
+            key = f"{prefix}-r{t}-"
+            a, b = records[key + baseline], records[key + variant]
+            pairs[key[:-1]] = {metric + "_ratio": b[metric] / a[metric]
+                               for metric in ("GBps", "logical_GBps", "cpu_cores") if metric in a}
+    return dict(summary_sha256=DIGEST, reported_pass_rows=len(records), reconstructed=stats, ratios=pairs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", nargs="?", type=Path)
+    args = parser.parse_args()
+    geometry = {pages: replay(pages) for pages in (2048, 4096)}
+    result = dict(logical_B_per_request=ROWS * WIDTH, expected_geometry=geometry)
+    result["uniform_without_replacement"] = {f"{pages}_pages_{n}_rows": uniform(pages, n)
+                                             for pages, n in ((2048, ROWS), (4096, ROWS), (128, 64))}
+    if args.archive:
+        result.update(inspect(summaries(args.archive), geometry[2048]))
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
+</pre></section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

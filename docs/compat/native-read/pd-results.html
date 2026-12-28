@@ -71,15 +71,17 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 </style></head>
 <body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
 <strong>HiSparse × DataSystem</strong></div></header>
-<main><nav aria-label="章节"><a class="section" href="#pd-results-0">最新双机正式结果与配套代码</a><a class="section" href="#pd-results-1">上轮常驻索引正式结果</a><a class="section" href="#pd-results-2">历史自适应流水 512 周期</a><a class="section" href="#pd-results-3">上轮常驻索引与 667 µs 的来源</a><a class="section" href="#pd-results-4">旧版回放的实验边界</a><a class="section" href="#pd-results-5">1　早期 NR 现场已测到什么</a><a class="section" href="#pd-results-6">2　原生读取与调度配置</a><a class="section" href="#pd-results-7">3　版本与本地验证</a><a class="section" href="#pd-results-8">4　前版 P/D 单页验证基线</a></nav><article><section id="pd-results"><h1>NR 现场结果复核与 P/D 版本验收</h1>
+<main><nav aria-label="章节"><a class="section" href="#pd-results-0">最新大批量测试与配套代码</a><a class="section" href="#pd-results-1">前期双机分层时延</a><a class="section" href="#pd-results-2">上轮常驻索引正式结果</a><a class="section" href="#pd-results-3">历史自适应流水 512 周期</a><a class="section" href="#pd-results-4">上轮常驻索引与 667 µs 的来源</a><a class="section" href="#pd-results-5">旧版回放的实验边界</a><a class="section" href="#pd-results-6">1　早期 NR 现场已测到什么</a><a class="section" href="#pd-results-7">2　原生读取与调度配置</a><a class="section" href="#pd-results-8">3　版本与本地验证</a><a class="section" href="#pd-results-9">4　前版 P/D 单页验证基线</a></nav><article><section id="pd-results"><h1>NR 现场结果复核与 P/D 版本验收</h1>
 <p>配套版本已更新。历史测量沿用各表当时的版本。新增配置、指标和本地测试见高并发读取与带宽。</p>
-<h2 id="pd-results-0">最新双机正式结果与配套代码</h2>
+<h2 id="pd-results-0">最新大批量测试与配套代码</h2>
+<p>BW2 归档复核分离有效行、间隙字节和活跃时间。BW4 计划生成和读取策略包含两版开发机数据。BW4 双机验证待执行，见现场指南 2E。</p>
+<h2 id="pd-results-1">前期双机分层时延</h2>
 <p>交错页与按链完成 复核 <code>delivery-b089-c0ae.log</code>。代理 4×64 的 indexed 原生页+模式 0 对交错页+模式 2，p50 下降 42.7% / 44.6%。新模式 3、写端净收益和 10 GiB 容量仍需现场。配套提交见第 3 节。</p>
-<h2 id="pd-results-1">上轮常驻索引正式结果</h2>
+<h2 id="pd-results-2">上轮常驻索引正式结果</h2>
 <p>双机 512 周期实测、计时口径与 C4 设计 记录 <code>delivery-b089-512.log</code>。正式 indexed 代理 p50 约 1.178 ms，直读 0.930 / 0.943 ms。新事件表、代理组装和 C4 布局另待现场复测。现场按第 3 节和 任务书 检出。</p>
-<h2 id="pd-results-2">历史自适应流水 512 周期</h2>
+<h2 id="pd-results-3">历史自适应流水 512 周期</h2>
 <p>完整对照、时延拆解与新版实现 取代早期 8 周期判断。B089 4×64 的 auto 代理读两轮 wall p50 为 2.974 / 3.083 ms，p99 为 10.061 / 9.527 ms。GC 干预有明显改善，仍需独立验证。此处记录的历史结果均保留其版本、调用边界和适用范围。现场只按下文第 3 节版本表和 现场任务 检出。</p>
-<h2 id="pd-results-3">上轮常驻索引与 667 µs 的来源</h2>
+<h2 id="pd-results-4">上轮常驻索引与 667 µs 的来源</h2>
 <p>首次测得的 <strong>667.5 µs</strong> 是 B089 开发机内存回放两轮 CPU p50 的均值。原始 <code>rows_cpu.jsonl</code> 只区分选页、acquire 和释放。本轮重跑相同的 <code>native_rows</code> 作为对照，并增加 SDK 内部分段。不能用旧归档推算当时各子阶段的精确值。早期 8 周期的 Worker deep 4×64 wall p50 为 3.939 ms。后续正式 512 周期为 3.008 / 3.260 ms，均未使用常驻索引。</p>
 <h3>主机阶段拆解</h3>
 <p>单线程、单核、固定 4 请求 × 每请求 64 个缺行。四个请求各有 128 张 C4 页，每个 Extent 64 页。每批选中 256 个不同逻辑页，涉及 4 个请求域和 8 个父对象，512 个精确区间，共 149,504 B。新旧各运行两轮，每轮预热 8 批后采集 128 批，按 AB、BA 顺序。所有列的单位为每批 µs。第一行是进程 CPU，其余是墙钟。各段独立求 p50，不可相加。释放和逐字节校验不在第一行内。</p>
@@ -219,7 +221,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 <p><strong>剩余优化顺序。</strong> 在现场先查 <code>read_index_native_ns</code> 中的 <code>client_total_ns</code> 与外层差值，区分 ReadParam 构造和实际代理 RPC、查绑定、窗口分配、URMA 提交及等待。若分散区间仍占主导，再试按父键保存一份字符串并传区间数组、复用有界临时缓冲、利用已有顺序减少排序。若冷批仅少量触页，则对比延迟建表与全量登记。不要通过关闭校验、扩大读区间或移除排空来换取低时延。具体控制项见 现场任务。</p>
 <p><strong>开发机复现与回归。</strong> 在 <code>docs/compat/pd-snapshot</code> 使用 <code>PYTHONPATH</code> 包含本仓与 Lab 的 scripts，运行 <code>OPENBLAS_NUM_THREADS=1 taskset -c 1 python3 -B measure_rows_cpu.py "$DS_B089" /tmp/rows-indexed.jsonl --indexed --cycles 128 --includes "$PYBIND11_INCLUDE"</code>，输出必须使用新文件。脚本提取实际 pybind 和规划器编译，只替换最底层读取。逐批样本、分段字段、输入版本与输出摘要见该目录 <code>index_cpu_b089.jsonl</code>、<code>index_cpu_mainline.jsonl</code>，硬件计数见 <code>index_perf_stat.csv</code>。原生行计划对照和新索引使用同一源码和同一模拟器。</p>
 <p>两版 SDK 分别通过 204 / 203 项 Python 测试、各 9 项 C++ 规划与回收测试及 ARM64 USE_URMA 绑定语法检查。vLLM 各 108 项和 11 个子测试，SGLang 各运行 80 项含 1 项跳过。共享适配层各运行 74 项含 2 项跳过。两版、两框架、两种提交位置和三种合层配置共 24 组 CPU 联调。另用 1 页、3 页、16 页 Extent 跑 12 组持续冷读与封页，每组 128 批、精确读取 150,088 B，覆盖两次封页。已验证共享切片撤销、在途拒绝回收、别名复用、异步封页、提交后故障不重试。没有本轮实机 GPU、双机 URMA、完整模型或 ARM SPE 数据。</p>
-<h2 id="pd-results-4">旧版回放的实验边界</h2>
+<h2 id="pd-results-5">旧版回放的实验边界</h2>
 <p>早期小样本的形状排序与同会话并发配置不足以定策略。最新 现场数据 覆盖正反顺序。分片对 4×1 变慢，对 4×64 有收益。<code>shared_decode</code> 验证同一 SDK 会话的多调用者，未涉及框架跨层读取。此前 8 周期的调度结论不再指导选型。</p>
 <h3>前轮 grouped 与 native_rows 对照</h3>
 <p>在 x86_64 单核、Python 3.11.18、G++ -O1 上用同一份 C++ 内存替身替换 ObjectClientImpl 的实际传输。真实 SDK、P/D 逻辑页表、Select/Plan/Read 绑定和数据排列保留。两臂以同一缺行矩阵为起点，到可读租约为止。校验结果和释放不计入该段。每组预热 8 步，测 128 步，先旧后新再新后旧。表内为 <strong>每批</strong> 的进程 CPU p50，单位 µs。两种 mode 在这里都走内存替身，不用于比较网络路径。</p>
@@ -272,7 +274,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 <p><strong>复核方式。</strong> <code>docs/compat/pd-snapshot/rows_cpu.jsonl</code> 保存两个 SDK、两种表、Worker 路由、64 缺行的逐步样本和摘要，<code>rows_perf.txt</code> 保存对应开发机计数和热点摘要。使用隔离的开发机环境设置 PYTHONPATH 包含 onload_tests 和 Lab 的 scripts，进入 pd-snapshot，运行 <code>taskset -c 1 python3 -B measure_rows_cpu.py "$DS_B089" /tmp/rows-new.jsonl --includes "$PYBIND11_INCLUDE"</code>。依赖 NumPy、Python 开发头和 pybind11。该脚本仅编译提取出的行绑定，底层替身检查提交时已释放 GIL。现场使用 <code>run_rows.sh</code> 走真实 Worker。</p>
 <p><strong>回归范围。</strong> 两版 ARM64 USE_URMA 的 pybind 和 ObjectClientImpl 语法检查通过。各 5 项原生行计划、26 项会话测试，SDK B089 198 项、主线 197 项通过。两版分别完成 22 项 P/D 工具测试。适配器两组分别为 46 项含 1 项跳过、72 项含 2 项跳过，用例有重叠。vLLM 每版 106 项及 11 个子测试，另测导出器 7 项，SGLang 每版 77 项通过、1 项跳过。两框架、两 SDK、两路和三种合层配置的 24 组 CPU 联调核对了调用次数和回收。另跑 2,000 组随机冷行混合尾页、无效尾页和键替换反例，Lab 64 组模拟回放及每版 11 项测试。未执行完整 DS 分布式构建、真机 GPU/URMA、ARM SPE 或模型 TTFT/TPOT 验收。</p>
 <p>下文保留 delivery-nr 及早期各轮的历史口径。新旧实验不得混算。</p>
-<h2 id="pd-results-5">1　早期 NR 现场已测到什么</h2>
+<h2 id="pd-results-6">1　早期 NR 现场已测到什么</h2>
 <p>输入为 <code>delivery-nr.log</code> 汇集的 9 个文本条目。版本为 DataSystem B089 <code>2833f598d</code>、vLLM <code>2aa0802ddf</code>、适配层 <code>93a38cb</code>、Lab <code>73a1a48</code>。日志中的主线版本未完成 URMA 构建。没有发现真实 P/D 模型测量、SGLang 成对性能结果、完整 per-step 样本或硬件采样原文。以下数值是现场报告摘录和由此计算的比值。</p>
 <div class="table"><table>
 <thead>
@@ -381,7 +383,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 </ul>
 <h3>优先排查的长尾</h3>
 <p>每 4 步追加一次的回放中，大多数步骤没有写回。比较 total 与 ready 两个中位数会遗漏少数昂贵追加。将步骤按无追加、普通追加、CoW 初次追加、跨页封存和排空分组，再和 bind、注册及轮换事件相交。若 frozen 组也有同周期尖峰，优先核对 host 提交、CQ 线程调度和 GPU 完成。若只有追加边界变慢，再比较异步封页、队列背压和尾页可见性。现有数据不足以把 p99 归因于写回。</p>
-<h2 id="pd-results-6">2　原生读取与调度配置</h2>
+<h2 id="pd-results-7">2　原生读取与调度配置</h2>
 <div class="table"><table>
 <thead>
 <tr>
@@ -439,7 +441,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 </tbody>
 </table>
 </div><p>上述控制项在发起 READ 的进程中读取。改代理路径时重启隔离 A Worker，改直读时重新启动 D 进程，不能只修改控制脚本的 shell 变量就宣称已切换。组完成用原子位图，事件槽索引按组加锁，额度和活动计数另外维护。真实 ARMv9 上须验证 cache line 争用和调度延迟，当前没有绑核收益证据。</p>
-<h2 id="pd-results-7">3　版本与本地验证</h2>
+<h2 id="pd-results-8">3　版本与本地验证</h2>
 <p>当前配套版本支持端口 EID、整行分片和批量派发，保留双机拓扑、跨设备并行与 CQ 轮询，沿用单批多队列与大页，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 <code>43f1bce60</code>，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新带宽见双机带宽复算，此前数据见 双机与开发机复测。</p>
 <div class="table"><table>
 <thead>
@@ -454,13 +456,13 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 <tr>
 <td>DataSystem B089</td>
 <td><code>codex/hisparse-extent-jetty-b089</code></td>
-<td><code>51a69c09be9d</code></td>
+<td><code>82193aab32f8</code></td>
 <td>现场唯一 DS 版本</td>
 </tr>
 <tr>
 <td>DataSystem 主线</td>
 <td><code>codex/hisparse-extent-jetty-mainline</code></td>
-<td><code>c1d50def2d19</code></td>
+<td><code>fa6b30e818c4</code></td>
 <td>开发机兼容验证，基于上游 <code>43f1bce60</code></td>
 </tr>
 <tr>
@@ -957,7 +959,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 <p>两版 <code>urma_manager.cpp</code>、<code>fast_transport_manager_wrapper.cpp</code>、<code>worker_oc_service_get_impl.cpp</code> 和 <code>object_client_impl.cpp</code> 已面向 AArch64 Neoverse-N2 交叉生成对象。主线现场补丁使用的枚举名不能可靠地用 <code>#ifdef</code> 探测。改为 CMake 试编译，旧头文件下物理端口仍可查询，缺少 bonding ABI 时返回不支持。使用旧头文件及引入新 bonding 头的本地组合分别通过探测和 ARM 对象编译。brpc 在动态构建检测到 Snappy 后启用链接。没有重建整套 wheel，也没有在现场部署主线。</p>
 <p>现场工具另通过 3 个矩阵测试、5 个样本汇总测试。汇总保留每次运行的样本数、p50、p95、p99、最大值、预热后计数差值、最慢 3 步和原始文件摘要。</p>
 <p>本版本的性能结论仍待现场验证。优先复测同一映射预算、同一回放条件下的客户端与代理 p99，然后分别评估注册步长、组等待、多链、SGE 及并发。请勿用前版性能填补 P/D 数据。</p>
-<h2 id="pd-results-8">4　前版 P/D 单页验证基线</h2>
+<h2 id="pd-results-9">4　前版 P/D 单页验证基线</h2>
 <p>这一节使用 <code>docs/compat/pd-snapshot</code> 下的脚本。真实 SDK、页源和混合批由 CPU 执行，端点是内存替身。<code>local-evidence.json</code> 记录序列化长度、逐步轨迹汇总、摘要和配套版本。新版本暂无现场时延，不能套用第 1 节 NR 数字。</p>
 <h3>紧凑索引的收益和剩余成本</h3>
 <p><code>measure_index.py</code> 在单私有域下使用 37,440 B 对象、相同角色和相同声明，分别切换 JSON 与 HSP2。两版 SDK 得到相同长度。</p>

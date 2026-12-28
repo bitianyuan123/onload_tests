@@ -249,20 +249,33 @@ def grouped_pages(sources, rows, local, layout):
     return plan, copies
 
 
-def packed_bytes(lease, size, unique_size=None):
+def packed_bytes(lease, size, unique_size=None, *, extra=()):
     unique_size = size if unique_size is None else unique_size
-    require(len(lease.view) == unique_size, "unexpected compact payload size")
+    holes = iter(extra)
+    hole = next(holes, None)
+    if hole is None:
+        require(len(lease.view) == unique_size, "unexpected compact payload size")
     spans = np.frombuffer(lease.spans, np.int64).reshape(-1, 3).tolist()
-    for column, expected in enumerate((unique_size, size)):
+    selected = 0
+    for column, expected in enumerate((len(lease.view), size)):
         end = 0
         previous = None
         for span in sorted(spans, key=lambda s: s[column]):
             if column == 0 and unique_size < size and previous == (span[0], span[2]):
                 continue
+            if column == 0:
+                while hole is not None and hole[0] == end:
+                    block = hole[1]
+                    require(0 < end < end + len(block) < expected and lease.view[end:end + len(block)] == block,
+                            "unexpected gap row or location")
+                    end += len(block)
+                    hole = next(holes, None)
+                selected += span[2]
             require(span[column] == end and 0 < span[2] <= expected - end, "invalid source or destination span")
             end += span[2]
             previous = span[0], span[2]
         require(end == expected, "incomplete source or destination coverage")
+    require(selected == unique_size and hole is None, "unexpected gap coverage")
     result = bytearray(size)
     for src, dst, length in spans:
         result[dst:dst + length] = lease.view[src:src + length]

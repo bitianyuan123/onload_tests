@@ -2,7 +2,7 @@
 
 ## 1　哪些实测能迁移到推理路径
 
-本次开发判定依据是已经返回的 delivery-b089-bw.log、两套历史应用的源码与测量记录。正在运行的现场任务另行归档。后续实验只用 B089。先看[现场任务第 2D 节](field.md)，需要复核原始证据时依次看 [KVAF](bw-kvaf-evidence.md)、[hisparse-host](bw-host-evidence.md)、[双机复算](bw-review.md)和[四口采样](bw-four-ports.md)。
+本次开发判定依据是已经返回的 delivery-b089-bw.log、两套历史应用的源码与测量记录。本章保留 BW3 的调度设计。后续已收到的证据见[BW2 复核](bw2-results.md)及[BW4 设计](bw4-plan.md)。后续实验只用 B089。先看[现场任务第 2D 节](field.md)，需要复核原始证据时依次看 [KVAF](bw-kvaf-evidence.md)、[hisparse-host](bw-host-evidence.md)、[双机复算](bw-review.md)和[四口采样](bw-four-ports.md)。
 
 | 负载与测量边界 | 已披露的十进制 GB/s | 可以检验的假设 |
 |---|---|---|

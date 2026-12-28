@@ -65,14 +65,28 @@ def traffic(before, after):
 class Task:
     step: int
     rows: np.ndarray
-    expected: bytes
+    expected: object
     spec: dict
     started: int = 0
     finished: int = 0
     lease: object = None
+    expected_spans: object = None
 
 
 def inputs(args, step):
+    if args.pattern == "random":
+        rows = np.empty((args.requests * args.rows, 3), np.int64)
+        rows[:, 2] = np.arange(len(rows))
+        tags = np.empty((len(rows), 73), dtype="<u8")
+        for slot in range(args.requests):
+            rng = np.random.Generator(np.random.PCG64([args.seed, step, slot]))
+            pos = rng.choice(args.pages * 64, size=args.rows, replace=False)
+            seg = slice(slot * args.rows, (slot + 1) * args.rows)
+            rows[seg, 0] = slot
+            rows[seg, 1] = pos
+            tags[seg] = ((pos >> 6) | (slot << 32) | ((pos % 64) << 48))[:, None]
+        tags[:, -1] += 64 << 48
+        return rows, tags.tobytes()
     if args.rows <= args.pages or args.pattern != "scatter":
         return trace(args.pages, args.requests, args.rows, step, args.pattern)
     # Keep the short replay's page stride. On wrap choose the next unused row in that page.
@@ -101,12 +115,88 @@ def chunks(rows, args):
     yield start, len(rows)
 
 
+def gap_oracle(rows, gap_bytes, percent):
+    # Extents are emitted in first-use order. Only gaps within an individual full page are eligible.
+    parents = {}
+    for slot, logical, _ in rows.tolist():
+        parents.setdefault((slot, logical // 4096), set()).add(logical)
+    eligible = {1: [], 2: []}
+    unique = 0
+    for (slot, _), positions in parents.items():
+        previous = -1
+        for logical in sorted(positions):
+            width = logical - previous - 1
+            if width in eligible and logical // 64 == previous // 64:
+                eligible[width].append((unique, slot, previous + 1))
+            previous = logical
+            unique += 1
+    budget = unique * percent // 100
+    chosen = []
+    for width in range(1, gap_bytes // ROW + 1):
+        for idx, slot, pos in eligible[width][:budget // width]:
+            chosen.append((idx, slot, pos, width))
+            budget -= width
+    holes = []
+    for idx, slot, pos, width in sorted(chosen):
+        for i in range(width):
+            holes.append(((idx + len(holes)) * ROW, slot, pos + i))
+    return dict(holes=holes, saved_intervals=len(chosen), gap1=len(eligible[1]), gap2=len(eligible[2]))
+
+
+def extra_rows(holes):
+    for offset, slot, pos in holes:
+        page, row = divmod(pos, 64)
+        yield offset, marker(slot, page, row) * 72 + marker(slot, page, row + 64)
+
+
+def prepare_compact_check(task):
+    # Reconstruct wire order independently. Keep just one expected payload per replay template.
+    parents = {}
+    logical = task.rows.tolist()
+    for slot, pos, dst in logical:
+        parents.setdefault((slot, pos // 4096), {}).setdefault(pos, dst)
+    order = [target for group in parents.values() for _, target in sorted(group.items())]
+    count = len(order) + len(task.spec["holes"])
+    data = np.empty(count, dtype="V584")
+    chosen = np.ones(count, bool)
+    for offset, block in extra_rows(task.spec["holes"]):
+        idx = offset // ROW
+        require(offset % ROW == 0 and 0 < idx < count - 1 and chosen[idx], "bad gap placement")
+        chosen[idx] = False
+        data[idx] = block
+    data[chosen] = np.frombuffer(task.expected, dtype=data.dtype)[order]
+    targets = {(logical[dst][0], logical[dst][1]): i * ROW for dst, i in zip(order, np.flatnonzero(chosen))}
+    spans = np.empty((len(logical), 2, 3), np.int64)
+    spans[:, 0, 0] = [targets[(slot, pos)] for slot, pos, _ in logical]
+    spans[:, 0, 1] = np.arange(len(logical)) * ROW
+    spans[:, 0, 2] = 576
+    spans[:, 1, :2] = spans[:, 0, :2] + 576
+    spans[:, 1, 2] = 8
+    task.expected_spans = spans.reshape(-1)
+    task.expected = data
+    del task.spec["holes"]
+
+
+def verify_payload(task):
+    if task.expected_spans is not None:
+        require(np.array_equal(np.frombuffer(task.lease.spans, np.int64), task.expected_spans),
+                "wrong compact source or destination")
+        require(np.array_equal(np.frombuffer(task.lease.view, np.uint64), np.frombuffer(task.expected, np.uint64)),
+                "indexed wire data mismatch")
+    else:
+        raw = packed_bytes(task.lease, len(task.expected), task.spec["unique_bytes"],
+                           extra=extra_rows(task.spec.get("holes", ())))
+        require(raw == task.expected, "indexed C4 data mismatch")
+
+
 def plans(args, first, digest):
     jobs = [[] for _ in range(args.submitters)]
     for step in range(args.burst):
         rows, expected = inputs(args, first + step)
         digest.update(rows)
         digest.update(expected)
+        useful = (len({(s, pos) for s, pos, _ in rows.tolist()}) * ROW
+                  if args.pattern in ("hot", "mixed") else len(expected))
         parts = np.array_split(rows, args.submitters) if args.schedule == "split" else [rows]
         for slot, part in enumerate(parts):
             lane = slot if args.schedule == "split" else step % args.submitters
@@ -117,7 +207,14 @@ def plans(args, first, digest):
                 spec = access_spec(selected, args.layout)
                 require(args.pattern in ("hot", "mixed") or spec["unique_rows"] == len(selected),
                         "unexpected duplicate in trace")
-                jobs[lane].append(Task(step, selected, expected[offset:offset + len(selected) * ROW], spec))
+                if args.layout == "interleaved":
+                    spec.update(gap_oracle(selected, getattr(args, "gap", 0), getattr(args, "extra_pct", 0)))
+                spec["batch_unique_bytes"], useful = useful, 0
+                spec["extra_bytes"] = len(spec.get("holes", ())) * ROW
+                task = Task(step, selected, expected[offset:offset + len(selected) * ROW], spec)
+                if getattr(args, "verify_compact", False):
+                    prepare_compact_check(task)
+                jobs[lane].append(task)
     return jobs
 
 
@@ -160,9 +257,9 @@ def measure(pool, store, indexes, jobs, ports, layout, sync=None):
             for task in tasks:
                 if task.lease is not None:
                     cleanup.callback(task.lease.release)
+        verifying = now()
         for task in tasks:
-            raw = packed_bytes(task.lease, len(task.expected), task.spec["unique_bytes"])
-            require(raw == task.expected, "indexed C4 data mismatch")
+            verify_payload(task)
         start = min(t.started for t in tasks)
         finish = max(t.finished for t in tasks)
         require(finish > start, "invalid observation window")
@@ -171,19 +268,27 @@ def measure(pool, store, indexes, jobs, ports, layout, sync=None):
             first, last = steps.get(t.step, (t.started, t.finished))
             steps[t.step] = min(first, t.started), max(last, t.finished)
         record = dict(elapsed_ns=finish - start, process_cpu_ns=spent, ports=traffic(before, after),
-                      logical_bytes=sum(len(t.expected) for t in tasks),
+                      logical_bytes=sum(len(t.rows) * ROW for t in tasks),
                       batch_ns=[steps[i][1] - steps[i][0] for i in range(len(steps))],
                       call_step=[t.step for t in tasks], call_start_ns=[t.started - start for t in tasks],
                       call_ns=[t.finished - t.started for t in tasks])
         record["start_ns"] = start
+    record["verify_release_ns"] = now() - verifying
     for task in tasks:
         task.lease = None
     return record
 
 
+def oracle(tasks):
+    fields = ("batch_unique_bytes", "unique_bytes", "extra_bytes", "saved_intervals", "intervals",
+              "unique_pages", "parent_keys", "gap1", "gap2")
+    return {k: sum(t.spec.get(k, 0) for t in tasks) for k in fields}
+
+
 def check(args, tasks, native, sdk, state):
     logical = ROW * args.burst * args.requests * args.rows
-    size = sum(t.spec["unique_bytes"] for t in tasks)
+    expected = oracle(tasks)
+    size = expected["unique_bytes"] + expected["extra_bytes"]
     calls = len(tasks)
     if getattr(args, "require_single_call", False):
         require(calls == 1, "logical input was split into multiple indexed calls")
@@ -205,8 +310,19 @@ def check(args, tasks, native, sdk, state):
             and native.get(f"event_mode_{args.events}_batches", 0) == calls - writes, "indexed route or event mode mismatch")
     require(native.get("bytes") == sdk.get("read_index_bytes") == sdk.get(f"read_native_{args.mode}_bytes") == size
             and sdk.get("read_index_misses", 0) * ROW == logical, "wrong READ coverage or amplification")
-    for key, field in (("intervals", "intervals"), ("keys", "parent_keys"), ("pages", "unique_pages")):
-        require(sdk["read_index_" + key] == sum(t.spec[field] for t in tasks), "wrong indexed " + key)
+    require(sdk["read_index_intervals"] == expected["intervals"] - expected["saved_intervals"],
+            "wrong indexed intervals")
+    for key, field in (("keys", "parent_keys"), ("pages", "unique_pages")):
+        require(sdk["read_index_" + key] == expected[field], "wrong indexed " + key)
+    if getattr(args, "gap", 0) or "read_index_unique_bytes" in sdk:
+        for field in ("unique_bytes", "extra_bytes", "saved_intervals"):
+            require(sdk.get("read_index_" + field, 0) == expected[field], "wrong indexed " + field)
+    require(not sdk.get("read_index_exact_retries"), "short window changed the READ policy")
+    if getattr(args, "plan_trace", 0):
+        for phase in ("copy", "select", "snapshot", "lock_wait", "dedup", "build", "sort", "merge"):
+            require(sdk.get("read_index_" + phase + "_ns", -1) >= 0, "missing phase " + phase)
+        require(sdk["read_index_sort_ns"] + sdk["read_index_merge_ns"] <= sdk["read_index_build_ns"]
+                and sdk["read_index_lock_wait_ns"] <= sdk["read_index_snapshot_ns"], "invalid nested timing")
     require(native.get("intervals") == sdk["read_index_intervals"], "transport interval count mismatch")
     require(0 < native.get("posts", 0) <= native.get("wrs", 0) <= maximum * native["posts"]
             and native["wrs"] == native.get("completed"), "incomplete WR or invalid chain")
@@ -231,6 +347,7 @@ def check(args, tasks, native, sdk, state):
                 "missing or exceeded per-call WR budget")
     if args.require_rails:
         require(sum(v > 0 for v in rails) >= args.require_rails, "requested logical rails not observed")
+    return expected
 
 
 def check_burst(counts, posters):
@@ -290,13 +407,24 @@ def wait_for_capture(epoch, lead, timeout):
         time.sleep(remaining)
 
 
+def template_payload(args):
+    if not getattr(args, "verify_compact", False):
+        return ROW
+    return ROW + (ROW * args.extra_pct + 99) // 100 + 48
+
+
+def check_template_budget(args):
+    cycle = args.cycle_windows
+    require(0 <= cycle <= min(64, args.windows)
+            and cycle * args.requests * args.rows * args.burst * template_payload(args) <= (getattr(args, "template_mib", 128) << 20),
+            "cycle exceeds template memory or window budget")
+
+
 def templates(args, digest):
     cycle = getattr(args, "cycle_windows", 0)
     if not cycle:
         return []
-    require(1 <= cycle <= min(64, args.windows)
-            and cycle * args.requests * args.rows * args.burst * ROW <= (128 << 20),
-            "cycle exceeds template memory or window budget")
+    check_template_budget(args)
     digest.update(f"cycle={cycle},windows={args.windows}".encode())
     return [plans(args, i * args.burst, digest) for i in range(cycle)]
 
@@ -316,18 +444,26 @@ def replay(d, args, sources, ports):
                     wait_for_capture(capture + 0.1, args.bin_seconds + 0.25, 300)
                 clock["begin_wall_ns"] = time.time_ns()
                 clock["begin_monotonic_ns"] = now()
+                cpu_start = cpu()
+            start = now()
             jobs = (cycle[window % len(cycle)] if cycle else
                     plans(args, abs(window) * args.burst, digest if window >= 0 else hashlib.sha256()))
+            tasks = [task for lane in jobs for task in lane]
+            require(sum(t.spec["unique_bytes"] + t.spec["extra_bytes"] for t in tasks) <= d.window_bytes,
+                    "increase window_bytes to hold this burst including extra rows")
+            prepare_ns = now() - start
             before, profile = d.native_read_stats(), d.profile_snapshot()
             sample = measure(pool, d, indexes, jobs, ports, args.layout, getattr(args, "sync", None))
             state = d.native_read_stats()
             require(not d.window_used, "leaked receive window")
             sdk, stats = delta(profile, d.profile_snapshot()), delta(before, state)
-            check(args, [t for lane in jobs for t in lane], stats, sdk, state)
+            sample["oracle"] = check(args, tasks, stats, sdk, state)
             if window >= 0:
+                sample["prepare_ns"] = prepare_ns
                 sample["native"] = {k: v for k, v in stats.items() if v and k not in PEAKS}
                 sample["sdk_ns"] = {k: v for k, v in sdk.items() if k.startswith("read_index_") and k.endswith("_ns")}
                 samples.append(sample)
+        clock["timed_series_cpu_ns"] = cpu() - cpu_start
         clock["end_monotonic_ns"] = now()
         clock["end_wall_ns"] = time.time_ns()
         if capture:
@@ -336,6 +472,7 @@ def replay(d, args, sources, ports):
             wait_for_capture(deadline + args.bin_seconds + 0.15, 0, 7300)
     result = totals(samples)
     result["clock"] = clock
+    result["workload"] = workload(samples, 1, args.burst)
     if getattr(args, "require_burst", False):
         check_burst(result["totals"], args.posters)
     if args.require_parallel:
@@ -348,7 +485,8 @@ def replay(d, args, sources, ports):
     policies = ("JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
                 "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED",
-                "POST_BURST", "ALIGN_ROWS", "WR_BUDGET")
+                "POST_BURST", "ALIGN_ROWS", "WR_BUDGET", "RADIX_SORT", "DENSE_PLAN", "SPAN_VIEW",
+                "COALESCE_GAP", "MAX_EXTRA_PCT", "PLAN_TRACE")
     result["client_settings"] = {key: int(os.environ["DS_NATIVE_READ_" + key]) for key in policies
                                  if os.getenv("DS_NATIVE_READ_" + key)}
     for key in ("POLL_SPIN", "POLL_SPIN_US", "POLL_BATCH", "POLL_STATS", "MIN_ACTIVE_PORTS",
@@ -358,8 +496,55 @@ def replay(d, args, sources, ports):
             result["client_settings"]["URMA_" + key] = val
     result.update(status="pass", config={k: getattr(args, k) for k in run_keys}, trace_sha256=digest.hexdigest(),
                   lifetime_peaks={k: state.get(k, 0) for k in PEAKS}, index=setup, samples=samples)
-    result["config"]["cycle_windows"] = len(cycle)
+    result["config"].update(cycle_windows=len(cycle), seed=args.seed, gap=args.gap, extra_pct=args.extra_pct,
+                            memory_floor=getattr(args, "memory_floor", {}),
+                            plan_trace=args.plan_trace, verify_compact=args.verify_compact, evidence_version=2)
     return result
+
+
+def active_processes(sample, processes, burst):
+    # An envelope from first to last call may include arbitrarily long idle gaps.
+    events = []
+    for step, start, length in zip(sample["call_step"], sample["call_start_ns"], sample["call_ns"], strict=True):
+        require(0 <= step < burst * processes and 0 <= start < start + length <= sample["elapsed_ns"],
+                "invalid call boundaries")
+        rank = step // burst
+        events.extend(((start, rank, 1), (start + length, rank, -1)))
+    hist = [0] * (processes + 1)
+    active = [0] * processes
+    last = concurrent = 0
+    for tick, rank, change in sorted(events):
+        hist[concurrent] += tick - last
+        before = active[rank]
+        active[rank] += change
+        concurrent += int(active[rank] > 0) - int(before > 0)
+        last = tick
+    require(events and hist[0] < last and min(x[0] for x in events) == 0 and last == sample["elapsed_ns"],
+            "incomplete call timestamps")
+    return hist
+
+
+def workload(samples, processes, burst):
+    elapsed = sum(w["elapsed_ns"] for w in samples)
+    series = samples[-1]["start_ns"] + samples[-1]["elapsed_ns"] - samples[0]["start_ns"]
+    hist = [0] * (processes + 1)
+    common = 0
+    counts = Counter()
+    for sample in samples:
+        durations = active_processes(sample, processes, burst)
+        hist = [a + b for a, b in zip(hist, durations)]
+        common += int(durations[-1] > 0)
+        counts.update(sample["oracle"])
+    native = sum(w["native"]["bytes"] for w in samples)
+    logical = sum(w["logical_bytes"] for w in samples)
+    useful = counts["batch_unique_bytes"]
+    require(0 < useful <= counts["unique_bytes"] <= logical and
+            counts["unique_bytes"] + counts["extra_bytes"] == native, "inconsistent payload evidence")
+    return dict(**counts, logical_bytes=logical, transfer_bytes=native, useful_GBps=useful / elapsed,
+                useful_series_GBps=useful / series, sdk_process_ns=hist, all_process_windows=common,
+                all_process_fraction=hist[-1] / elapsed, transfer_per_useful=native / useful,
+                transfer_per_call_unique=native / counts["unique_bytes"],
+                window_ns=quantiles([w["elapsed_ns"] for w in samples]))
 
 
 def synchronized_totals(streams):
@@ -388,13 +573,24 @@ def synchronized_totals(streams):
                             call_start_ns=[s["start_ns"] - first + v for s in samples for v in s["call_start_ns"]],
                             call_step=[i * burst + v for i, s in enumerate(samples) for v in s["call_step"]],
                             call_ns=[v for s in samples for v in s["call_ns"]], native=dict(counts)))
-    return dict(status="pass", processes=len(streams), config=reference["config"],
+        if reference["config"].get("evidence_version") == 2:
+            for field in ("oracle", "sdk_ns"):
+                merged = Counter()
+                for s in samples:
+                    merged.update(s[field])
+                windows[-1][field] = dict(merged)
+            for field in ("prepare_ns", "verify_release_ns"):
+                windows[-1][field] = sum(s[field] for s in samples)
+    result = dict(status="pass", processes=len(streams), config=reference["config"],
                 clock=[s.get("clock", {}) for s in streams],
                 client_settings=reference["client_settings"], trace_sha256=reference["trace_sha256"],
                 lifetime_peaks=[s["lifetime_peaks"] for s in streams],
                 common_windows=sum(s["common_ns"] > 0 for s in windows),
                 start_skew_ns=quantiles([s["start_skew_ns"] for s in windows]),
                 samples=windows, **totals(windows))
+    if reference["config"].get("evidence_version") == 2:
+        result["workload"] = workload(windows, len(streams), burst)
+    return result
 
 
 def stream_worker(args, rank, barrier, path):
@@ -407,6 +603,34 @@ def stream_worker(args, rank, barrier, path):
     except BaseException:
         barrier.abort()
         raise
+
+
+def memory_floor(args, window_bytes):
+    kv = args.requests * args.pages * LAYOUTS[args.layout][1]
+    rows = args.requests * args.rows * args.burst
+    bank = max(1, args.cycle_windows) * rows * (template_payload(args) + 3 * 8)
+    total = (kv + window_bytes + bank) * args.processes
+    require(window_bytes >= rows * ROW, "receive window too small for a complete logical burst")
+    require(args.memory_budget_mib >= 0 and (args.processes <= 8 or args.memory_budget_mib or getattr(args, "plan_only", False)),
+            "p>8 needs an explicit combined host memory budget")
+    if args.memory_budget_mib:
+        require(total <= args.memory_budget_mib << 20, f"combined host memory budget below replay floor of {total} bytes")
+    return dict(remote_kv_bytes=kv * args.processes, local_window_bytes=window_bytes * args.processes,
+                local_template_floor=bank * args.processes, combined_floor_bytes=total)
+
+
+def preview(args, window_bytes):
+    digest = hashlib.sha256()
+    jobs = plans(args, 0, digest)
+    tasks = [t for lane in jobs for t in lane]
+    spec = oracle(tasks)
+    require(not args.require_single_call or len(tasks) == 1, "logical input was split into multiple indexed calls")
+    size = spec["unique_bytes"] + spec["extra_bytes"]
+    require(size <= window_bytes, "increase window_bytes for bounded READ")
+    return dict(status="plan_only", memory_floor=args.memory_floor, first_process_window=spec,
+                first_process_transfer_bytes=size, first_process_logical_bytes=args.requests*args.burst*args.rows*ROW,
+                first_process_calls=len(tasks), calls_by_python_submitter=[len(lane) for lane in jobs],
+                native_submitters=args.posters, first_process_trace_sha256=digest.hexdigest())
 
 
 def run_streams(args):
@@ -432,6 +656,9 @@ def run_streams(args):
                 proc.join()
         require(all(p.exitcode == 0 for p in workers), "failed stream, inspect recovery files")
         result = synchronized_totals([json.loads(p.read_text()) for p in paths])
+        if getattr(args, "require_concurrent", False):
+            require(result["workload"]["all_process_windows"] == args.windows,
+                    "not every window had simultaneous SDK calls from all processes")
         json.dump(result, dest, separators=(",", ":"))
         return result
 
@@ -443,15 +670,24 @@ def main():
                         help="check the path selected by A at startup, never change a running worker")
     parser.add_argument("--write-chain", type=int, choices=range(1, 33), default=20)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--verify-compact", action="store_true",
+                        help="verify all interleaved wire bytes and both span addresses using precomputed arrays")
+    parser.add_argument("--plan-only", action="store_true",
+                        help="compute the first window and memory floor offline without opening a DS client")
     parser.add_argument("--layout", choices=LAYOUTS, default="interleaved")
-    parser.add_argument("--pattern", choices=PATTERNS, default="scatter")
+    parser.add_argument("--pattern", choices=(*PATTERNS, "random"), default="scatter")
+    parser.add_argument("--seed", type=int, default=2026, help="PCG64 seed for uniform sampling without replacement")
+    parser.add_argument("--template-mib", type=int, default=128, help="per-process trace bank expected row payload limit")
+    parser.add_argument("--require-concurrent", action="store_true", help="require all process SDK calls to overlap in each window")
     parser.add_argument("--schedule", choices=("split", "batches"), default="split")
     parser.add_argument("--requests", type=int, default=4)
     parser.add_argument("--pages", type=int, default=128)
     parser.add_argument("--rows", type=int, default=64)
-    parser.add_argument("--processes", type=int, choices=range(1, 9), default=1,
+    parser.add_argument("--processes", type=int, choices=range(1, 17), default=1,
                         help="independent D processes on this host, each with its own session and workload")
+    parser.add_argument("--memory-budget-mib", type=int, default=0,
+                        help="combined host budget for remote KV, local windows and replay bank; required for p>8")
     parser.add_argument("--submitters", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--plan-rows", type=int, default=4096)
     parser.add_argument("--cycle-windows", type=int, default=0, help="precompute and repeat a bounded trace bank")
@@ -474,6 +710,19 @@ def main():
     require((args.mode == "client") == args.trusted_client, "wrong trust setting")
     require(args.transport == "read" or (args.mode == "worker" and not args.require_overlap),
             "RPC WRITE requires a Worker and does not report READ overlap")
+    require(not args.verify_compact or (args.layout == "interleaved" and
+            os.getenv("DS_NATIVE_READ_C4_PLANES", "0") == "0"), "compact check requires interleaved, no C4 planes")
+    args.gap = int(os.getenv("DS_NATIVE_READ_COALESCE_GAP", "0"))
+    args.extra_pct = int(os.getenv("DS_NATIVE_READ_MAX_EXTRA_PCT", "0"))
+    args.plan_trace = int(os.getenv("DS_NATIVE_READ_PLAN_TRACE", "0"))
+    require(args.plan_trace in (0, 1) and 0 <= args.seed < 2**32 and 1 <= args.template_mib <= 1024,
+            "invalid plan trace, seed or payload budget")
+    require(not args.require_concurrent or args.processes > 1, "concurrent proof requires multiple processes")
+    require((args.gap == args.extra_pct == 0) or
+            (args.gap in (ROW, 2 * ROW) and 1 <= args.extra_pct <= 50 and args.layout == "interleaved"
+             and os.getenv("DS_NATIVE_READ_C4_PLANES", "0") == "0"
+             and os.getenv("DS_NATIVE_READ_COMPACT_PLAN", "1") == "1"),
+            "bounded gaps require interleaved C4, no planes, GAP 584/1168 and MAX_EXTRA_PCT 1..50")
     args.jetties = int(os.getenv("DS_NATIVE_READ_JETTIES", "0"))
     args.posters = int(os.getenv("DS_NATIVE_READ_SUBMITTERS", "1"))
     args.wr_budget = int(os.getenv("DS_NATIVE_READ_WR_BUDGET", "0"))
@@ -514,8 +763,15 @@ def main():
             "not enough work for all submitters")
     for name, value in (("CHAIN", args.chain), ("PIPELINE", args.depth), ("EVENTS", args.events)):
         os.environ["DS_NATIVE_READ_" + name] = str(value)
+    check_template_budget(args)
+    window_bytes = json.loads(args.config.read_text())["window_bytes"]
+    args.memory_floor = memory_floor(args, window_bytes)
+    if args.plan_only:
+        print(json.dumps(preview(args, window_bytes)))
+        return
+    require(args.output, "a measurement requires --output")
     result = run_config(args, run) if args.processes == 1 else run_streams(args)
-    summary = ("config", "GBps", "series_GBps", "duty_cycle", "batch_ns", "call_ns", "ports", "lifetime_peaks", "processes", "common_windows",
+    summary = ("config", "workload", "GBps", "series_GBps", "duty_cycle", "batch_ns", "call_ns", "ports", "lifetime_peaks", "processes", "common_windows",
                "start_skew_ns")
     print(json.dumps({k: result[k] for k in summary if k in result}))
 

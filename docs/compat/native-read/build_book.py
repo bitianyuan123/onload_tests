@@ -13,6 +13,8 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
+    "bw2-results": "BW2 有效吞吐复核",
+    "bw4-plan": "BW4 计划优化与受限合并",
     "bw-streams": "离散 READ 与四口调度",
     "bw-kvaf-evidence": "KVAF 小包与多卡测量",
     "bw-host-evidence": "hisparse-host 原始记录复核",
@@ -56,7 +58,7 @@ CHAPTERS = {
     "README": "版本与复现方法",
 }
 GROUPS = {
-    "bw-streams": "本次交付",
+    "bw2-results": "本次交付",
     "pd-c0ae-results": "传输设计与验证",
     "design": "NR 历史基线",
     "catalog": "查表与调用栈",
@@ -65,6 +67,9 @@ GROUPS = {
     "README": "复现与验收",
 }
 APPENDIX = [
+    "audit_bw2.py",
+    "bw4-index-cpu.csv",
+    "bw4-sort-cpu.csv",
     "audit_bw.py",
     "rows-c0ae.csv",
     "plan-c0ae.csv",
@@ -392,8 +397,12 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("bw-streams", "bw-kvaf-evidence", "bw-host-evidence", "bw-four-ports", "bw-control", "bw-review", "bw-topology", "bw-order-audit", "pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("bw2-results", "bw4-plan", "bw-streams", "bw-kvaf-evidence", "bw-host-evidence", "bw-four-ports", "bw-control", "bw-review", "bw-topology", "bw-order-audit", "pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         samples = ["adaptive-formal.csv", "audit_adaptive.py"] if key == "pd-adaptive-results" else []
+        if key == "bw2-results":
+            samples = ["audit_bw2.py"]
+        if key == "bw4-plan":
+            samples = ["bw4-index-cpu.csv", "bw4-sort-cpu.csv"]
         if key == "pd-c0ae-results":
             samples = ["rows-c0ae.csv", "audit_c0ae.py", "plan-c0ae.csv"]
         if key == "pd-512-results":

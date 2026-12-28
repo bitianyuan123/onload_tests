@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,9 +13,10 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from compare_bandwidth import summarize
+from compare_bandwidth import export_evidence, replay_input, summarize
 from indexed_bandwidth import ROW, check, check_burst, counters, inputs, measure, plans, run, snapshot, totals, traffic
-from indexed_bandwidth import run_streams, stream_worker, synchronized_totals
+from indexed_bandwidth import active_processes, gap_oracle, memory_floor, oracle, preview, run_streams, stream_worker
+from indexed_bandwidth import synchronized_totals, workload
 from shared_decode import marker
 
 
@@ -22,6 +24,28 @@ def settings(**overrides):
     return SimpleNamespace(**(dict(requests=4, rows=64, pages=128, pattern="scatter", layout="interleaved",
                                    schedule="split", burst=4, submitters=4, plan_rows=4096, limit=4, events=3,
                                    chain=16, depth=8, mode="client", require_rails=2, traced=0, adaptive=0) | overrides))
+
+
+class CompactPayloadTest(unittest.TestCase):
+    def test_original_target_order_duplicate_and_gap_bytes(self):
+        from indexed_bandwidth import Task, prepare_compact_check, verify_payload
+        rows = np.array([[0, 2, 0], [0, 0, 1], [0, 2, 2]], np.int64)
+        blocks = [marker(0, 0, i) * 72 + marker(0, 0, i + 64) for i in range(3)]
+        task = Task(1, rows, blocks[2] + blocks[0] + blocks[2], {"holes": [(584, 0, 1)]})
+        prepare_compact_check(task)
+        spans = np.array([[[src * 584, i * 584, 576], [src * 584 + 576, i * 584 + 576, 8]]
+                          for i, src in enumerate([2, 0, 2])], np.int64)
+        payload = bytearray(b"".join(blocks))
+        task.lease = SimpleNamespace(view=memoryview(payload), spans=spans)
+        verify_payload(task)
+        for k in (0, 583, 584, 1167, 1751):
+            payload[k] ^= 1
+            with self.assertRaisesRegex(Exception, "wire data mismatch"):
+                verify_payload(task)
+            payload[k] ^= 1
+        spans[0, 0, 0] += 1
+        with self.assertRaisesRegex(Exception, "compact source"):
+            verify_payload(task)
 
 
 class Store:
@@ -305,6 +329,131 @@ class CapturedWindows(unittest.TestCase):
         cfg = settings(require_single_call=True, burst=1, submitters=1, plan_rows=32)
         with self.assertRaisesRegex(RuntimeError, "split"):
             check(cfg, plans(cfg, 0, hashlib.sha256())[0], {}, {}, {})
+
+
+
+class BandwidthEvidence(unittest.TestCase):
+    def test_uniform_trace_is_stable_unique_and_seeded(self):
+        cfg = settings(seed=1234, pattern="random", requests=2, rows=128, pages=128)
+        rows, payload = inputs(cfg, 2)
+        self.assertEqual(inputs(cfg, 2)[1], payload)
+        self.assertNotEqual(inputs(cfg, 3)[1], payload)
+        cfg.seed += 1
+        self.assertNotEqual(inputs(cfg, 2)[1], payload)
+        self.assertEqual(len(set(map(tuple, rows[:, :2].tolist()))), 256)
+        self.assertLess(len(set((i, p // 64) for i, p, _ in rows.tolist())), 256)
+        for i, pos, dst in rows.tolist():
+            page, r = divmod(pos, 64)
+            self.assertEqual(payload[dst*ROW:(dst+1)*ROW], marker(i, page, r) * 72 + marker(i, page, r + 64))
+
+    def test_gap_priority_cap_page_boundary_and_duplicates(self):
+        # The two-row gap sorts first, but wins only when both later one-row gaps fit.
+        selected = np.array([[0, v, i] for i, v in enumerate((0, 3, 5, 7, 62, 64, 64, 65, 66))])
+        self.assertEqual(gap_oracle(selected, 2 * ROW, 50),
+                         dict(holes=[(ROW, 0, 1), (2*ROW, 0, 2), (4*ROW, 0, 4), (6*ROW, 0, 6)],
+                              gap1=2, gap2=1, saved_intervals=3))
+        for percent, count in ((1, 0), (13, 1), (37, 2)):
+            self.assertEqual(gap_oracle(selected, 2 * ROW, percent)["holes"],
+                             [(2*ROW, 0, 4), (4*ROW, 0, 6)][:count])
+        self.assertEqual(gap_oracle(selected, ROW, 50)["saved_intervals"], 2)
+        self.assertEqual(gap_oracle(selected, 0, 0)["holes"], [])
+
+    def test_bw2_stride_is_not_uniform_scatter(self):
+        cfg = settings(requests=1, rows=8192, pages=2048, submitters=1, burst=1, schedule="batches",
+                       plan_rows=8192, extra_pct=50, seed=2026, posters=1, require_single_call=False, memory_floor={})
+        for gap in (584, 1168):
+            cfg.gap = gap
+            data = preview(cfg, 8 << 20)
+            self.assertEqual(data["first_process_calls"], 1)
+            spec = data["first_process_window"]
+            self.assertEqual((spec["gap1"], spec["gap2"], spec["saved_intervals"]), (3968, 0, 3968))
+            self.assertEqual(spec["extra_bytes"], 3968 * ROW)
+            self.assertEqual((spec["intervals"] - spec["saved_intervals"]) * 4 * 8 * 8 * 1024, 1107296256)
+        cfg.pattern = "random"
+        data = preview(cfg, 8 << 20)
+        self.assertGreater(data["first_process_window"]["gap2"], 0)
+        self.assertLess(data["first_process_window"]["extra_bytes"], spec["extra_bytes"])
+        self.assertGreater(data["first_process_calls"], 1)
+        cfg.require_single_call = True
+        with self.assertRaisesRegex(RuntimeError, "multiple indexed"):
+            preview(cfg, 8 << 20)
+
+    def test_budget_on_each_call_and_native_counters(self):
+        cfg = settings(requests=1, rows=2, submitters=1, burst=1, require_rails=1, gap=ROW, extra_pct=50)
+        task = plans(cfg, 0, hashlib.sha256())[0][0]
+        task.spec.update(holes=[(ROW, 0, 1)], extra_bytes=ROW, saved_intervals=1, unique_pages=1,
+                         parent_keys=1, gap1=1, gap2=0)
+        sdk = dict(read_index_misses=2, read_index_batches=1, read_native_calls=1, read_index_bytes=3*ROW,
+                   read_index_unique_bytes=2*ROW, read_index_extra_bytes=ROW, read_index_saved_intervals=1,
+                   read_native_client_bytes=3*ROW, read_index_intervals=1, read_index_keys=1, read_index_pages=1)
+        state = dict(peak_inflight=1, chain_limit=16, pipeline_cap=8, concurrency_limit=4)
+        native = dict(bytes=3*ROW, batches=1, posts=1, wrs=1, completed=1, intervals=1,
+                      event_mode_3_batches=1, rail_0_bytes=3*ROW)
+        self.assertEqual(check(cfg, [task], native, sdk, state)["saved_intervals"], 1)
+        for name in ("unique_bytes", "extra_bytes", "saved_intervals", "intervals"):
+            with self.assertRaisesRegex(RuntimeError, "wrong indexed"):
+                check(cfg, [task], native, sdk | {"read_index_" + name: 0}, state)
+
+    def test_disjoint_calls_cannot_prove_simultaneous_processes(self):
+        # Two ranks have intersecting envelopes but one idles while the other issues its calls.
+        sample = dict(call_step=[0, 1, 2, 3], call_start_ns=[0, 90, 20, 50],
+                      call_ns=[10, 10, 20, 20], elapsed_ns=100)
+        self.assertEqual(active_processes(sample, 2, 2), [40, 60, 0])
+        sample.update(call_start_ns=[0, 90, 4, 7], call_ns=[10, 10, 20, 20])
+        self.assertEqual(active_processes(sample, 2, 2), [63, 31, 6])
+
+    def test_many_processes_need_a_combined_memory_budget(self):
+        cfg = settings(requests=4, rows=8192, pages=2048, burst=8, processes=16, memory_budget_mib=0,
+                       cycle_windows=1)
+        with self.assertRaisesRegex(RuntimeError, "explicit"):
+            memory_floor(cfg, 256 << 20)
+        cfg.memory_budget_mib = 8192
+        with self.assertRaisesRegex(RuntimeError, "below"):
+            memory_floor(cfg, 256 << 20)
+        cfg.memory_budget_mib = 16384
+        self.assertEqual(memory_floor(cfg, 256 << 20)["remote_kv_bytes"], 16*4*2048*64*ROW)
+        with self.assertRaisesRegex(RuntimeError, "window too small"):
+            memory_floor(cfg, 128 << 20)
+
+    def test_replay_summary_and_evidence_reject_tampering(self):
+        cfg = settings(requests=1, burst=1, rows=128, submitters=1, pages=64, gap=1168, extra_pct=25,
+                       pattern="random", seed=91, windows=2, warmup=1, cycle_windows=0, evidence_version=2,
+                       transport="read", plan_trace=0)
+        samples = []
+        digest = hashlib.sha256()
+        for i in range(cfg.windows):
+            tasks = plans(cfg, i, digest)[0]
+            expected = oracle(tasks)
+            size = expected["unique_bytes"] + expected["extra_bytes"]
+            wrs = expected["intervals"] - expected["saved_intervals"]
+            sample = dict(start_ns=1000 + i*200, elapsed_ns=100, oracle=expected, sdk_ns={},
+                          prepare_ns=1, verify_release_ns=1, process_cpu_ns=10, logical_bytes=128*ROW,
+                          call_step=[0], call_start_ns=[0], call_ns=[100], batch_ns=[100], ports={},
+                          native=dict(bytes=size, intervals=wrs, wrs=wrs, rail_0_bytes=size, completed=wrs,
+                                      posts=(wrs+15)//16, batches=1))
+            samples.append(sample)
+        data = dict(status="pass", samples=samples, config=vars(cfg), lifetime_peaks={},
+                    client_settings={"COALESCE_GAP": 1168, "MAX_EXTRA_PCT": 25}, trace_sha256=digest.hexdigest(),
+                    clock=dict(begin_monotonic_ns=995, end_monotonic_ns=1305, timed_series_cpu_ns=26),
+                    workload=workload(samples, 1, 1), **totals(samples))
+        replay_input(data)
+        ref = {}
+        summary = summarize(data, ref, strict_pair=True)
+        self.assertGreater(summary["GBps"], summary["workload"]["useful_GBps"])
+        self.assertEqual(summary["workload"]["useful_series_GBps"], 256 * ROW / 300)
+        out = io.StringIO()
+        export_evidence(out, 1, data, summary)
+        self.assertEqual(len(out.getvalue().splitlines()), 3)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[1])["sdk_process_ns"], [0, 100])
+        with self.assertRaisesRegex(RuntimeError, "unpaired"):
+            summarize(dict(data, processes=2), ref, strict_pair=True)
+        with self.assertRaisesRegex(RuntimeError, "payload"):
+            summarize(dict(data, workload={}), ref)
+        samples[0]["oracle"]["extra_bytes"] += ROW
+        with self.assertRaisesRegex(RuntimeError, "regenerated plan"):
+            replay_input(data)
+        with self.assertRaisesRegex(RuntimeError, "wrong oracle"):
+            summarize(data, ref)
 
 
 if __name__ == "__main__":

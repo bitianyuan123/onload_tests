@@ -1,6 +1,8 @@
 # NR 基线的版本、证据与复现方法
 
-[本轮设计和开发机结果](bw-streams.md) · [KVAF 实测](bw-kvaf-evidence.md) · [hisparse-host 证据复核](bw-host-evidence.md) · [四口复验](bw-four-ports.md) · [现场执行第 2D 节](field.md)
+[BW2 结果复核](bw2-results.md) · [BW4 计划优化与验证](bw4-plan.md) · [现场执行第 2E 节](field.md)
+
+[BW3 设计和开发机结果](bw-streams.md) · [KVAF 实测](bw-kvaf-evidence.md) · [hisparse-host 证据复核](bw-host-evidence.md) · [四口复验](bw-four-ports.md) · [现场执行第 2D 节](field.md)
 
 [双机实测复算](bw-review.md) · [多口 READ 设计](bw-control.md) · [硬件拓扑和物理口采样](bw-topology.md) · [链尾通知源码与隔离实验](bw-order-audit.md) · [对照实验 2C](field.md)
 

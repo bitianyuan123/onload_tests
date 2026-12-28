@@ -1,28 +1,98 @@
 """Recompute indexed READ bandwidth over matched B089 bursts, keeping concurrent spans separate."""
 
 import argparse
+from collections import Counter
+import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
-from indexed_bandwidth import ROW, totals
+from indexed_bandwidth import ROW, active_processes, oracle, plans, totals, workload
 from probe_pd import require
 
 
-def summarize(result, reference):
+def check_oracle(sample, cfg, size):
+    record, native = sample["oracle"], sample["native"]
+    unique = record["unique_bytes"]
+    useful = record["batch_unique_bytes"]
+    extra = record["extra_bytes"]
+    saved = record["saved_intervals"]
+    require(all(type(v) is int and v >= 0 for v in record.values())
+            and 0 < useful <= unique <= size and not (unique % ROW or useful % ROW or extra % ROW)
+            and (cfg["pattern"] in ("hot", "mixed") or unique == useful == size)
+            and native["bytes"] == unique + extra
+            and native["intervals"] == record["intervals"] - saved > 0,
+            "wrong oracle, transport bytes or interval count")
+    pairs = extra // ROW - saved
+    singles = saved - pairs
+    require(0 <= pairs <= record["gap2"] and 0 <= singles <= record["gap1"]
+            and (not pairs or cfg["gap"] == 2 * ROW) and (not saved or cfg["gap"] >= ROW)
+            and extra * 100 <= unique * cfg["extra_pct"], "invalid extra READ coverage")
+    times = sample["sdk_ns"]
+    require(all(type(v) is int and v >= 0 for v in times.values()), "invalid SDK timings")
+    require((times.get("read_index_build_ns", 0) > 0) == bool(cfg["plan_trace"]), "invalid plan timing mode")
+    if cfg["plan_trace"]:
+        require(times["read_index_sort_ns"] + times["read_index_merge_ns"] <= times["read_index_build_ns"]
+                and times["read_index_lock_wait_ns"] <= times["read_index_snapshot_ns"], "invalid nested timing")
+
+
+def replay_input(result):
+    cfg = SimpleNamespace(**result["config"])
+    processes = result.get("processes", 1)
+    digest = hashlib.sha256()
+    require(cfg.evidence_version == 2, "need indexed replay v2")
+    if cfg.cycle_windows:
+        digest.update(f"cycle={cfg.cycle_windows},windows={cfg.windows}".encode())
+    bank = []
+    for i, sample in enumerate(result["samples"]):
+        if not cfg.cycle_windows or i < cfg.cycle_windows:
+            jobs = plans(cfg, cfg.burst * i, digest)
+            expected = oracle([t for lane in jobs for t in lane])
+            if cfg.cycle_windows:
+                bank.append(expected)
+        else:
+            expected = bank[i % cfg.cycle_windows]
+        require({k: v * processes for k, v in expected.items()} == sample["oracle"],
+                "regenerated plan does not match reported evidence")
+    require(digest.hexdigest() == result["trace_sha256"], "regenerated input differs from captured digest")
+
+
+def summarize(result, reference, *, strict_pair=False):
     cfg = result["config"]
     samples = result["samples"]
     require(result["status"] == "pass" and len(samples) == cfg["windows"] > 0, "missing timed windows")
     key = ("requests", "rows", "pages", "pattern", "windows", "burst", "warmup", "traced")
-    signature = (result["trace_sha256"], *(cfg[name] for name in key), result["client_settings"].get("PROFILE", 0))
+    signature = (result["trace_sha256"], *(cfg[name] for name in key), result["client_settings"].get("PROFILE", 0),
+                 cfg.get("plan_trace", 0), cfg.get("verify_compact", False))
     require(signature == reference.setdefault("trace", signature), "different logical traces or profile settings")
     processes = result.get("processes", 1)
-    require(1 <= processes <= 8, "invalid process count")
+    require(1 <= processes <= 16, "invalid process count")
+    audited = cfg.get("evidence_version") == 2
+    require(cfg.get("evidence_version", 1) in (1, 2), "unknown measurement version")
+    if strict_pair:
+        require(audited, "strict pairing needs indexed replay v2")
+        pair = (processes, *(cfg[k] for k in ("layout", "schedule", "plan_rows", "submitters", "cycle_windows",
+                                             "seed", "plan_trace", "mode", "transport")))
+        require(pair == reference.setdefault("pair", pair), "unpaired layout, timing, issuer, process or call shape")
+    if audited:
+        settings = result["client_settings"]
+        require(cfg["gap"] == settings.get("COALESCE_GAP", 0)
+                and cfg["extra_pct"] == settings.get("MAX_EXTRA_PCT", 0)
+                and cfg["plan_trace"] == settings.get("PLAN_TRACE", 0)
+                and (cfg["gap"] == cfg["extra_pct"] == 0 or
+                     (cfg["layout"] == "interleaved" and not settings.get("C4_PLANES")
+                      and settings.get("COMPACT_PLAN", 1) and cfg["gap"] in (ROW, 2 * ROW)
+                      and 1 <= cfg["extra_pct"] <= 50)), "invalid captured gap or timing settings")
     burst = processes * cfg["burst"]
     size = ROW * cfg["requests"] * cfg["rows"] * burst
     for sample in samples:
         native = sample["native"]
-        require(sample["logical_bytes"] == size and 0 < native["bytes"] <= size
-                and (cfg["pattern"] in ("hot", "mixed") or native["bytes"] == size), "altered byte counts")
+        require(sample["logical_bytes"] == size, "altered logical bytes")
+        if audited:
+            check_oracle(sample, cfg, size)
+        else:
+            require(0 < native["bytes"] <= size and (cfg["pattern"] in ("hot", "mixed") or native["bytes"] == size),
+                    "altered byte counts")
         require(native["batches"] == len(sample["call_ns"]) and burst == len(sample["batch_ns"])
                 and native["wrs"] == native["completed"] and native["wrs"] >= native["posts"] > 0
                 and not native.get("binds") and not native.get("refreshes")
@@ -53,10 +123,30 @@ def summarize(result, reference):
     legacy = "cycle_windows" not in cfg and not timing.intersection(result)
     require(all(result.get(k) == v for k, v in computed.items() if not (legacy and k in timing)),
             "stored summary differs from measured windows")
+    extra = {}
+    if audited:
+        payload = workload(samples, processes, cfg["burst"])
+        require(payload == result["workload"], "stored payload or concurrency differs from call timeline")
+        baseline_useful = reference.setdefault("useful", payload)
+        extra.update(workload=payload, useful_rate_ratio=payload["useful_GBps"] / baseline_useful["useful_GBps"],
+                     useful_series_ratio=payload["useful_series_GBps"] / baseline_useful["useful_series_GBps"])
+        clock = result["clock"] if processes > 1 else [result["clock"]]
+        require(len(clock) == processes, "missing process clock")
+        wall = max(c["end_monotonic_ns"] for c in clock) - min(c["begin_monotonic_ns"] for c in clock)
+        require(wall >= computed["series_ns"] and min(c["timed_series_cpu_ns"] for c in clock) >= 0,
+                "invalid replay clock or CPU time")
+        sdk_ns = Counter()
+        for sample in samples:
+            sdk_ns.update(sample["sdk_ns"])
+        extra.update(timed_series_ns=wall, timed_series_useful_GBps=payload["batch_unique_bytes"] / wall,
+                     timed_series_cpu_cores=sum(c["timed_series_cpu_ns"] for c in clock) / wall,
+                     summed_prepare_ns=sum(s["prepare_ns"] for s in samples),
+                     summed_verify_release_ns=sum(s["verify_release_ns"] for s in samples),
+                     summed_sdk_ns=dict(sdk_ns))
     counts = computed["totals"]
     batches = cfg["windows"] * burst
     baseline = reference.setdefault("baseline", computed)
-    return dict(config=cfg, series_GBps=computed.get("series_GBps"), duty_cycle=computed.get("duty_cycle"),
+    return dict(**extra, config=cfg, series_GBps=computed.get("series_GBps"), duty_cycle=computed.get("duty_cycle"),
                 payload_bytes=counts["bytes"], logical_batches=batches,
                 cpu_ns_per_batch=computed["process_cpu_ns"] / batches,
                 process_cpu_per_active_wall=computed["process_cpu_ns"] / computed["elapsed_ns"],
@@ -81,11 +171,40 @@ def summarize(result, reference):
                 ports=computed["ports"], trace_overlap_batches=counts.get("trace_overlap_batches", 0))
 
 
+def export_evidence(target, i, result, report):
+    records = result["samples"]
+    cfg = result["config"]
+    require(cfg.get("evidence_version") == 2, "evidence export needs indexed replay v2")
+    summary = dict(trial=i, trace=result["trace_sha256"], clock=result["clock"], **report)
+    target.write(json.dumps(summary, separators=(",", ":")) + "\n")
+    detailed = set(range(0, len(records), max(1, len(records) // 8)))
+    detailed.update(sorted(range(len(records)), key=lambda k: max(records[k]["batch_ns"]), reverse=True)[:8])
+    for k, sample in enumerate(records):
+        data = {key: value for key, value in sample.items() if not key.startswith("call_")}
+        data["sdk_process_ns"] = active_processes(sample, result.get("processes", 1), cfg["burst"])
+        if k in detailed:
+            data.update({key: val for key, val in sample.items() if key.startswith("call_")})
+        target.write(json.dumps(dict(trial=i, window=k, **data), separators=(",", ":")) + "\n")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path)
+    parser.add_argument("--strict-pair", action="store_true", help="require matched process, issuer and call shape")
+    parser.add_argument("--replay-input", action="store_true", help="rebuild every row and window oracle offline")
+    parser.add_argument("--evidence", type=Path, help="write bounded JSONL window evidence to a new local file")
     args = parser.parse_args()
     reference = {}
-    reports = [summarize(json.loads(path.read_text()), reference) for path in args.runs]
+    require(not args.strict_pair or len(args.runs) >= 2, "strict pairing needs at least two runs")
+    results = [json.loads(path.read_text()) for path in args.runs]
+    reports = [summarize(result, reference, strict_pair=args.strict_pair) for result in results]
+    if args.replay_input:
+        for result in results:
+            replay_input(result)
+    if args.evidence:
+        require(sum(1 + len(r["samples"]) for r in results) <= 5000, "split evidence export to stay below 5000 lines")
+        with args.evidence.open("x") as f:
+            for i, (result, report) in enumerate(zip(results, reports)):
+                export_evidence(f, i, result, report)
     for i, report in enumerate(reports):
         print(json.dumps(dict(trial=i, **report), separators=(",", ":")))

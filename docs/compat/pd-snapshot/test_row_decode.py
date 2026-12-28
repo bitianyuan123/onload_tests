@@ -29,6 +29,19 @@ class Rows(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid source"):
             packed_bytes(lease, 6, 4)
 
+    def test_explicit_gap_must_match_bytes_offsets_and_nonoverlapping_spans(self):
+        lease = SimpleNamespace(view=memoryview(b"ab12cd"), spans=np.array(
+            [[0, 2, 2], [0, 0, 2], [4, 4, 2]], np.int64))
+        with self.assertRaisesRegex(RuntimeError, "payload"):
+            packed_bytes(lease, 6, 4)
+        self.assertEqual(packed_bytes(lease, 6, 4, extra=[(2, b"12")]), b"ababcd")
+        for extra in ([(3, b"12")], [(0, b"ab")], [(2, b"13")], [(2, b"12"), (4, b"cd")]):
+            with self.assertRaises(RuntimeError):
+                packed_bytes(lease, 6, 4, extra=extra)
+        lease.spans[-1, 0] = 2
+        with self.assertRaises(RuntimeError):
+            packed_bytes(lease, 6, 4, extra=[(2, b"12")])
+
     def test_cpu_pd_writes_and_grouped_overlap(self):
         from hisparse_onload.testing import load_test_sdk
         from test_adaptive_decode import Endpoint, LocalEndpoint

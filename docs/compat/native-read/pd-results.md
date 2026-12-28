@@ -2,7 +2,11 @@
 
 配套版本已更新。历史测量沿用各表当时的版本。新增配置、指标和本地测试见[高并发读取与带宽](pd-bandwidth.md)。
 
-## 最新双机正式结果与配套代码
+## 最新大批量测试与配套代码
+
+[BW2 归档复核](bw2-results.md)分离有效行、间隙字节和活跃时间。[BW4 计划生成和读取策略](bw4-plan.md)包含两版开发机数据。BW4 双机验证待执行，见[现场指南 2E](field.md)。
+
+## 前期双机分层时延
 
 [交错页与按链完成](pd-c0ae-results.md) 复核 `delivery-b089-c0ae.log`。代理 4×64 的 indexed 原生页+模式 0 对交错页+模式 2，p50 下降 42.7% / 44.6%。新模式 3、写端净收益和 10 GiB 容量仍需现场。配套提交见第 3 节。
 
@@ -164,8 +168,8 @@ flowchart TB
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `51a69c09be9d` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `c1d50def2d19` | 开发机兼容验证，基于上游 `43f1bce60` |
+| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `82193aab32f8` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `fa6b30e818c4` | 开发机兼容验证，基于上游 `43f1bce60` |
 | vLLM | `codex/hisparse-extent-lease` | `0cff5c44bcd8` | 联合页源与调度 |
 | SGLang | `codex/hisparse-extent-lease` | `1d941164d002` | 常规 DSA 与私有 C4 |
 | hisparse-lab | `codex/hisparse-native-read` | `c305714a1ea6` | 缺行快照、按步核验和配对回放 |
