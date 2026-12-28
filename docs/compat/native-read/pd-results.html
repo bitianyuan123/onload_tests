@@ -74,7 +74,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 <main><nav aria-label="章节"><a class="section" href="#pd-results-0">最新大批量测试与配套代码</a><a class="section" href="#pd-results-1">前期双机分层时延</a><a class="section" href="#pd-results-2">上轮常驻索引正式结果</a><a class="section" href="#pd-results-3">历史自适应流水 512 周期</a><a class="section" href="#pd-results-4">上轮常驻索引与 667 µs 的来源</a><a class="section" href="#pd-results-5">旧版回放的实验边界</a><a class="section" href="#pd-results-6">1　早期 NR 现场已测到什么</a><a class="section" href="#pd-results-7">2　原生读取与调度配置</a><a class="section" href="#pd-results-8">3　版本与本地验证</a><a class="section" href="#pd-results-9">4　前版 P/D 单页验证基线</a></nav><article><section id="pd-results"><h1>NR 现场结果复核与 P/D 版本验收</h1>
 <p>配套版本已更新。历史测量沿用各表当时的版本。新增配置、指标和本地测试见高并发读取与带宽。</p>
 <h2 id="pd-results-0">最新大批量测试与配套代码</h2>
-<p>BW2 归档复核分离有效行、间隙字节和活跃时间。BW4 计划生成和读取策略包含两版开发机数据。已复核BW4与BW5 双机归档。BW6 的持续负载、代理争用对照及硬件验收待执行，见现场指南 2G。</p>
+<p>BW2 归档复核分离有效行、间隙字节和活跃时间。BW4 计划生成和读取策略包含两版开发机数据。已复核BW4与BW5 双机归档。BW6 的逐窗回放与本轮 BW7 连续发流共同构成下一轮实验。已核对KVAF 的队列、发布与完成。最近一次双机记录仍为 BW5，新增开发机验证和未测项见 BW7。执行现场指南 2H。</p>
 <h2 id="pd-results-1">前期双机分层时延</h2>
 <p>交错页与按链完成 复核 <code>delivery-b089-c0ae.log</code>。代理 4×64 的 indexed 原生页+模式 0 对交错页+模式 2，p50 下降 42.7% / 44.6%。新模式 3、写端净收益和 10 GiB 容量仍需现场。配套提交见第 3 节。</p>
 <h2 id="pd-results-2">上轮常驻索引正式结果</h2>
@@ -442,7 +442,7 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 </table>
 </div><p>上述控制项在发起 READ 的进程中读取。改代理路径时重启隔离 A Worker，改直读时重新启动 D 进程，不能只修改控制脚本的 shell 变量就宣称已切换。组完成用原子位图，事件槽索引按组加锁，额度和活动计数另外维护。真实 ARMv9 上须验证 cache line 争用和调度延迟，当前没有绑核收益证据。</p>
 <h2 id="pd-results-8">3　版本与本地验证</h2>
-<p>当前配套版本支持端口 EID、整行分片和批量派发，保留双机拓扑、跨设备并行与 CQ 轮询，沿用单批多队列与大页，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 <code>7a235807c</code>，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新带宽见BW4 复核，后续测量见BW5 设计，此前数据见 双机与开发机复测。</p>
+<p>当前配套版本支持端口 EID、整行分片和批量派发，保留双机拓扑、跨设备并行与 CQ 轮询，沿用单批多队列与大页，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 <code>7a235807c</code>，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新现场带宽见BW5 复核，后续测量见BW7 设计，此前数据见 双机与开发机复测。</p>
 <div class="table"><table>
 <thead>
 <tr>
@@ -456,13 +456,13 @@ pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monos
 <tr>
 <td>DataSystem B089</td>
 <td><code>codex/hisparse-extent-jetty-b089</code></td>
-<td><code>72f00193a6cf</code></td>
+<td><code>d3cc509f0191</code></td>
 <td>现场唯一 DS 版本</td>
 </tr>
 <tr>
 <td>DataSystem 主线</td>
 <td><code>codex/hisparse-extent-jetty-mainline</code></td>
-<td><code>294187354e3b</code></td>
+<td><code>769add406e5a</code></td>
 <td>开发机兼容验证，基于上游 <code>7a235807c</code></td>
 </tr>
 <tr>

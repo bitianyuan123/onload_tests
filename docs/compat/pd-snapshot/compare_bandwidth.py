@@ -209,7 +209,7 @@ def summarize(result, reference, *, strict_pair=False):
                      issuer_policy={k: counts.get(k, 0) for k in (
                          "issuer_batches", "issuer_waits", "issuer_wait_ns", "issuer_limit_sum",
                          "lazy_wake_groups", "lazy_waits", "burst_batches", "burst_reaps",
-                         "metric_batch_calls", "metric_batch_samples")},
+                         "metric_batch_calls", "metric_batch_samples", "template_posts", "template_reuses")},
                      credit_stalls_per_post=counts.get("credit_stalls", 0)/posts,
                      issuer_post_ns_per_success=counts.get("post_ns", 0)/posts,
                      client_queue_wait_ns_per_call=counts.get("queue_wait_ns", 0)/calls,

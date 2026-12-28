@@ -34,6 +34,7 @@ enum { MAX_ROWS = 65536, MAX_WINDOW = 262144, MAX_PAGES = 4096, WARM = 4,
        MAX_STEPS = 4096, GUARD = 64, POLL = 64, MAX_CHAIN = 256, MAX_SQ = 8 };
 typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
+    unsigned stream, issuers, seed;
     unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse, replay, backoff;
     unsigned jfs, jfc, lock_free, enabled, active, nwr, wire_rows, trial, bond, jettys;
     const char *level;
@@ -42,6 +43,8 @@ typedef struct {
 typedef struct sample {
     struct sample *lanes;
     uint64_t last_post, first_cr, last_cr;
+    uint64_t crossings, slot_stalls, issuer_overlap, issuer_begin, lane_begin;
+    uint64_t pending_sum, drains, full_polls;
     uint64_t start, elapsed, cpu, post_ns, poll_ns, reap_ns, polls, empty, reordered;
     uint64_t prepare_ns, verify_ns, sync_ns, overlap_ns, dispatch_ns;
     uint64_t stamp_ns, backoff_ns, backoff_events;
@@ -76,6 +79,13 @@ static uint64_t number(const char *name, uint64_t def, uint64_t lo, uint64_t hi)
 static unsigned option(const char *name, unsigned def, unsigned lo, unsigned hi)
 {
     return (unsigned)number(name, def, lo, hi);
+}
+
+uint64_t sparse_registered_bytes(uint64_t minimum)
+{
+    uint64_t requested = number("HS_REG_MIB", 0, 0, 16384) << 20;
+    if (requested && requested < minimum) fail("registration_size", 0, 0);
+    return requested ? requested : minimum;
 }
 
 static void begin_perf(void)
@@ -191,9 +201,16 @@ static void fill(unsigned char *p, size_t bytes)
 #ifdef SPARSE_FAKE
 #include "urma_sparse_fake.h"
 #else
-#define post_list urma_post_jetty_send_wr
-#define poll_cq urma_poll_jfc
+#include "urma_sparse_dispatch.h"
 #endif
+
+typedef struct {
+    unsigned generation, pending;
+} chain_slot;
+
+typedef struct {
+    unsigned slot, completed;
+} wr_slot;
 
 typedef struct {
     pthread_t thread;
@@ -204,8 +221,11 @@ typedef struct {
     unsigned rank, first, span, depth;
     int cpu;
     unsigned char *seen;
+    chain_slot *chains;
+    wr_slot *records;
     sample x;
     uint64_t wrs_done, posts;
+    uint64_t issuer_start, issuer_end, issuer_cpu, turns;
 } __attribute__((aligned(128))) lane;
 
 static uint64_t tag(unsigned step, unsigned rank)
@@ -226,29 +246,111 @@ static inline void relax_cpu(unsigned cycles)
     }
 }
 
-static void transfer(lane *l, unsigned step, sample *x)
+static unsigned rounds(const shape *s, unsigned step)
+{
+    return s->stream && step == WARM ? s->steps : 1;
+}
+
+static void allocate_ring(lane *l)
 {
     const shape *s = l->s;
-    const unsigned count = l->span * s->burst;
-    const uint64_t epoch = tag(step, l->rank);
+    unsigned chains = (l->span + s->chain - 1) / s->chain;
+    l->chains = calloc((size_t)chains * s->burst, sizeof(*l->chains));
+    l->records = calloc((size_t)l->span * s->burst, sizeof(*l->records));
+    if (!l->chains || !l->records) fail("ring", 0, l->rank);
+    for (unsigned b = 0; b < s->burst; ++b) {
+        for (unsigned i = 0; i < l->span; ++i) {
+            unsigned slot = b * chains + i / s->chain;
+            l->records[b * l->span + i].slot = slot;
+            l->chains[slot].pending = 0;
+        }
+    }
+}
+
+static inline unsigned stream_completion(lane *l, uint64_t token, unsigned period)
+{
+    const unsigned id = (uint32_t)token;
+    const unsigned generation = token >> 32;
+    if (id >= period) fail("completion", WARM, id);
+    wr_slot *wr = &l->records[id];
+    chain_slot *slot = &l->chains[wr->slot];
+    if (!slot->pending || slot->generation != generation || wr->completed == generation)
+        fail("completion", WARM, id);
+    wr->completed = generation;
+    --slot->pending;
+    return id + ((generation / MAX_SQ) - 1 - WARM) * period;
+}
+
+typedef struct {
+    unsigned base, issued, boundary, pos, progress;
+    uint64_t epoch, progress_ns;
+} cursor;
+
+static inline void poll_delay(const shape *s, sample *x, unsigned *delay, int progress)
+{
+    if (progress) {
+        *delay = 0;
+    } else if (!*delay) {
+        *delay = 1;
+    } else {
+        uint64_t t = s->trace ? tick(CLOCK_MONOTONIC) : 0;
+        relax_cpu(*delay);
+        ++x->backoff_events;
+        *delay = *delay * 2 < s->backoff ? *delay * 2 : s->backoff;
+        if (s->trace) x->backoff_ns += tick(CLOCK_MONOTONIC) - t;
+    }
+}
+
+// With a cursor, yield to the next SQ after one refill and one poll.
+static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, sample *x, cursor *resume)
+{
+    const shape *s = l->s;
+    const unsigned period = l->span * s->burst;
+    const unsigned count = period * rounds(s, step);
+    const int stream = s->stream && step == WARM;
+    uint64_t epoch = tag(step, l->rank);
+    unsigned base = 0;
     urma_jetty_t *jetty = l->ctx->jetty[l->rank];
     urma_jfc_t *jfc = l->ctx->jfc_s[l->rank];
     const unsigned local_id = jetty->jetty_id.id;
     unsigned char *seen = l->seen;
-    memset(seen, 0, count);
+    if (!stream) memset(seen, 0, count);
     unsigned issued = 0, done = 0, boundary = l->span, pos = l->first, delay = 0;
     const int replay = s->replay && step >= WARM && step < WARM + s->steps;
     urma_cr_t cr[POLL];
-    uint64_t cpu = tick(CLOCK_THREAD_CPUTIME_ID);
-    x->start = tick(CLOCK_MONOTONIC);
+    uint64_t cpu = resume ? 0 : tick(CLOCK_THREAD_CPUTIME_ID);
+    if (!resume || !x->start) x->start = tick(CLOCK_MONOTONIC);
+    uint64_t progress_ns = x->start;
+    unsigned progress = 0;
+    if (resume && resume->issued) {
+        issued = resume->issued;
+        done = x->completed;
+        epoch = resume->epoch;
+        pos = resume->pos;
+        base = resume->base;
+        boundary = resume->boundary;
+        progress = resume->progress;
+        progress_ns = resume->progress_ns;
+    }
     while (done < count) {
         while (issued < count) {
             unsigned n = boundary - issued < s->chain ? boundary - issued : s->chain;
             if (issued - done + n > l->depth) break;
+            const unsigned id = issued - base;
+            if (stream) {
+                chain_slot *slot = &l->chains[l->records[id].slot];
+                if (slot->pending) {
+                    ++x->slot_stalls;
+                    break;
+                }
+                if (!id && issued > done) ++x->crossings;
+                slot->generation = epoch >> 32;
+                slot->pending = n;
+            }
             urma_jfs_wr_t *bad = NULL;
             uint64_t t = s->trace ? tick(CLOCK_MONOTONIC) : 0;
             if (replay) {
-                for (unsigned k = 0; k < n; ++k) l->wrs[pos + k].user_ctx = epoch + issued + k;
+                for (unsigned k = 0; k < n; ++k) l->wrs[pos + k].user_ctx = epoch + id + k;
                 if (s->trace) {
                     uint64_t now = tick(CLOCK_MONOTONIC);
                     x->stamp_ns += now - t;
@@ -270,6 +372,11 @@ static void transfer(lane *l, unsigned step, sample *x)
             if (issued == boundary) {
                 boundary += l->span;
                 pos += s->nwr - l->span;
+                if (stream && issued - base == period) {
+                    base = issued;
+                    pos = l->first;
+                    epoch += (uint64_t)MAX_SQ << 32;
+                }
             }
             if (issued - done > x->peak) x->peak = issued - done;
         }
@@ -277,7 +384,10 @@ static void transfer(lane *l, unsigned step, sample *x)
         int n = poll_cq(jfc, s->poll, cr);
         if (s->trace) {
             uint64_t now = tick(CLOCK_MONOTONIC);
+            x->pending_sum += issued - done;
             if (n > 0) {
+                x->drains += issued - done == (unsigned)n && issued < count;
+                x->full_polls += (unsigned)n == s->poll;
                 if (!done) x->first_cr = now;
                 x->last_cr = now;
             }
@@ -290,35 +400,90 @@ static void transfer(lane *l, unsigned step, sample *x)
         if ((unsigned)n > x->max_polled) x->max_polled = n;
         for (int j = 0; j < n; ++j) {
             if (cr[j].status != URMA_CR_SUCCESS) fail("status", step, cr[j].status);
-            const uint64_t id = cr[j].user_ctx - epoch;
-            if (id >= issued || seen[id] || cr[j].flag.bs.s_r || !cr[j].flag.bs.jetty ||
-                cr[j].local_id != local_id) fail("completion", step, j);
-            seen[id] = 1;
+            if (cr[j].flag.bs.s_r || !cr[j].flag.bs.jetty || cr[j].local_id != local_id)
+                fail("completion", step, j);
+            uint64_t id;
+            if (stream) {
+                id = stream_completion(l, cr[j].user_ctx, period);
+            } else {
+                id = cr[j].user_ctx - epoch;
+                if (id >= issued || seen[id]) fail("completion", step, j);
+                seen[id] = 1;
+            }
             x->reordered += id != done;
             ++done;
         }
         if (s->trace) x->reap_ns += tick(CLOCK_MONOTONIC) - t;
-        if (s->backoff) {
-            if (n) {
-                delay = 0;
-            } else if (!delay) {
-                delay = 1;
-            } else {
-                t = s->trace ? tick(CLOCK_MONOTONIC) : 0;
-                relax_cpu(delay);
-                ++x->backoff_events;
-                delay = delay * 2 < s->backoff ? delay * 2 : s->backoff;
-                if (s->trace) x->backoff_ns += tick(CLOCK_MONOTONIC) - t;
+        if (!resume && s->backoff) poll_delay(s, x, &delay, n);
+        if (!(x->polls & 1023)) {
+            uint64_t now = tick(CLOCK_MONOTONIC);
+            if (stream && progress != done) {
+                progress_ns = now;
+                progress = done;
+            } else if (now - progress_ns > UINT64_C(5000000000)) {
+                fail("timeout", step, done);
             }
         }
-        if (!(x->polls & 1023) && tick(CLOCK_MONOTONIC) - x->start > UINT64_C(5000000000))
-            fail("timeout", step, done);
+        if (resume && done < count) {
+            *resume = (cursor){.issued = issued, .epoch = epoch, .pos = pos, .base = base,
+                               .boundary = boundary, .progress = progress, .progress_ns = progress_ns};
+            x->completed = done;
+            return;
+        }
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     x->elapsed = tick(CLOCK_MONOTONIC) - x->start;
-    x->cpu = tick(CLOCK_THREAD_CPUTIME_ID) - cpu;
+    if (!resume) x->cpu = tick(CLOCK_THREAD_CPUTIME_ID) - cpu;
     x->completed = done;
     if (poll_cq(jfc, s->poll, cr) != 0) fail("residual", step, 0);
+}
+
+static void transfer(lane *l, unsigned step, sample *x)
+{
+    drive(l, step, x, NULL);
+}
+
+static void run_issuer(lane *leader, unsigned step)
+{
+    const shape *s = leader->s;
+    lane *lanes = leader - leader->rank;
+    const unsigned k = s->issuers;
+    if (k == s->jettys || !s->stream || step != WARM) {
+        for (unsigned i = leader->rank; i < s->jettys; i += k) {
+            lanes[i].x = (sample){0};
+            transfer(&lanes[i], step, &lanes[i].x);
+        }
+        if (s->stream && step == WARM) {
+            leader->issuer_start = leader->x.start;
+            leader->issuer_end = leader->x.start + leader->x.elapsed;
+            leader->issuer_cpu = leader->x.cpu;
+        }
+        return;
+    }
+
+    cursor state[MAX_SQ] = {0};
+    unsigned delay = 0, pending = s->jettys / k;
+    for (unsigned i = leader->rank; i < s->jettys; i += k) lanes[i].x = (sample){0};
+    uint64_t cpu = tick(CLOCK_THREAD_CPUTIME_ID);
+    leader->issuer_start = tick(CLOCK_MONOTONIC);
+    while (pending) {
+        int progress = 0;
+        sample *idle = NULL;
+        for (unsigned i = leader->rank; i < s->jettys; i += k) {
+            lane *l = lanes + i;
+            sample *x = &l->x;
+            unsigned goal = l->span * s->burst * s->steps;
+            if (x->completed == goal) continue;
+            unsigned before = x->completed;
+            drive(l, step, x, &state[i]);
+            progress |= x->completed != before;
+            if (x->completed == goal) --pending;
+            else idle = x;
+        }
+        if (pending && s->backoff) poll_delay(s, idle, &delay, progress);
+    }
+    leader->issuer_end = tick(CLOCK_MONOTONIC);
+    leader->issuer_cpu = tick(CLOCK_THREAD_CPUTIME_ID) - cpu;
 }
 
 static void meet(lane *l)
@@ -341,10 +506,10 @@ static void *submitter(void *arg)
 {
     lane *l = arg;
     pin(l);
-    for (unsigned step = 0; step < WARM + l->s->steps + l->s->replay; ++step) {
+    for (unsigned step = 0; step < WARM + l->s->steps + l->s->replay; step += rounds(l->s, step)) {
+        if (l->s->stream && step == WARM) meet(l);
         meet(l);
-        l->x = (sample){0};
-        transfer(l, step, &l->x);
+        run_issuer(l, step);
         meet(l);
     }
     meet(l);
@@ -354,16 +519,17 @@ static void *submitter(void *arg)
 static void start_pool(lane *lanes, pthread_barrier_t *gate, const shape *s, perftest_context_t *ctx,
                        urma_jfs_wr_t *wrs)
 {
-    const unsigned n = s->jettys, chains = (s->nwr + s->chain - 1) / s->chain;
+    const unsigned n = s->jettys, k = s->issuers, chains = (s->nwr + s->chain - 1) / s->chain;
     const char *cpus = getenv("HS_CPUS");
 #ifndef SPARSE_FAKE
-    if (!cpus && n > 1) fail("HS_CPUS", 0, 0);
+    if (!cpus && k > 1) fail("HS_CPUS", 0, 0);
 #endif
     cpu_set_t allowed;
     if (cpus && sched_getaffinity(0, sizeof(allowed), &allowed)) fail("affinity", 0, errno);
     if (!n || n > MAX_SQ || chains < n || s->depth % n || s->depth / n < s->chain)
         fail("shards", 0, n);
-    if (n > 1 && pthread_barrier_init(gate, NULL, n)) fail("barrier_init", 0, n);
+    if (!k || k > n || n % k || (k != n && !s->stream)) fail("HS_ISSUERS", 0, k);
+    if (k > 1 && pthread_barrier_init(gate, NULL, k)) fail("barrier_init", 0, k);
     for (unsigned i = 0; i < n; ++i) {
         unsigned first = (chains * i / n) * s->chain;
         unsigned end = i + 1 == n ? s->nwr : (chains * (i + 1) / n) * s->chain;
@@ -372,30 +538,36 @@ static void start_pool(lane *lanes, pthread_barrier_t *gate, const shape *s, per
                     .span=end-first, .depth=s->depth/n, .cpu=-1};
         l->seen = malloc(l->span * s->burst);
         if (!l->seen) fail("allocate", 0, i);
-        if (cpus) {
+        if (s->stream) allocate_ring(l);
+        if (cpus && i < k) {
             char *next;
             long core = strtol(cpus, &next, 10);
             if (*cpus < '0' || *cpus > '9' || core < 0 || core >= CPU_SETSIZE ||
-                !CPU_ISSET(core, &allowed) || *next != (i + 1 < n ? ',' : '\0')) fail("HS_CPUS", 0, i);
+                !CPU_ISSET(core, &allowed) || *next != (i + 1 < k ? ',' : '\0')) fail("HS_CPUS", 0, i);
             CPU_CLR(core, &allowed);
             cpus = next + 1;
             l->cpu = (int)core;
         }
     }
-    for (unsigned i = 1; i < n; ++i)
+    for (unsigned i = 1; i < k; ++i)
         if (pthread_create(&lanes[i].thread, NULL, submitter, lanes + i)) fail("pthread_create", 0, i);
     pin(lanes);
 }
 
 static void stop_pool(lane *lanes, unsigned n)
 {
-    if (n > 1) {
+    unsigned k = lanes->s->issuers;
+    if (k > 1) {
         meet(lanes);
-        for (unsigned i = 1; i < n; ++i)
+        for (unsigned i = 1; i < k; ++i)
             if (pthread_join(lanes[i].thread, NULL)) fail("pthread_join", 0, i);
         if (pthread_barrier_destroy(lanes->gate)) fail("barrier_destroy", 0, 0);
     }
-    for (unsigned i = 0; i < n; ++i) free(lanes[i].seen);
+    for (unsigned i = 0; i < n; ++i) {
+        free(lanes[i].records);
+        free(lanes[i].chains);
+        free(lanes[i].seen);
+    }
 }
 
 static void stamp(const lane *lanes, const shape *s, unsigned step)
@@ -415,23 +587,27 @@ static void stamp(const lane *lanes, const shape *s, unsigned step)
 
 static void dispatch(lane *lanes, unsigned step, sample *x)
 {
-    unsigned n = lanes->s->jettys;
+    unsigned n = lanes->s->jettys, k = lanes->s->issuers;
     if (n == 1) {
         transfer(lanes, step, x);
         x->overlap_ns = x->elapsed;
+        if (lanes->s->stream && step == WARM) {
+            lanes->issuer_cpu = x->cpu;
+            x->issuer_begin = x->lane_begin = x->start;
+            x->issuer_overlap = x->elapsed;
+        }
     } else {
         x->start = tick(CLOCK_MONOTONIC);
-        meet(lanes);
-        lanes->x = (sample){0};
-        transfer(lanes, step, &lanes->x);
-        meet(lanes);
+        if (k > 1) meet(lanes);
+        run_issuer(lanes, step);
+        if (k > 1) meet(lanes);
         uint64_t end = tick(CLOCK_MONOTONIC);
         uint64_t earliest = end, latest = 0, first_done = end, last_done = 0;
         x->elapsed = end - x->start;
         for (unsigned i = 0; i < n; ++i) {
             const sample *r = &lanes[i].x;
             uint64_t stop = r->start + r->elapsed;
-            if (r->start < x->start || stop > end || r->completed != lanes[i].span * lanes->s->burst ||
+            if (r->start < x->start || stop > end || r->completed != lanes[i].span * lanes->s->burst * rounds(lanes->s, step) ||
                 r->peak > lanes[i].depth ||
                 r->post_ns + r->poll_ns + r->reap_ns + r->stamp_ns + r->backoff_ns > r->elapsed)
                 fail("lane", step, i);
@@ -440,6 +616,8 @@ static void dispatch(lane *lanes, unsigned step, sample *x)
             if (first_done > stop) first_done = stop;
             if (last_done < stop) last_done = stop;
             x->cpu += r->cpu;
+            x->crossings += r->crossings;
+            x->slot_stalls += r->slot_stalls;
             x->stamp_ns += r->stamp_ns;
             x->backoff_ns += r->backoff_ns;
             x->backoff_events += r->backoff_events;
@@ -456,11 +634,24 @@ static void dispatch(lane *lanes, unsigned step, sample *x)
         }
         x->overlap_ns = first_done > latest ? first_done - latest : 0;
         x->dispatch_ns = x->elapsed - (last_done - earliest);
+        if (lanes->s->stream && step == WARM) {
+            uint64_t last_start = 0, first_stop = end;
+            x->cpu = 0;
+            for (unsigned i = 0; i < k; ++i) {
+                if (lanes[i].issuer_start > last_start) last_start = lanes[i].issuer_start;
+                if (lanes[i].issuer_end < first_stop) first_stop = lanes[i].issuer_end;
+                x->cpu += lanes[i].issuer_cpu;
+            }
+            x->lane_begin = latest;
+            x->issuer_begin = last_start;
+            x->issuer_overlap = first_stop > last_start ? first_stop - last_start : 0;
+        }
     }
     if (step >= WARM && step < WARM + lanes->s->steps) {
         for (unsigned i = 0; i < n; ++i) {
             const sample *r = n == 1 ? x : &lanes[i].x;
             if (x->lanes) x->lanes[i] = *r;
+            lanes[i].turns += r->polls;
             lanes[i].wrs_done += r->completed;
             lanes[i].posts += r->posts;
         }
@@ -477,12 +668,23 @@ static void gate(int fd, char *tag)
 #endif
 }
 
+static unsigned permute_slot(unsigned index, unsigned slots, unsigned seed)
+{
+    unsigned mask = slots - 1;
+    unsigned shift = 1 + __builtin_ctz(slots) / 2;
+    unsigned x = (index + seed) & mask;
+    x = ((x ^ (x >> shift)) * 0x85ebca6bu) & mask;
+    x = (((x ^ (x >> shift)) + (seed >> 8)) * 0xc2b2ae35u) & mask;
+    return x ^ (x >> shift);
+}
+
 // indexed_bandwidth.py orders selected parents by first occurrence, then rows by source address.
 static void positions(const shape *s, unsigned step, unsigned *pos)
 {
     if (!s->pattern) {
         for (unsigned i = 0; i < s->rows; ++i)
-            pos[i] = (i * (s->scatter ? 2654435761u : 1u) + step * 8191u) & (s->slots - 1);
+            pos[i] = s->seed ? permute_slot(i + step * s->rows, s->slots, s->seed) :
+                     (i * (s->scatter ? 2654435761u : 1u) + step * 8191u) & (s->slots - 1);
         return;
     }
     unsigned per = s->rows / s->requests, used = 0;
@@ -523,6 +725,33 @@ typedef struct {
     uint64_t from, to;
     size_t payload, span;
 } plan;
+
+static void fill_slot(unsigned char *p, size_t n, unsigned row)
+{
+    uint32_t v = row + 73;
+    for (size_t i = 0; i < n; ++i) {
+        v = 1664525u * v + 1013904223u;
+        p[i] = (unsigned char)(v >> 24);
+    }
+}
+
+static void fill_source(const shape *s, unsigned char *base, size_t n)
+{
+    if (s->pattern || !s->reuse) {
+        fill(base, n);
+        return;
+    }
+    unsigned *pos = malloc(s->rows * sizeof(*pos));
+    if (!pos) fail("source_plan", 0, 0);
+    for (unsigned b = 0; b < s->burst; ++b) {
+        positions(s, b, pos);
+        for (unsigned i = 0; i < s->rows; ++i)
+            fill_slot(base + (size_t)pos[i] * s->stride, s->bytes, pos[i]);
+    }
+    free(pos);
+}
+
+#include "urma_sparse_memory.h"
 
 static void prepare(perftest_context_t *c, const shape *s, plan *p, unsigned phase, int init, int issuer)
 {
@@ -566,6 +795,10 @@ static void prepare(perftest_context_t *c, const shape *s, plan *p, unsigned pha
                     src->len = hole ? 3 * s->bytes : s->bytes;
                 }
                 if (!p->expected) continue;
+                if (!s->pattern && s->reuse) {
+                    fill_slot(p->gold, s->bytes, p->pos[cursor + j]);
+                    raw = 0;
+                }
                 unsigned char *e = p->expected + b * p->payload;
                 if (s->split) {
                     memcpy(e + wire * 576, p->gold + raw, 576);
@@ -617,11 +850,21 @@ typedef struct {
 
 static void report_checks(const shape *s, checks verified)
 {
+    printf("\"stream\":%u,\"issuers\":%u,", s->stream, s->issuers);
     printf("\"replay\":%u,\"backoff\":%u,\"warmup_steps\":%u,\"verified_steps\":%u,"
            "\"postflight_steps\":%u,\"final_verify_ns\":%" PRIu64 ",\"postflight_verify_ns\":%" PRIu64
            ",\"final_verified\":true,\"verified\":%s}\n", s->replay, s->backoff, WARM,
            s->replay ? 0 : s->steps, s->replay, verified.final_ns, verified.postflight_ns,
            s->replay ? "false" : "true");
+}
+
+static void report_issuers(const shape *s, const lane *lanes, const sample *x)
+{
+    printf(",\"all_issuers_ns\":%" PRIu64 ",\"issuer_cpu_ns_list\":[", x->issuer_overlap);
+    for (unsigned i = 0; i < s->issuers; ++i) printf("%s%" PRIu64, i ? "," : "", lanes[i].issuer_cpu);
+    printf("],\"lane_turns\":[");
+    for (unsigned i = 0; i < s->jettys; ++i) printf("%s%" PRIu64, i ? "," : "", lanes[i].turns);
+    putchar(']');
 }
 
 static void report(const shape *s, const sample *samples, uint64_t begin, uint64_t end, uint64_t wall,
@@ -630,17 +873,23 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
     uint64_t times[MAX_STEPS];
     sample total = {0};
     unsigned overlap_windows = 0;
-    uint64_t useful = (uint64_t)s->rows * s->bytes * s->burst;
-    uint64_t bytes = (uint64_t)s->wire_rows * s->bytes * s->burst;
-    for (unsigned i = 0; i < s->steps; ++i) {
+    unsigned frames = s->stream ? 1 : s->steps;
+    unsigned batches = s->burst * rounds(s, WARM);
+    uint64_t useful = (uint64_t)s->rows * s->bytes * batches;
+    uint64_t bytes = (uint64_t)s->wire_rows * s->bytes * batches;
+    for (unsigned i = 0; i < frames; ++i) {
         const sample *x = samples + i;
         times[i] = x->elapsed;
-        if (!x->elapsed || x->completed != s->nwr * s->burst ||
-            x->posts != ((s->nwr + s->chain - 1) / s->chain) * s->burst ||
+        if (!x->elapsed || x->completed != s->nwr * batches ||
+            x->posts != ((s->nwr + s->chain - 1) / s->chain) * batches ||
+            x->crossings > (rounds(s, WARM) - 1) * s->jettys || x->slot_stalls > x->polls ||
             x->peak > s->depth || x->max_polled > s->poll ||
-            x->post_ns + x->poll_ns + x->reap_ns + x->stamp_ns + x->backoff_ns > x->elapsed * s->jettys ||
+            x->post_ns + x->poll_ns + x->reap_ns + x->stamp_ns + x->backoff_ns > x->elapsed * s->issuers ||
             x->backoff_events > x->empty) fail("accounting", i, 0);
         total.elapsed += x->elapsed;
+        total.issuer_overlap += x->issuer_overlap;
+        total.crossings += x->crossings;
+        total.slot_stalls += x->slot_stalls;
         overlap_windows += x->overlap_ns > 0;
         total.overlap_ns += x->overlap_ns;
         total.dispatch_ns += x->dispatch_ns;
@@ -661,8 +910,9 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
         total.sync_ns += x->sync_ns;
         if (x->peak > total.peak) total.peak = x->peak;
         if (x->max_polled > total.max_polled) total.max_polled = x->max_polled;
-        if (s->windows) {
-            printf("SPARSE_WINDOW {\"index\":%u,\"start_ns\":%" PRIu64 ",\"elapsed_ns\":%" PRIu64
+        if (s->windows || s->stream) {
+            fputs(s->stream ? "SPARSE_STREAM " : "SPARSE_WINDOW ", stdout);
+            printf("{\"index\":%u,\"start_ns\":%" PRIu64 ",\"elapsed_ns\":%" PRIu64
                    ",\"wrs\":%u,\"posts\":%u,\"bytes\":%" PRIu64 ",\"useful_bytes\":%" PRIu64
                    ",\"polls\":%" PRIu64 ",\"empty_polls\":%" PRIu64 ",\"issuer_cpu_ns\":%" PRIu64
                    ",\"post_ns\":%" PRIu64 ",\"poll_ns\":%" PRIu64 ",\"reap_ns\":%" PRIu64
@@ -672,25 +922,45 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
                    i, x->start, x->elapsed, x->completed, x->posts, bytes, useful, x->polls, x->empty,
                    x->cpu, x->post_ns, x->poll_ns, x->reap_ns, x->prepare_ns, x->verify_ns, x->sync_ns,
                    x->overlap_ns, x->dispatch_ns, x->stamp_ns, x->backoff_ns, x->backoff_events);
+            if (s->stream) {
+                printf(",\"steps\":%u,\"ring_slots\":%u,\"crossings\":%" PRIu64 ",\"slot_stalls\":%" PRIu64,
+                       s->steps, s->burst, x->crossings, x->slot_stalls);
+                printf(",\"issuer_begin_ns\":%" PRIu64 ",\"lane_begin_ns\":%" PRIu64,
+                       x->issuer_begin, x->lane_begin);
+                report_issuers(s, lanes, x);
+            }
             if (x->lanes) {
                 fputs(",\"lanes\":[", stdout);
                 for (unsigned j = 0; j < s->jettys; ++j) {
                     const sample *t = x->lanes + j;
+                    char cpu[24] = "null";
+                    if (s->issuers == s->jettys) snprintf(cpu, sizeof(cpu), "%" PRIu64, t->cpu);
                     printf("%s{\"entry\":%" PRIu64 ",\"last_post\":%" PRIu64 ",\"first_cr\":%" PRIu64
-                           ",\"last_cr\":%" PRIu64 ",\"exit\":%" PRIu64 ",\"cpu_ns\":%" PRIu64
-                           ",\"peak\":%u,\"polls\":%" PRIu64 ",\"empty\":%" PRIu64 ",\"wrs\":%u}",
+                           ",\"last_cr\":%" PRIu64 ",\"exit\":%" PRIu64 ",\"cpu_ns\":%s"
+                           ",\"peak\":%u,\"polls\":%" PRIu64 ",\"empty\":%" PRIu64 ",\"wrs\":%u",
                            j ? "," : "", t->start - x->start, t->last_post - x->start, t->first_cr - x->start,
-                           t->last_cr - x->start, t->start + t->elapsed - x->start, t->cpu, t->peak,
+                           t->last_cr - x->start, t->start + t->elapsed - x->start, cpu, t->peak,
                            t->polls, t->empty, t->completed);
+                    if (s->stream) {
+                        printf(",\"issuer\":%u,\"crossed\":%" PRIu64 ",\"pending_sum\":%" PRIu64
+                               ",\"drains\":%" PRIu64 ",\"full_polls\":%" PRIu64, j % s->issuers,
+                               t->crossings, t->pending_sum, t->drains, t->full_polls);
+                    }
+                    putchar('}');
                 }
                 putchar(']');
             }
             puts("}");
         }
     }
-    qsort(times, s->steps, sizeof(*times), cmp);
-    bytes *= s->steps;
-    useful *= s->steps;
+    char p50[24] = "null", p99[24] = "null";
+    if (!s->stream) {
+        qsort(times, frames, sizeof(*times), cmp);
+        snprintf(p50, sizeof(p50), "%" PRIu64, times[(frames*50-1)/100]);
+        snprintf(p99, sizeof(p99), "%" PRIu64, times[(frames*99-1)/100]);
+    }
+    bytes *= frames;
+    useful *= frames;
     printf("SPARSE_RESULT {\"jettys\":%u,\"lane_depth\":%u,\"overlap_windows\":%u,\"all_lanes_ns\":%" PRIu64
            ",\"dispatch_ns\":%" PRIu64 ",\"lane_wrs\":[", s->jettys, s->depth / s->jettys,
            overlap_windows, total.overlap_ns, total.dispatch_ns);
@@ -707,7 +977,7 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
            ",\"verified_series_ns\":%" PRIu64 ",\"post_ns\":%" PRIu64 ",\"poll_ns\":%" PRIu64 ",\"reap_ns\":%" PRIu64
            ",\"prepare_ns\":%" PRIu64 ",\"verify_ns\":%" PRIu64 ",\"sync_ns\":%" PRIu64
            ",\"begin_wall_ns\":%" PRIu64 ",\"end_wall_ns\":%" PRIu64 ",\"begin_monotonic_ns\":%" PRIu64
-           ",\"end_monotonic_ns\":%" PRIu64 ",\"p50_ns\":%" PRIu64 ",\"p99_ns\":%" PRIu64
+           ",\"end_monotonic_ns\":%" PRIu64 ",\"p50_ns\":%s,\"p99_ns\":%s"
            ",\"GBps\":%.6f,\"series_GBps\":%.6f,\"useful_GBps\":%.6f,\"useful_series_GBps\":%.6f,"
            "\"million_wrs_per_second\":%.6f,\"trial\":%u,\"stamp_ns\":%" PRIu64
            ",\"backoff_ns\":%" PRIu64 ",\"backoff_events\":%" PRIu64 ",\"perf_control\":%d,",
@@ -717,20 +987,28 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
            bytes, useful, total.completed, total.completed, total.completed, total.posts, total.polls,
            s->poll, total.empty, total.max_polled, total.reordered, total.elapsed, total.cpu, end - begin,
            acknowledged - begin, total.post_ns, total.poll_ns, total.reap_ns, total.prepare_ns, total.verify_ns,
-           total.sync_ns, wall, finish, begin, end, times[(s->steps*50-1)/100], times[(s->steps*99-1)/100],
+           total.sync_ns, wall, finish, begin, end, p50, p99,
            (double)bytes / total.elapsed, (double)bytes / (end - begin), (double)useful / total.elapsed,
            (double)useful / (end - begin), 1000.0 * total.completed / total.elapsed, s->trial,
            total.stamp_ns, total.backoff_ns, total.backoff_events, perf_enabled);
+    if (s->stream) {
+        printf("\"ring_slots\":%u,\"crossings\":%" PRIu64 ",\"slot_stalls\":%" PRIu64,
+               s->burst, total.crossings, total.slot_stalls);
+        report_issuers(s, lanes, &total);
+        putchar(',');
+    }
     report_checks(s, verified);
 }
 
 static void negotiate(int fd, shape s)
 {
     char marker[160];
-    snprintf(marker, sizeof(marker), "SP6-%u-%05u-%07u-%04u-%02u-%u-%u-%05u-%03u-%08u-%02u-%03u-%u-%02u-%04u-%u-%u-%010u-%u-%u-%03u",
+    snprintf(marker, sizeof(marker), "SP7-%u-%05u-%07u-%04u-%02u-%u-%u-%06u-%03u-%08u-%02u-%03u-%u-%02u-%04u-%u-%u-%010u-%u-%u-%03u",
              s.write, s.rows, s.bytes, s.steps, s.group, s.split, s.scatter, s.depth, s.chain, s.slots,
              s.burst, s.gap, s.pattern, s.requests, s.pages, s.reuse, 2 * s.bond + !strcmp(s.level, "port"), s.trial,
              s.jettys, s.replay, s.backoff);
+    gate(fd, marker);
+    snprintf(marker, sizeof(marker), "stream-%u-%u", s.stream, s.issuers);
     gate(fd, marker);
 }
 
@@ -755,9 +1033,9 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     plan p = { .from = s->write ? (uintptr_t)local : remote, .to = s->write ? remote : (uintptr_t)local,
                .payload = s->wire_rows * (size_t)s->bytes, .out = local };
     p.span = p.payload + 2 * GUARD;
-    if (!check) fill(local, size);
+    if (!check) fill_source(s, local, size);
 #if defined(SPARSE_FAKE) && !defined(SPARSE_PEER)
-    if (!s->write) fill((void *)(uintptr_t)p.from, size);
+    if (!s->write) fill_source(s, (void *)(uintptr_t)p.from, size);
     p.out = (void *)(uintptr_t)p.to;
     check = 1;
 #endif
@@ -776,15 +1054,17 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     p.pos = malloc(s->rows * sizeof(*p.pos));
     if (!p.pos) fail("allocate", 0, 0);
     if (check) {
-        p.gold = malloc(size);
+        size_t gold_size = !s->pattern && s->reuse ? s->bytes : size;
+        p.gold = malloc(gold_size);
         p.expected = malloc(p.payload * s->burst);
         if (!p.gold || !p.expected) fail("allocate", 0, 0);
-        fill(p.gold, size);
+        if (s->pattern || !s->reuse) fill(p.gold, size);
     }
-    if (issuer && s->trace && s->windows) {
-        sample *timeline = calloc((size_t)s->jettys * s->steps, sizeof(sample));
+    if (issuer && s->trace && (s->windows || s->stream)) {
+        unsigned frames = s->stream ? 1 : s->steps;
+        sample *timeline = calloc((size_t)s->jettys * frames, sizeof(sample));
         if (!timeline) fail("timeline", 0, 0);
-        for (unsigned i = 0; i < s->steps; ++i) samples[i].lanes = timeline + i * s->jettys;
+        for (unsigned i = 0; i < frames; ++i) samples[i].lanes = timeline + i * s->jettys;
     }
     lane lanes[MAX_SQ];
     pthread_barrier_t barrier;
@@ -792,10 +1072,10 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     int profile = issuer && option("HS_PROVIDER_PERF", 0, 0, 1);
     uint64_t begin = 0, wall = 0, end = 0, finish = 0;
     unsigned limit = WARM + s->steps;
-    for (unsigned step = 0; step < limit + s->replay; ++step) {
+    for (unsigned step = 0; step < limit + s->replay; step += rounds(s, step)) {
         int timed = step >= WARM && step < limit;
         int replay = s->replay && timed;
-        int first = step == WARM, last = step + 1 == limit;
+        int first = step == WARM, last = step + rounds(s, step) == limit;
         sample scratch = {0};
         sample *x = timed ? &samples[step - WARM] : &scratch;
         if (!replay || first) {
@@ -814,6 +1094,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
         }
         if (issuer) {
             if (first) {
+                if (s->stream && s->issuers > 1) meet(lanes);
                 if (profile) begin_perf();
                 wait_start();
                 if (control.command) toggle_perf(control, 1);
@@ -891,13 +1172,16 @@ int main(int argc, char **argv)
     s.scatter = option("HS_SCATTER", 1, 0, 1);
     s.split = option("HS_SPLIT", 0, 0, 1);
     s.group = option("HS_GROUP", 1, 1, 13);
-    s.depth = option("HS_DEPTH", 128, 1, 15000);
+    s.depth = option("HS_DEPTH", 128, 1, 15000 * s.jettys);
     s.burst = option("HS_BURST", 1, 1, 64);
     s.poll = option("HS_POLL", 16, 1, POLL);
     s.trace = option("HS_TRACE", 0, 0, 1);
     s.windows = option("HS_WINDOWS", 0, 0, 1);
     s.reuse = option("HS_REUSE", 0, 0, 1);
     s.replay = option("HS_REPLAY", 0, 0, 1);
+    s.stream = option("HS_STREAM", 0, 0, 1);
+    s.issuers = option("HS_ISSUERS", s.jettys, 1, MAX_SQ);
+    if (s.jettys % s.issuers || (!s.stream && s.jettys != s.issuers)) fail("HS_ISSUERS", 0, s.issuers);
     s.backoff = option("HS_BACKOFF", 0, 0, 256);
     s.pattern = option("HS_PATTERN", 0, 0, 2);
     s.gap = option("HS_GAP", 0, 0, 584);
@@ -905,6 +1189,21 @@ int main(int argc, char **argv)
     s.requests = option("HS_REQUESTS", 1, 1, 64);
     s.level = "none";
     s.stride = s.scatter && !s.pattern ? (s.bytes + 63) & ~63u : s.bytes;
+    unsigned stride = option("HS_STRIDE", 0, 0, 2u << 20);
+    unsigned slots = option("HS_SLOTS", 0, 0, 1u << 22);
+    s.seed = option("HS_SOURCE_SEED", 0, 0, UINT32_MAX);
+    if ((s.seed && (!s.scatter || s.pattern)) || (s.pattern && (stride || slots)) || (slots & (slots - 1)) ||
+        (stride && (!s.scatter || stride < s.bytes))) fail("source_layout", 0, 0);
+    if (stride) s.stride = stride;
+    unsigned dispatch = option("HS_DISPATCH", 0, 0, 1);
+    unsigned huge = option("HS_HUGE_MIB", 0, 0, 1024);
+    unsigned memory = option("HS_MEMORY", 0, 0, 1);
+    if ((huge && huge != 2 && huge != 512 && huge != 1024) || (!memory && (stride || slots || huge || dispatch || s.seed)))
+        fail("memory_options", 0, 0);
+    if (dispatch && (getenv("HS_PROVIDER_PERF") || !s.replay)) fail("provider_mode", 0, 0);
+#if !defined(HS_ENABLE_PROVIDER) || defined(SPARSE_FAKE)
+    if (dispatch) fail("provider_disabled", 0, 0);
+#endif
     perftest_context_t ctx = {0};
     int fd = -1, issuer = 1;
 #ifndef SPARSE_FAKE
@@ -918,6 +1217,13 @@ int main(int argc, char **argv)
         (strncmp(cfg.dev_name, "udma", 4) && (strncmp(cfg.dev_name, "bonding_dev_", 12) ||
          !cfg.enable_aggr_mode || !cfg.use_ctp || cfg.single_path))) fail("arguments", 0, 0);
     int bond = !strncmp(cfg.dev_name, "bonding_dev_", 12);
+    if (getenv("HS_REG_MIB") && (!memory || !s.reuse || !slots ||
+        ((cfg.comm.server_ip != NULL) != (cfg.cmd == PERFTEST_WRITE_BW)))) fail("source_registration", 0, 0);
+    if (dispatch && bond) fail("provider_bond", 0, 0);
+    if (cfg.use_huge_page != !!huge ||
+        (huge && cfg.huge_page != (huge == 2 ? UB_HUGE_PAGE_SIZE_2MB :
+                                   huge == 512 ? UB_HUGE_PAGE_SIZE_ANY : UB_HUGE_PAGE_SIZE_1GB)))
+        fail("huge_config", 0, 0);
     const char *level = getenv("HS_LEVEL");
     s.bond = bond ? (unsigned)cfg.aggr_mode + 1 : 0;
     if (bond && cfg.aggr_mode == BONDP_BONDING_MODE_STANDALONE) {
@@ -948,6 +1254,7 @@ int main(int argc, char **argv)
             sq->depth < s.depth / s.jettys || sq->jfc->jfc_cfg.depth < s.depth / s.jettys ||
             sq->max_sge != j->max_sge || sq->max_rsge != j->max_rsge || sq->trans_mode != URMA_TM_RM ||
             sq->priority != cfg.priority || sq->flag.bs.multi_path != j->flag.bs.multi_path ||
+            sq->jfc->jfc_cfg.flag.bs.lock_free != j->flag.bs.lock_free ||
             sq->flag.bs.lock_free != j->flag.bs.lock_free) fail("queue_config", 0, i);
         for (unsigned k = 0; k < i; ++k) {
             if (ctx.jetty[k]->jetty_id.id == ctx.jetty[i]->jetty_id.id ||
@@ -956,6 +1263,9 @@ int main(int argc, char **argv)
         }
     }
     if (bond) inspect_bond(&ctx, &s);
+#ifdef HS_ENABLE_PROVIDER
+    if (dispatch && issuer) use_provider(&ctx, s.jettys);
+#endif
     s.jfs = j->depth;
     s.jfc = j->jfc->jfc_cfg.depth;
     s.lock_free = j->flag.bs.lock_free;
@@ -969,6 +1279,7 @@ int main(int argc, char **argv)
 #endif
     s.steps = option("HS_STEPS", s.steps, 1, MAX_STEPS);
     if (s.replay && (!s.reuse || s.steps < 2)) fail("replay", 0, 0);
+    if (s.stream && (!s.replay || s.burst < 2)) fail("stream", 0, 0);
     if ((!s.write && s.group != 1) || (s.split && (s.write || s.bytes != 584)) ||
         s.chain > s.depth || !s.steps || s.steps > MAX_STEPS || !s.chain || ctx.buf_len < pool ||
         ctx.remote_seg[0].len < pool || s.rows * s.burst > MAX_WINDOW ||
@@ -981,13 +1292,21 @@ int main(int argc, char **argv)
     if (s.depth % s.jettys || s.depth / s.jettys < s.chain || (s.nwr + s.chain - 1) / s.chain < s.jettys)
         fail("shards", 0, s.jettys);
     s.wire_rows = s.gap ? 12160 : s.rows;
-    if (((size_t)s.wire_rows * s.bytes + 2 * GUARD) * s.burst > pool || (size_t)s.rows * s.stride > pool)
+    int source = issuer == (int)s.write;
+    size_t source_limit = slots && s.reuse ? (source ? ctx.buf_len : ctx.remote_seg[0].len) : pool;
+    if (source_limit > (16ULL << 30)) source_limit = 16ULL << 30;
+    if (((size_t)s.wire_rows * s.bytes + 2 * GUARD) * s.burst > pool || (size_t)s.rows * s.stride > source_limit)
         fail("working_set", 0, 0);
     s.slots = 1;
     while ((size_t)s.slots * 2 * s.stride <= pool) s.slots *= 2;
+    if (slots) s.slots = slots;
     if (s.pattern) s.slots = s.requests * s.pages * 64;
-    if (s.slots < s.rows || (size_t)s.slots * s.stride > pool) fail("working_set", 0, 0);
+    if (s.slots < s.rows || (size_t)s.slots * s.stride > source_limit) fail("working_set", 0, 0);
     negotiate(fd, s);
+    char layout[64];
+    snprintf(layout, sizeof(layout), "SP7-%07u-%u-%u-%010u", s.stride, dispatch, memory, s.seed);
+    gate(fd, layout);
+    if (memory) report_memory(&s, &ctx, source, huge, dispatch && issuer);
     run(&ctx, &s, fd, issuer);
 #ifndef SPARSE_FAKE
     destroy_ctx(&ctx, &cfg);

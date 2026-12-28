@@ -13,6 +13,8 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent
 CHAPTERS = {
+    "bw7-design": "BW7 持续小包与地址翻译",
+    "bw7-kvaf": "KVAF 与 CPU 提交和完成",
     "bw5-results": "BW5 归档复核与计时边界",
     "bw6-design": "BW6 持续带宽与代理争用",
     "bw4-results": "BW4 复核与带宽差距",
@@ -63,7 +65,7 @@ CHAPTERS = {
     "README": "版本与复现方法",
 }
 GROUPS = {
-    "bw5-results": "本次交付",
+    "bw7-design": "本次交付",
     "pd-c0ae-results": "传输设计与验证",
     "design": "NR 历史基线",
     "catalog": "查表与调用栈",
@@ -294,6 +296,9 @@ def build():
         for node in docs.values()
         for code in node.xpath('.//code[@class="language-mermaid"]')
     ]
+    # Preserve archived figure IDs when appending diagrams for a new experiment.
+    additions = docs["bw7-design"].xpath('.//code[@class="language-mermaid"]')
+    sources = [el for el in sources if el not in additions] + additions
     diagrams = render([el.text for el in sources])
     for index, (block, svg) in enumerate(zip(sources, diagrams, strict=True), 1):
         root = etree.fromstring(svg.encode())
@@ -306,6 +311,8 @@ def build():
         root.set("width", str(width))
         root.set("height", str(height))
         heading = block.xpath("preceding::h2 | preceding::h3")[-1]
+        if block in additions:
+            index = f"BW7-{additions.index(block)+1}"
         caption = escape(f"图 {index}　" + heading.text_content(), quote=True)
         data = base64.b64encode(etree.tostring(root)).decode()
         tag = "narrow" if width < 680 else "normal"
@@ -407,8 +414,10 @@ attachTrace({trace})
     assert not {x[1:] for x in doc.xpath("//@href") if x.startswith("#")} - set(ids)
     assert not doc.xpath('//*[@src and not(starts-with(@src,"data:"))]')
     (ROOT / "index.html").write_text(page, encoding="utf-8")
-    for key in ("bw5-results", "bw6-design", "bw4-results", "bw5-design", "bw5-provider", "bw2-results", "bw4-plan", "bw-streams", "bw-kvaf-evidence", "bw-host-evidence", "bw-four-ports", "bw-control", "bw-review", "bw-topology", "bw-order-audit", "pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
+    for key in ("bw7-design", "bw7-kvaf", "bw5-results", "bw6-design", "bw4-results", "bw5-design", "bw5-provider", "bw2-results", "bw4-plan", "bw-streams", "bw-kvaf-evidence", "bw-host-evidence", "bw-four-ports", "bw-control", "bw-review", "bw-topology", "bw-order-audit", "pd-jetty", "kvaf-jetty", "pd-c0ae-results", "pd-bandwidth", "native-write-reference", "pd-512-results", "pd-adaptive-results", "pd-index", "pd-rows", "pd-extents", "pd-write", "pd-adaptive", "pd-concurrency", "pd-grants", "pd-runtime", "pd-results", "field"):
         samples = ["adaptive-formal.csv", "audit_adaptive.py"] if key == "pd-adaptive-results" else []
+        if key == "bw7-kvaf":
+            samples = ["bw5-raw.csv"]
         if key == "bw5-results":
             samples = ["audit_bw5.py", "bw5-raw.csv", "bw5-summary.csv"]
         if key == "bw4-results":

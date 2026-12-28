@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include <ub/umdk/urma/urma_types.h>
+#include "datasystem/common/rdma/native_read_plan.h"
+#include "datasystem/common/rdma/native_read_wr.h"
+#include <cassert>
+#include <iostream>
+namespace datasystem
+{
+struct Status
+{
+    int value;
+    Status(int v = 0, const char *msg = nullptr) : value(v) {}
+    bool IsOk() const { return !value; }
+    static Status OK() { return {}; }
+};
+constexpr int K_INVALID = 1, K_URMA_NEED_CONNECT = 2;
+#define CHECK_FAIL_RETURN_STATUS(c, s, m)                                                                    \
+    if (!(c))                                                                                                \
+    return Status((s), (m))
+struct Remote
+{
+    urma_target_seg_t raw{};
+    urma_target_seg_t *Raw() { return &raw; }
+};
+struct UrmaRemoteSegmentMap
+{
+    struct const_accessor
+    {
+        struct Info
+        {
+            Remote *second;
+        };
+        Info e;
+        void release() {}
+        Info *operator->() { return &e; }
+    };
+};
+class UrmaConnection
+{
+  public:
+    Remote *remote;
+    Status GetRemoteSeg(uint64_t seg, UrmaRemoteSegmentMap::const_accessor &a) const
+    {
+        a.e.second = remote;
+        return Status(seg == remote->raw.seg.ubva.va ? 0 : 2);
+    }
+};
+
+// INSERT_READ_WORK
+using namespace urma_read;
+__attribute__((noinline)) void post(urma_jfs_wr_t *x) { asm volatile("" ::"r"(x) : "memory"); }
+template <int mode>
+__attribute__((noinline)) uint64_t run(Piece *pieces, size_t count, size_t stride, UrmaConnection &c,
+                                       urma_target_seg_t &local, urma_target_jetty_t &target, uint64_t seq)
+{
+    Submitted out;
+    using Work = std::conditional_t<mode == 0, OldReadWork, ReadWork>;
+    ReadScratch<Work> scratch(mode == 2);
+    auto &w = scratch.Get();
+    if constexpr (mode == 0)
+    {
+        assert(w.Prepare(pieces, count, c, &local, stride, UINT32_MAX).IsOk());
+    }
+    else
+    {
+        out.templatePost = mode == 2;
+        assert(w.Prepare(pieces, count, c, &local, stride, UINT32_MAX, false, out).IsOk());
+    }
+    for (size_t i = 0; i < w.numWr; ++i)
+    {
+        w.wrs[i].user_ctx = seq + i;
+        w.wrs[i].tjetty = &target;
+        out.keys[i] = seq + i;
+    }
+    scratch.BeforePost();
+    post(w.wrs.data());
+    out.count = w.numWr;
+    if constexpr (mode == 0)
+    {
+        for (size_t i = 0; i < w.numWr; ++i)
+        {
+            out.bytes += w.wrs[i].rw.src.sge->len;
+            out.dstSges += w.wrs[i].rw.dst.num_sge;
+        }
+    }
+    else
+    {
+        w.Account(out);
+    }
+    scratch.AfterPost(true);
+    return out.bytes + out.dstSges;
+}
+void checkScatter(UrmaConnection &connection, urma_target_seg_t &local)
+{
+    std::array<Piece, CHAIN> pieces;
+    for (size_t i = 0; i < CHAIN; ++i)
+        pieces[i] = {0x100000, 0x100000 + (CHAIN - 1 - i) * 584, 0x20000000 + i * 1024, 584, 0};
+    for (size_t dstLimit = 2; dstLimit <= MAX_DST_SGE; ++dstLimit)
+    {
+        OldReadWork old;
+        ReadWork work;
+        Submitted out;
+        out.templatePost = ReadWork::FixedLayout(dstLimit, false);
+        assert(!out.templatePost);
+        assert(old.Prepare(pieces.data(), CHAIN, connection, &local, dstLimit, UINT32_MAX).IsOk());
+        assert(work.Prepare(pieces.data(), CHAIN, connection, &local, dstLimit, UINT32_MAX, false, out).IsOk());
+        assert(!out.templateReuse && old.numWr == work.numWr);
+        for (size_t i = 0; i < work.numWr; ++i)
+        {
+            auto &a = old.wrs[i], &b = work.wrs[i];
+            assert(a.rw.src.sge->addr == b.rw.src.sge->addr && a.rw.src.sge->len == b.rw.src.sge->len);
+            assert(a.rw.dst.num_sge == b.rw.dst.num_sge);
+            for (size_t j = 0; j < a.rw.dst.num_sge; ++j)
+                assert(a.rw.dst.sge[j].addr == b.rw.dst.sge[j].addr && b.rw.dst.sge[j].len == 584);
+        }
+        for (size_t n = 0; n <= work.numWr; ++n)
+        {
+            Submitted prefix;
+            prefix.count = n;
+            work.Account(prefix);
+            const size_t rows = std::min(n * dstLimit, CHAIN);
+            assert(prefix.bytes == rows * 584 && prefix.dstSges == rows);
+        }
+    }
+}
+
+int bench()
+{
+    std::array<Piece, CHAIN> pieces;
+    Remote remote{};
+    remote.raw.seg.ubva.va = 0x100000;
+    remote.raw.seg.len = 0x1000000;
+    UrmaConnection connection{&remote};
+    urma_target_seg_t local{};
+    local.seg.ubva.va = 0x20000000;
+    local.seg.len = 0x1000000;
+    urma_target_jetty_t target{};
+    checkScatter(connection, local);
+    for (size_t stride : {1, 2})
+    {
+        for (size_t i = 0; i < CHAIN; ++i)
+            pieces[i] = {0x100000, 0x100000 + i * 65536, 0x20000000 + i * 576, 584,
+                         stride == 2 ? 32000U : 0U};
+        for (size_t n = 1; n <= CHAIN; ++n)
+        {
+            ReadScratch<ReadWork> f(true);
+            Submitted sub;
+            for (int pass = 0; pass < 3; ++pass)
+            {
+                OldReadWork old;
+                ReadWork fresh;
+                sub.templatePost = pass != 0;
+                auto &nw = sub.templatePost ? f.Get() : fresh;
+                assert(old.Prepare(pieces.data(), n, connection, &local, stride, UINT32_MAX).IsOk());
+                assert(
+                    nw.Prepare(pieces.data(), n, connection, &local, stride, UINT32_MAX, false, sub).IsOk());
+                assert(sub.templateReuse == (pass == 2));
+                for (size_t accepted = 0; accepted <= n; ++accepted)
+                {
+                    Submitted prefix;
+                    prefix.templatePost = sub.templatePost;
+                    prefix.count = accepted;
+                    nw.Account(prefix);
+                    assert(prefix.bytes == 584 * accepted && prefix.dstSges == accepted * stride);
+                }
+                for (size_t i = 0; i < n; ++i)
+                {
+                    auto &a = old.wrs[i], &b = nw.wrs[i];
+                    assert(a.opcode == b.opcode && a.flag.value == b.flag.value);
+                    assert(a.rw.src.sge->tseg == b.rw.src.sge->tseg &&
+                           a.rw.src.sge->addr == b.rw.src.sge->addr);
+                    assert(a.rw.dst.num_sge == b.rw.dst.num_sge && a.rw.src.num_sge == b.rw.src.num_sge &&
+                           a.rw.src.sge->len == b.rw.src.sge->len);
+                    for (size_t j = 0; j < stride; ++j)
+                    {
+                        auto &x = a.rw.dst.sge[j], &y = b.rw.dst.sge[j];
+                        assert(x.addr == y.addr && x.tseg == y.tseg && x.len == y.len && !y.user_tseg);
+                    }
+                    assert(b.next == (i + 1 == n ? nullptr : &nw.wrs[i + 1]));
+                }
+            }
+            for (int fault = 0; fault < 4; ++fault)
+            {
+                auto bad = pieces;
+                if (fault == 0)
+                    bad[0].destination = local.seg.ubva.va + local.seg.len - 1;
+                if (fault == 1)
+                    bad[0].source = remote.raw.seg.ubva.va - 1;
+                if (fault == 2)
+                    bad[0].segment = 123;
+                if (fault == 3)
+                    bad[0].scaleDelta = 1;
+                assert(!f.Get().Prepare(bad.data(), n, connection, &local, stride, UINT32_MAX, false, sub).IsOk());
+            }
+        }
+        using Fn = decltype(&run<0>);
+        Fn fns[] = {run<0>, run<1>, run<2>};
+        std::array<std::vector<double>, 3> times;
+        for (int repeat = 0; repeat < 15; ++repeat)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                int impl = (repeat + i) % 3;
+                auto begin = std::chrono::steady_clock::now();
+                uint64_t sum = 0;
+                for (uint64_t it = 0; it < 16384; ++it)
+                    sum += fns[impl](pieces.data(), 32, stride, connection, local, target, it * 32);
+                auto end = std::chrono::steady_clock::now();
+                assert(sum == 16384 * (32 * 584 + 32 * stride));
+                times[impl].push_back(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count() / 16384.);
+            }
+        }
+        std::cout << "stride=" << stride << " NS/32 WR before/off/on=";
+        for (auto &a : times)
+        {
+            std::sort(a.begin(), a.end());
+            std::cout << a[7] << " ";
+        }
+        std::cout << " descriptor bytes=" << sizeof(ReadWork) << std::endl;
+    }
+    return 0;
+}
+} // namespace datasystem
+int main() { return datasystem::bench(); }

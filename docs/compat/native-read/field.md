@@ -1,10 +1,10 @@
-# 现场 Agent 接续任务 · BW6 持续小包、代理争用和推理就绪时延
+# 现场 Agent 接续任务 · BW7 小包连续发流、队列并行和地址翻译
 
 在授权专用环境独立完成原生 URMA 校准、B089 构建、正确性、性能剖析、源码优化、多轮回归及现场归档。仅 HTTPS 拉取。**DataSystem 只检出和运行 B089，禁测主线。所有产物留在现场，禁止外传、上传、推送或向外部服务发送内容。** 只用合成数据。保留旧版只读。禁止更改全机、生产服务、内核、固件、驱动或共享页池。
 
 ## 0　本轮顺序
 
-先读[BW5 复核](bw5-results.md)、[BW6 设计](bw6-design.md)和[UMDK 证据](bw5-provider.md)。两端准备第 1 节开头的工作目录和 onload_tests 版本。先做 2G.1–2G.2 原生测量，无需等待 DS 和框架构建。随后完成第 1、2 节，执行 2G.3–2G.4 和第 4–6 节。2F.1 和 2F.4 提供早期的配置示例，其他旧节按需参考。冲突时以 2G 为准。所有测量注明是否双端核验、硬件路径、时钟和证据缺口。
+先读[BW5 复核](bw5-results.md)、[KVAF 与主机对照](bw7-kvaf.md)、[BW7 设计](bw7-design.md)。本轮优先第 2H 节。准备第 1 节开头的工作目录和 onload_tests 版本。先做 2G.1 的设备核验与构建，再由 2G.2 的函数执行 2H.1–2H.3。原生实验无需等待 DS 和框架。随后完成第 1、2 节，按 2F.4 准备 CFG5，执行 2G.3–2G.4、2H.4 和第 4–6 节。其他旧节按需参考。冲突时按 2H 执行，不能省略权限和失败检查。所有测量注明是否双端核验、硬件路径、时钟和证据缺口。
 
 A 为推理侧、B 为数据侧，载荷 B→A。Lab 仅回放，staged 路径无独立 owner 或 issuer 服务。优先级为确认真实端口和小包上限、区分 provider 与 DS 开销、优化短批就绪和长批有效吞吐。14.22 M WR/s 不能用作停止条件。新设独立命名空间、端口和结果目录，禁止任何覆盖历史文件的脚本。
 
@@ -118,7 +118,116 @@ fi
 
 每次换配置使用新后缀。先验未授权和禁池的明确拒绝，再在隔离 B 启用授权后重跑完整三组。需要 `native_read_trusted=true` 的配置仅由脚本为获批 Client 生成。不要让未批准路径悄悄走 off。故障测试不要只调小窗口。至少连续访问超过窗口容量的不同键，确认 rotations 和 releases 增加，再读第一批键并核对重新绑定。检查 probe 热 3 批数据 1,752 B，Client 热提交 0 RPC，worker 共 3 次。双进程探针使用四个独立私有域，P 完成 `finish_request` 后 D 才开始访问。冷批单列，热 128 批应有 1,024 个区间、299,008 B，授权窗口足够时热 bind=0，worker RPC=128、client=0。每批逐字节校验，完成数与 WR 一致。此探针同机两个 Python 进程连接真实双 Worker，无 GPU。
 
-## 2G　BW6 主任务　先持续发流，再解释代理降速
+## 2H　BW7 主任务　先测供给能力，再定位小包瓶颈
+
+按 2G.1 校准版本、拓扑、权限和构建。沿用 2G.2 的 `bw6_case` 函数及双端目录协议。先做 2001–2008、2009–2014 中可运行的桥接组。若现场已经按 BW6 做过，核对哈希、参数和两端记录后只复跑决定结论的对照点。保留旧编号，每次重跑分配新编号。BW7 的握手和结果格式有变化，旧探针只与旧探针配对。没有 BW6 记录时直接使用本次代码。本节是 BW5 后的连续实验，不能把开发机 CPU 结果列为现场带宽。
+
+### 2H.1　同一批、同一口、同一总额度
+
+先用 `--plan-only` 在两端核算 `buffer_per_process`、`total_registered_bytes`、CPU 和端口。内存预算还需计入队列、期望数据、采样及其他进程。脚本按用户批准的专用路径与调度范围运行。READ 先 B，WRITE 先 A。每条命令两端独立执行，确认监听后再起签发端。下例默认是已测通的 p0，按现场替换。每次更换形状、布局、设备、库、锁策略或页型，先拿同形状逐窗验数。调用 `bw6_case N large p0 --reuse` 并显式给出连续组对应的 pattern、行数、字节、槽、步长、seed、burst、J、depth、JFS、JFC、chain 和 poll，去掉 stream/replay、issuers 和 provider 诊断。另测变化地址逐窗验数。共享线程轮转只在连续模式启用，须另查全部 CQ 和首尾内容。
+
+```bash
+# 对应 BW5 1105、1106、1131、1132。保持 584 B、32 项/链、每路 512。
+bw6_case 3001 large p0 --jettys 2 --depth 1024
+bw6_case 3002 large p0 --jettys 4 --depth 2048
+bw6_case 3003 fixed p0 --jettys 4 --depth 2048 --steps 256
+bw6_case 3004 fixed p0 --jettys 4 --depth 2048 --steps 2048
+# 同一组固定源。先完整验数，再逐窗排空，再跨轮连续发流。
+bw6_case 3005 large p0 --reuse --memory --pattern strided --source-slots 131072 --source-stride 584 \
+    --jettys 4 --depth 2048 --jfs 4096 --jfc 8192 --chain 128 --poll 64 --burst 4
+bw6_case 3006 roll-control p0 --steps 2048
+bw6_case 3007 roll p0 --steps 2048
+bw6_case 3008 roll p0 --steps 2048 --issuers 2
+bw6_case 3009 roll p0 --steps 2048 --issuers 1
+bw6_case 3010 roll-index p0 --steps 2048 --issuers 2
+bw6_case 3011 roll-small p0
+for sz in 584 656 1968; do
+    for k in 1 2 4; do
+        bw6_case "$((3100+sz+k))" "roll-$sz" p0 --issuers "$k" --steps 2048 --source-seed 1337
+    done
+done
+```
+
+`roll` 每批 8192 行，四路 SQ 各有 512 个 WR 额度，每链 128，每次最多收 64。`roll-control` 只增加每轮排空。`roll-index` 回到 BW4 的离散 KV 计划。`roll-small` 是 4×64 行连续压力，不能当作一层的 p99。`roll-656` 和 `roll-1968` 对齐 KVAF 的行宽、行数和总在途，源表、设备、FE、目的内存、通知数与计时仍不同。相同 seed 让三种行宽访问相同槽号，另以相同总源字节容量和不同 seed 复核。
+
+每组输出 `series_GBps`、`series_million_wrs_per_second`、有效 M 行/s、CPU ns/WR、空 poll、`slot_stalls`、`min_crossing_fraction`、`global_lane_fraction`、`global_issuer_fraction`。所有流同一签发机，使用单调时钟最晚结束减最早开始。`bw6_evidence.py --require-sustained` 要求未插桩、回放、总跨度至少 500 ms、各项时间覆盖及跨轮比例至少 80%。连续组没有窗口分位数，拒绝把一个长段除以步数称为 p99。慢组也须归档。低重叠时查每条 SQ 的末次投递、首末完成、CPU 与墙钟，增大 steps 或 burst。正式物理计数争取覆盖 5–10 秒。长达上限后分次独立复测。
+
+### 2H.2　独立调整在途深度、页面与多口
+
+先按天花板低的配置起步，只在资源允许时执行深队列。核实实际 JFS/JFC、最大 SGE、队列是否独占、SQ 空间、各路在途峰值、空轮询、完成错误及资源归还。每条 SQ 深度、每链 WR 数、所有 SQ 合计在途和全部环槽容量分别报告。同一流 `depth` 为 J 条 SQ 总额度，`burst × ceil(rows/group)` 要大于目标额度才可能连续推进。输出 peak 是各 SQ 峰值之和，不证明某一时刻都满。`--trace` 下给每路 `pending_sum/polls`、`drains`、`full_polls` 和 `crossed`。
+
+```bash
+# 同一进程。先固定总在途 2048，再固定每路 4096。
+for j in 1 2 4 8; do
+    bw6_case "$((4000+j))" roll p0 --jettys "$j" --steps 2048
+    bw6_case "$((4020+j))" "deep-j$j" p0 --burst 16 --steps 512
+done
+# 65536 为 8×8192，逐链仍是 128。先检查能否建队、导入、完整验数及回收。
+bw6_case 4040 deep-j8 p0 --issuers 4 --depth 65536 --jfs 8192 --jfc 16384 --burst 16 --steps 512
+bw6_case 4041 deep-j8 p0 --issuers 4 --depth 65536 --jfs 8192 --jfc 16384 --burst 16 --steps 32 --trace
+# 共享总量。每进程独立分配、独立 SQ 和控制端口，均在发起侧固定不同核。
+bw6_case 4050 roll p0 --issuers 2 --steps 2048
+bw6_case 4051 roll p0,p0 --jettys 2 --issuers 1 --depth 1024 --steps 1024
+bw6_case 4052 roll p0,p1 --jettys 2 --issuers 1 --depth 1024 --steps 1024
+bw6_case 4053 roll p0,p1 --jettys 4 --issuers 2 --depth 2048 --steps 2048
+```
+
+在已核实的路径才增加 p2、p3 和 bond，含同口多流与各口独立同时发流。单进程轮转多队列与多个独立进程单独报告。固定总核数、有效字节、深度和每流源池后，再随口数提高负载。对每个可用 bond 重做 standalone、iodie、port。用 2G.1 的物理计数核实。单进程内多 Jetty 不保证多 TP，更不保证多口。流中间有空档或只有 aggregate 时不推导硬件上限。
+
+```bash
+# 固定源注册 2 GiB，每组相同 8192 槽，只改变行距。
+for pitch in 584 640 4096 65536 65600 262144; do
+    bw6_case "$((5000+pitch))" "pitch-$pitch" p0 --issuers 2 --source-seed 1337 --steps 2048
+done
+# 仅在已有足额指定页型、锁页及回收预算时做。两端参数相同，软件仅在 B 选源页型。
+bw6_case 5101 pitch-65536 p0 --issuers 2 --source-seed 1337 --steps 2048 --source-huge-mib 512
+bw6_case 5102 pitch-65536 p0 --issuers 2 --source-seed 1337 --steps 2048 --source-huge-mib 1024
+bw6_case 5103 pitch-65536 p0 --issuers 2 --source-seed 1337 --steps 2048 --dest-huge-mib 512
+# 10 GiB 是 B 侧地址跨度。配置前先核对 plan-only 的两端总注册量。
+bw6_case 5110 span-10g p0 --issuers 2 --steps 2048
+```
+
+用相同 pitch、槽数和注册容量比较普通页与已备大页。2 MiB 用 2，512 MiB 要求系统默认 HugeTLB 正好为 512 MiB，1 GiB 用 1024。每侧核实 `SPARSE_MEMORY` 的映射、实际页数和跨页，另查 NUMA。从 B 源到 A 目的分开切换。目的改 1 GiB 会把 A 实际分配增至至少 2 GiB，另给同注册量对照或注明混杂。不得修改全局页池。不能取得页型则保留失败证据。只证明映射类型或地址跨度影响时，不归因给 UDMA TLB。记录设备 UMMU 计数器是否存在、对应哪些设备/上下文与实际起止，归一化到每百万有效行。比较全空闲、单口、双口同负载和无关设备背景。
+
+### 2H.3　外层分发、通知和方向
+
+裸口先固定胜出队列组合，再单独扫链长 8/32/64/128/256、poll 1/8/16/32/64、退避 0/4/16/64、独占队列 lock-free。比较 `roll-index --split`、`roll-write1/2/4/8/13`。多源 WRITE 是预置源列表和目的授权的数据面上限，另测 DS RPC 及到达可见性。逐 WR 完成不变。只有先完成[链尾顺序与故障验证](bw-order-audit.md)才可单列隔离的尾通知对照。不要将一条逻辑 bond 链尾当成全部子队列的完成。
+
+只有已核实运行库与安装头、私有 ops 表和设备 provider 同版，才可执行下列独立诊断。装头目录缺 `urma_provider.h`、B131 未能核实、bond、ABI 不匹配任一情况都跳过该对照。不要拷贝其他版本头文件。默认基准照常继续。先用同一候选二进制跑 API 对照，另比默认构建的 API 以估计函数指针成本。`--dispatch provider` 只省去外层参数检查、分发和统计，仍经 provider 正式状态机。
+
+```bash
+HS_BUILD_PROVIDER=1 bash "$PD/build_urma_tail_probe.sh" "$UMDK_B089_SRC" "$RAW/provider" >"$RAW/build-provider.txt" 2>&1
+(
+    PROBE="$RAW/provider/urma_sparse_probe"
+    trial=6100
+    for method in api provider provider api api provider provider api; do
+        trial=$((trial+1))
+        bw6_case "$trial" roll p0 --steps 2048 --issuers 2 --dispatch "$method"
+    done
+)
+# 只在已批准的现场可访问两端本地原件时复核。若不能合读，保留两端摘要，声明未合验。
+python3 -B "$PD/bw6_evidence.py" --a-root "$RAW_A" --b-root "$RAW_B" \
+    --trials 6101 6102 6103 6104 6105 6106 6107 6108 --require-sustained --out "$WORK/pairs-6101.jsonl"
+python3 -B "$PD/bw7_abba.py" --a-root "$RAW_A" --b-root "$RAW_B" --trials 6101 6102 6103 6104 6105 6106 6107 6108 \
+    --factor dispatch >"$WORK/dispatch-abba.json"
+```
+
+用不同编号依次测试 `--factor issuers`（4 对 2）、`stream`、`source_stride`、`depth`、`lock_free` 和 `source_huge_mib` 中有信号的因素。保持其他参数不变，换序独立复验。ABBA 工具检查时间不交叠、双端实参、二进制、页面和覆盖率。跨版、拓扑、不同样本单位、不同总载荷另做报告。对照显著性看独立区组与 A/A 的波动，不靠最好的一次。
+
+### 2H.4　回到 B089，确认能否改善推理
+
+使用 2G.3 的 small、large、streams、bw4 同轨对照。启用 `DS_NATIVE_READ_WR_TEMPLATE=1` 和关闭组各自从 `bw5_env.sh` 起步，在 source 后设置。Worker 模式重启专用 A Worker，Client 模式重启 D，记录两侧实际进程设置。先 DST_SGE=1，再 C4_PLANES=1 配合 DST_SGE=2 和真实双目的，最后普通可变散聚作为负对照。脚本不能替代检查真实运行时是否产生了双目的 Piece。固定布局、整链时应看到 `template_posts=posts` 且 `template_reuses>0`，关闭时两者为 0。检查短尾链、跨段、CoW、撤销、丢连接和超时后无提前释放。开启与关闭组都采用本轮固定布局构造，和旧版分开分析。
+
+```bash
+"$BW6_PYTHON" -B "$PD/bw6_abba.py" --factor WR_TEMPLATE \
+    "$RUN"/wr-{1,2}-{a1,b1,b2,a2}/worker.json
+```
+
+上述目录须分别执行 `bw5_ds.sh` 写入。先对照未插桩 SDK、批次、窗口和 GPU ready 的 p50/p95/p99，再用单独 TRACE 组解释 `trace_prepare_ns`、`trace_event_build_ns`、`trace_post_call_ns`、额度等待、CQ 分发、释放和上层时间。按 2G.4 另起 perf/SPE/BPF/ftrace 采样。记录线程绑定、每次有效 WR 指令与 CPU、cache miss、dTLB、SPE 地址分类、调度切换、run queue、IRQ、系统调用和 futex 栈。原始地址只在现场本机做分组。区分 UDMA 直接写、普通 DB、子 post、CQ 消费更新和 bond 逐项转换。统计采样时长、样本量及丢样。
+
+至少三轮按当前主要瓶颈独立修改、增加失败测试和配对复验。若权限或能力受限，以具体事实结束该方向并继续其他方向。保留正负证据和能在干净工作树重放的补丁。最后给出物理计数支持的饱和、主机受限、设备翻译敏感、负载不足或未决结论。未满足完整逐窗验数、真实请求可见性、无尾延迟明显恶化时不得建议默认启用。
+
+## 2G　BW6 复现　先持续发流，再解释代理降速
 
 ### 2G.1　版本与物理端口
 
@@ -132,7 +241,7 @@ BW5 上报的双轨对比实际为一轨对两轨，双口 t1108 同时活跃只
 set -euo pipefail
 umask 077
 export PD="$ONLOAD/docs/compat/pd-snapshot" GUIDE="$ONLOAD/docs/compat/native-read"
-export RAW="$WORK/raw-bw6" PYTHONPATH="$ONLOAD${PYTHONPATH:+:$PYTHONPATH}"
+export RAW="$WORK/raw-bw7" PYTHONPATH="$ONLOAD${PYTHONPATH:+:$PYTHONPATH}"
 mkdir -m 700 "$RAW"
 # UMDK_B089_SRC 是已打发行补丁的准备树。若沿用 BW5，先确认这两个头属于现场已链接的包。
 if [[ -f /usr/include/ub/umdk/urma/urma_api.h && -f /usr/include/ub/umdk/urma/urma_types.h ]]; then
@@ -337,7 +446,7 @@ python3 -B "$PD/bw5_ladder.py" --a "${RAW_A:?}/t1005-A" --b "${RAW_B:?}/t1005-B"
 
 ### 2F.4　再逐层接入 B089
 
-按第 1、2 节验证 P/D、注册、Client 拒绝、Worker 代理、单一可信域授权与回收。DataSystem 必须为 72f00193a6cf54e31d1abb920f025ab10d8c7d0e。确认正式 Worker、客户端、pybind 的实际哈希。核对精确单口后才加多轨。DS_HISPARSE_UDMA_RAILS 与 DS_HISPARSE_CLIENT_UDMA_RAILS 各自独立，bond 使用专用配置。以两端真实物理增量为证。新脚本不替你启动服务，A Worker 和 D 的专用 shell 必须先 source bw5_env.sh，再覆盖本次唯一变化的开关。每次重新创建对应进程，确认开关实际生效。
+按第 1、2 节验证 P/D、注册、Client 拒绝、Worker 代理、单一可信域授权与回收。DataSystem 必须为 d3cc509f019109efd722b1102275dc0c72c3b2e9。确认正式 Worker、客户端、pybind 的实际哈希。核对精确单口后才加多轨。DS_HISPARSE_UDMA_RAILS 与 DS_HISPARSE_CLIENT_UDMA_RAILS 各自独立，bond 使用专用配置。以两端真实物理增量为证。新脚本不替你启动服务，A Worker 和 D 的专用 shell 必须先 source bw5_env.sh，再覆盖本次唯一变化的开关。每次重新创建对应进程，确认开关实际生效。
 
 ```bash
 source "$PD/bw5_env.sh"
@@ -673,7 +782,7 @@ fi
 ### 2J.1　交接与单队列回归
 
 1. 核对上一轮归档和第 2BW 节的早期历史表。记录最好的原生 READ、RPC WRITE、裸口、bonding、显式设备、事件模式、链长、深度、页型、可用 NUMA 和测试未通过原因。冻结未经修改的旧版与获益补丁版，不能把未重放的现场补丁归入本次源码。现场仓库无输出权限，允许在新的本地检出修改、编译和生成文本补丁。
-2. 使用第 1、2 节的全新 B089 检出，检查 `72f00193a6cf54e31d1abb920f025ab10d8c7d0e` 和实际加载库。按上轮相同条件做旧版与本版 J=1、S=1 的短对照。若旧集群不可用，记录历史差异，随后的配对仍以本版 J=1、S=1 为准。预热和旧的失败组不能混入正式计时。
+2. 使用第 1、2 节的全新 B089 检出，检查 `d3cc509f019109efd722b1102275dc0c72c3b2e9` 和实际加载库。按上轮相同条件做旧版与本版 J=1、S=1 的短对照。若旧集群不可用，记录历史差异，随后的配对仍以本版 J=1、S=1 为准。预热和旧的失败组不能混入正式计时。
 3. 用第 2BW.1 节确认 RM、实际 JFS/JFC 深度和物理口统计。未获授权不要改变共享设备设置。先单裸口，再同一 bonding 设备，最后在已有独立可达路径上补显式双设备。多 Jetty 需要 RM，资源不足或 RC 应明确失败。记录预绑定、首批、稳态、销毁重建分别用了多少时间和内存。禁止仅改 D 的环境推断 A 已生效。
 
 ### 2J.2　先隔离队列数，再隔离 CPU 并发
@@ -766,7 +875,7 @@ python -B "$PD/hugepage_probe.py" --process A="$A_PID" --process D="$D_PID" --po
 
 ## 2BW　补测与对照　并发 READ、实际多口和聚合 WRITE
 
-固定 B089 `72f00193a6cf54e31d1abb920f025ab10d8c7d0e`。第 1、2 节通过后执行。脚本以同一真实 SDK 会话读取双机合成 KV，计时边界为最早一次 acquire 进入至最后一次返回。内容检查、释放及 P/D 准入另计。它不模拟 GPU 并发或模型时延。最终候选须回到第 4 节验证框架和 CUDA。上轮交错 4×64 单批有效 READ 约 0.42–0.45 GB/s，缺少端口计数，严禁当作物理带宽基线。
+固定 B089 `d3cc509f019109efd722b1102275dc0c72c3b2e9`。第 1、2 节通过后执行。脚本以同一真实 SDK 会话读取双机合成 KV，计时边界为最早一次 acquire 进入至最后一次返回。内容检查、释放及 P/D 准入另计。它不模拟 GPU 并发或模型时延。最终候选须回到第 4 节验证框架和 CUDA。上轮交错 4×64 单批有效 READ 约 0.42–0.45 GB/s，缺少端口计数，严禁当作物理带宽基线。
 
 ### 2BW.1　确认设备、注册和原生上限
 

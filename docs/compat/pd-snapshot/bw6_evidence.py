@@ -26,7 +26,7 @@ def endpoint(path):
         stream = dict(log_sha256=sha256(raw).hexdigest())
         if report["config"]["tool"] == "sparse" and report["issuer"]:
             windows = [json.loads(line.split(b" ",1)[1]) for line in raw.splitlines()
-                       if line.startswith(b"SPARSE_WINDOW ")]
+                       if line.startswith((b"SPARSE_WINDOW ", b"SPARSE_STREAM "))]
             stream["sample"] = selected(windows)
             stream["elapsed_ns"] = [w["elapsed_ns"] for w in windows]
         evidence["streams"].append(stream)
@@ -46,6 +46,12 @@ def coverage(raw, min_time, min_share):
         "flows":agg["all_active_series_fraction"] >= min_share,
         "lanes":agg["lane_overlap_fraction"] >= min_share,
     }
+    if getattr(cfg, "stream", False):
+        facts["all_issuers"] = agg["global_issuer_fraction"] >= min_share
+        facts["all_sq"] = agg["global_lane_fraction"] >= min_share
+        facts["ring_progress"] = agg["min_crossing_fraction"] >= min_share
+        return dict(scope="continuous_fixed_plan", sustained=all(facts.values()), checks=facts,
+                    min_ms=min_time, min_share=min_share)
     return dict(scope="fixed_plan" if cfg.replay else "per_window_checked",
                 sustained=all(facts.values()), checks=facts, min_ms=min_time, min_share=min_share)
 

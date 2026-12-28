@@ -45,6 +45,23 @@ def matrix():
         ("c4",8192,584,32,2048,"strided"), ("c656",8192,656,32,2048,"strided"),
         ("c1968",8192,1968,32,2048,"strided")):
         cases[key] = f"--pattern {pattern} --rows {rows} --bytes {size} --chain {chain} --depth {depth} --jfs {max(1024,depth)}"
+    flow = ("--memory --pattern strided --rows 8192 --source-slots 131072 --source-stride 584 "
+            "--jettys 4 --depth 2048 --jfs 4096 --jfc 8192 --chain 128 --poll 64 --burst 4 --steps 512")
+    cases["roll-control"] = flow + " --replay"
+    cases["roll"] = flow + " --stream"
+    cases["roll-index"] = "--stream --burst 4 --chain 128 --depth 2048 --jfs 4096 --jfc 8192 --jettys 4 --steps 512 --poll 64"
+    cases["roll-small"] = "--stream --burst 16 --chain 32 --requests 4 --pages 128 --rows 256 --steps 2048 --poll 32"
+    for size in (584, 656, 1968):
+        cases[f"roll-{size}"] = (flow + f" --stream --bytes {size} --source-stride {size} "
+                                "--pool 268435456 --issuers 2")
+    for pitch in (584, 640, 4096, 65536, 65600, 262144):
+        cases[f"pitch-{pitch}"] = (flow + f" --stream --pool 268435456 --source-reg-mib 2048 --source-slots 8192 --source-stride {pitch}")
+    cases["span-10g"] = (flow + " --stream --source-seed 1337 --pool 268435456 "
+                          "--source-reg-mib 10240 --source-slots 262144 --source-stride 40960")
+    for j in (1,2,4,8):
+        cases[f"deep-j{j}"] = (flow + f" --stream --jettys {j} --depth {j*4096}")
+    for group in (1,2,4,8,13):
+        cases[f"roll-write{group}"] = flow + f" --stream --op write --group {group}"
     return cases
 
 

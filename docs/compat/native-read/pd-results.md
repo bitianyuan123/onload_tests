@@ -4,7 +4,7 @@
 
 ## 最新大批量测试与配套代码
 
-[BW2 归档复核](bw2-results.md)分离有效行、间隙字节和活跃时间。[BW4 计划生成和读取策略](bw4-plan.md)包含两版开发机数据。已复核[BW4](bw4-results.md)与[BW5 双机归档](bw5-results.md)。[BW6](bw6-design.md) 的持续负载、代理争用对照及硬件验收待执行，见[现场指南 2G](field.md)。
+[BW2 归档复核](bw2-results.md)分离有效行、间隙字节和活跃时间。[BW4 计划生成和读取策略](bw4-plan.md)包含两版开发机数据。已复核[BW4](bw4-results.md)与[BW5 双机归档](bw5-results.md)。[BW6](bw6-design.md) 的逐窗回放与[本轮 BW7 连续发流](bw7-design.md)共同构成下一轮实验。已核对[KVAF 的队列、发布与完成](bw7-kvaf.md)。最近一次双机记录仍为 BW5，新增开发机验证和未测项见 BW7。执行[现场指南 2H](field.md)。
 
 ## 前期双机分层时延
 
@@ -164,12 +164,12 @@ flowchart TB
 
 ## 3　版本与本地验证
 
-当前配套版本支持[端口 EID、整行分片和批量派发](bw-streams.md)，保留[双机拓扑、跨设备并行与 CQ 轮询](bw-control.md)，沿用[单批多队列与大页](pd-jetty.md)，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 `7a235807c`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新带宽见[BW4 复核](bw4-results.md)，后续测量见[BW5 设计](bw5-design.md)，此前数据见 [双机与开发机复测](pd-c0ae-results.md)。
+当前配套版本支持[端口 EID、整行分片和批量派发](bw-streams.md)，保留[双机拓扑、跨设备并行与 CQ 轮询](bw-control.md)，沿用[单批多队列与大页](pd-jetty.md)，保留紧凑行计划、按链完成、真实签发端模式计数、SGLang 私有 C4 尾页与保留槽、写读全程对照。agent 在现场只检出 B089。主线同步到官方上游 `7a235807c`，在开发机验证。下表和 checkout.sh 指向同一组版本。后续小节为前轮验证记录，最新现场带宽见[BW5 复核](bw5-results.md)，后续测量见[BW7 设计](bw7-design.md)，此前数据见 [双机与开发机复测](pd-c0ae-results.md)。
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `72f00193a6cf` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `294187354e3b` | 开发机兼容验证，基于上游 `7a235807c` |
+| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `d3cc509f0191` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `769add406e5a` | 开发机兼容验证，基于上游 `7a235807c` |
 | vLLM | `codex/hisparse-extent-lease` | `0cff5c44bcd8` | 联合页源与调度 |
 | SGLang | `codex/hisparse-extent-lease` | `1d941164d002` | 常规 DSA 与私有 C4 |
 | hisparse-lab | `codex/hisparse-native-read` | `c305714a1ea6` | 缺行快照、按步核验和配对回放 |

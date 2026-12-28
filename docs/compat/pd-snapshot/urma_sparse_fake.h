@@ -3,9 +3,13 @@
 static unsigned char local_buf[256 << 20], peer_buf[256 << 20];
 static const char *fault;
 static unsigned last_timed;
+static int rolling, check_rotation;
+static unsigned fake_issuers;
+static __thread unsigned rotation;
 typedef struct {
     urma_jfc_t jfc;
-    unsigned used, empty_polls;
+    unsigned used, empty_polls, head, rank, timed;
+    urma_jfs_wr_t *posted[15000];
     urma_cr_t cq[15000];
 } fake_cq;
 static fake_cq queues[MAX_SQ];
@@ -21,15 +25,19 @@ static size_t fake_setup(int argc, char **argv, perftest_context_t *c, shape *s)
     static void *p = local_buf;
     if (argc != 3) fail("arguments", 0, 0);
     fault = argv[2];
+    check_rotation = !strcmp(fault, "rotate");
+    rolling = check_rotation || !strcmp(fault, "rolling");
     s->write = !strcmp(argv[1], "write");
     s->steps = option("HS_STEPS", 8, 1, MAX_STEPS);
     last_timed = WARM + s->steps - 1;
     s->chain = option("HS_CHAIN", 16, 1, MAX_CHAIN);
     s->jettys = option("HS_JETTYS", 1, 1, MAX_SQ);
+    fake_issuers = option("HS_ISSUERS", s->jettys, 1, MAX_SQ);
     s->jfc = s->jfs = s->depth / s->jettys;
     for (unsigned i = 0; i < s->jettys; ++i) {
         j[i] = &jets[i];
         j[i]->jetty_id.id = i + 1;
+        queues[i].rank = i;
         q[i] = &queues[i].jfc;
         q[i]->jfc_cfg.depth = s->jfc;
         j[i]->jetty_cfg.jfs_cfg.jfc = q[i];
@@ -57,6 +65,7 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
             return URMA_EINVAL;
         }
         unsigned step = (unsigned)(w->user_ctx >> 32) / MAX_SQ - 1;
+        q->timed = step >= WARM && step <= last_timed;
         int drop = !strcmp(fault, "missing") ||
                    (!strcmp(fault, "no_replay") && step >= WARM && step <= last_timed) ||
                    (!strcmp(fault, "no_postflight") && step == last_timed + 1);
@@ -77,9 +86,14 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
             (!strcmp(fault, "guard") || (!strcmp(fault, "final_guard") && step == last_timed)))
             ((unsigned char *)(uintptr_t)w->rw.dst.sge[0].addr)[-1] ^= 1;
         if (q->used >= q->jfc.jfc_cfg.depth) fail("queue_overflow", 0, k);
-        urma_cr_t *cr = q->cq + q->used++;
+        unsigned tail = (q->head + q->used) % 15000;
+        ++q->used;
+        q->posted[tail] = w;
+        urma_cr_t *cr = q->cq + tail;
         cr->user_ctx = w->user_ctx - (!strcmp(fault, "old") ? (uint64_t)MAX_SQ << 32 : 0);
         if (!strcmp(fault, "old_replay") && step == WARM + 1) cr->user_ctx -= (uint64_t)MAX_SQ << 32;
+        if (step == WARM + 1 && !strcmp(fault, "stream_duplicate")) cr->user_ctx &= ~UINT64_C(1);
+        if (step == WARM + 1 && !strcmp(fault, "stream_future")) cr->user_ctx += (uint64_t)MAX_SQ << 32;
         if (rank == 1 && !strcmp(fault, "cross")) cr->user_ctx -= UINT64_C(1) << 32;
         if (!strcmp(fault, "duplicate")) cr->user_ctx &= ~UINT64_C(1);
         cr->local_id = jetty->jetty_id.id + (!strcmp(fault, "foreign") ? 1 : 0);
@@ -95,7 +109,33 @@ static int poll_cq(urma_jfc_t *queue, int n, urma_cr_t *cr)
     fake_cq *q = (fake_cq *)queue;
     if (!strcmp(fault, "poll")) return -1;
     if (q->used && !strcmp(fault, "slow") && ++q->empty_polls % 5) return 0;
+    // The first SQ must yield after an empty poll. Its sibling must run on this same thread.
+    if (check_rotation && q->timed && q->used && rotation < 2) {
+        if (q->rank < fake_issuers) {
+            if (rotation) fail("round_robin", 0, q->rank);
+            rotation = 1;
+            return 0;
+        }
+        if (rotation != 1) fail("issuer", 0, q->rank);
+        rotation = 2;
+    }
+    if (rolling) {
+        int batch = q->used < (unsigned)n ? (int)q->used : n;
+        for (int i = batch - 1; i >= 0; --i) {
+            unsigned slot = q->head;
+            if (q->posted[slot]->user_ctx != q->cq[slot].user_ctx) fail("premature_reuse", 0, slot);
+            cr[i] = q->cq[slot];
+            q->head = (slot + 1) % 15000;
+            --q->used;
+        }
+        return batch;
+    }
     int k = 0;
-    while (q->used && k < n) cr[k++] = q->cq[--q->used];
+    while (q->used && k < n) {
+        unsigned slot = --q->used;
+        if (!strcmp(fault, "held") && q->posted[slot]->user_ctx != q->cq[slot].user_ctx)
+            fail("premature_reuse", 0, slot);
+        cr[k++] = q->cq[slot];
+    }
     return k;
 }

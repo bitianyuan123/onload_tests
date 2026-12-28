@@ -50,6 +50,7 @@ def layer(raw, result):
           and (not probe["gap"] or cfg["extra_pct"] == 50)
           and cfg["cycle_windows"] == int(probe["reuse"])
           and raw["flows"] == result.get("processes", 1), "unmatched trace or concurrency")
+    check(not (probe.get("source_huge_mib") or probe.get("dest_huge_mib")), "match host memory backing first")
     check(not probe["replay"] and probe["perf"] == "off", "replay or instrumented raw series")
     check(route_signature(result)[0] == 1, "one path per raw process required")
     check(not (probe["trace"] or probe["provider_perf"] or cfg["traced"] or cfg["plan_trace"]

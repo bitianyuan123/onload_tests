@@ -35,6 +35,16 @@ def arguments(argv=None):
     p.add_argument("--split", action="store_true")
     p.add_argument("--provider-perf", action="store_true")
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--issuers", type=int, help="round-robin SQ owners (default one thread per SQ)")
+    p.add_argument("--stream", action="store_true", help="fixed-plan ring with a single timed interval")
+    p.add_argument("--memory", action="store_true", help="record backing and first-plan host page footprint")
+    p.add_argument("--dispatch", choices=("api","provider"), default="api")
+    for name in ("source-huge-mib", "dest-huge-mib"):
+        p.add_argument("--"+name, type=int, choices=(0,2,512,1024), default=0)
+    p.add_argument("--source-stride", type=int, default=0)
+    p.add_argument("--source-seed", type=int, default=0, help="nonzero selects a reproducible slot permutation")
+    p.add_argument("--source-reg-mib", type=int, default=0, help="explicit B registration, up to 16384 MiB")
+    p.add_argument("--source-slots", type=int, default=0)
     p.add_argument("--replay", action="store_true", help="reuse one plan, verify before/after only")
     p.add_argument("--backoff", type=int, default=0, help="max relax instructions on repeated empty polls")
     p.add_argument("--priority", type=int, choices=range(16))
@@ -48,16 +58,46 @@ def arguments(argv=None):
                          ("start", 0), ("trial", 0), ("timeout", 240), ("pool", 109051904)):
         p.add_argument("--" + key, type=int, default=default)
     args = p.parse_args(argv)
+    args.issuers = args.jettys if args.issuers is None else args.issuers
+    args.replay |= args.stream
     args.reuse |= args.replay
+    args.memory |= bool(args.source_stride or args.source_slots or args.source_reg_mib or args.source_seed or args.source_huge_mib or
+                        args.dest_huge_mib or args.stream or args.dispatch == "provider")
     return args
 
 
 def thread_count(args):
-    return args.jettys if args.tool == "sparse" and args.side == ("A" if args.op == "read" else "B") else 1
+    return args.issuers if args.tool == "sparse" and args.side == ("A" if args.op == "read" else "B") else 1
+
+
+def registration(args, source):
+    huge = args.source_huge_mib if source else args.dest_huge_mib
+    minimum = 2 * max(args.pool, 0 if huge == 512 else huge * 2**20)
+    size = args.source_reg_mib * 2**20 if source and args.source_reg_mib else minimum
+    check(minimum <= size <= 16*2**30, "registration outside permitted probe bounds")
+    check(not huge or size % (huge * 2**20) == 0, "align the registration to the requested HugeTLB page")
+    return size
+
+
+def source_layout(args):
+    check(0 <= args.source_seed < 2**32 and (not args.source_seed or args.pattern == "strided"),
+          "seed requires synthetic strided source")
+    if args.pattern in ("sorted","input"):
+        check(not (args.source_stride or args.source_slots), "cannot alter indexed layout")
+        return args.requests * args.pages * 64, args.bytes
+    check(args.pattern == "strided" or not args.source_stride, "packed rows have no gap")
+    stride = args.source_stride or (args.bytes if args.pattern == "packed" else (args.bytes + 63) // 64 * 64)
+    check(args.bytes <= stride <= 2**21 and stride <= args.pool, "invalid source stride")
+    slots = args.source_slots or (1 << ((args.pool//stride).bit_length()-1))
+    limit = registration(args,True) if args.source_slots and args.reuse else args.pool
+    check(args.rows <= slots <= 2**22 and slots & (slots-1) == 0 and slots*stride <= limit, "invalid source slots")
+    return slots, stride
 
 
 def prepare(args, cfg):
     aliases = args.paths.split(",")
+    check(args.issuers == args.jettys or (args.stream and 0 < args.issuers < args.jettys and
+          args.jettys % args.issuers == 0), "issuers must divide stream Jettys")
     ncpu = thread_count(args)
     cpus = cfg["cpus"][:len(aliases) * ncpu]
     check(1 <= len(aliases) <= 16 and len(cpus) == len(set(cpus)) == len(aliases)*ncpu,
@@ -74,14 +114,24 @@ def prepare(args, cfg):
         check(isinstance(cfg.get("peer"), str) and cfg["peer"], "issuer needs peer")
     bond = args.route in ("iodie", "port", "standalone")
     check(args.route in ("iodie", "port") or args.min_active == 1, "multiple members require balance")
+    check(not args.memory or args.tool == "sparse", "memory controls require sparse")
+    check(not args.stream or args.burst >= 2, "stream needs two or more immutable batches")
+    check(args.dispatch == "api" or (not bond and not args.provider_perf and args.replay),
+          "provider experiment requires raw replay and no provider instrumentation")
+    huge = args.source_huge_mib if args.side == "B" else args.dest_huge_mib
+    if args.memory:
+        check(not args.source_reg_mib or (args.source_slots and args.reuse), "explicit registration needs fixed slots")
+        registration(args,True)
+        registration(args,False)
     sge = max(args.group, 1 + args.split)
     pattern = {"sorted": 2, "input": 1, "strided": 0, "packed": 0}[args.pattern]
     check(0 <= args.backoff <= 256 and (not args.replay or args.steps >= 2), "invalid backoff or replay")
     check(args.perf == "off" or (not args.provider_perf and not args.trace), "profile one layer at a time")
     if args.tool == "sparse":
         check(args.cq_mod == 1 and args.jettys in (1, 2, 4, 8), "sparse requires Q=1 and J=1/2/4/8")
-        check(args.jettys == 1 or len(aliases) == 1, "vary threads and process count independently")
-        check(args.chain <= args.depth <= min(15000, args.jfs*args.jettys) and 1 <= args.poll <= 64, "sparse depth or poll")
+        check(args.jettys == 1 or len(aliases) == 1 or args.stream,
+              "multiple processes with multiple SQs require stream")
+        check(args.chain <= args.depth <= args.jfs*args.jettys and 1 <= args.poll <= 64, "sparse depth or poll")
         check(1 <= args.steps <= 4096 and 1 <= args.burst <= 64 and 1 <= args.rows <= 65536
               and args.burst * args.rows <= 262144, "window shape")
         check(1 <= args.group <= 13 and (args.group == 1 or args.op == "write")
@@ -96,13 +146,12 @@ def prepare(args, cfg):
               and math.ceil(wrs/args.chain) >= args.jettys, "insufficient in-flight capacity or chains per lane")
         series_bytes = (args.rows + (3968 if args.gap else 0)) * args.bytes * args.burst
         check(series_bytes + 128 * args.burst <= args.pool, "receive window larger than pool")
+        source_layout(args)
         if pattern:
             check(args.bytes == 584 and args.rows <= args.requests * args.pages * 64
                   and args.requests * args.pages * 64 * args.bytes <= args.pool, "BW4 working set exceeds pool")
         else:
-            stride = args.bytes if args.pattern == "packed" else (args.bytes + 63) // 64 * 64
-            check(args.requests == 1 and (1 << (args.rows - 1).bit_length()) * stride <= args.pool,
-                  "synthetic probe needs one request and enough power-of-two slots")
+            check(args.requests == 1, "synthetic probe needs one request")
         check(not issuer or len(aliases) == 1 or args.start, "concurrent issuers need a future --start Unix second")
     else:
         check(len(aliases) == 1 and args.group == 1 and not (args.split or args.gap or args.trace or args.provider_perf or args.reuse or args.backoff or args.perf != "off")
@@ -133,7 +182,12 @@ def prepare(args, cfg):
                        SPLIT=int(args.split), DEPTH=args.depth, POLL=args.poll, TRACE=int(args.trace),
                        BURST=args.burst, REUSE=int(args.reuse), REPLAY=int(args.replay), BACKOFF=args.backoff, WINDOWS=1)
             env["JETTYS"] = args.jettys
-            if issuer and args.jettys > 1:
+            if args.memory:
+                env.update(MEMORY=1, SOURCE_SEED=args.source_seed, ISSUERS=args.issuers, STRIDE=args.source_stride, SLOTS=args.source_slots, HUGE_MIB=huge,
+                           DISPATCH=int(args.dispatch == "provider"), STREAM=int(args.stream))
+            if args.source_reg_mib and args.side == "B":
+                env["REG_MIB"] = args.source_reg_mib
+            if issuer and args.issuers > 1:
                 env["CPUS"] = affinity
             if not pattern:
                 del env["PAGES"]
@@ -148,6 +202,8 @@ def prepare(args, cfg):
                "-J", args.jettys, "-T", args.jfs, "-C", args.jfc, "--sge_num", sge, "-P", args.port + index, *route]
         if args.tool == "perftest":
             cmd.append("-N")
+        if huge:
+            cmd.extend(["--hugepage_size", {2:"2MB",512:"ANY",1024:"1GB"}[huge]])
         if args.priority is not None:
             cmd.extend(["--priority", args.priority])
         if args.lock_free:
@@ -167,6 +223,8 @@ def signature(args):
                  "split", "reuse", "replay", "backoff", "perf", "trace", "provider_perf", "min_active", "pool"]
     else:
         keys.append("iterations")
+    if getattr(args, "memory", False):
+        keys += ["memory","stream","issuers","source_seed","source_reg_mib","source_stride","source_slots","source_huge_mib","dest_huge_mib","dispatch"]
     plan = {k: getattr(args, k) for k in keys}
     if args.tool == "sparse" and args.pattern in ("packed", "strided"):
         plan["pages"] = 0
@@ -201,10 +259,12 @@ def provider_stats(lines, args, result):
     top = required[-1]
     return dict(records=rows, child_posts_per_post=post/result["posts"], wrs_per_child_post=result["wrs"]/post,
                 post_coverage=rows[top+"JETTY_POST_SEND"]["samples"]/result["posts"],
-                poll_coverage=rows[top+"POLL_JFC"]["samples"]/(result["polls"] + args.steps*args.jettys))
+                poll_coverage=rows[top+"POLL_JFC"]["samples"]/(result["polls"] + (1 if getattr(args, "stream", False) else args.steps)*args.jettys))
 
 
 def verification(r, args):
+    check(r.get("issuers",args.jettys) == getattr(args,"issuers",args.jettys), "issuer count differs")
+    check(r.get("stream", 0) == getattr(args,"stream",False), "unexpected stream mode")
     check(r.get("verified") is (not args.replay) and r.get("final_verified") is True
           and r["replay"] == args.replay and r["backoff"] == args.backoff and r["warmup_steps"] == 4
           and r["verified_steps"] == (0 if args.replay else args.steps)
@@ -219,16 +279,52 @@ def validate_lanes(w, args, issued):
         return
     lanes = w["lanes"]
     check(len(lanes) == args.jettys, "missing SQ timeline")
+    stream = getattr(args,"stream",False)
+    shared = stream and args.issuers < args.jettys
     for i, lane in enumerate(lanes):
+        if stream:
+            check(lane["issuer"] == i % args.issuers and lane["polls"] == w["lane_turns"][i],
+                  "wrong queue owner or service count")
+            check(0 <= lane["crossed"] < args.steps and 0 <= lane["drains"] <= lane["polls"]
+                  and 0 <= lane["full_polls"] <= lane["polls"]
+                  and lane["wrs"] <= lane["pending_sum"] <= lane["polls"] * lane["peak"],
+                  "invalid SQ service counters")
         check(0 <= lane["entry"] <= lane["first_cr"] <= lane["last_cr"] <= lane["exit"] <= w["elapsed_ns"]
               and lane["entry"] <= lane["last_post"] <= lane["last_cr"]
               and 0 < lane["peak"] <= args.depth // args.jettys
-              and lane["wrs"] == (issued[i+1]-issued[i])*args.burst and lane["cpu_ns"] >= 0
+              and lane["wrs"] == (issued[i+1]-issued[i])*args.burst*(args.steps if getattr(args,"stream",False) else 1)
+              and (lane["cpu_ns"] is None if shared else lane["cpu_ns"] >= 0)
               and 0 <= lane["empty"] < lane["polls"], "invalid SQ trace")
     for name, field in (("cpu_ns","issuer_cpu_ns"),("polls","polls"),("empty","empty_polls")):
+        if shared and name == "cpu_ns":
+            continue
         check(sum(l[name] for l in lanes) == w[field], "inconsistent SQ counters")
+    if stream:
+        check(w["lane_begin_ns"] == w["start_ns"] + max(l["entry"] for l in lanes),
+              "inconsistent lane intersection")
+        check(sum(l["crossed"] for l in lanes) == w["crossings"], "wrong SQ crossing count")
     overlap = min(l["exit"] for l in lanes) - max(l["entry"] for l in lanes)
     check(w["all_lanes_ns"] == max(0,overlap), "inconsistent SQ overlap")
+
+
+def verify_memory(lines, args, issuer):
+    cases = [json.loads(line.split(" ",1)[1]) for line in lines if line.startswith("SPARSE_MEMORY ")]
+    check(len(cases) == int(getattr(args,"memory",False)), "missing or unexpected memory information")
+    if not cases:
+        return {}
+    info, = cases
+    source = args.side == "B"
+    huge = args.source_huge_mib if source else args.dest_huge_mib
+    slots, stride = source_layout(args)
+    size = slots * stride if source else ((args.rows + (3968 if args.gap else 0))*args.bytes + 128)*args.burst
+    check(info["role"] == ("source" if source else "destination") and info["region_bytes"] == size
+          and info["buffer_bytes"] == registration(args,source) and info["slots"] == slots and info["stride"] == stride
+          and info["seed"] == args.source_seed and info["dispatch"] == (issuer and args.dispatch == "provider"), "incorrect mapping or dispatch")
+    check(info["kernel_kib"] > 0 and info["mmu_kib"] > 0 and info["vma_anon_huge_kib"] >= 0
+          and info["hugetlb"] in (0,1) and info["page_crossings"] >= 0
+          and 1 <= info["plan_pages"] <= math.ceil(size/(info["kernel_kib"]*1024))+1, "bad mapping counters")
+    check(not huge or (info["hugetlb"] and info["kernel_kib"] == huge * 1024), "hugetlb not observed")
+    return {"memory":info}
 
 
 def validate(args, text, issuer):
@@ -258,7 +354,13 @@ def validate(args, text, issuer):
           and int(config["lock_free"]) == args.lock_free, "unexpected queue capabilities")
     results = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_RESULT ")]
     windows = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_WINDOW ")]
-    check(len(results) == int(issuer) and len(windows) == args.steps * issuer, "wrong role or missing windows")
+    segments = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_STREAM ")]
+    stream = getattr(args,"stream",False)
+    memory = verify_memory(lines, args, issuer)
+    check(len(results) == int(issuer) and len(windows) == args.steps * issuer * (not stream)
+          and len(segments) == issuer * stream, "wrong role or missing windows")
+    if stream:
+        windows = segments
     if not issuer:
         receivers = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_RECEIVER ")]
         check(len(receivers) == 1 and receivers[0]["steps"] == args.steps
@@ -266,14 +368,31 @@ def validate(args, text, issuer):
               and receivers[0]["role"] == ("source" if args.op == "read" else "destination")
               and receivers[0]["bond_mode"] == bond_mode(args),
               "missing peer completion")
-        peer = receivers[0]
+        peer = receivers[0] | memory
         verification(peer, args)
         peer["actual_priority"] = priority
         check(peer["jettys"] == args.jettys and peer["level"] == bond_level(args), "peer level mismatch")
         if peer["level"] != "none":
             check(args.min_active <= peer["active_ports"] <= peer["enabled_ports"], "insufficient peer membership")
         return peer, []
-    r = results[0]
+    r = results[0] | memory
+    if memory:
+        check((r["slots"],r["stride"]) == source_layout(args), "unexpected source shape")
+    if stream:
+        w, = windows
+        for group in ("issuer","lane"):
+            start = w[group + "_begin_ns"]
+            check(w["start_ns"] <= start <= start + w["all_" + group + "s_ns"] <= w["start_ns"] + w["elapsed_ns"],
+                  "group intersection outside stream")
+        for field in ("all_issuers_ns","issuer_cpu_ns_list","lane_turns"):
+            check(w[field] == r[field], "inconsistent service evidence")
+        check(0 <= w["all_issuers_ns"] <= w["elapsed_ns"] and len(w["issuer_cpu_ns_list"]) == args.issuers
+              and min(w["issuer_cpu_ns_list"]) >= 0 and sum(w["issuer_cpu_ns_list"]) == w["issuer_cpu_ns"]
+              and len(w["lane_turns"]) == args.jettys and min(w["lane_turns"]) > 0
+              and sum(w["lane_turns"]) == w["polls"], "invalid issuer service accounting")
+        check(args.replay and args.burst >= 2 and args.steps == w["steps"] and r["ring_slots"] == w["ring_slots"] == args.burst
+              and 0 <= r["crossings"] == w["crossings"] <= (args.steps-1)*args.jettys
+              and 0 <= r["slot_stalls"] == w["slot_stalls"] <= w["polls"], "invalid stream ring")
     verification(r, args)
     r["actual_priority"] = priority
     check(r["backend"] == "urma" and r["perf_control"] == (args.perf != "off"), "mock or wrong profile")
@@ -299,8 +418,8 @@ def validate(args, text, issuer):
             per_lane = r["lane_" + total]
             check(len(per_lane) == args.jettys and min(per_lane) > 0 and sum(per_lane) == r[total],
                   "one or more inactive Jettys")
-        check(0 < r["overlap_windows"] <= args.steps and 0 < r["all_lanes_ns"] <= r["active_ns"],
-              "no measured overlap on independent Jettys")
+        check(0 <= r["overlap_windows"] <= args.steps and 0 <= r["all_lanes_ns"] <= r["active_ns"]
+              and (stream or r["all_lanes_ns"] > 0), "invalid overlap on independent Jettys")
     useful = args.rows * args.bytes * args.burst
     wire = useful + (3968 * args.burst * 584 if args.gap else 0)
     wrs = 4224 if args.gap else math.ceil(args.rows / args.group)
@@ -312,18 +431,19 @@ def validate(args, text, issuer):
         check(r[field] == [(b-a)*batches for a,b in zip(bounds, bounds[1:])], "uneven lane assignment")
     check(r["overlap_windows"] == sum(w["all_lanes_ns"] > 0 for w in windows), "wrong lane overlap")
     last = r["begin_monotonic_ns"]
+    repeat = args.steps if stream else 1
     for i, w in enumerate(windows):
         validate_lanes(w, args, issued)
         check(0 <= w["backoff_events"] <= w["empty_polls"] <= w["polls"] and w["polls"] > 0
               and (args.backoff or not w["backoff_events"]), "bad poll accounting")
         phases = [w[k] for k in ("stamp_ns", "post_ns", "poll_ns", "reap_ns", "backoff_ns")]
-        check(min(phases) >= 0 and sum(phases) <= args.jettys * w["elapsed_ns"] * int(args.trace),
+        check(min(phases) >= 0 and sum(phases) <= getattr(args,"issuers",args.jettys) * w["elapsed_ns"] * int(args.trace),
               "invalid timing components")
         if args.replay:
             check(w["prepare_ns"] == w["verify_ns"] == w["sync_ns"] == 0, "unexpected replay work")
         check(w["index"] == i and w["start_ns"] >= last and w["elapsed_ns"] > 0, "invalid timing evidence")
         check((w["useful_bytes"], w["bytes"], w["wrs"], w["posts"]) ==
-              (useful, wire, wrs * args.burst, posts * args.burst), "wrong window geometry")
+              (useful*repeat, wire*repeat, wrs * args.burst*repeat, posts * args.burst*repeat), "wrong window geometry")
         check(0 <= w["all_lanes_ns"] <= w["elapsed_ns"] and 0 <= w["dispatch_ns"] <= w["elapsed_ns"]-w["all_lanes_ns"],
               "invalid thread timing")
         last = w["start_ns"] + w["elapsed_ns"]
@@ -335,7 +455,7 @@ def validate(args, text, issuer):
               "window total mismatch for " + key)
     ordered = sorted(w["elapsed_ns"] for w in windows)
     for q in (50,99):
-        check(ordered[(len(ordered)*q-1)//100] == r[f"p{q}_ns"], "wrong percentiles")
+        check((None if stream else ordered[(len(ordered)*q-1)//100]) == r[f"p{q}_ns"], "wrong percentiles")
     if args.provider_perf:
         r["provider"] = provider_stats(lines, args, r)
     else:
@@ -376,7 +496,7 @@ def combined(records):
           "invalid concurrent clock")
     durations.sort()
     checked = max(r["begin_monotonic_ns"] + r["verified_series_ns"] for r, _ in records) - first
-    return dict(streams=len(records), series_transfer_GBps=totals["bytes"]/wall,
+    data = dict(streams=len(records), series_transfer_GBps=totals["bytes"]/wall,
                 mean_active_flows=sum(durations)/wall, all_active_series_fraction=histogram[-1]/wall,
                 lane_overlap_fraction=totals["all_lanes_ns"]/sum(durations),
                 empty_poll_fraction=totals["empty_polls"]/totals["polls"],
@@ -388,6 +508,18 @@ def combined(records):
                 cpu_ns_per_wr=totals["issuer_cpu_ns"]/totals["wrs"], wrs_per_post=totals["wrs"]/totals["posts"],
                 window_p50_ns=durations[(len(durations)*50-1)//100], window_p99_ns=durations[(len(durations)*99-1)//100],
                 per_stream_series_GBps=flow_rates, totals=dict(totals))
+
+    if any(r.get("stream") for r,_ in records):
+        check(all(r.get("stream") for r,_ in records), "mixed windows and streams")
+        rates = [r["crossings"]/((r["steps"]-1)*r["jettys"]) for r,_ in records]
+        for group in ("issuer","lane"):
+            starts = [w[group+"_begin_ns"] for _,(w,) in records]
+            ends = [w[group+"_begin_ns"] + w["all_"+group+"s_ns"] for _,(w,) in records]
+            data["global_"+group+"_fraction"] = max(0,min(ends)-max(starts))/wall
+        data.update(issuer_overlap_fraction=sum(r["all_issuers_ns"] for r,_ in records)/sum(durations),
+                    window_p50_ns=None, window_p95_ns=None, window_p99_ns=None, min_crossing_fraction=min(rates),
+                    slot_stalls=sum(r["slot_stalls"] for r,_ in records))
+    return data
 
 
 def launch(args, command, env, out, index, issuer):
@@ -428,8 +560,12 @@ def run(args):
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     common = dict(config=plan, shape_sha256=digest, side=args.side, issuer=issuer)
     if args.plan_only:
+        buf = registration(args, args.side == "B")
         return dict(**common, status="preview", flows=len(streams), pool_per_process=args.pool if
-                    args.tool == "sparse" else None, control_ports=[args.port, args.port + len(streams) - 1])
+                    args.tool == "sparse" else None,
+                    buffer_per_process=buf if args.tool == "sparse" else None,
+                    total_registered_bytes=buf*len(streams) if args.tool == "sparse" else None,
+                    control_ports=[args.port, args.port + len(streams) - 1])
     check(args.binary.is_file() and args.out, "need executable and fresh output directory")
     check(set(cfg["cpus"][:len(streams)*thread_count(args)]) <= os.sched_getaffinity(0), "CPUs outside local affinity")
     if issuer and args.start:

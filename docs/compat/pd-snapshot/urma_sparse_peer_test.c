@@ -39,6 +39,10 @@ int main(int argc, char **argv)
     s.trace = option("HS_TRACE", 0, 0, 1);
     s.reuse = option("HS_REUSE", 0, 0, 1);
     s.replay = option("HS_REPLAY", 0, 0, 1);
+    s.stream = option("HS_STREAM", 0, 0, 1);
+    s.issuers = option("HS_ISSUERS", s.jettys, 1, MAX_SQ);
+    if (s.jettys % s.issuers || (!s.stream && s.jettys != s.issuers)) fail("HS_ISSUERS", 0, s.issuers);
+    if (s.stream && !s.replay) fail("stream", 0, 0);
     s.backoff = option("HS_BACKOFF", 0, 0, 256);
     if (s.replay && (!s.reuse || s.steps < 2)) fail("replay", 0, 0);
     s.trial = option("HS_TRIAL", 0, 0, UINT32_MAX);
@@ -54,6 +58,8 @@ int main(int argc, char **argv)
     ctx.remote_seg[0].ubva.va = (uintptr_t)(memory + (child ? bytes : 0));
     if (!child && !strcmp(fault, "mismatch")) ++s.trial;
     if (!child && !strcmp(fault, "mode_mismatch")) s.replay ^= 1;
+    if (!child && !strcmp(fault, "stream_mismatch")) s.stream ^= 1;
+    if (!child && !strcmp(fault, "issuer_mismatch")) ++s.issuers;
     negotiate(fds[child == 0], s);
     run(&ctx, &s, fds[child == 0], child != 0);
     close(fds[child == 0]);

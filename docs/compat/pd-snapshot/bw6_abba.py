@@ -12,6 +12,11 @@ from probe_pd import require
 
 def active(result, factor, setting):
     t = result["totals"]
+    if factor == "WR_TEMPLATE":
+        count, reuse = t.get("template_posts",0), t.get("template_reuses",0)
+        require((setting == 0 and count == reuse == 0) or
+                (setting == 1 and count == t["posts"] and 0 < reuse <= count),
+                "need fixed-width chains with measured WR template reuse")
     if factor == "ISSUER_LIMIT":
         n = t.get("issuer_batches", 0)
         require((not setting and not n) or (setting and n == t["batches"] and
@@ -88,7 +93,7 @@ def analyze(results, factor, floor):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--factor", required=True, choices=["ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
+    p.add_argument("--factor", required=True, choices=["WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
     p.add_argument("runs", nargs="+", type=Path)
     args = p.parse_args()
     result = analyze([json.loads(path.read_text()) for path in args.runs],args.factor,1000)

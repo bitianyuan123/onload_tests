@@ -1,6 +1,8 @@
 # P/D 交接的验证工具
 
-本轮看 [BW5 复算](../native-read/bw5-results.md)、[BW6 设计](../native-read/bw6-design.md)和[现场指南 2G](../native-read/field.md)。双端用 bw6_matrix.py，合验用 bw6_evidence.py。B089 用 bw5_env.sh、bw5_ds.sh 和 bw6_abba.py，按进程与计时窗口核实相同轨数与字节分布。
+本轮先读 [BW7 连续发流](../native-read/bw7-design.md)、[KVAF 证据](../native-read/bw7-kvaf.md) 和 [现场任务 2H](../native-read/field.md)。原生配对使用 bw7_abba.py，DS 的 WR_TEMPLATE 使用 bw6_abba.py。
+
+前一轮看 [BW5 复算](../native-read/bw5-results.md)、[BW6 设计](../native-read/bw6-design.md)和[现场指南 2G](../native-read/field.md)。双端用 bw6_matrix.py，合验用 bw6_evidence.py。B089 用 bw5_env.sh、bw5_ds.sh 和 bw6_abba.py，按进程与计时窗口核实相同轨数与字节分布。
 
 历史任务见 [BW4 归档复核](../native-read/bw4-results.md)、[BW5 设计](../native-read/bw5-design.md)和[原生探针](BW5_PROBE.md)。bw5_native.py 在两端分别执行，bw5_ladder.py 在现场核对两端证据。bw5_env.sh 和 bw5_ds.sh 用于 B089 同负载 Worker / Client 对照。
 

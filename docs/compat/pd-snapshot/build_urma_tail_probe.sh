@@ -32,10 +32,30 @@ else
     echo 'URMA API headers: prepared source'
 fi
 (cd "$headers" && sha256sum urma_api.h urma_types.h)
+provider_opts=()
+case "${HS_BUILD_PROVIDER:-0}" in
+    0) ;;
+    1)
+        if [[ -z ${URMA_INSTALLED_INCLUDE:-} || ! -f "$headers/urma_provider.h" ]]; then
+            echo 'HS_BUILD_PROVIDER=1 requires URMA_INSTALLED_INCLUDE with urma_provider.h' >&2
+            exit 1
+        fi
+        (cd "$headers" && sha256sum urma_provider.h)
+        provider_opts=(-DHS_ENABLE_PROVIDER)
+        ;;
+    *) echo 'HS_BUILD_PROVIDER must be 0 or 1' >&2; exit 1 ;;
+esac
 inc+=(-I"$u/lib/urma/bond/include" -I"$u/common/include" -I"$core")
 mkdir -m 700 "$out"
 opts=(-std=gnu99 -O2 -fno-strict-aliasing -Wall -Werror)
 "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -DCPU_TAIL_TEST "$here/urma_tail_probe.c" -o "$out/feedback_test"
+if [[ ${HS_BUILD_PROVIDER:-0} == 1 ]]; then
+    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" "$here/urma_sparse_dispatch_test.c" -o "$out/dispatch_test"
+    "$out/dispatch_test"
+    for mode in bond queue ops; do
+        if "$out/dispatch_test" "$mode"; then exit 1; else test "$?" = 2; fi
+    done
+fi
 for mode in 0 1 2; do
     "$out/feedback_test" good "$mode" > "$out/feedback-$mode.txt"
     expected=2048
@@ -52,12 +72,20 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
+    unset HS_SOURCE_SEED HS_REG_MIB HS_ISSUERS HS_STREAM HS_HUGE_MIB HS_MEMORY HS_DISPATCH HS_WORKSET HS_OFFSET HS_STRIDE HS_SLOTS
     unset HS_PERF_CTL_FD HS_PERF_ACK_FD HS_REPLAY HS_BACKOFF HS_JETTYS HS_CPUS HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH HS_REQUESTS HS_PAGES
     unset HS_BURST HS_POLL HS_STEPS HS_REUSE HS_GAP HS_WINDOWS HS_TRACE HS_PATTERN HS_START_NS HS_TRIAL HS_PROVIDER_PERF
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread -DSPARSE_FAKE "$here/urma_sparse_probe.c" -o "$out/sparse_test"
     "$out/sparse_test" read ok
     if HS_PROVIDER_PERF=1 "$out/sparse_test" read ok >"$out/no-provider.txt" 2>&1; then exit 1; fi
     grep -q 'stage=provider_perf_start ' "$out/no-provider.txt"
+    HS_ROWS=256 HS_STEPS=3 HS_MEMORY=1 HS_STRIDE=65536 HS_SLOTS=512 HS_SOURCE_SEED=1337 HS_REUSE=1 \
+        HS_BURST=2 HS_STREAM=1 HS_REPLAY=1 "$out/sparse_test" write rolling >"$out/sparse-memory.txt"
+    grep -q '^SPARSE_MEMORY .*"stride":65536,"seed":1337,"region_bytes":33554432' "$out/sparse-memory.txt"
+    for item in HS_SLOTS=511 HS_STRIDE=128 HS_HUGE_MIB=3 HS_DISPATCH=1; do
+        if env "$item" HS_MEMORY=1 HS_REPLAY=1 HS_REUSE=1 "$out/sparse_test" read ok > "$out/refuse.txt" 2>&1; then exit 1; fi
+        grep -q '^SPARSE_FAILURE ' "$out/refuse.txt"
+    done
     HS_ROWS=1 HS_BYTES=434496 "$out/sparse_test" read ok
     HS_ROWS=24 HS_BYTES=18104 "$out/sparse_test" read ok
     HS_SPLIT=1 HS_DEPTH=65 HS_ROWS=745 "$out/sparse_test" read ok
@@ -175,7 +203,78 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
         grep -q "stage=${item#*:} " "$out/peer-${item%:*}.txt"
         if grep -q SPARSE_RESULT "$out/peer-${item%:*}.txt"; then exit 1; fi
     done
-    echo 'Sparse feedback passed (full and replay, single and 2/4/8 SQ, bad shapes, completion faults, paired READ and WRITE)'
+    (
+        export HS_STREAM=1 HS_REPLAY=1 HS_REUSE=1 HS_BURST=3 HS_STEPS=16 HS_CHAIN=4
+        export HS_JETTYS=4 HS_POLL=7 HS_DEPTH=64 HS_ROWS=745 HS_TRACE=1 HS_WINDOWS=1
+        for op in read write; do
+            group=1 split=1
+            if [[ $op == write ]]; then group=13 split=0; fi
+            log="$out/stream-$op.txt"
+            HS_GROUP=$group HS_SPLIT=$split "$out/sparse_test" "$op" rolling > "$log"
+            test "$(grep -c '^SPARSE_STREAM ' "$log")" = 1
+            if grep -q '^SPARSE_WINDOW ' "$log"; then exit 1; fi
+            grep -Fq '"p50_ns":null,"p99_ns":null' "$log"
+            grep -Fq '"steps":16,"ring_slots":3,"crossings":60,"slot_stalls":0' "$log"
+            grep -Fq '"final_verified":true,"verified":false' "$log"
+            "$out/sparse_peer_test" "$op" rolling > "$out/stream-peer-$op.txt"
+            test "$(grep -c '"stream":1' "$out/stream-peer-$op.txt")" = 2
+        done
+        grep -Fq '"wrs":35760,"posts":8976,"bytes":20883840' "$out/stream-read.txt"
+        grep -Fq '"wrs":2784,"posts":720,"bytes":20883840' "$out/stream-write.txt"
+        HS_JETTYS=1 HS_ISSUERS=1 "$out/sparse_test" read rolling > "$out/stream-one.txt"
+        grep -Eq '"all_issuers_ns":[1-9][0-9]*,"issuer_cpu_ns_list":\[[1-9][0-9]*\]' "$out/stream-one.txt"
+        grep -Eq '"crossed":15,"pending_sum":[1-9][0-9]*,"drains":0,"full_polls":[1-9]' "$out/stream-one.txt"
+        for issuers in 1 2; do
+            for op in read write; do
+                group=1
+                if [[ $op == write ]]; then group=13; fi
+                log="$out/rotate-$issuers-$op.txt"
+                HS_ISSUERS=$issuers HS_GROUP=$group "$out/sparse_test" "$op" rotate > "$log"
+                grep -Fq '"stream":1,"issuers":'"$issuers" "$log"
+                grep -Fq '"cpu_ns":null' "$log"
+                grep -Fq '"crossings":60' "$log"
+                grep -Fq '"lane_turns":[' "$log"
+                grep -Eq '"pending_sum":[1-9][0-9]*,"drains":[0-9]+,"full_polls":[1-9]' "$log"
+                if [[ $issuers == 1 ]]; then
+                    grep -Eq '"all_issuers_ns":[1-9][0-9]*,"issuer_cpu_ns_list":\[[1-9][0-9]*\]' "$log"
+                fi
+                HS_ISSUERS=$issuers "$out/sparse_peer_test" "$op" rotate > "$out/rotate-peer-$issuers-$op.txt"
+                test "$(grep -c '"final_verified":true,"verified":false' "$out/rotate-peer-$issuers-$op.txt")" = 2
+            done
+        done
+        HS_ROWS=8192 HS_STEPS=3 HS_JETTYS=8 HS_ISSUERS=2 HS_CHAIN=32 HS_DEPTH=120000 HS_BURST=4 \
+            "$out/sparse_test" read rotate > "$out/stream-depth.txt"
+        grep -Fq '"jettys":8,"lane_depth":15000' "$out/stream-depth.txt"
+        HS_ISSUERS=2 HS_BACKOFF=16 "$out/sparse_test" read slow > "$out/stream-idle.txt"
+        grep -Eq '"backoff_events":[1-9]' "$out/stream-idle.txt"
+        for item in HS_ISSUERS=3 HS_ISSUERS=8 HS_ISSUERS=0; do
+            if env "$item" "$out/sparse_test" read ok > "$out/stream-width.txt" 2>&1; then exit 1; fi
+            grep -q 'stage=HS_ISSUERS ' "$out/stream-width.txt"
+        done
+        if HS_ISSUERS=2 HS_STREAM=0 "$out/sparse_test" read ok > "$out/stream-serial.txt" 2>&1; then exit 1; fi
+        grep -q 'stage=HS_ISSUERS ' "$out/stream-serial.txt"
+        if HS_ISSUERS=2 "$out/sparse_peer_test" write issuer_mismatch > "$out/stream-issuers.txt" 2>&1; then exit 1; fi
+        grep -q 'stage=sync ' "$out/stream-issuers.txt"
+        HS_ROWS=128 HS_STEPS=128 "$out/sparse_test" read held > "$out/stream-held.txt"
+        grep -Eq '"slot_stalls":[1-9]' "$out/stream-held.txt"
+        HS_ROWS=8192 HS_GAP=584 HS_PATTERN=2 HS_BURST=2 HS_STEPS=3 HS_DEPTH=256 HS_CHAIN=32 \
+            "$out/sparse_test" read rolling > "$out/stream-gap.txt"
+        grep -Fq '"wrs":25344,"posts":792,"bytes":42608640,"useful_bytes":28704768' "$out/stream-gap.txt"
+        for item in old_replay:completion stream_future:completion stream_duplicate:completion \
+                    no_replay:content final_guard:guard no_postflight:content; do
+            log="$out/stream-${item%:*}.txt"
+            if "$out/sparse_test" read "${item%:*}" > "$log" 2>&1; then exit 1; fi
+            grep -q "stage=${item#*:} " "$log"
+            if grep -q '^SPARSE_RESULT ' "$log"; then exit 1; fi
+        done
+        for item in HS_REPLAY=0 HS_BURST=1; do
+            if env "$item" "$out/sparse_test" read ok > "$out/stream-shape.txt" 2>&1; then exit 1; fi
+            grep -q 'stage=stream ' "$out/stream-shape.txt"
+        done
+        if "$out/sparse_peer_test" write stream_mismatch > "$out/stream-mismatch.txt" 2>&1; then exit 1; fi
+        grep -q 'stage=sync ' "$out/stream-mismatch.txt"
+    )
+    echo 'Sparse feedback passed (full, replay and stream, single, 2/4/8 SQ and 1/2 issuers, bad shapes, completion faults, paired READ and WRITE)'
 )
 read -r -a extra <<< "${TAIL_CFLAGS:-}"
 read -r -a link <<< "${TAIL_LDFLAGS:--L/usr/lib64/urma}"
@@ -184,7 +283,8 @@ read -r -a link <<< "${TAIL_LDFLAGS:--L/usr/lib64/urma}"
 resources="$out/sparse_resources.c"
 # Private send JFC per Jetty. The shared segment carries one batch split across all SQs.
 sed -e '316,318d' -e '355,363d' -e '773,774c\
-    ctx->buf_len = ctx->buf_size * PERFTEST_BUF_NUM;' \
+    extern uint64_t sparse_registered_bytes(uint64_t);\
+    ctx->buf_len = sparse_registered_bytes(ctx->buf_size * PERFTEST_BUF_NUM);' \
     -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfs_sge/cfg->sge_num + !!cfg->use_bonding > ctx->dev_attr.dev_cap.max_jfs_sge/' \
     -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfr_sge/1u + !!cfg->use_bonding > ctx->dev_attr.dev_cap.max_jfr_sge/' \
     -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfs_rsge/1u > ctx->dev_attr.dev_cap.max_jfs_rsge/' \
@@ -194,11 +294,14 @@ sed -e '316,318d' -e '355,363d' -e '773,774c\
     "$pt/perftest_resources.c" > "$resources"
 grep -q 'bonding_level = .*getenv("HS_LEVEL")' "$resources"
 if grep -Fq 'ctx->jfc_s[i] = ctx->jfc_s[0]' "$resources"; then exit 1; fi
-grep -Fq 'ctx->buf_len = ctx->buf_size * PERFTEST_BUF_NUM;' "$resources"
+grep -Fq 'ctx->buf_len = sparse_registered_bytes(ctx->buf_size * PERFTEST_BUF_NUM);' "$resources"
 sha256sum "$resources"
 for probe in urma_tail_probe urma_sparse_probe; do
     source_file="$pt/perftest_resources.c"
-    if [[ "$probe" == urma_sparse_probe ]]; then source_file="$resources"; fi
+    if [[ "$probe" == urma_sparse_probe ]]; then
+        source_file="$resources"
+        extra+=("${provider_opts[@]}")
+    fi
     "${CC:-cc}" "${opts[@]}" "${extra[@]}" -DUB_ARCH_ARM64 -march=armv8-a+crc "${inc[@]}" \
         "$here/$probe.c" "$pt"/perftest_{parameters,communication}.c "$source_file" \
         "${link[@]}" -l:liburma.so.0 -l:liburma_common.so.0 -pthread -ldl -lm -lrt -o "$out/$probe"
