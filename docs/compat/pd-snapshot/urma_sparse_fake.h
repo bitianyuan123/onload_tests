@@ -1,38 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 // RAM transport with LIFO completions for the B089 sparse transfer probe.
-static unsigned char local_buf[32 << 20], peer_buf[32 << 20];
+static unsigned char local_buf[256 << 20], peer_buf[256 << 20];
 static const char *fault;
-static urma_cr_t cq[MAX_ROWS];
-static unsigned used;
+typedef struct {
+    urma_jfc_t jfc;
+    unsigned used;
+    urma_cr_t cq[15000];
+} fake_cq;
+static fake_cq queues[MAX_SQ];
+static urma_target_jetty_t targets[MAX_SQ];
 
 static size_t fake_setup(int argc, char **argv, perftest_context_t *c, shape *s)
 {
-    static urma_jetty_t jetty;
-    static urma_jetty_t *j = &jetty;
-    static urma_jfc_t *q;
+    static urma_jetty_t jets[MAX_SQ], *j[MAX_SQ];
+    static urma_jfc_t *q[MAX_SQ];
     static urma_target_seg_t *seg;
-    static urma_target_jetty_t *target;
+    static urma_target_jetty_t *target[MAX_SQ];
     static urma_seg_t remote;
     static void *p = local_buf;
     if (argc != 3) fail("arguments", 0, 0);
     fault = argv[2];
     s->write = !strcmp(argv[1], "write");
     s->steps = 8;
-    s->chain = option("HS_CHAIN", 16, 1, 32);
+    s->chain = option("HS_CHAIN", 16, 1, MAX_CHAIN);
+    s->jettys = option("HS_JETTYS", 1, 1, MAX_SQ);
+    s->jfc = s->jfs = s->depth / s->jettys;
+    for (unsigned i = 0; i < s->jettys; ++i) {
+        j[i] = &jets[i];
+        j[i]->jetty_id.id = i + 1;
+        q[i] = &queues[i].jfc;
+        q[i]->jfc_cfg.depth = s->jfc;
+        j[i]->jetty_cfg.jfs_cfg.jfc = q[i];
+        target[i] = &targets[i];
+    }
     remote.ubva.va = (uintptr_t)peer_buf;
     c->remote_seg = &remote;
     c->local_buf = &p;
-    c->jetty = &j;
-    c->jfc_s = &q;
-    c->import_tjetty = &target;
+    c->jetty = j;
+    c->jfc_s = q;
+    c->import_tjetty = target;
     c->local_tseg = c->import_tseg = &seg;
-    c->buf_len = remote.len = sizeof(peer_buf);
-    return sizeof(peer_buf);
+    c->buf_len = remote.len = s->pattern ? sizeof(peer_buf) : 32 << 20;
+    return c->buf_len;
 }
 
 static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_wr_t **bad)
 {
+    unsigned rank = jetty->jetty_id.id - 1;
+    fake_cq *q = &queues[rank];
     for (unsigned k = 0; w; ++k, w = w->next) {
+        if (w->tjetty != &targets[rank]) fail("wrong_target", 0, rank);
         if (k == 3 && !strcmp(fault, "partial")) {
             *bad = w;
             return URMA_EINVAL;
@@ -50,13 +67,15 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
             off += many[i].len;
         }
         if (one->len != off) fail("sg_bytes", 0, k);
-        if (!strcmp(fault, "guard") && !(uint32_t)w->user_ctx)
+        if (!rank && !strcmp(fault, "guard") && !(uint32_t)w->user_ctx)
             ((unsigned char *)(uintptr_t)w->rw.dst.sge[0].addr)[-1] ^= 1;
-        if (used == MAX_ROWS) fail("queue_overflow", 0, k);
-        urma_cr_t *cr = cq + used++;
-        cr->user_ctx = w->user_ctx - (!strcmp(fault, "old") ? UINT64_C(1) << 32 : 0);
+        if (q->used >= q->jfc.jfc_cfg.depth) fail("queue_overflow", 0, k);
+        urma_cr_t *cr = q->cq + q->used++;
+        cr->user_ctx = w->user_ctx - (!strcmp(fault, "old") ? (uint64_t)MAX_SQ << 32 : 0);
+        if (rank == 1 && !strcmp(fault, "cross")) cr->user_ctx -= UINT64_C(1) << 32;
         if (!strcmp(fault, "duplicate")) cr->user_ctx &= ~UINT64_C(1);
-        cr->local_id = jetty->jetty_id.id;
+        cr->local_id = jetty->jetty_id.id + (!strcmp(fault, "foreign") ? 1 : 0);
+        cr->flag.bs.s_r = !strcmp(fault, "receive");
         cr->flag.bs.jetty = 1;
         cr->status = strcmp(fault, "error") ? URMA_CR_SUCCESS : URMA_CR_LOC_ACCESS_ERR;
     }
@@ -65,8 +84,9 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
 
 static int poll_cq(urma_jfc_t *queue, int n, urma_cr_t *cr)
 {
-    (void)queue;
+    fake_cq *q = (fake_cq *)queue;
+    if (!strcmp(fault, "poll")) return -1;
     int k = 0;
-    while (used && k < n) cr[k++] = cq[--used];
+    while (q->used && k < n) cr[k++] = q->cq[--q->used];
     return k;
 }

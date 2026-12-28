@@ -37,16 +37,51 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
-    unset HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH
-    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -DSPARSE_FAKE "$here/urma_sparse_probe.c" -o "$out/sparse_test"
+    unset HS_JETTYS HS_CPUS HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH HS_REQUESTS HS_PAGES
+    unset HS_BURST HS_POLL HS_STEPS HS_REUSE HS_GAP HS_WINDOWS HS_TRACE HS_PATTERN HS_START_NS HS_TRIAL HS_PROVIDER_PERF
+    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread -DSPARSE_FAKE "$here/urma_sparse_probe.c" -o "$out/sparse_test"
     "$out/sparse_test" read ok
+    if HS_PROVIDER_PERF=1 "$out/sparse_test" read ok >"$out/no-provider.txt" 2>&1; then exit 1; fi
+    grep -q 'stage=provider_perf_start ' "$out/no-provider.txt"
     HS_ROWS=1 HS_BYTES=434496 "$out/sparse_test" read ok
     HS_ROWS=24 HS_BYTES=18104 "$out/sparse_test" read ok
     HS_SPLIT=1 HS_DEPTH=65 HS_ROWS=745 "$out/sparse_test" read ok
     HS_ROWS=8192 HS_BYTES=656 HS_CHAIN=32 HS_DEPTH=2048 "$out/sparse_test" read ok
     HS_ROWS=256 HS_BYTES=1968 HS_SCATTER=0 "$out/sparse_test" read ok
     HS_GROUP=13 HS_ROWS=745 "$out/sparse_test" write ok
-    for item in partial:partial error:status missing:content guard:guard old:completion duplicate:completion; do
+    HS_PATTERN=1 HS_REQUESTS=4 HS_ROWS=256 HS_PAGES=128 HS_POLL=1 HS_BURST=4 \
+        "$out/sparse_test" read ok
+    HS_PATTERN=2 HS_REQUESTS=4 HS_ROWS=256 HS_PAGES=128 HS_POLL=64 HS_BURST=4 HS_DEPTH=512 \
+        HS_CHAIN=128 HS_TRACE=1 HS_REUSE=1 HS_SPLIT=1 "$out/sparse_test" read ok
+    HS_PATTERN=2 HS_ROWS=8192 HS_STEPS=2 HS_DEPTH=512 HS_BURST=2 HS_POLL=32 HS_TRACE=1 \
+        HS_WINDOWS=1 HS_CHAIN=32 HS_GAP=584 "$out/sparse_test" read ok > "$out/sparse-gap.txt"
+    grep -q '"bytes":28405760,"useful_bytes":19136512,"wrs":16896,"completed":16896,"cqes":16896,"posts":528,' "$out/sparse-gap.txt"
+    test "$(grep -c '^SPARSE_WINDOW ' "$out/sparse-gap.txt")" = 2
+    HS_PATTERN=2 HS_ROWS=8192 HS_GROUP=13 HS_BURST=2 HS_DEPTH=511 HS_CHAIN=256 HS_STEPS=1 \
+        "$out/sparse_test" write ok
+    for sq in 2 4 8; do
+        for op in read write; do
+            group=1 split=1
+            if [[ $op == write ]]; then group=13 split=0; fi
+            HS_JETTYS=$sq HS_ROWS=745 HS_BURST=3 HS_DEPTH=128 HS_CHAIN=4 HS_GROUP=$group HS_SPLIT=$split \
+                HS_STEPS=3 HS_POLL=5 HS_TRACE=1 HS_WINDOWS=1 "$out/sparse_test" "$op" ok >"$out/pool-$op-$sq.txt"
+            grep -Fq "\"jettys\":$sq,\"lane_depth\":$((128/sq))," "$out/pool-$op-$sq.txt"
+            test "$(grep -c '^SPARSE_WINDOW ' "$out/pool-$op-$sq.txt")" = 3
+        done
+    done
+    HS_JETTYS=4 HS_ROWS=8192 HS_BURST=2 HS_DEPTH=256 HS_CHAIN=32 HS_PATTERN=2 HS_GAP=584 HS_STEPS=2 \
+        HS_REUSE=1 HS_POLL=64 "$out/sparse_test" read ok > "$out/pool-gap.txt"
+    grep -Fq '"lane_wrs":[4224,4224,4224,4224],"lane_posts":[132,132,132,132]' "$out/pool-gap.txt"
+    for item in HS_JETTYS=3:HS_JETTYS HS_DEPTH=63:shards HS_ROWS=16:shards HS_CPUS=0,0:HS_CPUS; do
+        if env HS_JETTYS=2 "${item%:*}" "$out/sparse_test" read ok > "$out/pool-invalid.txt" 2>&1; then exit 1; fi
+        grep -q "stage=${item#*:} " "$out/pool-invalid.txt"
+    done
+    for item in cross:completion old:completion duplicate:completion partial:partial foreign:completion missing:content; do
+        if HS_JETTYS=4 HS_BURST=2 "$out/sparse_test" read "${item%:*}" > "$out/pool-${item%:*}.txt" 2>&1; then exit 1; fi
+        grep -q "stage=${item#*:} " "$out/pool-${item%:*}.txt"
+    done
+    for item in partial:partial error:status missing:content guard:guard old:completion duplicate:completion \
+                receive:completion foreign:completion poll:poll; do
         fault=${item%:*}
         if "$out/sparse_test" read "$fault" > "$out/sparse-$fault.txt" 2>&1; then
             echo "missed sparse case: $fault" >&2
@@ -56,19 +91,44 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
     done
     if HS_GROUP=2 "$out/sparse_test" read ok > "$out/illegal-read.txt" 2>&1; then exit 1; fi
     grep -q 'stage=shape ' "$out/illegal-read.txt"
-    echo 'Sparse feedback passed (7 shapes, 7 negative cases)'
+    if HS_PATTERN=2 HS_GAP=584 HS_ROWS=8192 "$out/sparse_test" write ok > "$out/illegal-gap.txt" 2>&1; then exit 1; fi
+    grep -q 'stage=shape ' "$out/illegal-gap.txt"
+    if HS_ROWS=65536 HS_BURST=8 "$out/sparse_test" read ok > "$out/overflow.txt" 2>&1; then exit 1; fi
+    grep -q 'stage=shape ' "$out/overflow.txt"
+    if HS_START_NS=1 "$out/sparse_test" read ok > "$out/expired.txt" 2>&1; then exit 1; fi
+    grep -q 'stage=start_time ' "$out/expired.txt"
+    "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread "$here/urma_sparse_peer_test.c" -o "$out/sparse_peer_test"
+    for op in read write; do
+        HS_TRIAL=4294967295 "$out/sparse_peer_test" "$op" ok > "$out/peer-$op.txt"
+        test "$(grep -c '"trial":4294967295' "$out/peer-$op.txt")" = 2
+        HS_JETTYS=4 HS_CHAIN=4 "$out/sparse_peer_test" "$op" ok > "$out/pool-peer-$op.txt"
+        test "$(grep -c '"jettys":4' "$out/pool-peer-$op.txt")" = 2
+    done
+    for item in mismatch:sync missing:content; do
+        if "$out/sparse_peer_test" write "${item%:*}" > "$out/peer-${item%:*}.txt" 2>&1; then exit 1; fi
+        grep -q "stage=${item#*:} " "$out/peer-${item%:*}.txt"
+        if grep -q SPARSE_RESULT "$out/peer-${item%:*}.txt"; then exit 1; fi
+    done
+    echo 'Sparse feedback passed (single and 2/4/8 SQ, bad shapes, completion faults, paired READ and WRITE)'
 )
 read -r -a extra <<< "${TAIL_CFLAGS:-}"
 read -r -a link <<< "${TAIL_LDFLAGS:--L/usr/lib64/urma}"
 # The hash-pinned perftest sizes local, remote and receive vectors identically.
 # The sparse probe always addresses one remote range and posts no receives.
 resources="$out/sparse_resources.c"
-sed -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfs_sge/cfg->sge_num + !!cfg->use_bonding > ctx->dev_attr.dev_cap.max_jfs_sge/' \
+# Private send JFC per Jetty. The shared segment carries one batch split across all SQs.
+sed -e '316,318d' -e '355,363d' -e '773,774c\
+    ctx->buf_len = ctx->buf_size * PERFTEST_BUF_NUM;' \
+    -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfs_sge/cfg->sge_num + !!cfg->use_bonding > ctx->dev_attr.dev_cap.max_jfs_sge/' \
     -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfr_sge/1u + !!cfg->use_bonding > ctx->dev_attr.dev_cap.max_jfr_sge/' \
     -e 's/cfg->sge_num > ctx->dev_attr.dev_cap.max_jfs_rsge/1u > ctx->dev_attr.dev_cap.max_jfs_rsge/' \
     -e 's/jfs_cfg->max_rsge = cfg->sge_num;/jfs_cfg->max_rsge = 1;/' \
     -e 's/jfr_cfg->max_sge = cfg->sge_num;/jfr_cfg->max_sge = 1;/' \
+    -e 's/\.bonding_level = cfg->single_path ?/.bonding_level = (cfg->single_path || (getenv("HS_LEVEL") \&\& !strcmp(getenv("HS_LEVEL"), "port"))) ?/' \
     "$pt/perftest_resources.c" > "$resources"
+grep -q 'bonding_level = .*getenv("HS_LEVEL")' "$resources"
+if grep -Fq 'ctx->jfc_s[i] = ctx->jfc_s[0]' "$resources"; then exit 1; fi
+grep -Fq 'ctx->buf_len = ctx->buf_size * PERFTEST_BUF_NUM;' "$resources"
 sha256sum "$resources"
 for probe in urma_tail_probe urma_sparse_probe; do
     source_file="$pt/perftest_resources.c"

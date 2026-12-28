@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BW5　从 URMA 调用到物理发送队列</title>
+<style>*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#f5f7f9;color:#203242;font:16px/1.74 system-ui,"Noto Sans CJK SC",sans-serif}header{background:#0c2f42;color:white;padding:32px max(5vw,24px)}header div{max-width:1460px;margin:auto}header strong{font-size:clamp(22px,3vw,33px);letter-spacing:-.5px}header small{color:#8fd7cc;display:block;font-size:14px;letter-spacing:1.4px}
+main{display:grid;grid-template-columns:236px minmax(0,1fr);gap:28px;max-width:1520px;margin:0 auto;padding:24px}
+article{min-width:0}nav{align-self:start;position:sticky;top:10px;max-height:96vh;overflow:auto;padding:6px}nav a{display:block;margin:5px 0 6px 9px;color:#41576e;font-size:14px}.section{font-weight:700;color:#006557;font-size:16px;margin:18px 0 6px}
+section{background:white;padding:clamp(16px,3vw,40px);border:1px solid #dbe4e8;border-radius:10px;margin:0 0 26px}a{color:#04638a;text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.5;color:#0c405a}h1{font-size:26px;margin:0 0 16px}h2{font-size:22px;margin:32px 0 12px;border-top:1px solid #d8e5e9;padding-top:19px}h3{font-size:18px;margin-top:25px;color:#00675c}li{margin:9px 0}p,li,td{overflow-wrap:anywhere}.table,.diagram,pre{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;min-width:630px}th{background:#e5f1f4;color:#214860}td,th{vertical-align:top;padding:10px 11px;text-align:left;border:1px solid #d9e5e9}td:first-child{font-weight:550;min-width:112px}tbody tr:nth-child(even){background:#f7fafb}code{font: .9em/1.6 ui-monospace,monospace;background:#edf3f6;color:#124964;padding:1px 4px;border-radius:4px}pre{background:#143244;color:white;padding:16px;border-radius:6px}pre code{color:inherit;background:none;padding:0}
+figure{margin:18px 0;border:1px solid #d7e4e7;border-radius:8px;padding:12px}figcaption{font-weight:650;color:#285671;margin-bottom:14px}button{color:#10648e;float:right;border:1px solid #c8dfe9;background:#f1f7f9;padding:5px 10px;border-radius:5px;cursor:pointer}.diagram img{display:block;max-width:100%;height:auto;margin:auto}.wide img{max-width:none;margin:0}
+@media(max-width:850px){main{display:block;padding:10px}nav{position:static;max-height:none;display:flex;flex-wrap:wrap;gap:14px}nav a:not(.section){display:none}nav .section{margin:0 0 10px}h1{font-size:22px}body{font-size:15px}}
+@media print{nav,button{display:none}main{display:block;padding:0}header{color:#123;background:white}section{border:0;padding:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#112;background:#f5f7fa}.table{overflow:visible}table{min-width:0;font-size:10px}tr,figure{break-inside:avoid}.diagram img{max-height:78vh;max-width:100%;object-fit:contain}}
+body{font-family:"Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}h1,h2,h3,td,li,p{word-break:normal;overflow-wrap:anywhere}h1{letter-spacing:-.4px}header{padding:24px max(4vw,20px)}header small{letter-spacing:1px}
+nav a{padding:3px 7px;margin:3px 0;border-left:2px solid transparent;line-height:1.55}.section{margin:7px 0}
+nav a.active{color:#075348;background:#deeee9;border-color:#198879;border-radius:2px}
+nav .sub a{font-size:13px;padding:3px 8px 3px 16px}
+nav .sub{display:none}nav .active+.sub{display:block}
+h3{color:#076459}.table{margin:12px 0 19px}pre{font-size:15px}pre code{white-space:pre}code{font-family:"DejaVu Sans Mono",monospace}
+td{font-size:14px;line-height:1.72}tr:hover td{background:#eef7f6}table{min-width:700px}th{white-space:normal}
+figure{border-radius:6px}figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}
+figure img{cursor:zoom-in}button{white-space:nowrap;font:inherit;font-size:13px;float:none}button:hover{background:#dceef6}
+.diagram{max-height:none}.diagram img{min-width:min(680px,100%);max-height:none}.diagram img.narrow{min-width:0}
+dialog{border:0;border-radius:8px;width:97vw;max-width:97vw;height:94vh;max-height:94vh;overflow:hidden;padding:0;background:white}dialog::backdrop{background:#0b2237bf}
+dialog>div:first-child{height:54px;display:flex;align-items:center;justify-content:space-between;background:#eaf3f8;padding:10px 20px;gap:12px;font-size:14px}#canvas{overflow:auto;height:calc(100% - 54px);padding:12px}#canvas img{display:block;margin:auto;max-width:none}
+.summary{border-left:4px solid #398477;padding:1px 18px;background:#f1f8f6;border-radius:4px;margin:14px 0 24px}
+#compare{margin:12px 0;padding:18px 20px;border:1px solid #d1e4e3;background:#f8fcfc;border-radius:6px;font-size:14px}
+#compare select{font:inherit;border:1px solid #c6d7e1;border-radius:4px;color:#113a55;background:white;padding:5px}
+#bars{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px 14px;margin-top:14px}
+.bar{height:15px;display:flex;overflow:hidden;background:#e5edf2;border-radius:2px}
+.gather{background:#197f80}.old{background:#ce7930}.verify{background:#7965a7}
+.legend span{display:inline-block;margin-right:18px}.legend span:before{content:"";display:inline-block;width:12px;height:12px;border-radius:2px;background:var(--swatch);margin-right:6px}
+#detail{font-variant-numeric:tabular-nums;color:#254560}
+@media(max-width:850px){nav .active+.sub{display:none}.section{font-size:14px}nav{gap:3px 8px}nav .section{margin:0}header small{font-size:12px}#bars{grid-template-columns:72px 1fr;gap:5px}#compare{padding:12px}.diagram img{min-width:0}table{min-width:640px}figure{padding:8px}figcaption{font-size:13px}pre{font-size:13px}}
+@media print{dialog,#compare{display:none}.diagram{max-height:none}section{break-before:page}section:first-of-type{break-before:auto}pre code{white-space:pre-wrap}td{font-size:10px}thead{display:table-header-group}}
+
+#history{padding:18px;border:1px solid #d1e4e3;border-radius:6px;font-size:14px}
+#history select{font:inherit;max-width:100%;border:1px solid #c6d7e1;border-radius:4px;background:white;padding:5px}
+#history .legend{margin:10px 0}#history p{margin-bottom:0;color:#45617a}
+#pairs{display:grid;align-items:center;grid-template-columns:110px 1fr 154px;gap:9px 14px;font-variant-numeric:tabular-nums}
+#pairs span:nth-child(3n){text-align:right}
+.series0,.series1{height:9px;border-radius:0 2px 2px 0;background:#197f80}
+.series1{margin-top:3px;background:#547ca4}
+@media(max-width:640px){#pairs{grid-template-columns:82px 1fr 98px;font-size:11px;gap:10px 4px}#history{padding:9px}}
+@media print{#history{display:none}}
+nav .group{font-size:12px;font-weight:600;color:#687b87;letter-spacing:1.6px;padding:12px 7px 4px;border-top:1px solid #d6e2e6;margin:10px 0 4px}
+nav .group:first-child{border:0;margin-top:0;padding-top:0}
+nav .section{font-size:15px;margin:3px 0}
+.lead{font-size:17px;color:#173e4c}
+a.next{display:block;border-top:1px solid #d9e5e9;padding:14px 0 0;margin:26px 0 0;text-align:right;font-size:15px;font-weight:650}
+.stacklinks{display:flex;flex-wrap:wrap;gap:4px 24px;padding:12px 14px;font-size:14px;background:#eef5f7;border-left:3px solid #398477}
+pre{line-height:1.7}pre code{font-size:13px;font-family:"DejaVu Sans Mono",monospace}
+#decode pre,#transport pre,#directory pre,#prefix-rpc pre,#write-rpc pre{color:#15384b;background:#f5f9fa;border:1px solid #d9e5e9}
+@media(min-width:851px){nav{scrollbar-width:thin}nav .sub a{line-height:1.55}nav a.section{padding:5px 7px}}
+@media(max-width:850px){nav .group{display:none}nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px}nav .section{font-size:13px;font-weight:550;margin:0;padding:4px}section .lead{font-size:16px}}
+@media print{a.next,.stacklinks{display:none}}
+
+#trace128{margin:18px 0;border:1px solid #bfd7dd;background:#f7fbfc;border-radius:10px;padding:16px}
+#trace128 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#trace128 label{color:#11465a;font-weight:650;white-space:nowrap}
+#trace128 input{accent-color:#086b67;flex:1 1 195px;min-width:110px}
+#trace128 button{border:1px solid #b1ced1;color:#18535a;background:#fff;padding:4px 8px;border-radius:5px;font:inherit;font-size:13px;cursor:pointer}
+#trace128 button[aria-pressed=true]{background:#155960;color:white}
+#trace128 .table{background:white}
+#trace128 td,#trace128 th{font-size:14px;min-width:0;text-align:right;padding:6px 8px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#trace128 td:nth-child(2){font-weight:650}
+#trace128 .fetchrow td:nth-child(2){color:#995019}
+#trace128 .hitrow td:nth-child(2){color:#076556}
+#trace128 p{margin:10px 0;font-size:15px}
+#trace128 small{color:#47636a;display:block;margin-top:9px;line-height:1.6}
+@media(max-width:600px){#trace128{padding:10px}#trace128 .controls{gap:5px}}
+@media print{#trace128 .controls input,#trace128 .controls button{display:none}}
+</style></head>
+<body><header><div><small>DataSystem 原生 READ　 /　 B089 与主线</small>
+<strong>HiSparse × DataSystem</strong></div></header>
+<main><nav aria-label="章节"><a class="section" href="#bw5-provider-0">1　先确认实际执行的版本</a><a class="section" href="#bw5-provider-1">2　一次提交在什么地方拆开</a><a class="section" href="#bw5-provider-2">3　WR、WQEBB、门铃和完成通知</a><a class="section" href="#bw5-provider-3">4　B089 的 urma_perftest 对照</a><a class="section" href="#bw5-provider-4">5　何种观察能区分软件开销和设备时间</a></nav><article><section id="bw5-provider"><h1>BW5　从 URMA 调用到物理发送队列</h1>
+<p><strong>14.22 M WR/s 不能归为 UDMA 上限。</strong> BW4 复核里的这一数字来自 BW2 合并间隙后的直读，平均每 WR 约 1681 B。同一历史归档的 584 B 精确直读已经达到 20.72 M WR/s。BW4 八进程测的是 A Worker 代理。尚未用同样的请求流分离提交线程、bond provider、UDMA provider 和硬件。</p>
+<p>本章给出源码证据、对照配置和判据。下文的计算是描述符成本模型，命令是待执行实验。现场数据才能确定收益。</p>
+<h2 id="bw5-provider-0">1　先确认实际执行的版本</h2>
+<ul>
+<li>UMDK 使用 <code>src-openeuler/umdk@a3326ec4de8f</code> 的 B089 发行源码（25.12.0，应用 198 个发行补丁）。用户态路径相对 <code>src/urma/</code>，未使用未打补丁的同名目录或 <code>*.orig</code>。</li>
+<li>内核参照历史配套 <code>openEuler/kernel@1c4ae507d1ee</code>。内核路径相对 <code>drivers/ub/urma/hw/udma/</code>。该提交用来解释接口，不代表新现场已运行该版本。</li>
+<li>A、B 两端分别记录内核发行号、软件包版本、固件版本、实际映射的 core、bond、UDMA 动态库和测试程序的 build ID。provider 可能延迟加载，须在建立上下文后查测试进程的 <code>/proc/&lt;pid&gt;/maps</code> 再用 <code>readelf -n</code> 核对。仅查 <code>ldd</code> 或本地头文件不足以确认路径。归档仅保留别名、版本、build ID 和能力值。</li>
+</ul>
+<h2 id="bw5-provider-1">2　一次提交在什么地方拆开</h2>
+<p>下图以普通 Jetty 单边 READ 为例，括号内是成功且无重试时每条长 L 的应用链预计到达下层的调用数。物理端口的选择还取决于底层多路径配置。</p>
+<pre><code class="language-text">                         urma_post_jetty_send_wr(jetty, head, &amp;bad_wr)
+                                      |
+              +-----------------------+-------------------------+
+              | raw UDMA                                        | bondp_post_jetty_send_wr
+              |                                     +-----------+------------+
+              |                                     | STANDALONE             | BALANCE / ACTIVE_BACKUP
+              |                                     | schedule_send(head)    | for wr in chain
+              |                                     | copy_jfs_wr × L        |   schedule_send(wr)
+              |                                     | rebuild next           |   copy_jfs_wr(next=NULL)
+              |                                     | comp_post_send(1)      |   comp_post_send(1) × L
+              |                                     +-----------+------------+
+              |                                                 | urma_post_jetty_send_wr(child, ...)
+              +------------------ udma_u_post_jetty_send_wr &lt;---+
+                                          |
+                                 udma_u_post_sq_wr
+                             for wr: udma_u_post_one_wr
+                             dmb st → DSQE / SQ DB / defer
+                                          |
+                             udma_u_poll_jfc → urma_cr_t[]
+                              bondp_poll_jfc (bond only)
+</code></pre>
+<div class="table"><table>
+<thead>
+<tr>
+<th>路径</th>
+<th>代码</th>
+<th>对吞吐的影响</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>core 分发</td>
+<td><code>lib/urma/core/urma_dp_api.c:250–265,360–376</code></td>
+<td>根据 JFC 或 Jetty 取得 provider ops。bond 会再次调用 core，按 API 符号计数会把父调用与子调用混在一起</td>
+</tr>
+<tr>
+<td>STANDALONE</td>
+<td><code>lib/urma/bond/bondp_types.h:30–31,303–306</code>，<code>bondp_datapath.c:233–287,358–388</code></td>
+<td>只在这个模式走 no-store。按首 WR 选一次路径，使用线程局部 WR、SGE 数组转换整链，再提交一次。数组长 300，但自增后检查 <code>index &gt;= 299</code>，本函数最多放行 298 条。不要把这个边界推广为所有 SQ 的上限</td>
+</tr>
+<tr>
+<td>BALANCE、ACTIVE_BACKUP</td>
+<td><code>bondp_datapath.c:80–94,289–388</code>，<code>bondp_datapath_convert.c:46–94</code></td>
+<td>每 WR 取得 <code>send_lock</code>，在 <code>send_wr_lock</code> 下分配表项。深拷贝两个 SGE 列表时会调用 malloc、memcpy，复制的是描述符。每个 WR 单独映射目标和段并向子队列提交。应用一次 post 32 条可能产生 32 次底层 post</td>
+</tr>
+<tr>
+<td>选路</td>
+<td><code>bondp_datapath_schedule.c:24–146,177–201</code></td>
+<td>BALANCE 在有效候选中选择在途 <code>sqe_cnt</code> 最少的路径，同值随机。计量单位是请求数，不能保证按字节均衡。ACTIVE_BACKUP 优先取有效主路径。候选还受可用的源、目标配对及设备提示限制</td>
+</tr>
+<tr>
+<td>完成及重发</td>
+<td><code>bondp_datapath.c:768–873,996–1053</code></td>
+<td>轮转查询子 JFC，用物理 CR 找回表项，恢复虚拟 user_ctx，扣减计数并释放描述符、引用和表项。故障转移可能重发且暂不向上交付该 CR</td>
+</tr>
+</tbody>
+</table>
+</div><p><strong>最有判别力的对照</strong>是相同 CTP、相同页分布、相同总在途上限与 CPU 预算下，依次测裸设备、同一路径 STANDALONE、BALANCE、应用显式使用多个裸设备。统计 <code>物理 post 次数 / 应用 post 次数</code> 和 <code>成功 WR 数 / 物理 post 次数</code>。把 L 从 1 增至 32 后，前者如从 1 变为 32 且后者仍为 1，说明批量被拆开。还要看 cycles/WR、物理口增量、队列空闲、吞吐随独立提交核数的变化，才能估算这部分开销对整体的影响。</p>
+<p>应用分片、多个 Jetty、虚拟 bond 设备、活跃子设备、物理链路是不同层级。端口证据至少需要同一窗口内两端逐口收发字节、包数、错误与重试、空闲背景和拓扑映射。B→A 载荷看 B TX 与 A RX，另记反向请求及响应。不可将两端相加，也不可用两端的一个逻辑聚合计数复原四个物理口。仅有 IODIE 计数就把结论停在 IODIE。</p>
+<h2 id="bw5-provider-2">3　WR、WQEBB、门铃和完成通知</h2>
+<h3>3.1　584 B 离散行如何编码</h3>
+<p><code>hw/udma/udma_u_jfs.c:379–429,513–611</code> 中，普通 WRITE 遍历本地 <code>wr-&gt;rw.src.sge[]</code>，远端地址和段取自 <code>dst.sge[0]</code>。READ 遍历本地 <code>dst.sge[]</code>，远端地址和段取自 <code>src.sge[0]</code>。因此在这个 provider 上，一条 READ 可以把连续的远端行分散写入多个本地目的地。离散远端源要拆 WR、改变存储布局，或由源侧发起多本地源 WRITE。不能把多远端 SGE 传给该实现并假设它会逐段处理。</p>
+<p>WQEBB 是 SQ 的基本存储块。<code>udma_u_common.h:27,37</code> 和 <code>udma_u_jfs.h:81–88</code> 定义 64 B 块、16 B SGE 和普通 48 B 控制段。正长度、非 inline、普通 READ/WRITE 的每 WR 占用为 <code>ceil((48 + 16 × 本地非空 SGE 数) / 64)</code>。下表假定连续源行已按 584 B 存放，WRITE 目的窗口按到达顺序紧凑排列，每 WR 均产生完成记录。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>8 行有效载荷 4672 B</th>
+<th style="text-align:right">WR</th>
+<th style="text-align:right">每 WR 的本地 SGE</th>
+<th style="text-align:right">总 WQEBB</th>
+<th style="text-align:right">预计正常 CR</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>逐行 READ 到紧凑槽</td>
+<td style="text-align:right">8</td>
+<td style="text-align:right">1</td>
+<td style="text-align:right">8</td>
+<td style="text-align:right">8</td>
+</tr>
+<tr>
+<td>逐行 READ 分散到 576 B 和 8 B 两个平面</td>
+<td style="text-align:right">8</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">16</td>
+<td style="text-align:right">8</td>
+</tr>
+<tr>
+<td>B 端每 4 行聚合 WRITE</td>
+<td style="text-align:right">2</td>
+<td style="text-align:right">4</td>
+<td style="text-align:right">4</td>
+<td style="text-align:right">2</td>
+</tr>
+<tr>
+<td>B 端每 8 行聚合 WRITE</td>
+<td style="text-align:right">1</td>
+<td style="text-align:right">8</td>
+<td style="text-align:right">3</td>
+<td style="text-align:right">1</td>
+</tr>
+</tbody>
+</table>
+</div><p>这解释了为什么行紧凑后减少 WR 不一定等比例减少 SQ 流量。多源 WRITE 的 8 行示例只在实际设备、SQ 和段约束允许时成立。源端须知道请求范围、目的授权和顺序。分别比较预置计划的纯数据面与包含请求通知、源端查表、完成可见性、目的重排、消费及回收的完整路径。后者才可以和直接 READ 做方案选择。</p>
+<p><code>udma_u_jfs.c:192–215,765–824</code> 按深度及每项块数预留 SQ，预留计算以 <code>MAX_SQE_BB_NUM=4</code> 为界，接近满队列时按操作重新估算。普通 READ 还限制本地 SGE 数不超过 6 和 SQ 配置上限。按 <code>urma_query_device</code> 的 <code>max_jfs_depth/max_jfs_sge/max_jfs_rsge</code>、实际建队参数及操作类型取允许交集，先测 1、2、4、8 个 WRITE 源。不要凭 SGE 数组大小假定支持 16 或 32 个源，也不要将 WR 链长、深度、在途 WR 与 BB 数混用。内核能力来自 <code>udma_main.c:125,138–139</code>。</p>
+<h3>3.2　提交与轮询</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>代码及边界</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>生成 SQE</td>
+<td><code>hw/udma/udma_u_jetty.c:462–475</code> → <code>udma_u_jfs.c:827–945</code>。每条物理链进入一次 <code>udma_u_post_sq_wr</code>，加一次可选自旋锁。每 WR 检查操作、信用及 SGE，编码并按块登记 user_ctx，按块推进 PI</td>
+</tr>
+<tr>
+<td>通知设备</td>
+<td>已接收前缀非空时执行 <code>dmb st</code>。若 DB 暂停，设置 <code>need_ring_db</code>。否则仅接收一条、占一块、支持 DWQE 且 <code>pi-ci==1</code> 时调用 <code>udma_write_dsqe</code>，其余调用 <code>udma_update_sq_db</code>。见 <code>udma_u_jfs.c:368–377,890–939</code>、<code>udma_u_jfs.h:129–133</code>、<code>udma_u_common.h:272–273</code></td>
+</tr>
+<tr>
+<td>完成解析</td>
+<td><code>udma_u_jfc.c:632–665,692–769</code> 检查 owner 位，执行 <code>dmb ld</code> 后解析 CQE。发送完成依 entry_idx 找回 user_ctx 并推进 CI，flush 有独立状态。一次物理 poll 最多取 cr_cnt 个，取到记录才更新一次 sw_db。空轮询、非空轮询、返回 CR 数、解析错误分别计数</td>
+</tr>
+<tr>
+<td>驱动参与</td>
+<td>内核 <code>udma_jfs.c:187–234</code> 建立队列缓冲，<code>udma_ctx.c:186–225,326–350</code> 负责映射，<code>udma_dfx.c:386,503,548,746</code> 提供资源查询。稳态 busy poll 与 post 可以完全在用户态执行。只跟踪系统调用会漏掉 SQE 构建、内存屏障、门铃和 CQE 解析</td>
+</tr>
+</tbody>
+</table>
+</div><p>post 失败时已接受的前缀可能已经通知设备。原生路径用 <code>bad_wr</code> 定位首个失败项，保留已接收项的源和目的引用直到完成。bond 子路径的内部 WR 指针未必能在调用方数组中定位。归属不明时隔离整批，排空或完成可证明的撤销后再复用。单次 post 返回、超时或首个错误都不能作为释放窗口的依据。</p>
+<p><code>lock_free</code> 对 SQ 和 CQ 分开设置，见 <code>udma_u_jfs.c:192–196,917–943</code>、<code>udma_u_jfc.c:76–77,751–766</code>。仅在每个 SQ 有唯一提交者、每个 JFC 有唯一消费者，并且重试、健康检查、取消和退出不引入第二个并发访问者时对相应队列启用。多个 SQ 共用一个 CQ 时须单独核实消费权。开关不消除 bond 的两把锁，也不能替代设备屏障。</p>
+<h3>3.3　四种容易混淆的聚合</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>操作</th>
+<th>可直接减少</th>
+<th>仍需验证</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>WR 链 <code>next</code></td>
+<td>应用 post 次数</td>
+<td>provider 是否保留物理链、实际 SQ DB 与直接写次数</td>
+</tr>
+<tr>
+<td><code>urma_poll_jfc(jfc, cr_cnt, cr)</code> 批量取回</td>
+<td>非空 poll 次数、软件 CI 更新</td>
+<td>仍可能每 WR 一条 CQE，空轮询开销单列</td>
+</tr>
+<tr>
+<td><code>flag.bs.complete_enable</code>，perftest 的 <code>-Q</code></td>
+<td>请求生成正常完成记录的频率</td>
+<td>同 SQ 顺序、静默项错误、flush、前缀接收、回收及超时语义</td>
+</tr>
+<tr>
+<td><code>moderate_count/moderate_period</code></td>
+<td>配置 JFC 合并阈值和周期</td>
+<td><code>lib/urma/core/include/urma_types.h:439–440</code> 中周期为 µs，内核 <code>udma_jfc.c:1011–1111</code> 检查并把配置写进 JFC 上下文。是否减少中断、改变 CQE 到达时间或改善 busy poll 必须分别测量</td>
+</tr>
+</tbody>
+</table>
+</div><p>B089 BALANCE 与 ACTIVE_BACKUP <strong>保持每 WR 通知</strong>。正常完成按 WR 回收，跨 SQ 也不存在单一虚拟链尾覆盖所有子队列的证明。裸设备的稀疏通知只作隔离实验，详见完成顺序审计。任何性能样本都要验证正确性，不能以吞吐提升替代静默失败检查。</p>
+<h2 id="bw5-provider-3">4　B089 的 urma_perftest 对照</h2>
+<p>实际 CLI 来自 <code>tools/urma_perftest/perftest_parameters.c:63–145,481–589,891–903</code>。先在两端核实安装的 <code>urma_perftest read_bw -h</code> 和 <code>urma_perftest write_bw -h</code>，比对解析后的配置与两端库版本。以下为 Bash 模板，双方的 DEV、EID_IDX 分别取本端值，PORT 为同一空闲控制端口。先启动不带 <code>-S</code> 的服务端，随后在另一台机器启动发起端。两项测试分开运行。</p>
+<pre><code class="language-bash"># 两端分别设置 DEV、EID_IDX、PORT，发起端另设对端的控制地址
+args=(-d "$DEV" --eid_idx "$EID_IDX" -P "$PORT" -p 0 -s 584
+      -n 1048576 -J 1 -T 512 -C 4096 -l 32 -Q 1 -N --sge_num 1)
+path_args=()                               # 裸设备 RTP
+# path_args=(--ctp)                        # 裸设备支持 CTP 时另测
+# path_args=(--ctp --aggr_mode balance)   # DEV 也要切到对应 bonding 设备
+
+# READ 数据 B → A
+# B
+urma_perftest read_bw "${args[@]}" "${path_args[@]}"
+# A
+urma_perftest read_bw "${args[@]}" "${path_args[@]}" -S "$B_CONTROL"
+
+# WRITE 数据仍为 B → A，交换发起者
+# A
+urma_perftest write_bw "${args[@]}" "${path_args[@]}"
+# B
+urma_perftest write_bw "${args[@]}" "${path_args[@]}" -S "$A_CONTROL"
+</code></pre>
+<ul>
+<li><code>-P</code> 是控制端口，<code>-p 0</code> 选 RM，<code>-p 1</code> 选 RC，UM 只支持 SEND。保持单向，不传 <code>-B</code>。<code>perftest_run_test.c:3004–3055</code> 中无 <code>-S</code> 的一端做单向同步，发起端给出带宽。<code>-N</code> 关闭 peak 计算。1048576 条只适合探测，正式对照延长样本并验证稳态。</li>
+<li><code>-T</code> 是 JFS 深度，<code>-C</code> 为 JFC 深度，<code>-l</code> 为每次 post 的链长，<code>-J</code> 为 Jetty 数。常规带宽循环在同一线程遍历 Jetty，不能把 <code>-J 8</code> 写成八线程。<code>-L</code> 同时影响发送和完成队列。见 <code>perftest_run_test.c:1729–1769</code>、<code>perftest_resources.c:347,418,507,538</code>。多线程要由专用程序显式创建并核实亲和性。</li>
+<li><code>perftest_parameters.h:30–37,52–56,67–68</code> 定义默认 T=128、Q=100，CLI 的 T 上限 15000。显式设 <code>-Q 1</code>，避免把默认稀疏通知带入实验。按固定次数测长链要求 <code>n % l == 0</code>、<code>l &lt;= T</code>、<code>l % Q == 0</code>、<code>T &lt;= C × Q</code>，见 <code>perftest_parameters.c:1093–1109,1138–1163,1272–1279</code>。还要检查所有 Jetty 的总量。BW 共用发送 JFC，脚本要求 J × T ≤ C × Q。即使参数合法仍须检查设备上限和实际建队结果。</li>
+<li><code>perftest_run_test.c:718–739,1812–1848</code> 给链上每第 Q 项设置 complete_enable，并按 Q 推进计数。该算法不能验证每条 READ 的数据、静默错误和引用回收。切换 <code>-e</code> 进入 JFCE 事件路径也要另列。</li>
+<li><code>perftest_resources.c:183–216,231–247,507–528</code> 根据 RTP 或 CTP 能力选择优先级。在名称匹配 <code>bonding</code> 的设备上用 <code>BONDP_USER_CTL_SET_BONDING_MODE</code>，<code>--aggr_mode</code> 支持 <code>standalone</code>、<code>active_backup</code>、<code>balance</code>。默认按 IODIE，<code>--single_path</code> 用 PORT 且清除 multi_path。帮助声明它与 <code>--aggr_mode</code> 互斥，分开测试。<code>perftest_parameters.c:1034–1057</code> 对匹配 <code>bonding_dev</code> 的设备在非 single_path 下要求 <code>--ctp</code>。<code>-z/--use_bonding</code> 只增加预留 SGE，不能代替设备选择和模式设置。记录控制调用结果、模式读回能力及真实流量。没有可用的同协议裸设备对照时，明确保留 CTP/RTP 混杂因素。</li>
+<li><code>--sge_num</code> 对两端配置相同数量，受本地及远端 SGE 上限和整除规则约束。每 WR 等分连续地址，小消息按页内规律步进，见 <code>perftest_resources.c:82–95</code>、<code>perftest_parameters.c:1362</code>、<code>perftest_run_test.c:742–844</code>。它不产生真实离散源，也无法模拟 <code>576+8</code> 或只在源端做多 SGE。后两者要用显式构造地址并校验目的内容的原生程序。</li>
+<li><code>perftest_run_test.c:37,2513–2529</code> 和 <code>perftest_parameters.h:96–99</code> 显示输出虽标 MB/sec，实际除数为 2²⁰。统一按 <code>GB/s = BW_average × 1048576 / 10^9</code> 换算，单向 584 B 时交叉检查 <code>GB/s ≈ MsgRate[Mpps] × 0.584</code>。Mpps 表示逻辑消息率，不能作为物理包数、CR 或门铃数。多进程分别跑出的最大值不能相加。</li>
+</ul>
+<h2 id="bw5-provider-4">5　何种观察能区分软件开销和设备时间</h2>
+<h3>5.1　受控埋点</h3>
+<p>B089 源码自带进程内分层计时器，定义见 <code>lib/urma/core/include/urma_perf.h:17,56–70</code>、<code>urma_perf.c:169–216,239–295,327–399</code>。BW5 的原生探针已接入这三个 API。用 bw5_native.py 的 --provider-perf 在签发端预热后开始计数，最终确认后停止，保持热路径默认关闭。原始表与解析后分层计数都在现场。先确认动态库导出三个 API 并与头文件匹配。它们作用于<strong>调用进程</strong>，不能从外部启动另一个工具去读取目标进程。该版本 perftest 没有调用这些 API 的命令行开关。</p>
+<pre><code class="language-c">/* 只放在独立诊断版中，控制线程在工作线程静止时切换。 */
+char report[8192];
+uint32_t length = sizeof(report);
+if (urma_start_perf() != URMA_SUCCESS) return -1;
+/* 启动已预热的固定窗口，等待所有线程停止提交并排空完成。 */
+if (urma_stop_perf() != URMA_SUCCESS) return -1;
+if (urma_get_perf_info(report, &amp;length) != URMA_SUCCESS) return -1;
+/* report 是以 NUL 结尾的统计文本。 */
+</code></pre>
+<p><code>urma_private.h:72–103</code> 的 UDMA 计时跳过外层 bond 设备。bond 插件自己记录 <code>BOND_JETTY_POST_SEND</code> 和 <code>BOND_POLL_JFC</code>，它们包含子调用时间。底层 <code>UB_JETTY_POST_SEND</code> 和 <code>UB_POLL_JFC</code> 统计实际进入子 provider 的 API 调用。输出按类型聚合样本数、均值、最小、最大及直方图估计的分位数。每次 start 会重置记录，使用单调时钟且线程槽上限为 128。注意线程初次登记、预热遗漏和埋点本身的开销。</p>
+<p>在独立进程、固定目标 Jetty、没有其他访问的窗口中，比较以下计数。若混有其他业务或失败重发，需按测试线程、设备和队列分组，在 provider 入口另记每链已接受数量。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>值</th>
+<th>解释</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>UB_JETTY_POST_SEND.samples / BOND_JETTY_POST_SEND.samples</code></td>
+<td>每次虚拟提交触发多少次子提交，失败和重试单列</td>
+</tr>
+<tr>
+<td><code>UB_POLL_JFC.samples / BOND_POLL_JFC.samples</code></td>
+<td>平均每次虚拟 poll 探测多少子 JFC。还需记空 poll 和每次成功取回的 CR 数</td>
+</tr>
+<tr>
+<td><code>calls × avg_ns / accepted_WR</code></td>
+<td>各层累计调用墙钟成本摊到 WR，含锁等待和被抢占。上、下层有包含关系，不能相加</td>
+</tr>
+<tr>
+<td><code>post_enter → sq_db → first_CR → last_CR → consumer_ready</code></td>
+<td>使用同一端单调时钟，关联 batch、SQ 和 WR 序号。首尾 CR 间隔反映完成分散程度。并发 poll 时首条 CR 可能早于 post 返回</td>
+</tr>
+</tbody>
+</table>
+</div><p>只有在一一匹配、同一线程且窗口完整时，才可用父调用总时间减对应子调用总时间估算外层自耗时。直接相减两组 p99 没有这种含义。物理门铃数还需在 <code>udma_update_sq_db</code>、<code>udma_write_dsqe</code> 和延迟补敲位置分别计数。采用每线程独立缓存行的累加器，窗口结束再汇总。观察到的门铃分支执行次数仍不同于总线事务计数。</p>
+<h3>5.2　CPU 与操作系统证据</h3>
+<ol>
+<li><strong>无探针基线</strong>。固定 NUMA、核、频率策略、注册段、页大小、随机种子和总在途量。对比同线程 post/poll、独立 poller、不同 SQ 拆分。记录 A、B 两端每线程 CPU 秒、migration、错误、吞吐和 p99。仅比较同样热度与授权条件的结果。</li>
+<li><strong>perf</strong>。用 <code>perf stat</code> 分组看 task-clock、cycles、instructions、cache-references、cache-misses、context-switches、cpu-migrations、page-faults，核验 PMU 支持和运行比例。分母用成功 WR、有效行和有效字节。用 <code>perf record -F 199 -g -p "$PID"</code>、<code>perf report --stdio</code>、<code>perf annotate --stdio</code> 检查 SQ 编码、内存屏障、<code>copy_jfs_wr</code>、<code>schedule_send</code>、malloc/free、spin、<code>udma_u_poll_jfc</code> 与解析热点。按 D、A Worker、B Worker 分开统计。动态库剥离或内联时用同 build ID 的符号文件和反汇编确认。</li>
+<li><strong>BPF 与 ftrace</strong>。先核对实际挂载符号。对公开入口 <code>urma_post_jetty_send_wr</code>、<code>urma_poll_jfc</code> 按 TID 和嵌套深度匹配 entry/return，避免 bond 递归覆盖时间戳。按返回值区分空 poll、有效 CR 和错误。配合 <code>sched_wakeup</code>、<code>sched_switch</code>、IRQ/softirq、futex、ioctl 的时序，分离运行队列等待、阻塞和在核运行。高频 uprobes 只跑短诊断窗，优先低频采样或源码计数，前后重放无探针基线。</li>
+<li><strong>Arm SPE</strong>。以现场 <code>perf list</code> 和内核开放事件为准，观察 CPU 访问 SQ、CQ、描述符、跨核共享计数的加载延迟和数据源。按线程、指令与 NUMA 对比，公开结果去除地址。CPU cache miss 和 CPU dTLB 不能证明设备 TLB miss。若比较 4 KiB、2 MiB、1 GiB 页，分别核实真实映射、注册范围、NUMA 与设备侧计数。缺少设备计数只能报告映射方式和性能的关联。</li>
+<li><strong>对齐长尾</strong>。按本机同一时钟保留慢窗口及其相邻正常窗口的提交、排空、调度切片和计数增量。两端若未经时钟同步校验，仅按窗口 ID 关联两端局部耗时。不要把平均 CPU 开销解释为某个 p99 的主因。</li>
+</ol>
+<h3>5.3　归因边界</h3>
+<div class="table"><table>
+<thead>
+<tr>
+<th>对照结果</th>
+<th>可以支持的判断</th>
+<th>还需排除</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>同一轨迹下，原生直读快于 DS Client，Client 快于 A 代理</td>
+<td>上层计划、授权、队列或本地 RPC 存在可测增量</td>
+<td>工作集、burst、提交核、CQ 数、源段分布、实际在途量不同</td>
+</tr>
+<tr>
+<td>BALANCE 下每 WR 一次子 post，描述符分配和锁占比高，显式多设备分流明显更快</td>
+<td>软件 bond 是当前配置的重要限制</td>
+<td>选路覆盖、协议和 NUMA 不同，故障转移能力不同</td>
+</tr>
+<tr>
+<td>裸设备随独立发起核数继续扩展，CPU cycles/WR 高或 SQ 常空</td>
+<td>提交、回收或调度不足</td>
+<td>仅加线程但仍争同一 SQ、同一远端热点或共享 poller</td>
+</tr>
+<tr>
+<td>充分供给后，584 B 进入平台，增大连续消息字节仍提高 GB/s</td>
+<td>当前路径存在每操作固定成本或并行度上限</td>
+<td>软件、设备、远端内存和链路均可能限制，仍需更多证据</td>
+</tr>
+<tr>
+<td>所有可用端口持续有载荷、设备忙或队列占用计数趋饱和，换核、换 provider 配置、增深及增加独立队列都无增益</td>
+<td>可以限定为当前拓扑、版本、消息形状和资源预算下的实测平台</td>
+<td>归到某个硬件单元还需要对应 UDMA、互联和内存控制器计数或厂商诊断</td>
+</tr>
+</tbody>
+</table>
+</div><p>从 SQ 门铃到 CPU 看到完成之间还包含排队、远端取数、互联、完成写回、等待下一次 poll、锁和调度。仅有 CPU 埋点不能分解这段时间。没有设备侧证据时，应给出已排除的因素、未排除的因素和可重放的条件，保留对硬件极限的判断。</p>
+</section></article></main>
+<dialog aria-label="放大示意图"><div><strong></strong><button type="button">关闭</button></div><div id="canvas"></div></dialog>
+<script>const links = [...document.querySelectorAll("nav a.section")]
+const sections = links.map(link => document.getElementById(link.hash.slice(1)))
+let active
+function track() {
+  const current = sections.filter(section => section.getBoundingClientRect().top <= 95).pop() || sections[0]
+  if (current === active) return
+  active = current
+  links.forEach(link => link.classList.toggle("active", link.hash === "#" + current.id))
+}
+addEventListener("scroll", track, {passive: true})
+track()
+
+const viewer = document.querySelector("dialog")
+for (const fig of document.querySelectorAll("figure")) {
+  const open = () => {
+    const img = fig.querySelector("img")
+    viewer.querySelector("strong").textContent = img.alt
+    const copy = img.cloneNode()
+    copy.width = Math.max(700, +img.getAttribute("width"))
+    const pane = document.querySelector("#canvas")
+    pane.replaceChildren(copy)
+    viewer.showModal()
+    pane.scrollTo(0, 0)
+  }
+  fig.querySelector("button").onclick = open
+  fig.querySelector("img").onclick = open
+}
+viewer.querySelector("button").onclick = () => viewer.close()
+
+const pick = document.querySelector("#step")
+function update() {
+  const rows = observations.filter(row => row.step === +pick.value)
+  const calls = document.querySelector("#scope-calls")
+  calls.replaceChildren()
+  for (const row of rows) {
+    for (const [name, [api, detail]] of [["vLLM",row.vllm],["SGLang",row.sglang]]) {
+      const tr = calls.insertRow()
+      for (const value of [name, row.tail_budget ? "1 MiB" : "关闭", api, detail]) {
+        tr.insertCell().textContent = value
+      }
+    }
+  }
+  const scale = Math.max(...rows.map(row => row.payload + row.verify_bytes))
+  const bars = document.querySelector("#bars")
+  bars.replaceChildren()
+  for (const row of rows) {
+    const label = document.createElement("span")
+    label.textContent = row.tail_budget ? "1 MiB 尾页" : "无尾页"
+    const box = document.createElement("div")
+    const bar = document.createElement("div")
+    bar.className = "bar"
+    for (const [name, value] of [["gather",row.payload-row.base],["old",row.base],["verify",row.verify_bytes]]) {
+      const part = document.createElement("span")
+      part.className = name
+      part.style.width = 100*value/scale+"%"
+      bar.append(part)
+    }
+    box.append(bar, document.createTextNode(row.calls+" 次区间调用 · "+row.sizes+" B，另取回校验 "+row.verify_bytes+" B"))
+    bars.append(label,box)
+  }
+  document.querySelector("#detail").textContent = "两个请求合计 "+rows[0].misses+" 条缺行，新增 "+rows[0].append+" 行。条长仅比较本步的请求字节，不代表时间或物理链路流量。"
+}
+if (pick) {
+  pick.onchange = update
+  update()
+}
+
+const hs = [...document.querySelectorAll("#performance table")].find(table => table.querySelector("th").textContent === "驻留与路径")
+if (hs) {
+  const chart = document.createElement("div")
+  chart.id = "history"
+  chart.innerHTML = '<label>HS-110 · 4 请求 × 12 步　<select aria-label="比较指标"><option value="1">整批服务时间（µs）</option><option value="2">含校验生命周期（ms）</option></select></label><div class="legend"><span style="--swatch:#197f80">第 1 轮</span><span style="--swatch:#547ca4">第 2 轮</span></div><div id="pairs"></div><p>各指标独立缩放。旧版 Lab 现场结果，仅用于比较同轮数据。</p>'
+  hs.parentElement.before(chart)
+  const select = chart.querySelector("select")
+  const target = document.querySelector("#pairs")
+  function plot() {
+    const series = [...hs.tBodies[0].rows].map(row => ({
+      arm: row.cells[0].querySelector("code").textContent,
+      values: row.cells[+select.value].textContent.replaceAll(",", "").split("/").map(Number)
+    }))
+    const limit = Math.max(...series.flatMap(row => row.values))
+    target.replaceChildren()
+    for (const {arm, values} of series) {
+      const label = document.createElement("span")
+      label.textContent = arm
+      const bars = document.createElement("div")
+      for (const [i, value] of values.entries()) {
+        const bar = document.createElement("div")
+        bar.className = "series" + i
+        bar.style.width = (100 * value / limit) + "%"
+        bars.append(bar)
+      }
+      const numbers = document.createElement("span")
+      numbers.textContent = values.map(v=>v.toFixed(+select.value)).join(" / ")
+      target.append(label,bars,numbers)
+    }
+  }
+  select.onchange = plot
+  plot()
+}
+</script></body></html>

@@ -1,0 +1,389 @@
+"""Run one endpoint of a B089 sparse or perftest experiment. Credentials and addresses stay local."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+from urma_topology import perftest
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def arguments(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config", type=Path, required=True, help="local JSON with paths, cpus and optional bind/peer")
+    p.add_argument("--side", choices=("A", "B"), required=True)
+    p.add_argument("--binary", type=Path, required=True)
+    p.add_argument("--tool", choices=("sparse", "perftest"), default="sparse")
+    p.add_argument("--paths", required=True, help="comma-separated local aliases, one independent process per item")
+    p.add_argument("--op", choices=("read", "write"), default="read")
+    p.add_argument("--route", choices=("ctp", "rtp", "standalone", "iodie", "port"), default="ctp")
+    p.add_argument("--out", type=Path)
+    p.add_argument("--plan-only", action="store_true")
+    p.add_argument("--lock-free", action="store_true")
+    p.add_argument("--split", action="store_true")
+    p.add_argument("--provider-perf", action="store_true")
+    p.add_argument("--trace", action="store_true")
+    p.add_argument("--reuse", action="store_true")
+    p.add_argument("--pattern", choices=("sorted", "input", "strided", "packed"), default="sorted")
+    for key, default in (("rows", 8192), ("bytes", 584), ("requests", 1), ("pages", 2048),
+                         ("steps", 64), ("burst", 1), ("group", 1), ("gap", 0), ("depth", 512),
+                         ("chain", 32), ("jfs", 1024), ("jfc", 4096), ("poll", 16), ("min-active", 1),
+                         ("cq-mod", 1), ("jettys", 1), ("iterations", 1048576), ("port", 0),
+                         ("start", 0), ("trial", 0), ("timeout", 240), ("pool", 109051904)):
+        p.add_argument("--" + key, type=int, default=default)
+    return p.parse_args(argv)
+
+
+def thread_count(args):
+    return args.jettys if args.tool == "sparse" and args.side == ("A" if args.op == "read" else "B") else 1
+
+
+def prepare(args, cfg):
+    aliases = args.paths.split(",")
+    ncpu = thread_count(args)
+    cpus = cfg["cpus"][:len(aliases) * ncpu]
+    check(1 <= len(aliases) <= 16 and len(cpus) == len(set(cpus)) == len(aliases)*ncpu,
+          "one distinct CPU per issuer thread and receiver stream")
+    check(all(type(n) is int and n >= 0 for n in cpus), "invalid CPU")
+    check(0 <= args.trial < 2**32, "invalid trial ID")
+    check(1024 <= args.port <= 65536 - len(aliases) and 1 <= args.timeout <= 3600, "control port or timeout")
+    check(1 <= args.chain <= 256 and args.chain <= args.jfs <= 15000 and args.jfs <= args.jfc <= 65536,
+          "chain or queue depth")
+    check(args.jfs % args.chain == 0, "JFS must be a chain multiple to avoid perftest rounding")
+    check(64 <= args.bytes <= 2**21 and 1 <= args.min_active <= 20, "unsupported payload or active count")
+    issuer = args.side == ("A" if args.op == "read" else "B")
+    if issuer and not args.plan_only:
+        check(isinstance(cfg.get("peer"), str) and cfg["peer"], "issuer needs peer")
+    bond = args.route in ("iodie", "port", "standalone")
+    check(args.route in ("iodie", "port") or args.min_active == 1, "multiple members require balance")
+    sge = max(args.group, 1 + args.split)
+    pattern = {"sorted": 2, "input": 1, "strided": 0, "packed": 0}[args.pattern]
+    if args.tool == "sparse":
+        check(args.cq_mod == 1 and args.jettys in (1, 2, 4, 8), "sparse requires Q=1 and J=1/2/4/8")
+        check(args.jettys == 1 or len(aliases) == 1, "vary threads and process count independently")
+        check(args.chain <= args.depth <= min(15000, args.jfs*args.jettys) and 1 <= args.poll <= 64, "sparse depth or poll")
+        check(1 <= args.steps <= 4096 and 1 <= args.burst <= 64 and 1 <= args.rows <= 65536
+              and args.burst * args.rows <= 262144, "window shape")
+        check(1 <= args.group <= 13 and (args.group == 1 or args.op == "write")
+              and (not args.split or args.op == "read" and args.bytes == 584), "invalid SGE direction")
+        check(args.gap == 0 or (args.gap == 584 and pattern == 2 and args.op == "read" and not args.split
+              and (args.requests, args.pages, args.rows) == (1, 2048, 8192)), "gap requires sorted BW4 large READ")
+        check(1 <= args.requests <= 64 and args.rows % args.requests == 0 and 64 <= args.pages <= 4096
+              and args.pages & (args.pages - 1) == 0, "logical shape")
+        check(0 < args.pool <= 2**28 and args.pool % sge == 0, "perftest pool size / SGE")
+        wrs = 4224 if args.gap else math.ceil(args.rows / args.group)
+        check(args.depth % args.jettys == 0 and args.depth >= args.chain * args.jettys
+              and math.ceil(wrs/args.chain) >= args.jettys, "insufficient in-flight capacity or chains per lane")
+        series_bytes = (args.rows + (3968 if args.gap else 0)) * args.bytes * args.burst
+        check(series_bytes + 128 * args.burst <= args.pool, "receive window larger than pool")
+        if pattern:
+            check(args.bytes == 584 and args.rows <= args.requests * args.pages * 64
+                  and args.requests * args.pages * 64 * args.bytes <= args.pool, "BW4 working set exceeds pool")
+        else:
+            stride = args.bytes if args.pattern == "packed" else (args.bytes + 63) // 64 * 64
+            check(args.requests == 1 and (1 << (args.rows - 1).bit_length()) * stride <= args.pool,
+                  "synthetic probe needs one request and enough power-of-two slots")
+        check(not issuer or len(aliases) == 1 or args.start, "concurrent issuers need a future --start Unix second")
+    else:
+        check(len(aliases) == 1 and args.group == 1 and not (args.split or args.gap or args.trace or args.provider_perf or args.reuse)
+              and not args.start and args.burst == 1, "perftest is one unverified reference per run")
+        check(1 <= args.jettys <= 16 and args.jfs <= args.iterations <= 100000000
+              and args.iterations % args.chain == 0, "perftest iterations or Jettys")
+        check(args.jettys * args.jfs <= args.jfc * args.cq_mod, "shared perftest JFC too small")
+        check(args.cq_mod == 1 or (not bond and args.cq_mod == args.chain and args.bytes == 584),
+              "moderation control only on independent raw 584 B streams")
+        check(not bond or args.route in ("iodie", "standalone") and args.min_active == 1, "stock balance does not select PORT level")
+    streams = []
+    for index, name in enumerate(aliases):
+        affinity = ",".join(map(str, cpus[index*ncpu:(index+1)*ncpu]))
+        check(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,19}", name), "use short non-sensitive path aliases")
+        dev, eid = cfg["paths"][name]
+        check(re.fullmatch(r"bonding_dev_[a-zA-Z0-9_]+" if bond else r"udma[a-zA-Z0-9_]+", dev)
+              and type(eid) is int and 0 <= eid <= 65535, "local device/EID incompatible with route")
+        route = ["--ctp", "--aggr_mode", bond_mode(args)] if bond else ["--single_path"]
+        if args.route == "ctp":
+            route.append("--ctp")
+        env = {}
+        size, iterations = args.bytes, args.iterations
+        if args.tool == "sparse":
+            size = args.pool
+            iterations = math.ceil(max(4096, args.jfs) / args.chain) * args.chain
+            env = dict(TRIAL=args.trial, ROWS=args.rows, BYTES=args.bytes, REQUESTS=args.requests, PAGES=args.pages, PATTERN=pattern,
+                       SCATTER=int(args.pattern != "packed"), STEPS=args.steps, GROUP=args.group, GAP=args.gap,
+                       SPLIT=int(args.split), DEPTH=args.depth, POLL=args.poll, TRACE=int(args.trace),
+                       BURST=args.burst, REUSE=int(args.reuse), WINDOWS=1)
+            env["JETTYS"] = args.jettys
+            if issuer and args.jettys > 1:
+                env["CPUS"] = affinity
+            if not pattern:
+                del env["PAGES"]
+            if issuer and args.provider_perf:
+                env["PROVIDER_PERF"] = 1
+            if issuer and args.start:
+                env["START_NS"] = args.start * 10**9
+            if bond:
+                env.update(LEVEL=bond_level(args), MIN_ACTIVE=args.min_active)
+        cmd = ["taskset", "-c", affinity, str(args.binary.resolve()), args.op + "_bw", "-d", dev,
+               "--eid_idx", eid, "-s", size, "-n", iterations, "-p", 0, "-l", args.chain, "-Q", args.cq_mod,
+               "-J", args.jettys, "-T", args.jfs, "-C", args.jfc, "--sge_num", sge, "-P", args.port + index, *route]
+        if args.tool == "perftest":
+            cmd.append("-N")
+        if args.lock_free:
+            cmd.append("-L")
+        if issuer:
+            cmd.extend(["-S", cfg.get("peer", "PEER")])
+        if cfg.get("bind"):
+            cmd.extend(["--bind_ip", cfg["bind"]])
+        streams.append((list(map(str, cmd)), {"HS_" + k: str(v) for k, v in env.items()}))
+    return issuer, streams
+
+
+def signature(args):
+    keys = ["trial", "tool", "op", "route", "paths", "chain", "jfs", "jfc", "jettys", "bytes", "cq_mod", "lock_free"]
+    if args.tool == "sparse":
+        keys += ["rows", "requests", "pages", "pattern", "burst", "steps", "depth", "poll", "gap", "group",
+                 "split", "reuse", "trace", "provider_perf", "min_active", "pool"]
+    else:
+        keys.append("iterations")
+    plan = {k: getattr(args, k) for k in keys}
+    if args.tool == "sparse" and args.pattern in ("packed", "strided"):
+        plan["pages"] = 0
+    return plan
+
+
+def bond_level(args):
+    return {"iodie": "iodie", "port": "port", "standalone": "iodie"}.get(args.route, "none")
+
+
+def bond_mode(args):
+    return {"iodie": "balance", "port": "balance", "standalone": "standalone"}.get(args.route, "none")
+
+
+def provider_stats(lines, args, result):
+    check(lines.count("SPARSE_PERF_BEGIN") == lines.count("SPARSE_PERF_END") == 1, "missing provider report")
+    rows = {}
+    for line in lines[lines.index("SPARSE_PERF_BEGIN")+1:lines.index("SPARSE_PERF_END")]:
+        columns = [f.strip() for f in line.split("|")]
+        name = columns[0]
+        if not name.startswith(("UB_", "BOND_")):
+            continue
+        check(len(columns) == 8 and name not in rows, "invalid provider entry")
+        row = dict(zip(("samples", "avg_ns", "min_ns", "max_ns", "p90_ns", "p99_ns", "p9999_ns"),
+                       map(int, columns[1:]), strict=True))
+        check(row["samples"] > 0 and row["min_ns"] <= row["avg_ns"] <= row["max_ns"], "bad provider counters")
+        rows[name] = row
+    required = ["UB_"] if bond_mode(args) == "none" else ["UB_", "BOND_"]
+    check(all(prefix+op in rows for prefix in required for op in ("JETTY_POST_SEND", "POLL_JFC")),
+          "missing provider layer, check installed UMDK instrumentation")
+    post = rows["UB_JETTY_POST_SEND"]["samples"]
+    top = required[-1]
+    return dict(records=rows, child_posts_per_post=post/result["posts"], wrs_per_child_post=result["wrs"]/post,
+                post_coverage=rows[top+"JETTY_POST_SEND"]["samples"]/result["posts"],
+                poll_coverage=rows[top+"POLL_JFC"]["samples"]/(result["polls"] + args.steps*args.jettys))
+
+
+def validate(args, text, issuer):
+    if args.tool == "perftest":
+        if not issuer:
+            return {}, []
+        data = perftest(text)
+        for field, value in (("jettys", args.jettys), ("depth", args.jfs), ("chain", args.chain),
+                             ("cq_mod", args.cq_mod), ("row_bytes", args.bytes),
+                             ("reported_iterations", args.iterations * args.jettys)):
+            check(data.get(field) == value, "perftest changed " + field)
+        return data, []
+    lines = text.splitlines()
+    check(lines.count("SPARSE_CLOSED") == 1 and not any("SPARSE_FAILURE" in l for l in lines),
+          "probe failed or did not close")
+    configs = [dict(i.split("=", 1) for i in l.split()[1:]) for l in lines if l.startswith("SPARSE_CONFIG ")]
+    check(len(configs) == 1, "missing actual queue configuration")
+    config = configs[0]
+    check(int(config["ctp"]) == (args.route != "rtp")
+          and int(config["multi_path"]) == (bond_mode(args) != "none")
+          and config["level"] == bond_level(args) and config["bond_mode"] == bond_mode(args),
+          "actual transport differs from requested route")
+    check(int(config["jfs"]) >= args.jfs and int(config["jfc"]) >= args.jfc
+          and int(config["max_sge"]) >= max(args.group, 1+args.split) and int(config["max_rsge"]) >= 1
+          and int(config["lock_free"]) == args.lock_free, "unexpected queue capabilities")
+    results = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_RESULT ")]
+    windows = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_WINDOW ")]
+    check(len(results) == int(issuer) and len(windows) == args.steps * issuer, "wrong role or missing windows")
+    if not issuer:
+        receivers = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_RECEIVER ")]
+        check(len(receivers) == 1 and receivers[0]["steps"] == args.steps and receivers[0]["verified"] is True
+              and receivers[0].get("trial", 0) == args.trial
+              and receivers[0]["role"] == ("source" if args.op == "read" else "destination")
+              and receivers[0]["bond_mode"] == bond_mode(args),
+              "missing peer completion")
+        peer = receivers[0]
+        check(peer["jettys"] == args.jettys and peer["level"] == bond_level(args), "peer level mismatch")
+        if peer["level"] != "none":
+            check(args.min_active <= peer["active_ports"] <= peer["enabled_ports"], "insufficient peer membership")
+        return peer, []
+    r = results[0]
+    check(r.get("verified") is True and r["backend"] == "urma", "mock or unverified result")
+    check(r.get("trial", 0) == args.trial, "wrong trial")
+    for field in ("op", "group", "rows", "chain", "depth", "steps", "burst", "split", "gap", "requests",
+                  "pages", "trace", "reuse"):
+        check(r[field] == signature(args)[field], "unexpected probe " + field)
+    check(r["pattern"] == {"sorted": 2, "input": 1, "strided": 0, "packed": 0}[args.pattern]
+          and r["scatter"] == (args.pattern != "packed") and r["poll_batch"] == args.poll
+          and r["row_bytes"] == args.bytes, "wrong access shape")
+    check(r["level"] == bond_level(args) and r["bond_mode"] == bond_mode(args), "balance level mismatch")
+    if r["level"] != "none":
+        check(args.min_active <= r["active_ports"] <= r["enabled_ports"], "insufficient bond membership")
+    check(args.depth <= args.jettys * min(r["jfs_depth"], r["jfc_depth"]) and 0 < r["peak"] <= args.depth, "queue limits")
+    check(r["lock_free"] == args.lock_free, "actual locking policy differs")
+    check(r["jfs_depth"] >= args.jfs and r["jfc_depth"] >= args.jfc, "queue depth reduced by provider")
+    check(r["verified_series_ns"] >= r["series_ns"] == r["end_monotonic_ns"] - r["begin_monotonic_ns"],
+          "inconsistent verified timing")
+    check(r["completed"] == r["cqes"] == r["wrs"], "missing completion")
+    check(r["jettys"] == args.jettys and r["lane_depth"] * args.jettys == args.depth, "wrong Jetty partition")
+    if args.jettys > 1:
+        for total in ("wrs", "posts"):
+            per_lane = r["lane_" + total]
+            check(len(per_lane) == args.jettys and min(per_lane) > 0 and sum(per_lane) == r[total],
+                  "one or more inactive Jettys")
+        check(0 < r["overlap_windows"] <= args.steps and 0 < r["all_lanes_ns"] <= r["active_ns"],
+              "no measured overlap on independent Jettys")
+    useful = args.rows * args.bytes * args.burst
+    wire = useful + (3968 * args.burst * 584 if args.gap else 0)
+    wrs = 4224 if args.gap else math.ceil(args.rows / args.group)
+    posts = math.ceil(wrs / args.chain)
+    batches = args.steps * args.burst
+    cuts = [i*posts//args.jettys for i in range(args.jettys+1)]
+    issued = [min(wrs, v*args.chain) for v in cuts]
+    for field, bounds in (("lane_posts", cuts), ("lane_wrs", issued)):
+        check(r[field] == [(b-a)*batches for a,b in zip(bounds, bounds[1:])], "uneven lane assignment")
+    check(r["overlap_windows"] == sum(w["all_lanes_ns"] > 0 for w in windows), "wrong lane overlap")
+    last = r["begin_monotonic_ns"]
+    for i, w in enumerate(windows):
+        check(w["index"] == i and w["start_ns"] >= last and w["elapsed_ns"] > 0, "invalid timing evidence")
+        check((w["useful_bytes"], w["bytes"], w["wrs"], w["posts"]) ==
+              (useful, wire, wrs * args.burst, posts * args.burst), "wrong window geometry")
+        check(0 <= w["all_lanes_ns"] <= w["elapsed_ns"] and 0 <= w["dispatch_ns"] <= w["elapsed_ns"]-w["all_lanes_ns"],
+              "invalid thread timing")
+        last = w["start_ns"] + w["elapsed_ns"]
+    check(last <= r["end_monotonic_ns"] and r["series_ns"] >= r["active_ns"], "inconsistent series clock")
+    for key in ("bytes", "useful_bytes", "wrs", "posts", "active_ns", "issuer_cpu_ns", "polls",
+                "empty_polls", "post_ns", "poll_ns", "reap_ns", "prepare_ns", "verify_ns", "sync_ns",
+                "all_lanes_ns", "dispatch_ns"):
+        check(sum(w["elapsed_ns" if key == "active_ns" else key] for w in windows) == r[key],
+              "window total mismatch for " + key)
+    ordered = sorted(w["elapsed_ns"] for w in windows)
+    for q in (50,99):
+        check(ordered[(len(ordered)*q-1)//100] == r[f"p{q}_ns"], "wrong percentiles")
+    if args.provider_perf:
+        r["provider"] = provider_stats(lines, args, r)
+    else:
+        check("SPARSE_PERF_BEGIN" not in lines, "unexpected instrumentation")
+    return r, windows
+
+
+def combined(records):
+    events = Counter()
+    totals = Counter()
+    flow_rates = []
+    durations = []
+    for result, windows in records:
+        for w in windows:
+            events[w["start_ns"]] += 1
+            events[w["start_ns"] + w["elapsed_ns"]] -= 1
+            durations.append(w["elapsed_ns"])
+        for field in ("wrs", "bytes", "useful_bytes", "posts", "polls", "empty_polls", "issuer_cpu_ns",
+                      "post_ns", "poll_ns", "reap_ns", "sync_ns", "prepare_ns", "verify_ns"):
+            totals[field] += result[field]
+        flow_rates.append(result["useful_bytes"] / result["series_ns"])
+    first = min(r["begin_monotonic_ns"] for r, _ in records)
+    last = max(r["end_monotonic_ns"] for r, _ in records)
+    histogram = [0] * (len(records) + 1)
+    active = 0
+    prev = first
+    for at, change in sorted(events.items()):
+        histogram[active] += at - prev
+        active += change
+        check(0 <= active <= len(records), "bad overlap")
+        prev = at
+    histogram[0] += last - prev
+    wall = last - first
+    busy = wall - histogram[0]
+    check(active == 0 and busy > 0 and sum(i*t for i,t in enumerate(histogram)) == sum(durations),
+          "invalid concurrent clock")
+    durations.sort()
+    checked = max(r["begin_monotonic_ns"] + r["verified_series_ns"] for r, _ in records) - first
+    return dict(streams=len(records), verified_ns=checked, verified_GBps=totals["useful_bytes"]/checked, series_ns=wall, active_union_ns=busy, streams_active_ns=histogram,
+                all_active_fraction=histogram[-1]/busy, duty=busy/wall, series_GBps=totals["useful_bytes"]/wall,
+                useful_GBps=totals["useful_bytes"]/busy, transfer_GBps=totals["bytes"]/busy,
+                million_wrs_per_second=totals["wrs"]*1000/busy, series_million_wrs_per_second=totals["wrs"]*1000/wall,
+                cpu_ns_per_wr=totals["issuer_cpu_ns"]/totals["wrs"], wrs_per_post=totals["wrs"]/totals["posts"],
+                window_p50_ns=durations[(len(durations)*50-1)//100], window_p99_ns=durations[(len(durations)*99-1)//100],
+                per_stream_series_GBps=flow_rates, totals=dict(totals))
+
+
+def run(args):
+    cfg = json.loads(args.config.read_text())
+    issuer, streams = prepare(args, cfg)
+    plan = signature(args)
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    common = dict(config=plan, shape_sha256=digest, side=args.side, issuer=issuer)
+    if args.plan_only:
+        return dict(**common, status="preview", flows=len(streams), pool_per_process=args.pool if
+                    args.tool == "sparse" else None, control_ports=[args.port, args.port + len(streams) - 1])
+    check(args.binary.is_file() and args.out, "need executable and fresh output directory")
+    check(set(cfg["cpus"][:len(streams)*thread_count(args)]) <= os.sched_getaffinity(0), "CPUs outside local affinity")
+    if issuer and args.start:
+        check(0 < args.start - time.time() < min(300, args.timeout - 5), "start must be in the future and within timeout")
+    args.out.mkdir(mode=0o700)
+    paths = []
+    procs = []
+    until = time.monotonic() + args.timeout
+    try:
+        for index, (command, overrides) in enumerate(streams):
+            paths.append(args.out / f"local-{index}.log")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HS_")}
+            with paths[-1].open("xb") as out:
+                procs.append(subprocess.Popen(command, env=env | overrides, stdout=out, stderr=subprocess.STDOUT))
+        print("local child PIDs", *(proc.pid for proc in procs), flush=True)
+        while any(p.poll() is None for p in procs):
+            check(all(p.returncode in (0, None) for p in procs), "failed stream, inspect local logs")
+            check(time.monotonic() < until, "experiment timed out")
+            time.sleep(0.05)
+        check(all(p.returncode == 0 for p in procs), "incomplete run")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+    records = [validate(args, path.read_text(errors="replace"), issuer) for path in paths]
+    report = dict(**common, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+                  status="local_complete", peer_confirmation_required=True, flows=len(records))
+    report["results"] = [item for item, _ in records]
+    if issuer:
+        if args.tool == "sparse":
+            report["aggregate"] = combined(records)
+            check(report["aggregate"]["all_active_fraction"] > 0, "streams never simultaneously active")
+        else:
+            report["content_verified"] = False
+    with (args.out / "summary.json").open("x") as out:
+        json.dump(report, out, separators=(",", ":"))
+    return report
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    print(json.dumps(run(arguments()), separators=(",", ":")))

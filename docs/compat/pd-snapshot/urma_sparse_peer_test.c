@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+// Exercise both roles, including the final visibility acknowledgement, without a URMA device.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define SPARSE_FAKE
+#define SPARSE_PEER
+#define main sparse_cli_main
+#include "urma_sparse_probe.c"
+#undef main
+
+int sync_time(int fd, char *tag)
+{
+    char buffer[128];
+    size_t n = strlen(tag);
+    return n > sizeof(buffer) || send(fd, tag, n, MSG_NOSIGNAL) != (ssize_t)n ||
+           recv(fd, buffer, n, MSG_WAITALL) != (ssize_t)n || memcmp(tag, buffer, n);
+}
+
+int main(int argc, char **argv)
+{
+    int fds[2], status;
+    size_t bytes = 32 << 20;
+    unsigned char *memory = mmap(NULL, 2 * bytes, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+    if (memory == MAP_FAILED || socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return 1;
+    shape s = { .rows = 256, .requests = 4, .pages = 128, .bytes = 584, .stride = 584, .slots = 32768,
+                .pattern = 2, .scatter = 1, .burst = 3, .poll = 32, .depth = 64, .level = "none", .wire_rows = 256 };
+    perftest_context_t ctx = {0};
+    fake_setup(argc, argv, &ctx, &s);
+    s.group = s.write ? 13 : 1;
+    s.nwr = (s.rows + s.group - 1) / s.group;
+    s.split = !s.write;
+    s.trial = option("HS_TRIAL", 0, 0, UINT32_MAX);
+    uint64_t start = tick(CLOCK_REALTIME) + 1000000000;
+    char ns[32];
+    snprintf(ns, sizeof(ns), "%" PRIu64, start);
+    if (s.write && !strcmp(fault, "ok") && setenv("HS_START_NS", ns, 1)) return 1;
+    pid_t child = fork();
+    if (child < 0) return 1;
+    alarm(10);
+    close(fds[child != 0]);
+    *ctx.local_buf = memory + (child ? 0 : bytes);
+    ctx.remote_seg[0].ubva.va = (uintptr_t)(memory + (child ? bytes : 0));
+    if (!child && !strcmp(fault, "mismatch")) ++s.trial;
+    negotiate(fds[child == 0], s);
+    run(&ctx, &s, fds[child == 0], child != 0);
+    close(fds[child == 0]);
+    if (child && (waitpid(child, &status, 0) != child || status != 0)) return 1;
+    return munmap(memory, 2 * bytes) != 0;
+}

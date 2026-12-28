@@ -285,6 +285,17 @@ def oracle(tasks):
     return {k: sum(t.spec.get(k, 0) for t in tasks) for k in fields}
 
 
+def check_credits(native, fair, early):
+    calls = native["batches"] - native.get("rpc_write_batches", 0)
+    require(native.get("fair_batches", 0) == calls * fair, "fair-share issuer mismatch")
+    if fair and calls:
+        require(0 <= native.get("fair_limited_batches", 0) <= calls
+                and min(native.get(k, 0) for k in ("fair_readers_sum", "fair_depth_sum", "fair_capacity_sum")) >= calls,
+                "missing fair-share evidence")
+    expected = early * native["posts"] if calls else 0
+    require(native.get("early_credit_posts", 0) == expected, "early-credit issuer mismatch")
+
+
 def check(args, tasks, native, sdk, state):
     logical = ROW * args.burst * args.requests * args.rows
     expected = oracle(tasks)
@@ -330,6 +341,7 @@ def check(args, tasks, native, sdk, state):
             and native.get("rpc_calls", 0) == (calls if args.mode == "worker" else 0), "unexpected RPC or rebind")
     require(native.get("trace_batches", 0) == (calls - writes) * args.traced
             and native.get("auto_batches", 0) == (calls - writes) * args.adaptive, "issuer trace or AUTO mismatch")
+    check_credits(native, getattr(args, "fair_share", 0), getattr(args, "early_credit", 0))
     rails = [native.get(f"rail_{i}_bytes", 0) for i in range(4)]
     require(sum(rails) == size, "logical rail accounting mismatch")
     if getattr(args, "jetties", 0) and not writes:
@@ -482,7 +494,7 @@ def replay(d, args, sources, ports):
         require(result["totals"].get("trace_overlap_batches", 0) > 0, "no measured issuer overlap")
     run_keys = ("mode", "transport", "write_chain", "layout", "pattern", "requests", "pages", "rows", "submitters", "schedule", "burst",
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
-    policies = ("JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
+    policies = ("FAIR_SHARE", "EARLY_CREDIT", "JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
                 "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED",
                 "POST_BURST", "ALIGN_ROWS", "WR_BUDGET", "RADIX_SORT", "DENSE_PLAN", "SPAN_VIEW",
@@ -498,7 +510,8 @@ def replay(d, args, sources, ports):
                   lifetime_peaks={k: state.get(k, 0) for k in PEAKS}, index=setup, samples=samples)
     result["config"].update(cycle_windows=len(cycle), seed=args.seed, gap=args.gap, extra_pct=args.extra_pct,
                             memory_floor=getattr(args, "memory_floor", {}),
-                            plan_trace=args.plan_trace, verify_compact=args.verify_compact, evidence_version=2)
+                            plan_trace=args.plan_trace, verify_compact=args.verify_compact, evidence_version=2,
+                            process_cpus=getattr(args, "process_cpus", []))
     return result
 
 
@@ -593,12 +606,31 @@ def synchronized_totals(streams):
     return result
 
 
+def cpu_groups(groups, count):
+    if not groups:
+        return []
+    require(len(groups) == count, "one --process-cpus list per process")
+    cpus = [[int(c) for c in group.split(",")] for group in groups]
+    all_cpus = [c for group in cpus for c in group]
+    require(len(set(all_cpus)) == len(all_cpus) and set(all_cpus) <= os.sched_getaffinity(0),
+            "CPU groups must be disjoint and in the local affinity mask")
+    return cpus
+
+
+def pin_process(args, rank):
+    if getattr(args, "process_cpus", None):
+        cpus = set(args.process_cpus[rank])
+        os.sched_setaffinity(0, cpus)
+        require(os.sched_getaffinity(0) == cpus, "D process CPU mask rejected")
+
+
 def stream_worker(args, rank, barrier, path):
     args.output = path
     args.sync = barrier
     if rank:
         args.rx_bytes = args.tx_bytes = []
     try:
+        pin_process(args, rank)
         run_config(args, run)
     except BaseException:
         barrier.abort()
@@ -686,6 +718,7 @@ def main():
     parser.add_argument("--rows", type=int, default=64)
     parser.add_argument("--processes", type=int, choices=range(1, 17), default=1,
                         help="independent D processes on this host, each with its own session and workload")
+    parser.add_argument("--process-cpus", action="append", default=[], help="D CPU ids, one comma list per process")
     parser.add_argument("--memory-budget-mib", type=int, default=0,
                         help="combined host budget for remote KV, local windows and replay bank; required for p>8")
     parser.add_argument("--submitters", type=int, choices=range(1, 9), default=1)
@@ -712,6 +745,12 @@ def main():
             "RPC WRITE requires a Worker and does not report READ overlap")
     require(not args.verify_compact or (args.layout == "interleaved" and
             os.getenv("DS_NATIVE_READ_C4_PLANES", "0") == "0"), "compact check requires interleaved, no C4 planes")
+    args.process_cpus = cpu_groups(args.process_cpus, args.processes)
+    args.fair_share = int(os.getenv("DS_NATIVE_READ_FAIR_SHARE", "0"))
+    args.early_credit = int(os.getenv("DS_NATIVE_READ_EARLY_CREDIT", "0"))
+    require(args.early_credit in (0, 1) and args.fair_share in (0, 1)
+            and (not args.early_credit or (args.transport == "read" and os.getenv("DS_NATIVE_READ_DST_SGE", "1") == "1")),
+            "B089 early admission requires single-destination READ")
     args.gap = int(os.getenv("DS_NATIVE_READ_COALESCE_GAP", "0"))
     args.extra_pct = int(os.getenv("DS_NATIVE_READ_MAX_EXTRA_PCT", "0"))
     args.plan_trace = int(os.getenv("DS_NATIVE_READ_PLAN_TRACE", "0"))
@@ -770,6 +809,8 @@ def main():
         print(json.dumps(preview(args, window_bytes)))
         return
     require(args.output, "a measurement requires --output")
+    if args.processes == 1:
+        pin_process(args, 0)
     result = run_config(args, run) if args.processes == 1 else run_streams(args)
     summary = ("config", "workload", "GBps", "series_GBps", "duty_cycle", "batch_ns", "call_ns", "ports", "lifetime_peaks", "processes", "common_windows",
                "start_skew_ns")

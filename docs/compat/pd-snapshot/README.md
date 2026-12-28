@@ -1,6 +1,8 @@
 # P/D 交接的验证工具
 
-本轮先看[BW2 复核](../native-read/bw2-results.md)与[BW4 设计](../native-read/bw4-plan.md)，按[现场指南第 2E 节](../native-read/field.md)做同负载对照。indexed_bandwidth.py 新增离线预演、随机轨迹、完整字节与地址表校验。compare_bandwidth.py 支持独立回放和逐窗核对。
+本轮先读 [BW4 归档复核](../native-read/bw4-results.md)、[BW5 设计](../native-read/bw5-design.md)和[原生探针](BW5_PROBE.md)。从[现场指南第 2F 节](../native-read/field.md)开始。bw5_native.py 在两端分别执行，bw5_ladder.py 在现场核对两端证据。bw5_env.sh 和 bw5_ds.sh 用于 B089 同负载 Worker / Client 对照。
+
+上轮参考[BW2 复核](../native-read/bw2-results.md)与[BW4 设计](../native-read/bw4-plan.md)，按[现场指南第 2E 节](../native-read/field.md)做同负载对照。indexed_bandwidth.py 新增离线预演、随机轨迹、完整字节与地址表校验。compare_bandwidth.py 支持独立回放和逐窗核对。
 
 物理口证据按[双端验收第 2D 节](../native-read/field.md)。先读[四口校准](../native-read/bw-four-ports.md)和[调度器复算](../native-read/bw-streams.md)。build_urma_tail_probe.sh 同时生成两个 B089 原生探针，urma_sparse_probe 逐字节验证离散 READ 和聚合 WRITE。verify_rail_schedule.cpp 只复算 C++ 调度次数。另见[多设备并行提交与完成](../native-read/bw-control.md)、[校准步骤](../native-read/bw-topology.md)和[顺序语义](../native-read/bw-order-audit.md)。
 

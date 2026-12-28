@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from indexed_bandwidth import ROW, active_processes, oracle, plans, totals, workload
+from indexed_bandwidth import ROW, active_processes, check_credits, oracle, plans, totals, workload
 from probe_pd import require
 
 
@@ -57,6 +57,21 @@ def replay_input(result):
     require(digest.hexdigest() == result["trace_sha256"], "regenerated input differs from captured digest")
 
 
+def match_routes(results):
+    require({x["config"]["mode"] for x in results} == {"worker", "client"}, "need Worker and Client runs")
+    ref = None
+    for x in results:
+        cfg = x["config"]
+        require(cfg.get("transport") == "read" and cfg.get("evidence_version") == 2,
+                "route comparison needs audited reads")
+        signature = (x.get("processes", 1), x["trace_sha256"], x["client_settings"],
+                     {k: v for k, v in cfg.items() if k != "mode"},
+                     [(w["oracle"], w["native"]["wrs"], w["native"]["posts"], len(w["call_ns"])) for w in x["samples"]])
+        if ref is None:
+            ref = signature
+        require(signature == ref, "different route workload, topology settings, WRs or post count")
+
+
 def summarize(result, reference, *, strict_pair=False):
     cfg = result["config"]
     samples = result["samples"]
@@ -71,7 +86,7 @@ def summarize(result, reference, *, strict_pair=False):
     require(cfg.get("evidence_version", 1) in (1, 2), "unknown measurement version")
     if strict_pair:
         require(audited, "strict pairing needs indexed replay v2")
-        pair = (processes, *(cfg[k] for k in ("layout", "schedule", "plan_rows", "submitters", "cycle_windows",
+        pair = (processes, cfg.get("process_cpus", []), *(cfg[k] for k in ("layout", "schedule", "plan_rows", "submitters", "cycle_windows",
                                              "seed", "plan_trace", "mode", "transport")))
         require(pair == reference.setdefault("pair", pair), "unpaired layout, timing, issuer, process or call shape")
     if audited:
@@ -90,6 +105,7 @@ def summarize(result, reference, *, strict_pair=False):
         require(sample["logical_bytes"] == size, "altered logical bytes")
         if audited:
             check_oracle(sample, cfg, size)
+            check_credits(native, settings.get("FAIR_SHARE", 0), settings.get("EARLY_CREDIT", 0))
         else:
             require(0 < native["bytes"] <= size and (cfg["pattern"] in ("hot", "mixed") or native["bytes"] == size),
                     "altered byte counts")
@@ -144,6 +160,24 @@ def summarize(result, reference, *, strict_pair=False):
                      summed_verify_release_ns=sum(s["verify_release_ns"] for s in samples),
                      summed_sdk_ns=dict(sdk_ns))
     counts = computed["totals"]
+    posts = counts["posts"]
+    calls = counts["batches"]
+    fair = counts.get("fair_batches", 0)
+    if audited:
+        extra.update(credit_stalls_per_post=counts.get("credit_stalls", 0)/posts,
+                     issuer_post_ns_per_success=counts.get("post_ns", 0)/posts,
+                     client_queue_wait_ns_per_call=counts.get("queue_wait_ns", 0)/calls,
+                     issuer_ns_per_call={k: counts[k]/calls for k in ("read_ns", "post_ns", "wait_ns")
+                                         if k in counts},
+                     sdk_ns_per_call={k: v/calls for k,v in sdk_ns.items()},
+                     series_million_wrs_per_second=counts["wrs"]*1000/wall,
+                     issuer_trace_ns_per_call={k: v/calls for k,v in counts.items()
+                                               if k.startswith("trace_") and k.endswith("_ns")}
+                                              if cfg["traced"] else None,
+                     early_credit_posts=counts.get("early_credit_posts", 0))
+        if fair:
+            extra["fair_share"] = {k: counts.get(k, 0)/fair for k in
+                                   ("fair_limited_batches", "fair_readers_sum", "fair_depth_sum", "fair_capacity_sum")}
     batches = cfg["windows"] * burst
     baseline = reference.setdefault("baseline", computed)
     return dict(**extra, config=cfg, series_GBps=computed.get("series_GBps"), duty_cycle=computed.get("duty_cycle"),
@@ -190,6 +224,7 @@ def export_evidence(target, i, result, report):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path)
+    parser.add_argument("--route-pair", action="store_true", help="only issuer changes, require both Client and Worker")
     parser.add_argument("--strict-pair", action="store_true", help="require matched process, issuer and call shape")
     parser.add_argument("--replay-input", action="store_true", help="rebuild every row and window oracle offline")
     parser.add_argument("--evidence", type=Path, help="write bounded JSONL window evidence to a new local file")
@@ -197,6 +232,9 @@ if __name__ == "__main__":
     reference = {}
     require(not args.strict_pair or len(args.runs) >= 2, "strict pairing needs at least two runs")
     results = [json.loads(path.read_text()) for path in args.runs]
+    if args.route_pair:
+        require(not args.strict_pair, "use one pairing policy")
+        match_routes(results)
     reports = [summarize(result, reference, strict_pair=args.strict_pair) for result in results]
     if args.replay_input:
         for result in results:

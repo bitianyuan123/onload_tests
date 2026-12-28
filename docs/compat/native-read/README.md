@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+[BW4 归档与复算](bw4-results.md) · [BW5 测量和队列设计](bw5-design.md) · [UMDK 与硬件归因](bw5-provider.md) · [本轮现场指南第 2F 节](field.md)
+
 [BW2 结果复核](bw2-results.md) · [BW4 计划优化与验证](bw4-plan.md) · [现场执行第 2E 节](field.md)
 
 [BW3 设计和开发机结果](bw-streams.md) · [KVAF 实测](bw-kvaf-evidence.md) · [hisparse-host 证据复核](bw-host-evidence.md) · [四口复验](bw-four-ports.md) · [现场执行第 2D 节](field.md)
