@@ -1,6 +1,8 @@
 # NR 基线的版本、证据与复现方法
 
-[BW4 归档与复算](bw4-results.md) · [BW5 测量和队列设计](bw5-design.md) · [UMDK 与硬件归因](bw5-provider.md) · [本轮现场指南第 2F 节](field.md)
+[BW5 归档及口径复核](bw5-results.md) · [BW6 持续发流和 READ 争用](bw6-design.md) · [本轮现场指南 2G](field.md) · [数据复算](audit_bw5.py) · [原生](bw5-raw.csv) · [DS](bw5-summary.csv)
+
+[BW4 归档与复算](bw4-results.md) · [BW5 测量和队列设计](bw5-design.md) · [UMDK 与硬件归因](bw5-provider.md) · [历史配置 2F](field.md)
 
 [BW2 结果复核](bw2-results.md) · [BW4 计划优化与验证](bw4-plan.md) · [现场执行第 2E 节](field.md)
 

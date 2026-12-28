@@ -2,6 +2,7 @@
 # Run one shape on a preconfigured dedicated pair. All outputs are local.
 set -euo pipefail
 umask 077
+python=${BW6_PYTHON:-python3}
 here=$(cd "$(dirname "$0")" && pwd)
 cfg=${1:?usage: bash bw5_ds.sh CONFIG NEWDIR worker|client|both|reverse small|large|streams|bw4}
 out=${2:?new output directory}
@@ -35,6 +36,12 @@ case ${4:?shape} in
     *) exit 2 ;;
 esac
 if [[ -n ${MEMORY_BUDGET_MIB:-} ]]; then args+=(--memory-budget-mib "$MEMORY_BUDGET_MIB"); fi
+if [[ ${INLINE:-0} == 1 ]]; then args+=(--inline); fi
+if [[ -n ${EXACT_RAILS:-} ]]; then args+=(--exact-rails "$EXACT_RAILS"); fi
+if [[ -n ${BW6_POLL_CPUS:-} ]]; then
+    read -r -a poll_masks <<<"$BW6_POLL_CPUS"
+    for mask in "${poll_masks[@]}"; do args+=(--poll-cpus "$mask"); done
+fi
 if [[ -n ${REQUIRE_RAILS:-} ]]; then args+=(--require-rails "$REQUIRE_RAILS"); fi
 if [[ -n ${BW5_CPUS:-} ]]; then
     read -r -a groups <<<"$BW5_CPUS"
@@ -44,7 +51,7 @@ mkdir -m 700 "$out"
 for mode in "${modes[@]}"; do
     route=(--mode "$mode")
     if [[ "$mode" == client ]]; then route+=(--trusted-client); fi
-    python3 -B "$here/indexed_bandwidth.py" "${args[@]}" "${route[@]}" --plan-only | tee "$out/$mode-plan.json"
+    "$python" -B "$here/indexed_bandwidth.py" "${args[@]}" "${route[@]}" --plan-only | tee "$out/$mode-plan.json"
 done
 if [[ ${PLAN_ONLY:-0} == 1 ]]; then exit 0; fi
 pair=()
@@ -52,9 +59,9 @@ runs=()
 for mode in "${modes[@]}"; do
     route=(--mode "$mode")
     if [[ "$mode" == client ]]; then route+=(--trusted-client); fi
-    python3 -B "$here/indexed_bandwidth.py" "${args[@]}" "${route[@]}" --output "$out/$mode.json"
+    "$python" -B "$here/indexed_bandwidth.py" "${args[@]}" "${route[@]}" --output "$out/$mode.json"
     runs+=("$out/$mode.json")
 done
 if (( ${#runs[@]} == 2 )); then pair+=(--route-pair); fi
-python3 -B "$here/compare_bandwidth.py" "${pair[@]}" --replay-input --evidence "$out/windows.jsonl" "${runs[@]}" |
+"$python" -B "$here/compare_bandwidth.py" "${pair[@]}" --replay-input --evidence "$out/windows.jsonl" "${runs[@]}" |
     tee "$out/report.jsonl"

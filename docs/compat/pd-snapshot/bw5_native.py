@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import signal
+from contextlib import ExitStack
 import time
 
 from urma_topology import perftest
@@ -19,7 +21,7 @@ def check(ok, reason):
 
 
 def arguments(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--config", type=Path, required=True, help="local JSON with paths, cpus and optional bind/peer")
     p.add_argument("--side", choices=("A", "B"), required=True)
     p.add_argument("--binary", type=Path, required=True)
@@ -33,6 +35,10 @@ def arguments(argv=None):
     p.add_argument("--split", action="store_true")
     p.add_argument("--provider-perf", action="store_true")
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--replay", action="store_true", help="reuse one plan, verify before/after only")
+    p.add_argument("--backoff", type=int, default=0, help="max relax instructions on repeated empty polls")
+    p.add_argument("--priority", type=int, choices=range(16))
+    p.add_argument("--perf", choices=("off", "stat", "record", "cache", "spe"), default="off")
     p.add_argument("--reuse", action="store_true")
     p.add_argument("--pattern", choices=("sorted", "input", "strided", "packed"), default="sorted")
     for key, default in (("rows", 8192), ("bytes", 584), ("requests", 1), ("pages", 2048),
@@ -41,7 +47,9 @@ def arguments(argv=None):
                          ("cq-mod", 1), ("jettys", 1), ("iterations", 1048576), ("port", 0),
                          ("start", 0), ("trial", 0), ("timeout", 240), ("pool", 109051904)):
         p.add_argument("--" + key, type=int, default=default)
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    args.reuse |= args.replay
+    return args
 
 
 def thread_count(args):
@@ -68,6 +76,8 @@ def prepare(args, cfg):
     check(args.route in ("iodie", "port") or args.min_active == 1, "multiple members require balance")
     sge = max(args.group, 1 + args.split)
     pattern = {"sorted": 2, "input": 1, "strided": 0, "packed": 0}[args.pattern]
+    check(0 <= args.backoff <= 256 and (not args.replay or args.steps >= 2), "invalid backoff or replay")
+    check(args.perf == "off" or (not args.provider_perf and not args.trace), "profile one layer at a time")
     if args.tool == "sparse":
         check(args.cq_mod == 1 and args.jettys in (1, 2, 4, 8), "sparse requires Q=1 and J=1/2/4/8")
         check(args.jettys == 1 or len(aliases) == 1, "vary threads and process count independently")
@@ -95,7 +105,7 @@ def prepare(args, cfg):
                   "synthetic probe needs one request and enough power-of-two slots")
         check(not issuer or len(aliases) == 1 or args.start, "concurrent issuers need a future --start Unix second")
     else:
-        check(len(aliases) == 1 and args.group == 1 and not (args.split or args.gap or args.trace or args.provider_perf or args.reuse)
+        check(len(aliases) == 1 and args.group == 1 and not (args.split or args.gap or args.trace or args.provider_perf or args.reuse or args.backoff or args.perf != "off")
               and not args.start and args.burst == 1, "perftest is one unverified reference per run")
         check(1 <= args.jettys <= 16 and args.jfs <= args.iterations <= 100000000
               and args.iterations % args.chain == 0, "perftest iterations or Jettys")
@@ -121,7 +131,7 @@ def prepare(args, cfg):
             env = dict(TRIAL=args.trial, ROWS=args.rows, BYTES=args.bytes, REQUESTS=args.requests, PAGES=args.pages, PATTERN=pattern,
                        SCATTER=int(args.pattern != "packed"), STEPS=args.steps, GROUP=args.group, GAP=args.gap,
                        SPLIT=int(args.split), DEPTH=args.depth, POLL=args.poll, TRACE=int(args.trace),
-                       BURST=args.burst, REUSE=int(args.reuse), WINDOWS=1)
+                       BURST=args.burst, REUSE=int(args.reuse), REPLAY=int(args.replay), BACKOFF=args.backoff, WINDOWS=1)
             env["JETTYS"] = args.jettys
             if issuer and args.jettys > 1:
                 env["CPUS"] = affinity
@@ -138,6 +148,8 @@ def prepare(args, cfg):
                "-J", args.jettys, "-T", args.jfs, "-C", args.jfc, "--sge_num", sge, "-P", args.port + index, *route]
         if args.tool == "perftest":
             cmd.append("-N")
+        if args.priority is not None:
+            cmd.extend(["--priority", args.priority])
         if args.lock_free:
             cmd.append("-L")
         if issuer:
@@ -149,10 +161,10 @@ def prepare(args, cfg):
 
 
 def signature(args):
-    keys = ["trial", "tool", "op", "route", "paths", "chain", "jfs", "jfc", "jettys", "bytes", "cq_mod", "lock_free"]
+    keys = ["trial", "tool", "op", "route", "paths", "chain", "jfs", "jfc", "jettys", "bytes", "cq_mod", "lock_free", "priority"]
     if args.tool == "sparse":
         keys += ["rows", "requests", "pages", "pattern", "burst", "steps", "depth", "poll", "gap", "group",
-                 "split", "reuse", "trace", "provider_perf", "min_active", "pool"]
+                 "split", "reuse", "replay", "backoff", "perf", "trace", "provider_perf", "min_active", "pool"]
     else:
         keys.append("iterations")
     plan = {k: getattr(args, k) for k in keys}
@@ -192,6 +204,33 @@ def provider_stats(lines, args, result):
                 poll_coverage=rows[top+"POLL_JFC"]["samples"]/(result["polls"] + args.steps*args.jettys))
 
 
+def verification(r, args):
+    check(r.get("verified") is (not args.replay) and r.get("final_verified") is True
+          and r["replay"] == args.replay and r["backoff"] == args.backoff and r["warmup_steps"] == 4
+          and r["verified_steps"] == (0 if args.replay else args.steps)
+          and r["postflight_steps"] == int(args.replay), "inconsistent verification or replay policy")
+    for key in ("final_verify_ns", "postflight_verify_ns"):
+        check(r[key] > 0 if args.replay and args.side == "A" else r[key] == 0, "wrong destination checks")
+
+
+def validate_lanes(w, args, issued):
+    if not args.trace:
+        check("lanes" not in w, "unexpected trace")
+        return
+    lanes = w["lanes"]
+    check(len(lanes) == args.jettys, "missing SQ timeline")
+    for i, lane in enumerate(lanes):
+        check(0 <= lane["entry"] <= lane["first_cr"] <= lane["last_cr"] <= lane["exit"] <= w["elapsed_ns"]
+              and lane["entry"] <= lane["last_post"] <= lane["last_cr"]
+              and 0 < lane["peak"] <= args.depth // args.jettys
+              and lane["wrs"] == (issued[i+1]-issued[i])*args.burst and lane["cpu_ns"] >= 0
+              and 0 <= lane["empty"] < lane["polls"], "invalid SQ trace")
+    for name, field in (("cpu_ns","issuer_cpu_ns"),("polls","polls"),("empty","empty_polls")):
+        check(sum(l[name] for l in lanes) == w[field], "inconsistent SQ counters")
+    overlap = min(l["exit"] for l in lanes) - max(l["entry"] for l in lanes)
+    check(w["all_lanes_ns"] == max(0,overlap), "inconsistent SQ overlap")
+
+
 def validate(args, text, issuer):
     if args.tool == "perftest":
         if not issuer:
@@ -208,6 +247,8 @@ def validate(args, text, issuer):
     configs = [dict(i.split("=", 1) for i in l.split()[1:]) for l in lines if l.startswith("SPARSE_CONFIG ")]
     check(len(configs) == 1, "missing actual queue configuration")
     config = configs[0]
+    priority = int(config["priority"])
+    check(0 <= priority <= 15 and args.priority in (None, priority), "actual priority differs")
     check(int(config["ctp"]) == (args.route != "rtp")
           and int(config["multi_path"]) == (bond_mode(args) != "none")
           and config["level"] == bond_level(args) and config["bond_mode"] == bond_mode(args),
@@ -220,18 +261,22 @@ def validate(args, text, issuer):
     check(len(results) == int(issuer) and len(windows) == args.steps * issuer, "wrong role or missing windows")
     if not issuer:
         receivers = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_RECEIVER ")]
-        check(len(receivers) == 1 and receivers[0]["steps"] == args.steps and receivers[0]["verified"] is True
+        check(len(receivers) == 1 and receivers[0]["steps"] == args.steps
               and receivers[0].get("trial", 0) == args.trial
               and receivers[0]["role"] == ("source" if args.op == "read" else "destination")
               and receivers[0]["bond_mode"] == bond_mode(args),
               "missing peer completion")
         peer = receivers[0]
+        verification(peer, args)
+        peer["actual_priority"] = priority
         check(peer["jettys"] == args.jettys and peer["level"] == bond_level(args), "peer level mismatch")
         if peer["level"] != "none":
             check(args.min_active <= peer["active_ports"] <= peer["enabled_ports"], "insufficient peer membership")
         return peer, []
     r = results[0]
-    check(r.get("verified") is True and r["backend"] == "urma", "mock or unverified result")
+    verification(r, args)
+    r["actual_priority"] = priority
+    check(r["backend"] == "urma" and r["perf_control"] == (args.perf != "off"), "mock or wrong profile")
     check(r.get("trial", 0) == args.trial, "wrong trial")
     for field in ("op", "group", "rows", "chain", "depth", "steps", "burst", "split", "gap", "requests",
                   "pages", "trace", "reuse"):
@@ -268,6 +313,14 @@ def validate(args, text, issuer):
     check(r["overlap_windows"] == sum(w["all_lanes_ns"] > 0 for w in windows), "wrong lane overlap")
     last = r["begin_monotonic_ns"]
     for i, w in enumerate(windows):
+        validate_lanes(w, args, issued)
+        check(0 <= w["backoff_events"] <= w["empty_polls"] <= w["polls"] and w["polls"] > 0
+              and (args.backoff or not w["backoff_events"]), "bad poll accounting")
+        phases = [w[k] for k in ("stamp_ns", "post_ns", "poll_ns", "reap_ns", "backoff_ns")]
+        check(min(phases) >= 0 and sum(phases) <= args.jettys * w["elapsed_ns"] * int(args.trace),
+              "invalid timing components")
+        if args.replay:
+            check(w["prepare_ns"] == w["verify_ns"] == w["sync_ns"] == 0, "unexpected replay work")
         check(w["index"] == i and w["start_ns"] >= last and w["elapsed_ns"] > 0, "invalid timing evidence")
         check((w["useful_bytes"], w["bytes"], w["wrs"], w["posts"]) ==
               (useful, wire, wrs * args.burst, posts * args.burst), "wrong window geometry")
@@ -277,7 +330,7 @@ def validate(args, text, issuer):
     check(last <= r["end_monotonic_ns"] and r["series_ns"] >= r["active_ns"], "inconsistent series clock")
     for key in ("bytes", "useful_bytes", "wrs", "posts", "active_ns", "issuer_cpu_ns", "polls",
                 "empty_polls", "post_ns", "poll_ns", "reap_ns", "prepare_ns", "verify_ns", "sync_ns",
-                "all_lanes_ns", "dispatch_ns"):
+                "all_lanes_ns", "dispatch_ns", "stamp_ns", "backoff_ns", "backoff_events"):
         check(sum(w["elapsed_ns" if key == "active_ns" else key] for w in windows) == r[key],
               "window total mismatch for " + key)
     ordered = sorted(w["elapsed_ns"] for w in windows)
@@ -303,6 +356,8 @@ def combined(records):
         for field in ("wrs", "bytes", "useful_bytes", "posts", "polls", "empty_polls", "issuer_cpu_ns",
                       "post_ns", "poll_ns", "reap_ns", "sync_ns", "prepare_ns", "verify_ns"):
             totals[field] += result[field]
+        for field in ("stamp_ns", "backoff_ns", "backoff_events", "dispatch_ns", "all_lanes_ns"):
+            totals[field] += result[field]
         flow_rates.append(result["useful_bytes"] / result["series_ns"])
     first = min(r["begin_monotonic_ns"] for r, _ in records)
     last = max(r["end_monotonic_ns"] for r, _ in records)
@@ -321,13 +376,49 @@ def combined(records):
           "invalid concurrent clock")
     durations.sort()
     checked = max(r["begin_monotonic_ns"] + r["verified_series_ns"] for r, _ in records) - first
-    return dict(streams=len(records), verified_ns=checked, verified_GBps=totals["useful_bytes"]/checked, series_ns=wall, active_union_ns=busy, streams_active_ns=histogram,
+    return dict(streams=len(records), series_transfer_GBps=totals["bytes"]/wall,
+                mean_active_flows=sum(durations)/wall, all_active_series_fraction=histogram[-1]/wall,
+                lane_overlap_fraction=totals["all_lanes_ns"]/sum(durations),
+                empty_poll_fraction=totals["empty_polls"]/totals["polls"],
+                issuer_busy_cores=totals["issuer_cpu_ns"]/busy,
+                window_p95_ns=durations[(len(durations)*95-1)//100], verified_ns=checked, verified_GBps=totals["useful_bytes"]/checked, series_ns=wall, active_union_ns=busy, streams_active_ns=histogram,
                 all_active_fraction=histogram[-1]/busy, duty=busy/wall, series_GBps=totals["useful_bytes"]/wall,
                 useful_GBps=totals["useful_bytes"]/busy, transfer_GBps=totals["bytes"]/busy,
                 million_wrs_per_second=totals["wrs"]*1000/busy, series_million_wrs_per_second=totals["wrs"]*1000/wall,
                 cpu_ns_per_wr=totals["issuer_cpu_ns"]/totals["wrs"], wrs_per_post=totals["wrs"]/totals["posts"],
                 window_p50_ns=durations[(len(durations)*50-1)//100], window_p99_ns=durations[(len(durations)*99-1)//100],
                 per_stream_series_GBps=flow_rates, totals=dict(totals))
+
+
+def launch(args, command, env, out, index, issuer):
+    with ExitStack() as stack:
+        fds = ()
+        if issuer and args.perf != "off":
+            ctrl, sender = os.pipe()
+            receiver, ack = os.pipe()
+            fds = (ctrl, sender, receiver, ack)
+            for fd in fds:
+                stack.callback(os.close, fd)
+            env.update(HS_PERF_CTL_FD=str(sender), HS_PERF_ACK_FD=str(receiver))
+            mode = args.perf
+            options = {
+                "stat": ["-e", "task-clock,context-switches,cpu-migrations,cycles,instructions,cache-misses"],
+                "record": ["-e", "cycles:u", "-F", "997", "--call-graph", "fp"],
+                "cache": ["-e", "cache-misses:u", "-F", "499", "--call-graph", "fp"],
+                "spe": ["-e", "arm_spe_0//"],
+            }[mode]
+            dest = args.out / f"perf-{index}.{'stat' if mode == 'stat' else 'data'}"
+            command = ["perf", "stat" if mode == "stat" else "record", "-D", "-1", "--control", f"fd:{ctrl},{ack}", "-o", str(dest),
+                       *options, "--", *command]
+        return subprocess.Popen(command, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                pass_fds=fds, start_new_session=True)
+
+
+def stop_group(p, sig):
+    try:
+        os.killpg(p.pid, sig)
+    except ProcessLookupError:
+        pass
 
 
 def run(args):
@@ -352,7 +443,7 @@ def run(args):
             paths.append(args.out / f"local-{index}.log")
             env = {k: v for k, v in os.environ.items() if not k.startswith("HS_")}
             with paths[-1].open("xb") as out:
-                procs.append(subprocess.Popen(command, env=env | overrides, stdout=out, stderr=subprocess.STDOUT))
+                procs.append(launch(args, command, env | overrides, out, index, issuer))
         print("local child PIDs", *(proc.pid for proc in procs), flush=True)
         while any(p.poll() is None for p in procs):
             check(all(p.returncode in (0, None) for p in procs), "failed stream, inspect local logs")
@@ -362,12 +453,12 @@ def run(args):
     finally:
         for p in procs:
             if p.poll() is None:
-                p.terminate()
+                stop_group(p, signal.SIGTERM)
         for p in procs:
             try:
                 p.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                p.kill()
+                stop_group(p, signal.SIGKILL)
                 p.wait()
     records = [validate(args, path.read_text(errors="replace"), issuer) for path in paths]
     report = dict(**common, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),

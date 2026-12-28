@@ -4,7 +4,7 @@
 
 ## 最新大批量测试与配套代码
 
-[BW2 归档复核](bw2-results.md)分离有效行、间隙字节和活跃时间。[BW4 计划生成和读取策略](bw4-plan.md)包含两版开发机数据。BW4 双机验证待执行，见[现场指南 2E](field.md)。
+[BW2 归档复核](bw2-results.md)分离有效行、间隙字节和活跃时间。[BW4 计划生成和读取策略](bw4-plan.md)包含两版开发机数据。已复核[BW4](bw4-results.md)与[BW5 双机归档](bw5-results.md)。[BW6](bw6-design.md) 的持续负载、代理争用对照及硬件验收待执行，见[现场指南 2G](field.md)。
 
 ## 前期双机分层时延
 
@@ -168,8 +168,8 @@ flowchart TB
 
 | 仓库 | 分支 | 提交 | 用途 |
 |---|---|---|---|
-| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `6ce8258e7f75` | 现场唯一 DS 版本 |
-| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `c4dc8c3c33b2` | 开发机兼容验证，基于上游 `7a235807c` |
+| DataSystem B089 | `codex/hisparse-extent-jetty-b089` | `72f00193a6cf` | 现场唯一 DS 版本 |
+| DataSystem 主线 | `codex/hisparse-extent-jetty-mainline` | `294187354e3b` | 开发机兼容验证，基于上游 `7a235807c` |
 | vLLM | `codex/hisparse-extent-lease` | `0cff5c44bcd8` | 联合页源与调度 |
 | SGLang | `codex/hisparse-extent-lease` | `1d941164d002` | 常规 DSA 与私有 C4 |
 | hisparse-lab | `codex/hisparse-native-read` | `c305714a1ea6` | 缺行快照、按步核验和配对回放 |

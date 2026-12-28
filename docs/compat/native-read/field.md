@@ -1,10 +1,10 @@
-# 现场 Agent 接续任务 · BW5 原生 URMA、DataSystem 和推理层对照
+# 现场 Agent 接续任务 · BW6 持续小包、代理争用和推理就绪时延
 
 在授权专用环境独立完成原生 URMA 校准、B089 构建、正确性、性能剖析、源码优化、多轮回归及现场归档。仅 HTTPS 拉取。**DataSystem 只检出和运行 B089，禁测主线。所有产物留在现场，禁止外传、上传、推送或向外部服务发送内容。** 只用合成数据。保留旧版只读。禁止更改全机、生产服务、内核、固件、驱动或共享页池。
 
 ## 0　本轮顺序
 
-先读 [BW4 复核](bw4-results.md)、[BW5 设计](bw5-design.md)和[UMDK 证据](bw5-provider.md)。在两端完成第 1 节开头的工作目录和固定版本核对。**先执行第 2F.1–2F.3 节原生测量，不等 DS、框架和 GPU 构建。** 然后按第 1、2 节完成部署，执行 2F.4–2F.5 和第 4–6 节。第 2D、2C、2J、2E 和其他旧节按需查阅。冲突时以 2F 为准。逐项记录已测、未测、失败和受阻原因，独立项继续。禁止因上一轮只测了代理而跳过原生和直读对照。
+先读[BW5 复核](bw5-results.md)、[BW6 设计](bw6-design.md)和[UMDK 证据](bw5-provider.md)。两端准备第 1 节开头的工作目录和 onload_tests 版本。先做 2G.1–2G.2 原生测量，无需等待 DS 和框架构建。随后完成第 1、2 节，执行 2G.3–2G.4 和第 4–6 节。2F.1 和 2F.4 提供早期的配置示例，其他旧节按需参考。冲突时以 2G 为准。所有测量注明是否双端核验、硬件路径、时钟和证据缺口。
 
 A 为推理侧、B 为数据侧，载荷 B→A。Lab 仅回放，staged 路径无独立 owner 或 issuer 服务。优先级为确认真实端口和小包上限、区分 provider 与 DS 开销、优化短批就绪和长批有效吞吐。14.22 M WR/s 不能用作停止条件。新设独立命名空间、端口和结果目录，禁止任何覆盖历史文件的脚本。
 
@@ -118,7 +118,133 @@ fi
 
 每次换配置使用新后缀。先验未授权和禁池的明确拒绝，再在隔离 B 启用授权后重跑完整三组。需要 `native_read_trusted=true` 的配置仅由脚本为获批 Client 生成。不要让未批准路径悄悄走 off。故障测试不要只调小窗口。至少连续访问超过窗口容量的不同键，确认 rotations 和 releases 增加，再读第一批键并核对重新绑定。检查 probe 热 3 批数据 1,752 B，Client 热提交 0 RPC，worker 共 3 次。双进程探针使用四个独立私有域，P 完成 `finish_request` 后 D 才开始访问。冷批单列，热 128 批应有 1,024 个区间、299,008 B，授权窗口足够时热 bind=0，worker RPC=128、client=0。每批逐字节校验，完成数与 WR 一致。此探针同机两个 Python 进程连接真实双 Worker，无 GPU。
 
-## 2F　BW5 本轮主任务
+## 2G　BW6 主任务　先持续发流，再解释代理降速
+
+### 2G.1　版本与物理端口
+
+BW5 上报的双轨对比实际为一轨对两轨，双口 t1108 同时活跃只占整段 9.15%。本轮先排除供给空档、误配和计时混淆。先查两端 uname、固件、UMDK、provider、安装头、实际动态链接、驱动和服务启动参数。上次 B089 是 DS 分支名，现场 URMA 为 25.12.0-B131。新结果要给出二者各自的版本。保留所有失败编号、阶段和错误码。
+
+1. 按 2D.1、2C.1 采目录与空闲基线。核对允许的 cpuset、NUMA、SMT 兄弟、IRQ 和实际锁页预算。写本地 CFG_RAW，样例见 2F.1。别名两端同名，设备、控制地址和 EID 索引按本端填写，仅保存在现场。各端 CPU 列表先选同 NUMA 的不同物理核，再独立测试跨 NUMA 与 SMT 负对照。
+2. 不预设连接数。逐个核实两 die 的候选口，复核 e2、e3 等可达性、CTP/RTP、EID、priority、路由与资源配额。查失败是在握手、导入、创建 TP、post、poll 还是跨机不可达。ENOSPC 同时核对存量和测试自有资源回收，不能删除他人的配置。明确每个 bond 的成员和可用数。
+3. 先测每个候选口，再同向同时发流，再做 STANDALONE、BALANCE/IODIE、BALANCE/PORT。2G.2 的 big 和 sat 使用相同路径组合。统计共同窗口中 A RX、B TX 的每口增量、单位、方向、包、错误、重试与背景。两端总量不相加。无法获得物理计数时写出受阻接口、只报逻辑轨和聚合吞吐，不能声称四口或 200 GB/s。
+
+```bash
+set -euo pipefail
+umask 077
+export PD="$ONLOAD/docs/compat/pd-snapshot" GUIDE="$ONLOAD/docs/compat/native-read"
+export RAW="$WORK/raw-bw6" PYTHONPATH="$ONLOAD${PYTHONPATH:+:$PYTHONPATH}"
+mkdir -m 700 "$RAW"
+# UMDK_B089_SRC 是已打发行补丁的准备树。若沿用 BW5，先确认这两个头属于现场已链接的包。
+if [[ -f /usr/include/ub/umdk/urma/urma_api.h && -f /usr/include/ub/umdk/urma/urma_types.h ]]; then
+    export URMA_INSTALLED_INCLUDE=/usr/include/ub/umdk/urma
+fi
+bash "$PD/build_urma_tail_probe.sh" "${UMDK_B089_SRC:?}" "$RAW/bin" >"$RAW/build.txt" 2>&1
+export PROBE="$RAW/bin/urma_sparse_probe" PT="$(command -v urma_perftest || true)"
+ldd "$PROBE"
+python3 -B "$PD/bw6_matrix.py" --help
+```
+
+若发行源码准备受阻，先跑可用 stock，另记录缺少的文件和哈希。不要删除构建脚本里的六份源码校验。现场仅在确认 CTP 对应 priority 为 0 后采用下例，未确认先去掉 --priority 让库选择，复核两侧实际值。发现不兼容先做声明与实际字段核对，独立构建，不能替换系统库。
+
+### 2G.2　原生基线和持续带宽
+
+每个编号仅执行一次。先在两端各自加载下列函数，设置本机 SIDE=A 或 B、CFG_RAW、批准的连续控制端口起点 PORT。每条命令由两端按相同参数配对执行，READ 先启动 B 再启动 A，WRITE 先 A 再 B，等待服务端就绪。同组额外参数需一致。多流发起端自动使用本机未来 12 秒统一起点，可用 --start 增加准备时间。每组都检查进程退出、双端结果和匹配的实参，禁止重用旧目录。正式启动前可附加 --plan-only。PT 缺失时对探针命令省略 --pt 参数，stock 另记受阻。
+
+```bash
+bw6_case() {
+    local trial=$1 shape=$2 aliases=$3
+    shift 3
+    local args=()
+    if [[ -n ${PT:-} ]]; then args+=(--pt "$PT"); fi
+    python3 -B "$PD/bw6_matrix.py" --config "${CFG_RAW:?}" --side "${SIDE:?}" \
+        --root "$RAW" --trial "$trial" --port "${PORT:?}" --case "$shape" --paths "$aliases" \
+        --probe "$PROBE" "${args[@]}" --priority 0 "$@"
+}
+bw6_case 2001 pt-2097152-1 p0
+bw6_case 2002 pt-584-1 p0
+bw6_case 2003 pt-584-8 p0
+bw6_case 2004 pt-584-32 p0
+bw6_case 2005 pt-write p0
+bw6_case 2006 small p0
+bw6_case 2007 large p0
+bw6_case 2008 fixed p0
+bw6_case 2009 sat p0 --steps 2048
+bw6_case 2010 big p0 --steps 2048
+bw6_case 2011 sat p0,p0 --steps 2048
+bw6_case 2012 sat p0,p1 --steps 2048
+bw6_case 2013 big p0,p1 --steps 2048
+bw6_case 2014 sat-long p0,p1 --steps 512
+```
+
+数据方向恒为 B→A。最高优先级是复核 584 B 同口单流、同口双流、双口、所有可达口及 bond。对其他设备重做 2001、2004、2007、2009、2010，给不同编号。端口无法使用时继续单口优化。多流增加总工作量，另以相同总字节和总在途做对照。每路至少跑满 500 ms，多口校准及物理采样建议 5–10 s。延长用 --steps、--burst 和多次独立运行，单次上限以 plan-only 和内存预算为准。单流 big 可用 --burst 4。每次从结果重算有效 B/s、实际传输 B/s、MWR/s、post/s、CPU/WR、CPU 核数、p50/p95/p99 及真实交集。
+
+| 目的 | bw6_case 的 shape 与变化 | 必留反例 |
+|---|---|---|
+| 区分相邻、离散、消息率 | block、short、one、parts、lines、rows 先逐窗，再各附 --replay。对齐 hisparse-host 时另测 --route rtp、--poll 1，核实优先级。c4、c656、c1968 分别比较 1/2/4 Jetty | 434,496 B 四种切分，保持同字节。lines 与 rows 保持同 WR 数。不得把 31 远端地址当可用能力 |
+| 投递和回收 | fixed-j1/2/4/8 固定全局 512，scale-j1/2/4/8 各 SQ 512，先同物理核预算再放宽。sat 交叉 --chain 8/32/128/256 与 --poll 1/16/64，扫合法 --depth、--jfs、--jfc | 复现 4 线程 256 与 2048 窗长尾，用更长独立样本，区分 SMT、首尾 barrier 与最慢 SQ。--lock-free 只给独占队列 |
+| 聚合与布局 | 对比 input、large、gap、split 与 sat-input、sat、sat-gap、sat-split。write1/2/4/8/13 及 sat-write1/2/4/8/13，额外选择非整尾组 | gap 计算实际与有用 B，WRITE 需另测 2BW 的完整 RPC 请求、远端计划、通知和回收。不能用预置 WRITE 替代 |
+| 通知和空 poll | sat 依次 --backoff 0/4/16/64，另用 --trace 验 stamp/post/poll/reap/backoff。pt-q32 对 pt-584-32。链尾验证按 2D 隔离探针 | 低空轮询和少通知未必降低 p99。stock Q32 不进入 DS，禁止牺牲逐项失败可见性 |
+| 物理路由 | sat p0,p1,p2,p3 与 big 同路。sat bond --route standalone、--route iodie、--route port，后两者按实际设 --min-active 2 或 4 | --provider-perf 单独跑，报 UB 与 BOND 两层 post 数。实际成员、活动轨和物理流量分别提供 |
+
+严格模式逐窗验数。replay 只固定一份计划，4 窗预热、逐 WR CQ 和两次终态检查，verified=false 属预期，只作为持续压力证据。每个 replay 决选点先用同组参数去掉 --replay、保留 --reuse 验证。sat 组对应 fixed，其他 sat-* 组对照无 sat 前缀的命令加 --reuse。跨机不能相减两个单调时钟。以下命令只在两个原始目录均可在授权现场访问时执行。无共享目录则两边独立保留原件、对应摘要及命令，记录不能自动合验的限制。
+
+```bash
+python3 -B "$PD/bw6_evidence.py" --a-root "${RAW_A:?}" --b-root "${RAW_B:?}" \
+    --trials 2001 2002 2003 2004 2005 2006 2007 2008 --out "$WORK/verified-pairs.jsonl"
+python3 -B "$PD/bw6_evidence.py" --a-root "$RAW_A" --b-root "$RAW_B" --trials 2009 2010 2011 2012 2013 2014 \
+    --require-sustained --out "$WORK/replay-pairs.jsonl"
+```
+
+按实际完成编号分组。失败行原样保留，补测新编号。判据为实际系列 ≥500 ms、活跃占比、全进程交集/整段、线程交集/活跃各 ≥80%，且无额外观测。低于门槛先检查 start 偏差、亲和性、NUMA、CPU 频率、配额和工作量。不能把低重叠组丢弃后只报告最好值。
+
+### 2G.3　B089 同轨对照与分项优化
+
+按第 1、2 节准备真实 B089，随后用 2F.4 的生成段建立 CFG5，执行位置比对，保持同一固定的 Python 和 SDK。先查授权、拒绝、预绑定、撤销、SHM、注册和回收。开关在 A Worker 和 D 的独立 shell 各自 source 后覆盖。正式启动前核对 Worker 的启动参数、实际导入库、URMA_RAILS 日志及可用 EID，不能从 client_settings 推断 A 生效。仅重新启动本次专用进程。
+
+- 先按单口配置 A、B 和 D 同一路径，显式选择 DS_UB_DEV_NAME、DS_UB_DEV_EID，设 DS_URMA_STRICT_DEVICE=1，清理本次 shell 遗留的显式多轨。多口专门运行 A/B 的 DS_HISPARSE_UDMA_RAILS 和 D 的 DS_HISPARSE_CLIENT_UDMA_RAILS，分别填写本机 device:eid_index 列表。不要复用对端索引。bond 独立组，逻辑轨数 1，另证成员。
+- EXACT_RAILS=1、2、4 分组。脚本检查每进程每窗实际字节和峰值，配对要求逐轨分布、输入、WR、post 和调用切分完全相同。设备名与物理计数另取证。未获批准就只跑 worker。只有已授权且拒绝用例通过后，才设置 BW5_TRUSTED=1 并改 routes=both，反序用 reverse。
+
+```bash
+source "$PD/bw5_env.sh"
+export BW6_PYTHON="$(command -v python3)" EXACT_RAILS=1
+export PYTHONPATH="$ONLOAD${PYTHONPATH:+:$PYTHONPATH}"
+routes=worker
+PLAN_ONLY=1 bash "$PD/bw5_ds.sh" "${CFG5:?}" "$RUN/bw6-plan" "$routes" bw4
+for shape in small large; do
+    INLINE=1 WIN=64 bash "$PD/bw5_ds.sh" "$CFG5" "$RUN/bw6-single-$shape" "$routes" "$shape"
+done
+for ranks in 1 2 4 8; do
+    P_COUNT=$ranks INLINE=1 WIN=8 bash "$PD/bw5_ds.sh" "$CFG5" "$RUN/bw6-p$ranks" "$routes" streams
+done
+python3 -B "$PD/bw5_ladder.py" --a "$RAW_A/t2007-A" --b "$RAW_B/t2007-B" --ds "$RUN/bw6-single-large/worker.json"
+```
+
+large 和 small 分别对 2007 和 2006。P=8 先确认预算，streams 复现 BW5 时改 INLINE=0。先做 A/A。保持相同核数和内存。BW5_CPUS 每个 D 进程一个逗号分隔的 CPU 列表，进程间空格分隔。可另给 BW6_POLL_CPUS，每个进程每条逻辑轨一个独占 CPU，必须是该进程列表的真子集。直读在预绑定前配置 poller，预绑定后在两组中移除提交线程的轮询核。确认 pin_ok、实际 TID 与迁移，代理轮询线程在 A 单独绑定。其他线程仍需实查。以固定计划 P4、P8 为主复测代理，同时测 4×64、混合短长批和长时间冷页。
+
+按下列顺序每次只改一个变量。均用 DS_NATIVE_READ_ 前缀。每轮重复同样的检查，计数为零时先解释策略未触发的原因。
+
+1. WR_METRICS 固定 1，BATCH_METRICS=0/1，核对 metric_batch_samples 与 WR 相等、metric_batch_calls、直方图和锁热点。另设 0/0 估计观测成本。
+2. ISSUER_LIMIT=0/1/2/4，ISSUER_MIN_PIECES=1024。比较许可等待、共享 SQ 重试和完成，检查 4×64 旁路以及长批饥饿。若 D 各自只有一批，直读作为负对照。
+3. LAZY_WAKE=0/1，REAP_BURST=1/2/4/8 分开跑。保留 GROUP_WAIT=1、READY_FIRST=1，核对 lazy_waits、burst_reaps、futex 和通知到返回，强制错误、撤销和迟到完成。
+4. 保留 FAIR_SHARE=0、EARLY_CREDIT=0，实测 WR_BUDGET=512/1024，确认实际峰值有变化。单会话分别加 JETTIES、SUBMITTERS、RAIL_PARALLEL，核查各 SQ 的选择、实用和重叠。用 2J 核对。对 bw4 先 PY_THREADS=2 复现，再 1、1+INLINE，测会话并发 1/2 和整批 ready。不要只看 SDK p99。
+5. 先单变量，后组合，最后撤掉各项检查净贡献。按时间顺序存 A1、B1、B2、A2，再一个独立完整区组。bw6_abba.py 接受 8 个及以上按时间排列的原始 DS JSON，同一签发模式、同机同一次启动的单调时钟。示例中的目录按运行时实际命名替换。
+
+```bash
+"$BW6_PYTHON" -B "$PD/bw6_abba.py" --factor BATCH_METRICS \
+    "$RUN"/metrics-{1,2}-{a1,b1,b2,a2}/worker.json
+```
+
+检查两臂的实际开关。REAP_BURST 只接收 1 对 N，WR_BUDGET 的高预算臂要求每进程高水位超过低预算。覆盖不足时保留普通分析结果，不能称开关收益。两区组只用于方向判断。至少按统计单位分别积累 1000 项后才作该单位 p99 决选。正式结论附独立重复区间、A/A 噪声与慢样本。有关联的 SDK 调用不能作为相互独立的统计重复。
+
+### 2G.4　定位、迭代与结束
+
+- 用 2009 和 scale-j4 形状延长发流，分别追加 --perf stat、--perf record、--perf cache、--perf spe。与 --trace、--provider-perf 分开。检查 perf_control=1、实际样本数、lost、运行/复用比例和符号解析率。perf-0.data 等仅存本机临时目录。用 perf report --stdio、perf annotate --stdio 和 profile_samples.py 分析具体函数、DSO 及指令偏移，检查慢 SQ 与其余 SQ 的差别。A/B 两端只在签发者启用控制命令。不得把未采到样本解释为零开销。
+- 依第 6 节用 profile_rows.sh 对具体 PID 或 ROW_TID 采 threads、stat、cpu、cache、wait、futex、sched、spe。独立窗口采 ftrace 的 sched_switch、sched_wakeup、IRQ 与 futex，按 TID 过滤，在获准的私有 tracefs 实例启用，结束后恢复。区分运行、唤醒到执行、未就绪睡眠、系统调用、迁移、SMT 干扰。记录空闲背景和有无采样的差异。SPE 关联长延迟 load、LLC/dTLB、共享写热点和页型。设备 UMMU/TLB 另取硬件证据。只用已分配的 1 GiB 池做双端 A/B，核实实际映射，禁改系统配置。
+- 用 --trace 复现 1131、1132 的 4 SQ 长尾。SPARSE_WINDOW.lanes 按 SQ 编号，entry、last_post、first_cr、last_cr、exit 是相对窗口 start_ns 的偏移。逐窗比较迟到的线程、最后在途时间、CPU 与墙钟差、peak、polls、empty 和完成数。若首个完成延后且线程未运行，先查调度。若持续 on-CPU 空轮询，再查对应队列和物理路径。保留最慢窗前后一窗及正常对照，另做无 TRACE 独立复测。
+- 对代理单独开 TRACE=1。比较 post_profile 的等待墙钟和线程 CPU、无额度尝试、余项、实际 provider 调用，结合 D 会话与 A Worker 阻塞。每次先提出能证伪的假设，至少三轮定位、修改、故障覆盖、无观测 ABBA、记录保留或回滚，继续到收益被证实或有明确的资源阻断。允许在隔离分支开发，现场保存可重放文本补丁。不得把某个固定 WR/s、一次峰值或低 CPU 直接认作硬件极限。
+- 用第 4–6 节在真实 vLLM、SGLang 跑候选和基线，128 步冷/热/封页、同批并发、回收和 GPU ready 单列。只按实际覆盖写结论。归档至现场私有目录，最多 50 份纯文本、每份最多 5000 行，含失败编号和完整配对、哈希、精简计数与分母、慢窗上下文、采样摘要、优化前后和补丁。禁止复制原始地址、凭据、配置、二进制或编码后的二进制。不得向外传输，也不得推送现场 Git。
+
+## 2F　BW5 复现参考
 
 ### 2F.1　先完成无 DS 的双端基线
 
@@ -211,7 +337,7 @@ python3 -B "$PD/bw5_ladder.py" --a "${RAW_A:?}/t1005-A" --b "${RAW_B:?}/t1005-B"
 
 ### 2F.4　再逐层接入 B089
 
-按第 1、2 节验证 P/D、注册、Client 拒绝、Worker 代理、单一可信域授权与回收。DataSystem 必须为 6ce8258e7f7565a7e97ffcd33da8c7fd06f6f831。确认正式 Worker、客户端、pybind 的实际哈希。核对精确单口后才加多轨。DS_HISPARSE_UDMA_RAILS 与 DS_HISPARSE_CLIENT_UDMA_RAILS 各自独立，bond 使用专用配置。以两端真实物理增量为证。新脚本不替你启动服务，A Worker 和 D 的专用 shell 必须先 source bw5_env.sh，再覆盖本次唯一变化的开关。每次重新创建对应进程，确认开关实际生效。
+按第 1、2 节验证 P/D、注册、Client 拒绝、Worker 代理、单一可信域授权与回收。DataSystem 必须为 72f00193a6cf54e31d1abb920f025ab10d8c7d0e。确认正式 Worker、客户端、pybind 的实际哈希。核对精确单口后才加多轨。DS_HISPARSE_UDMA_RAILS 与 DS_HISPARSE_CLIENT_UDMA_RAILS 各自独立，bond 使用专用配置。以两端真实物理增量为证。新脚本不替你启动服务，A Worker 和 D 的专用 shell 必须先 source bw5_env.sh，再覆盖本次唯一变化的开关。每次重新创建对应进程，确认开关实际生效。
 
 ```bash
 source "$PD/bw5_env.sh"
@@ -547,7 +673,7 @@ fi
 ### 2J.1　交接与单队列回归
 
 1. 核对上一轮归档和第 2BW 节的早期历史表。记录最好的原生 READ、RPC WRITE、裸口、bonding、显式设备、事件模式、链长、深度、页型、可用 NUMA 和测试未通过原因。冻结未经修改的旧版与获益补丁版，不能把未重放的现场补丁归入本次源码。现场仓库无输出权限，允许在新的本地检出修改、编译和生成文本补丁。
-2. 使用第 1、2 节的全新 B089 检出，检查 `6ce8258e7f7565a7e97ffcd33da8c7fd06f6f831` 和实际加载库。按上轮相同条件做旧版与本版 J=1、S=1 的短对照。若旧集群不可用，记录历史差异，随后的配对仍以本版 J=1、S=1 为准。预热和旧的失败组不能混入正式计时。
+2. 使用第 1、2 节的全新 B089 检出，检查 `72f00193a6cf54e31d1abb920f025ab10d8c7d0e` 和实际加载库。按上轮相同条件做旧版与本版 J=1、S=1 的短对照。若旧集群不可用，记录历史差异，随后的配对仍以本版 J=1、S=1 为准。预热和旧的失败组不能混入正式计时。
 3. 用第 2BW.1 节确认 RM、实际 JFS/JFC 深度和物理口统计。未获授权不要改变共享设备设置。先单裸口，再同一 bonding 设备，最后在已有独立可达路径上补显式双设备。多 Jetty 需要 RM，资源不足或 RC 应明确失败。记录预绑定、首批、稳态、销毁重建分别用了多少时间和内存。禁止仅改 D 的环境推断 A 已生效。
 
 ### 2J.2　先隔离队列数，再隔离 CPU 并发
@@ -640,7 +766,7 @@ python -B "$PD/hugepage_probe.py" --process A="$A_PID" --process D="$D_PID" --po
 
 ## 2BW　补测与对照　并发 READ、实际多口和聚合 WRITE
 
-固定 B089 `6ce8258e7f7565a7e97ffcd33da8c7fd06f6f831`。第 1、2 节通过后执行。脚本以同一真实 SDK 会话读取双机合成 KV，计时边界为最早一次 acquire 进入至最后一次返回。内容检查、释放及 P/D 准入另计。它不模拟 GPU 并发或模型时延。最终候选须回到第 4 节验证框架和 CUDA。上轮交错 4×64 单批有效 READ 约 0.42–0.45 GB/s，缺少端口计数，严禁当作物理带宽基线。
+固定 B089 `72f00193a6cf54e31d1abb920f025ab10d8c7d0e`。第 1、2 节通过后执行。脚本以同一真实 SDK 会话读取双机合成 KV，计时边界为最早一次 acquire 进入至最后一次返回。内容检查、释放及 P/D 准入另计。它不模拟 GPU 并发或模型时延。最终候选须回到第 4 节验证框架和 CUDA。上轮交错 4×64 单批有效 READ 约 0.42–0.45 GB/s，缺少端口计数，严禁当作物理带宽基线。
 
 ### 2BW.1　确认设备、注册和原生上限
 

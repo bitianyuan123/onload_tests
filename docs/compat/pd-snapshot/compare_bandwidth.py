@@ -57,6 +57,25 @@ def replay_input(result):
     require(digest.hexdigest() == result["trace_sha256"], "regenerated input differs from captured digest")
 
 
+def route_signature(result):
+    count = result.get("processes", 1)
+    peaks = result["lifetime_peaks"]
+    peaks = peaks if isinstance(peaks, list) else [peaks]
+    n = peaks[0].get("rails", 0) if peaks else 0
+    require(len(peaks) == count and 1 <= n <= 4 and all(p.get("rails") == n for p in peaks)
+            and result["config"].get("exact_rails") in (None, n), "inconsistent issuer rail counts")
+    splits = []
+    for sample in result["samples"]:
+        native = sample["native"]
+        total = [native.get(f"rail_{i}_bytes", 0) for i in range(4)]
+        ranks = [total] if count == 1 else sample.get("rank_bytes", [])
+        require(len(ranks) == count and sum(total) == native["bytes"]
+                and all(len(row) == 4 and min(row[:n]) > 0 and not any(row[n:]) for row in ranks)
+                and [sum(c) for c in zip(*ranks)] == total, "missing or inconsistent per-process rail bytes")
+        splits.append(ranks)
+    return n, splits
+
+
 def match_routes(results):
     require({x["config"]["mode"] for x in results} == {"worker", "client"}, "need Worker and Client runs")
     ref = None
@@ -64,12 +83,27 @@ def match_routes(results):
         cfg = x["config"]
         require(cfg.get("transport") == "read" and cfg.get("evidence_version") == 2,
                 "route comparison needs audited reads")
-        signature = (x.get("processes", 1), x["trace_sha256"], x["client_settings"],
+        signature = (route_signature(x), x.get("processes", 1), x["trace_sha256"], x["client_settings"],
                      {k: v for k, v in cfg.items() if k != "mode"},
                      [(w["oracle"], w["native"]["wrs"], w["native"]["posts"], len(w["call_ns"])) for w in x["samples"]])
         if ref is None:
             ref = signature
         require(signature == ref, "different route workload, topology settings, WRs or post count")
+
+
+def issuer_profile(t):
+    posts = t["posts"]
+    waits = t.get("trace_credit_wait_calls", 0)
+    blocked, rejected = t.get("trace_credit_wait_ns", 0), t.get("trace_credit_retry_ns", 0)
+    rest = t["post_ns"] - blocked - rejected
+    require(rest >= 0, "credit phases exceed enclosing submission")
+    return dict(wait_calls=waits, wait_ns_per_success=blocked/posts,
+                retry_ns_per_success=rejected/posts, residual_post_ns_per_success=rest/posts,
+                wait_ns_per_attempt=blocked/waits if waits else None,
+                wait_cpu_ns_per_attempt=t.get("trace_credit_wait_cpu_ns", 0)/waits if waits else None,
+                post_cpu_ns_per_success=t.get("trace_post_cpu_ns", 0)/posts,
+                provider_call_ns_per_chain=(t.get("trace_post_call_ns", 0)/t["trace_chains"]
+                                            if t.get("trace_chains") else None))
 
 
 def summarize(result, reference, *, strict_pair=False):
@@ -84,9 +118,11 @@ def summarize(result, reference, *, strict_pair=False):
     require(1 <= processes <= 16, "invalid process count")
     audited = cfg.get("evidence_version") == 2
     require(cfg.get("evidence_version", 1) in (1, 2), "unknown measurement version")
+    if cfg.get("exact_rails"):
+        route_signature(result)
     if strict_pair:
         require(audited, "strict pairing needs indexed replay v2")
-        pair = (processes, cfg.get("process_cpus", []), *(cfg[k] for k in ("layout", "schedule", "plan_rows", "submitters", "cycle_windows",
+        pair = (processes, cfg.get("inline", False), cfg.get("poll_cpus", []), cfg.get("process_cpus", []), *(cfg[k] for k in ("layout", "schedule", "plan_rows", "submitters", "cycle_windows",
                                              "seed", "plan_trace", "mode", "transport")))
         require(pair == reference.setdefault("pair", pair), "unpaired layout, timing, issuer, process or call shape")
     if audited:
@@ -154,8 +190,11 @@ def summarize(result, reference, *, strict_pair=False):
         sdk_ns = Counter()
         for sample in samples:
             sdk_ns.update(sample["sdk_ns"])
-        extra.update(timed_series_ns=wall, timed_series_useful_GBps=payload["batch_unique_bytes"] / wall,
+        extra.update(all_process_series_fraction=payload["sdk_process_ns"][-1] / wall,
+                     timed_series_ns=wall, timed_series_useful_GBps=payload["batch_unique_bytes"] / wall,
                      timed_series_cpu_cores=sum(c["timed_series_cpu_ns"] for c in clock) / wall,
+                     summed_dispatch_ns=sum(s.get("dispatch_ns", 0) for s in samples),
+                     summed_join_ns=sum(s.get("join_ns", 0) for s in samples),
                      summed_prepare_ns=sum(s["prepare_ns"] for s in samples),
                      summed_verify_release_ns=sum(s["verify_release_ns"] for s in samples),
                      summed_sdk_ns=dict(sdk_ns))
@@ -163,8 +202,15 @@ def summarize(result, reference, *, strict_pair=False):
     posts = counts["posts"]
     calls = counts["batches"]
     fair = counts.get("fair_batches", 0)
+    if audited and cfg["traced"] and "post_ns" in counts and not counts.get("rpc_write_batches"):
+        extra["post_profile"] = issuer_profile(counts)
     if audited:
-        extra.update(credit_stalls_per_post=counts.get("credit_stalls", 0)/posts,
+        extra.update(sdk_calls=calls, sdk_calls_per_window=calls/cfg["windows"],
+                     issuer_policy={k: counts.get(k, 0) for k in (
+                         "issuer_batches", "issuer_waits", "issuer_wait_ns", "issuer_limit_sum",
+                         "lazy_wake_groups", "lazy_waits", "burst_batches", "burst_reaps",
+                         "metric_batch_calls", "metric_batch_samples")},
+                     credit_stalls_per_post=counts.get("credit_stalls", 0)/posts,
                      issuer_post_ns_per_success=counts.get("post_ns", 0)/posts,
                      client_queue_wait_ns_per_call=counts.get("queue_wait_ns", 0)/calls,
                      issuer_ns_per_call={k: counts[k]/calls for k in ("read_ns", "post_ns", "wait_ns")

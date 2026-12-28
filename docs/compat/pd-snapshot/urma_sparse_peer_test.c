@@ -24,6 +24,7 @@ int sync_time(int fd, char *tag)
 int main(int argc, char **argv)
 {
     int fds[2], status;
+    if (setvbuf(stdout, NULL, _IOLBF, 0)) return 1;
     size_t bytes = 32 << 20;
     unsigned char *memory = mmap(NULL, 2 * bytes, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
     if (memory == MAP_FAILED || socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return 1;
@@ -34,6 +35,12 @@ int main(int argc, char **argv)
     s.group = s.write ? 13 : 1;
     s.nwr = (s.rows + s.group - 1) / s.group;
     s.split = !s.write;
+    s.windows = option("HS_WINDOWS", 0, 0, 1);
+    s.trace = option("HS_TRACE", 0, 0, 1);
+    s.reuse = option("HS_REUSE", 0, 0, 1);
+    s.replay = option("HS_REPLAY", 0, 0, 1);
+    s.backoff = option("HS_BACKOFF", 0, 0, 256);
+    if (s.replay && (!s.reuse || s.steps < 2)) fail("replay", 0, 0);
     s.trial = option("HS_TRIAL", 0, 0, UINT32_MAX);
     uint64_t start = tick(CLOCK_REALTIME) + 1000000000;
     char ns[32];
@@ -46,6 +53,7 @@ int main(int argc, char **argv)
     *ctx.local_buf = memory + (child ? 0 : bytes);
     ctx.remote_seg[0].ubva.va = (uintptr_t)(memory + (child ? bytes : 0));
     if (!child && !strcmp(fault, "mismatch")) ++s.trial;
+    if (!child && !strcmp(fault, "mode_mismatch")) s.replay ^= 1;
     negotiate(fds[child == 0], s);
     run(&ctx, &s, fds[child == 0], child != 0);
     close(fds[child == 0]);

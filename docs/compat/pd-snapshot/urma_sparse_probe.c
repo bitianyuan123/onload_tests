@@ -3,6 +3,10 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <poll.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <sched.h>
 #include <errno.h>
@@ -30,14 +34,17 @@ enum { MAX_ROWS = 65536, MAX_WINDOW = 262144, MAX_PAGES = 4096, WARM = 4,
        MAX_STEPS = 4096, GUARD = 64, POLL = 64, MAX_CHAIN = 256, MAX_SQ = 8 };
 typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
-    unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse;
+    unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse, replay, backoff;
     unsigned jfs, jfc, lock_free, enabled, active, nwr, wire_rows, trial, bond, jettys;
     const char *level;
 } shape;
 
-typedef struct {
+typedef struct sample {
+    struct sample *lanes;
+    uint64_t last_post, first_cr, last_cr;
     uint64_t start, elapsed, cpu, post_ns, poll_ns, reap_ns, polls, empty, reordered;
     uint64_t prepare_ns, verify_ns, sync_ns, overlap_ns, dispatch_ns;
+    uint64_t stamp_ns, backoff_ns, backoff_events;
     unsigned posts, peak, max_polled, completed;
 } sample;
 
@@ -77,15 +84,79 @@ static void begin_perf(void)
         fail("provider_perf_start", 0, 0);
 }
 
-static void end_perf(void)
+static void report_perf(void)
 {
     char buf[8192];
     uint32_t length = sizeof(buf);
-    if (urma_stop_perf() != URMA_SUCCESS || urma_get_perf_info(buf, &length) != URMA_SUCCESS ||
+    if (urma_get_perf_info(buf, &length) != URMA_SUCCESS ||
         !length || length > sizeof(buf) || buf[length - 1]) fail("provider_perf_read", 0, 0);
     puts("SPARSE_PERF_BEGIN");
     puts(buf);
     puts("SPARSE_PERF_END");
+}
+
+typedef struct {
+    int command, ack;
+} perf_control;
+
+static perf_control perf_fds(int issuer)
+{
+    perf_control f = {(int)number("HS_PERF_CTL_FD", 0, 3, INT_MAX),
+                      (int)number("HS_PERF_ACK_FD", 0, 3, INT_MAX)};
+    if (!f.command && !f.ack) return f;
+    if (!issuer || !f.command || !f.ack || f.command == f.ack) fail("perf_pair", 0, 0);
+    int tx = fcntl(f.command, F_GETFL), rx = fcntl(f.ack, F_GETFL);
+    if (tx < 0 || rx < 0 || (tx & O_ACCMODE) == O_RDONLY || (rx & O_ACCMODE) == O_WRONLY)
+        fail("perf_fd", 0, 0);
+    return f;
+}
+
+static void wait_fd(int fd, short events, uint64_t deadline)
+{
+    struct pollfd pfd = {.fd = fd, .events = events};
+    for (;;) {
+        uint64_t now = tick(CLOCK_MONOTONIC);
+        if (now >= deadline) fail("perf_timeout", 0, events);
+        int ms = (int)((deadline - now + 999999) / 1000000);
+        int n = poll(&pfd, 1, ms);
+        if (n < 0 && errno == EINTR) continue;
+        if (!n) fail("perf_timeout", 0, events);
+        if (n < 0 || !(pfd.revents & events)) fail("perf_poll", 0, pfd.revents);
+        return;
+    }
+}
+
+static void toggle_perf(perf_control f, int enable)
+{
+    const char *command = enable ? "enable\n" : "disable\n";
+    const char expected[] = "ack\n";
+    uint64_t deadline = tick(CLOCK_MONOTONIC) + UINT64_C(5000000000);
+    size_t len = strlen(command);
+    while (len) {
+        wait_fd(f.command, POLLOUT, deadline);
+        ssize_t n = write(f.command, command, len);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) fail("perf_write", 0, errno);
+        len -= n;
+        command += n;
+    }
+    // perf evlist__ctlfd_ack may include the string terminator in its write.
+    char ack[sizeof(expected)];
+    size_t used = 0;
+    int allow_nul = !enable;
+    while (used < sizeof(expected) - 1) {
+        wait_fd(f.ack, POLLIN, deadline);
+        ssize_t n = read(f.ack, ack + used, sizeof(ack) - used);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) fail("perf_read", 0, errno);
+        used += n;
+        if (allow_nul && !ack[0]) {
+            --used;
+            memmove(ack, ack + 1, used);
+        }
+        allow_nul = 0;
+    }
+    if (memcmp(ack, expected, used)) fail("perf_ack", 0, enable);
 }
 
 static void wait_start(void)
@@ -142,6 +213,19 @@ static uint64_t tag(unsigned step, unsigned rank)
     return (uint64_t)((step + 1) * MAX_SQ + rank) << 32;
 }
 
+static inline void relax_cpu(unsigned cycles)
+{
+    for (unsigned i = 0; i < cycles; ++i) {
+#if defined(__aarch64__)
+        __asm__ volatile ("yield" ::: "memory");
+#elif defined(__x86_64__)
+        __asm__ volatile ("pause" ::: "memory");
+#else
+        __asm__ volatile ("" ::: "memory");
+#endif
+    }
+}
+
 static void transfer(lane *l, unsigned step, sample *x)
 {
     const shape *s = l->s;
@@ -152,7 +236,8 @@ static void transfer(lane *l, unsigned step, sample *x)
     const unsigned local_id = jetty->jetty_id.id;
     unsigned char *seen = l->seen;
     memset(seen, 0, count);
-    unsigned issued = 0, done = 0, boundary = l->span, pos = l->first;
+    unsigned issued = 0, done = 0, boundary = l->span, pos = l->first, delay = 0;
+    const int replay = s->replay && step >= WARM && step < WARM + s->steps;
     urma_cr_t cr[POLL];
     uint64_t cpu = tick(CLOCK_THREAD_CPUTIME_ID);
     x->start = tick(CLOCK_MONOTONIC);
@@ -162,12 +247,23 @@ static void transfer(lane *l, unsigned step, sample *x)
             if (issued - done + n > l->depth) break;
             urma_jfs_wr_t *bad = NULL;
             uint64_t t = s->trace ? tick(CLOCK_MONOTONIC) : 0;
+            if (replay) {
+                for (unsigned k = 0; k < n; ++k) l->wrs[pos + k].user_ctx = epoch + issued + k;
+                if (s->trace) {
+                    uint64_t now = tick(CLOCK_MONOTONIC);
+                    x->stamp_ns += now - t;
+                    t = now;
+                }
+            }
             if (post_list(jetty, l->wrs + pos, &bad) != URMA_SUCCESS || bad) {
                 for (unsigned i = pos; i < pos + n; ++i)
                     if (bad == l->wrs + i) fail("partial", step, i);
                 fail("post", step, issued);
             }
-            if (s->trace) x->post_ns += tick(CLOCK_MONOTONIC) - t;
+            if (s->trace) {
+                x->last_post = tick(CLOCK_MONOTONIC);
+                x->post_ns += x->last_post - t;
+            }
             ++x->posts;
             issued += n;
             pos += n;
@@ -181,6 +277,10 @@ static void transfer(lane *l, unsigned step, sample *x)
         int n = poll_cq(jfc, s->poll, cr);
         if (s->trace) {
             uint64_t now = tick(CLOCK_MONOTONIC);
+            if (n > 0) {
+                if (!done) x->first_cr = now;
+                x->last_cr = now;
+            }
             x->poll_ns += now - t;
             t = now;
         }
@@ -198,6 +298,19 @@ static void transfer(lane *l, unsigned step, sample *x)
             ++done;
         }
         if (s->trace) x->reap_ns += tick(CLOCK_MONOTONIC) - t;
+        if (s->backoff) {
+            if (n) {
+                delay = 0;
+            } else if (!delay) {
+                delay = 1;
+            } else {
+                t = s->trace ? tick(CLOCK_MONOTONIC) : 0;
+                relax_cpu(delay);
+                ++x->backoff_events;
+                delay = delay * 2 < s->backoff ? delay * 2 : s->backoff;
+                if (s->trace) x->backoff_ns += tick(CLOCK_MONOTONIC) - t;
+            }
+        }
         if (!(x->polls & 1023) && tick(CLOCK_MONOTONIC) - x->start > UINT64_C(5000000000))
             fail("timeout", step, done);
     }
@@ -228,7 +341,7 @@ static void *submitter(void *arg)
 {
     lane *l = arg;
     pin(l);
-    for (unsigned step = 0; step < WARM + l->s->steps; ++step) {
+    for (unsigned step = 0; step < WARM + l->s->steps + l->s->replay; ++step) {
         meet(l);
         l->x = (sample){0};
         transfer(l, step, &l->x);
@@ -319,13 +432,17 @@ static void dispatch(lane *lanes, unsigned step, sample *x)
             const sample *r = &lanes[i].x;
             uint64_t stop = r->start + r->elapsed;
             if (r->start < x->start || stop > end || r->completed != lanes[i].span * lanes->s->burst ||
-                r->peak > lanes[i].depth || r->post_ns + r->poll_ns + r->reap_ns > r->elapsed)
+                r->peak > lanes[i].depth ||
+                r->post_ns + r->poll_ns + r->reap_ns + r->stamp_ns + r->backoff_ns > r->elapsed)
                 fail("lane", step, i);
             if (earliest > r->start) earliest = r->start;
             if (latest < r->start) latest = r->start;
             if (first_done > stop) first_done = stop;
             if (last_done < stop) last_done = stop;
             x->cpu += r->cpu;
+            x->stamp_ns += r->stamp_ns;
+            x->backoff_ns += r->backoff_ns;
+            x->backoff_events += r->backoff_events;
             x->post_ns += r->post_ns;
             x->poll_ns += r->poll_ns;
             x->reap_ns += r->reap_ns;
@@ -340,9 +457,10 @@ static void dispatch(lane *lanes, unsigned step, sample *x)
         x->overlap_ns = first_done > latest ? first_done - latest : 0;
         x->dispatch_ns = x->elapsed - (last_done - earliest);
     }
-    if (step >= WARM) {
+    if (step >= WARM && step < WARM + lanes->s->steps) {
         for (unsigned i = 0; i < n; ++i) {
             const sample *r = n == 1 ? x : &lanes[i].x;
+            if (x->lanes) x->lanes[i] = *r;
             lanes[i].wrs_done += r->completed;
             lanes[i].posts += r->posts;
         }
@@ -493,8 +611,21 @@ static const char *bond_name(const shape *s)
     }
 }
 
+typedef struct {
+    uint64_t final_ns, postflight_ns;
+} checks;
+
+static void report_checks(const shape *s, checks verified)
+{
+    printf("\"replay\":%u,\"backoff\":%u,\"warmup_steps\":%u,\"verified_steps\":%u,"
+           "\"postflight_steps\":%u,\"final_verify_ns\":%" PRIu64 ",\"postflight_verify_ns\":%" PRIu64
+           ",\"final_verified\":true,\"verified\":%s}\n", s->replay, s->backoff, WARM,
+           s->replay ? 0 : s->steps, s->replay, verified.final_ns, verified.postflight_ns,
+           s->replay ? "false" : "true");
+}
+
 static void report(const shape *s, const sample *samples, uint64_t begin, uint64_t end, uint64_t wall,
-                   uint64_t finish, uint64_t acknowledged, const lane *lanes)
+                   uint64_t finish, uint64_t acknowledged, const lane *lanes, checks verified, int perf_enabled)
 {
     uint64_t times[MAX_STEPS];
     sample total = {0};
@@ -507,12 +638,16 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
         if (!x->elapsed || x->completed != s->nwr * s->burst ||
             x->posts != ((s->nwr + s->chain - 1) / s->chain) * s->burst ||
             x->peak > s->depth || x->max_polled > s->poll ||
-            x->post_ns + x->poll_ns + x->reap_ns > x->elapsed * s->jettys) fail("accounting", i, 0);
+            x->post_ns + x->poll_ns + x->reap_ns + x->stamp_ns + x->backoff_ns > x->elapsed * s->jettys ||
+            x->backoff_events > x->empty) fail("accounting", i, 0);
         total.elapsed += x->elapsed;
         overlap_windows += x->overlap_ns > 0;
         total.overlap_ns += x->overlap_ns;
         total.dispatch_ns += x->dispatch_ns;
         total.cpu += x->cpu;
+        total.stamp_ns += x->stamp_ns;
+        total.backoff_ns += x->backoff_ns;
+        total.backoff_events += x->backoff_events;
         total.post_ns += x->post_ns;
         total.poll_ns += x->poll_ns;
         total.reap_ns += x->reap_ns;
@@ -526,16 +661,32 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
         total.sync_ns += x->sync_ns;
         if (x->peak > total.peak) total.peak = x->peak;
         if (x->max_polled > total.max_polled) total.max_polled = x->max_polled;
-        if (s->windows)
+        if (s->windows) {
             printf("SPARSE_WINDOW {\"index\":%u,\"start_ns\":%" PRIu64 ",\"elapsed_ns\":%" PRIu64
                    ",\"wrs\":%u,\"posts\":%u,\"bytes\":%" PRIu64 ",\"useful_bytes\":%" PRIu64
                    ",\"polls\":%" PRIu64 ",\"empty_polls\":%" PRIu64 ",\"issuer_cpu_ns\":%" PRIu64
                    ",\"post_ns\":%" PRIu64 ",\"poll_ns\":%" PRIu64 ",\"reap_ns\":%" PRIu64
                    ",\"prepare_ns\":%" PRIu64 ",\"verify_ns\":%" PRIu64 ",\"sync_ns\":%" PRIu64
-                   ",\"all_lanes_ns\":%" PRIu64 ",\"dispatch_ns\":%" PRIu64 "}\n",
+                   ",\"all_lanes_ns\":%" PRIu64 ",\"dispatch_ns\":%" PRIu64
+                   ",\"stamp_ns\":%" PRIu64 ",\"backoff_ns\":%" PRIu64 ",\"backoff_events\":%" PRIu64,
                    i, x->start, x->elapsed, x->completed, x->posts, bytes, useful, x->polls, x->empty,
                    x->cpu, x->post_ns, x->poll_ns, x->reap_ns, x->prepare_ns, x->verify_ns, x->sync_ns,
-                   x->overlap_ns, x->dispatch_ns);
+                   x->overlap_ns, x->dispatch_ns, x->stamp_ns, x->backoff_ns, x->backoff_events);
+            if (x->lanes) {
+                fputs(",\"lanes\":[", stdout);
+                for (unsigned j = 0; j < s->jettys; ++j) {
+                    const sample *t = x->lanes + j;
+                    printf("%s{\"entry\":%" PRIu64 ",\"last_post\":%" PRIu64 ",\"first_cr\":%" PRIu64
+                           ",\"last_cr\":%" PRIu64 ",\"exit\":%" PRIu64 ",\"cpu_ns\":%" PRIu64
+                           ",\"peak\":%u,\"polls\":%" PRIu64 ",\"empty\":%" PRIu64 ",\"wrs\":%u}",
+                           j ? "," : "", t->start - x->start, t->last_post - x->start, t->first_cr - x->start,
+                           t->last_cr - x->start, t->start + t->elapsed - x->start, t->cpu, t->peak,
+                           t->polls, t->empty, t->completed);
+                }
+                putchar(']');
+            }
+            puts("}");
+        }
     }
     qsort(times, s->steps, sizeof(*times), cmp);
     bytes *= s->steps;
@@ -558,7 +709,8 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
            ",\"begin_wall_ns\":%" PRIu64 ",\"end_wall_ns\":%" PRIu64 ",\"begin_monotonic_ns\":%" PRIu64
            ",\"end_monotonic_ns\":%" PRIu64 ",\"p50_ns\":%" PRIu64 ",\"p99_ns\":%" PRIu64
            ",\"GBps\":%.6f,\"series_GBps\":%.6f,\"useful_GBps\":%.6f,\"useful_series_GBps\":%.6f,"
-           "\"million_wrs_per_second\":%.6f,\"trial\":%u,\"verified\":true}\n",
+           "\"million_wrs_per_second\":%.6f,\"trial\":%u,\"stamp_ns\":%" PRIu64
+           ",\"backoff_ns\":%" PRIu64 ",\"backoff_events\":%" PRIu64 ",\"perf_control\":%d,",
            s->write ? "write" : "read", s->rows, s->bytes, s->split, s->scatter, s->slots, s->stride, s->group,
            s->chain, s->depth, total.peak, s->steps, s->burst, s->pattern, s->gap, s->requests, s->pages, s->reuse,
            s->trace, s->jfs, s->jfc, s->lock_free, s->level, bond_name(s), s->enabled, s->active,
@@ -567,28 +719,34 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
            acknowledged - begin, total.post_ns, total.poll_ns, total.reap_ns, total.prepare_ns, total.verify_ns,
            total.sync_ns, wall, finish, begin, end, times[(s->steps*50-1)/100], times[(s->steps*99-1)/100],
            (double)bytes / total.elapsed, (double)bytes / (end - begin), (double)useful / total.elapsed,
-           (double)useful / (end - begin), 1000.0 * total.completed / total.elapsed, s->trial);
+           (double)useful / (end - begin), 1000.0 * total.completed / total.elapsed, s->trial,
+           total.stamp_ns, total.backoff_ns, total.backoff_events, perf_enabled);
+    report_checks(s, verified);
 }
 
 static void negotiate(int fd, shape s)
 {
     char marker[160];
-    snprintf(marker, sizeof(marker), "SP5-%u-%05u-%07u-%04u-%02u-%u-%u-%05u-%03u-%08u-%02u-%03u-%u-%02u-%04u-%u-%u-%010u-%u",
+    snprintf(marker, sizeof(marker), "SP6-%u-%05u-%07u-%04u-%02u-%u-%u-%05u-%03u-%08u-%02u-%03u-%u-%02u-%04u-%u-%u-%010u-%u-%u-%03u",
              s.write, s.rows, s.bytes, s.steps, s.group, s.split, s.scatter, s.depth, s.chain, s.slots,
-             s.burst, s.gap, s.pattern, s.requests, s.pages, s.reuse, 2 * s.bond + !strcmp(s.level, "port"), s.trial, s.jettys);
+             s.burst, s.gap, s.pattern, s.requests, s.pages, s.reuse, 2 * s.bond + !strcmp(s.level, "port"), s.trial,
+             s.jettys, s.replay, s.backoff);
     gate(fd, marker);
 }
 
-static void report_peer(const shape *s, uint64_t checked)
+static void report_peer(const shape *s, uint64_t checked, checks verified)
 {
     printf("SPARSE_RECEIVER {\"jettys\":%u,\"steps\":%u,\"trial\":%u,\"role\":\"%s\",\"verify_ns\":%" PRIu64
-           ",\"level\":\"%s\",\"bond_mode\":\"%s\",\"enabled_ports\":%u,\"active_ports\":%u,\"verified\":true}\n",
+           ",\"level\":\"%s\",\"bond_mode\":\"%s\",\"enabled_ports\":%u,\"active_ports\":%u,",
            s->jettys, s->steps, s->trial, s->write ? "destination" : "source", checked, s->level, bond_name(s), s->enabled, s->active);
+    report_checks(s, verified);
 }
 
 static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
 {
     static sample samples[MAX_STEPS];
+    checks verified = {0};
+    perf_control control = perf_fds(issuer);
     size_t size = (size_t)s->slots * s->stride;
     unsigned count = s->nwr * s->burst;
     unsigned char *local = c->local_buf[0];
@@ -606,7 +764,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     if (!issuer && !check) {
         gate(fd, "sparse-ready");
         gate(fd, "sparse-verified");
-        report_peer(s, 0);
+        report_peer(s, 0, verified);
         return;
     }
     if (issuer) {
@@ -623,57 +781,85 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
         if (!p.gold || !p.expected) fail("allocate", 0, 0);
         fill(p.gold, size);
     }
+    if (issuer && s->trace && s->windows) {
+        sample *timeline = calloc((size_t)s->jettys * s->steps, sizeof(sample));
+        if (!timeline) fail("timeline", 0, 0);
+        for (unsigned i = 0; i < s->steps; ++i) samples[i].lanes = timeline + i * s->jettys;
+    }
     lane lanes[MAX_SQ];
     pthread_barrier_t barrier;
     if (issuer) start_pool(lanes, &barrier, s, c, p.wr);
     int profile = issuer && option("HS_PROVIDER_PERF", 0, 0, 1);
-    uint64_t begin = 0, wall = 0;
-    for (unsigned step = 0; step < WARM + s->steps; ++step) {
+    uint64_t begin = 0, wall = 0, end = 0, finish = 0;
+    unsigned limit = WARM + s->steps;
+    for (unsigned step = 0; step < limit + s->replay; ++step) {
+        int timed = step >= WARM && step < limit;
+        int replay = s->replay && timed;
+        int first = step == WARM, last = step + 1 == limit;
         sample scratch = {0};
-        sample *x = step < WARM ? &scratch : &samples[step - WARM];
-        uint64_t t = tick(CLOCK_MONOTONIC);
-        unsigned phase = s->reuse ? 0 : (step < WARM ? WARM - step : step - WARM);
-        if (!s->reuse || !step) prepare(c, s, &p, phase, !step, issuer);
-        if (issuer) stamp(lanes, s, step);
-        if (check) poison(&p, s->burst);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        x->prepare_ns = tick(CLOCK_MONOTONIC) - t;
-        if (s->write || !step) {
-            t = tick(CLOCK_MONOTONIC);
-            gate(fd, "sparse-ready");
-            x->sync_ns = tick(CLOCK_MONOTONIC) - t;
+        sample *x = timed ? &samples[step - WARM] : &scratch;
+        if (!replay || first) {
+            uint64_t t = tick(CLOCK_MONOTONIC);
+            unsigned phase = s->reuse ? 0 : (step < WARM ? WARM - step : step - WARM);
+            if (!s->reuse || !step) prepare(c, s, &p, phase, !step, issuer);
+            if (issuer && !replay) stamp(lanes, s, step);
+            if (check) poison(&p, s->burst);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (!replay) x->prepare_ns = tick(CLOCK_MONOTONIC) - t;
+            if (s->write || !step) {
+                t = tick(CLOCK_MONOTONIC);
+                gate(fd, "sparse-ready");
+                if (!replay) x->sync_ns = tick(CLOCK_MONOTONIC) - t;
+            }
         }
         if (issuer) {
-            if (step == WARM) {
+            if (first) {
                 if (profile) begin_perf();
                 wait_start();
+                if (control.command) toggle_perf(control, 1);
                 wall = tick(CLOCK_REALTIME);
                 begin = tick(CLOCK_MONOTONIC);
             }
             dispatch(lanes, step, x);
+            if (replay && last) {
+                end = tick(CLOCK_MONOTONIC);
+                finish = tick(CLOCK_REALTIME);
+                if (control.command) toggle_perf(control, 0);
+                if (profile && urma_stop_perf() != URMA_SUCCESS) fail("provider_perf_stop", step, 0);
+            }
         }
+        if (replay && !last) continue;
         if (s->write) {
-            t = tick(CLOCK_MONOTONIC);
+            uint64_t t = tick(CLOCK_MONOTONIC);
             gate(fd, "sparse-arrived");
-            x->sync_ns += tick(CLOCK_MONOTONIC) - t;
+            if (!replay) x->sync_ns += tick(CLOCK_MONOTONIC) - t;
         }
         if (check) {
-            t = tick(CLOCK_MONOTONIC);
+            uint64_t t = tick(CLOCK_MONOTONIC);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             verify(&p, s->burst, step);
-            x->verify_ns = tick(CLOCK_MONOTONIC) - t;
+            uint64_t elapsed = tick(CLOCK_MONOTONIC) - t;
+            if (replay) verified.final_ns = elapsed;
+            else if (step == limit) verified.postflight_ns = elapsed;
+            else x->verify_ns = elapsed;
+        }
+        if (issuer && last && !replay) {
+            end = tick(CLOCK_MONOTONIC);
+            finish = tick(CLOCK_REALTIME);
+            if (control.command) toggle_perf(control, 0);
+            if (profile && urma_stop_perf() != URMA_SUCCESS) fail("provider_perf_stop", step, 0);
         }
     }
-    uint64_t end = tick(CLOCK_MONOTONIC), finish = tick(CLOCK_REALTIME);
     gate(fd, "sparse-verified");
-    if (issuer) report(s, samples, begin, end, wall, finish, tick(CLOCK_MONOTONIC), lanes);
-    if (profile) end_perf();
+    if (issuer) report(s, samples, begin, end, wall, finish, tick(CLOCK_MONOTONIC), lanes, verified, !!control.command);
+    if (profile) report_perf();
     if (issuer) stop_pool(lanes, s->jettys);
     if (!issuer) {
         uint64_t checked = 0;
         for (unsigned i = 0; i < s->steps; ++i) checked += samples[i].verify_ns;
-        report_peer(s, checked);
+        report_peer(s, checked, verified);
     }
+    free(samples[0].lanes);
     free(p.gold); free(p.expected); free(p.wr); free(p.src); free(p.dst); free(p.pos);
 }
 
@@ -711,6 +897,8 @@ int main(int argc, char **argv)
     s.trace = option("HS_TRACE", 0, 0, 1);
     s.windows = option("HS_WINDOWS", 0, 0, 1);
     s.reuse = option("HS_REUSE", 0, 0, 1);
+    s.replay = option("HS_REPLAY", 0, 0, 1);
+    s.backoff = option("HS_BACKOFF", 0, 0, 256);
     s.pattern = option("HS_PATTERN", 0, 0, 2);
     s.gap = option("HS_GAP", 0, 0, 584);
     s.pages = option("HS_PAGES", s.pattern ? 2048 : 0, 64, MAX_PAGES);
@@ -759,6 +947,7 @@ int main(int argc, char **argv)
         if (sq->jfc != ctx.jfc_s[i] || sq->depth != j->depth || sq->jfc->jfc_cfg.depth != j->jfc->jfc_cfg.depth ||
             sq->depth < s.depth / s.jettys || sq->jfc->jfc_cfg.depth < s.depth / s.jettys ||
             sq->max_sge != j->max_sge || sq->max_rsge != j->max_rsge || sq->trans_mode != URMA_TM_RM ||
+            sq->priority != cfg.priority || sq->flag.bs.multi_path != j->flag.bs.multi_path ||
             sq->flag.bs.lock_free != j->flag.bs.lock_free) fail("queue_config", 0, i);
         for (unsigned k = 0; k < i; ++k) {
             if (ctx.jetty[k]->jetty_id.id == ctx.jetty[i]->jetty_id.id ||
@@ -779,6 +968,7 @@ int main(int argc, char **argv)
     size_t pool = fake_setup(argc, argv, &ctx, &s);
 #endif
     s.steps = option("HS_STEPS", s.steps, 1, MAX_STEPS);
+    if (s.replay && (!s.reuse || s.steps < 2)) fail("replay", 0, 0);
     if ((!s.write && s.group != 1) || (s.split && (s.write || s.bytes != 584)) ||
         s.chain > s.depth || !s.steps || s.steps > MAX_STEPS || !s.chain || ctx.buf_len < pool ||
         ctx.remote_seg[0].len < pool || s.rows * s.burst > MAX_WINDOW ||

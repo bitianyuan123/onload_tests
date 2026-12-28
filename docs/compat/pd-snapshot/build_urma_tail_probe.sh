@@ -17,8 +17,23 @@ bcf2839822d5707a256e89e8a6927b5e01551f2b025152be6f330865072f091b  perftest_param
 ec1f95bc78b565c5b2e961d84d0a6649de71167a001ba9b73b0a032d12425de1  perftest_resources.h
 SHA
 )
+core="$u/lib/urma/core/include"
+inc=(-I"$pt")
+if [[ -v URMA_INSTALLED_INCLUDE ]]; then
+    [[ -n "$URMA_INSTALLED_INCLUDE" && -d "$URMA_INSTALLED_INCLUDE" ]] || {
+        echo "URMA_INSTALLED_INCLUDE must be a header directory" >&2
+        exit 1
+    }
+    headers=$(cd "$URMA_INSTALLED_INCLUDE" && pwd)
+    inc=(-I"$headers" "${inc[@]}")
+    echo 'URMA API headers: installed'
+else
+    headers=$core
+    echo 'URMA API headers: prepared source'
+fi
+(cd "$headers" && sha256sum urma_api.h urma_types.h)
+inc+=(-I"$u/lib/urma/bond/include" -I"$u/common/include" -I"$core")
 mkdir -m 700 "$out"
-inc=(-I"$pt" -I"$u/lib/urma/core/include" -I"$u/lib/urma/bond/include" -I"$u/common/include")
 opts=(-std=gnu99 -O2 -fno-strict-aliasing -Wall -Werror)
 "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -DCPU_TAIL_TEST "$here/urma_tail_probe.c" -o "$out/feedback_test"
 for mode in 0 1 2; do
@@ -37,7 +52,7 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
-    unset HS_JETTYS HS_CPUS HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH HS_REQUESTS HS_PAGES
+    unset HS_PERF_CTL_FD HS_PERF_ACK_FD HS_REPLAY HS_BACKOFF HS_JETTYS HS_CPUS HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH HS_REQUESTS HS_PAGES
     unset HS_BURST HS_POLL HS_STEPS HS_REUSE HS_GAP HS_WINDOWS HS_TRACE HS_PATTERN HS_START_NS HS_TRIAL HS_PROVIDER_PERF
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread -DSPARSE_FAKE "$here/urma_sparse_probe.c" -o "$out/sparse_test"
     "$out/sparse_test" read ok
@@ -80,6 +95,45 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
         if HS_JETTYS=4 HS_BURST=2 "$out/sparse_test" read "${item%:*}" > "$out/pool-${item%:*}.txt" 2>&1; then exit 1; fi
         grep -q "stage=${item#*:} " "$out/pool-${item%:*}.txt"
     done
+    for op in read write; do
+        HS_REPLAY=1 HS_REUSE=1 HS_JETTYS=4 HS_TRACE=1 HS_WINDOWS=1 HS_STEPS=16 HS_CHAIN=8 HS_BACKOFF=8 \
+            "$out/sparse_test" "$op" slow > "$out/replay-$op.txt"
+        grep -Fq '"warmup_steps":4,"verified_steps":0,"postflight_steps":1' "$out/replay-$op.txt"
+        grep -Fq '"final_verified":true,"verified":false' "$out/replay-$op.txt"
+        grep -Eq '"backoff_events":[1-9]' "$out/replay-$op.txt"
+        test "$(grep -c '^SPARSE_WINDOW ' "$out/replay-$op.txt")" = 16
+    done
+    if HS_PERF_CTL_FD=3 "$out/sparse_test" read ok > "$out/perf-pair.txt" 2>&1; then exit 1; fi
+    grep -q 'stage=perf_pair ' "$out/perf-pair.txt"
+    mkfifo "$out/control" "$out/ack"
+    exec {control}<>"$out/control" {ack}<>"$out/ack"
+    rm "$out/control" "$out/ack"
+    HS_REPLAY=1 HS_REUSE=1 HS_PERF_CTL_FD=$control HS_PERF_ACK_FD=$ack \
+        "$out/sparse_test" read ok > "$out/replay-control.txt" 2>&1 &
+    pid=$!
+    IFS= read -r -t 6 -u "$control" command && [[ $command == enable ]] || exit 1
+    printf 'ack\n\0' >&"$ack"
+    IFS= read -r -t 6 -u "$control" command && [[ $command == disable ]] || exit 1
+    printf 'ack\n' >&"$ack"
+    wait "$pid"
+    grep -Fq '"perf_control":1' "$out/replay-control.txt"
+    HS_PERF_CTL_FD=$control HS_PERF_ACK_FD=$ack "$out/sparse_test" read ok > "$out/perf-bad.txt" 2>&1 &
+    pid=$!
+    IFS= read -r -t 6 -u "$control" command && [[ $command == enable ]] || exit 1
+    printf 'bad\n' >&"$ack"
+    if wait "$pid"; then exit 1; fi
+    grep -q 'stage=perf_ack ' "$out/perf-bad.txt"
+    exec {control}>&- {ack}>&-
+    for item in old_replay:completion no_replay:content final_guard:guard no_postflight:content; do
+        if HS_REPLAY=1 HS_REUSE=1 HS_STEPS=4 HS_JETTYS=2 "$out/sparse_test" read "${item%:*}" \
+            > "$out/replay-${item%:*}.txt" 2>&1; then exit 1; fi
+        grep -q "stage=${item#*:} " "$out/replay-${item%:*}.txt"
+        if grep -q SPARSE_RESULT "$out/replay-${item%:*}.txt"; then exit 1; fi
+    done
+    for item in HS_REUSE=0:replay HS_STEPS=1:replay HS_BACKOFF=257:HS_BACKOFF; do
+        if env HS_REPLAY=1 HS_REUSE=1 "${item%:*}" "$out/sparse_test" read ok >"$out/replay-bad.txt" 2>&1; then exit 1; fi
+        grep -q "stage=${item#*:} " "$out/replay-bad.txt"
+    done
     for item in partial:partial error:status missing:content guard:guard old:completion duplicate:completion \
                 receive:completion foreign:completion poll:poll; do
         fault=${item%:*}
@@ -104,12 +158,24 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
         HS_JETTYS=4 HS_CHAIN=4 "$out/sparse_peer_test" "$op" ok > "$out/pool-peer-$op.txt"
         test "$(grep -c '"jettys":4' "$out/pool-peer-$op.txt")" = 2
     done
+    for op in read write; do
+        HS_REPLAY=1 HS_REUSE=1 HS_BACKOFF=16 HS_JETTYS=4 HS_CHAIN=4 "$out/sparse_peer_test" "$op" slow \
+            > "$out/replay-peer-$op.txt"
+        test "$(grep -c '"final_verified":true,"verified":false' "$out/replay-peer-$op.txt")" = 2
+        test "$(grep -Ec '"final_verify_ns":[1-9].*"postflight_verify_ns":[1-9]' "$out/replay-peer-$op.txt")" = 1
+    done
+    for item in mode_mismatch:sync no_postflight:content final_guard:guard; do
+        if HS_REPLAY=1 HS_REUSE=1 "$out/sparse_peer_test" write "${item%:*}" \
+            > "$out/peer-${item%:*}.txt" 2>&1; then exit 1; fi
+        grep -q "stage=${item#*:} " "$out/peer-${item%:*}.txt"
+        if grep -q SPARSE_RESULT "$out/peer-${item%:*}.txt"; then exit 1; fi
+    done
     for item in mismatch:sync missing:content; do
         if "$out/sparse_peer_test" write "${item%:*}" > "$out/peer-${item%:*}.txt" 2>&1; then exit 1; fi
         grep -q "stage=${item#*:} " "$out/peer-${item%:*}.txt"
         if grep -q SPARSE_RESULT "$out/peer-${item%:*}.txt"; then exit 1; fi
     done
-    echo 'Sparse feedback passed (single and 2/4/8 SQ, bad shapes, completion faults, paired READ and WRITE)'
+    echo 'Sparse feedback passed (full and replay, single and 2/4/8 SQ, bad shapes, completion faults, paired READ and WRITE)'
 )
 read -r -a extra <<< "${TAIL_CFLAGS:-}"
 read -r -a link <<< "${TAIL_LDFLAGS:--L/usr/lib64/urma}"

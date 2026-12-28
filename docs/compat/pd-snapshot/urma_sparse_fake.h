@@ -2,9 +2,10 @@
 // RAM transport with LIFO completions for the B089 sparse transfer probe.
 static unsigned char local_buf[256 << 20], peer_buf[256 << 20];
 static const char *fault;
+static unsigned last_timed;
 typedef struct {
     urma_jfc_t jfc;
-    unsigned used;
+    unsigned used, empty_polls;
     urma_cr_t cq[15000];
 } fake_cq;
 static fake_cq queues[MAX_SQ];
@@ -21,7 +22,8 @@ static size_t fake_setup(int argc, char **argv, perftest_context_t *c, shape *s)
     if (argc != 3) fail("arguments", 0, 0);
     fault = argv[2];
     s->write = !strcmp(argv[1], "write");
-    s->steps = 8;
+    s->steps = option("HS_STEPS", 8, 1, MAX_STEPS);
+    last_timed = WARM + s->steps - 1;
     s->chain = option("HS_CHAIN", 16, 1, MAX_CHAIN);
     s->jettys = option("HS_JETTYS", 1, 1, MAX_SQ);
     s->jfc = s->jfs = s->depth / s->jettys;
@@ -54,6 +56,10 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
             *bad = w;
             return URMA_EINVAL;
         }
+        unsigned step = (unsigned)(w->user_ctx >> 32) / MAX_SQ - 1;
+        int drop = !strcmp(fault, "missing") ||
+                   (!strcmp(fault, "no_replay") && step >= WARM && step <= last_timed) ||
+                   (!strcmp(fault, "no_postflight") && step == last_timed + 1);
         const int read = w->opcode == URMA_OPC_READ;
         if (!w->flag.bs.complete_enable || (read ? w->rw.src.num_sge : w->rw.dst.num_sge) != 1)
             fail("sg_shape", 0, k);
@@ -63,15 +69,17 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
         for (unsigned i = 0; i < (read ? w->rw.dst.num_sge : w->rw.src.num_sge); ++i) {
             unsigned char *a = (unsigned char *)(uintptr_t)one->addr + off;
             unsigned char *b = (unsigned char *)(uintptr_t)many[i].addr;
-            if (strcmp(fault, "missing") || k) memcpy(read ? b : a, read ? a : b, many[i].len);
+            if (!drop || k) memcpy(read ? b : a, read ? a : b, many[i].len);
             off += many[i].len;
         }
         if (one->len != off) fail("sg_bytes", 0, k);
-        if (!rank && !strcmp(fault, "guard") && !(uint32_t)w->user_ctx)
+        if (!rank && !(uint32_t)w->user_ctx &&
+            (!strcmp(fault, "guard") || (!strcmp(fault, "final_guard") && step == last_timed)))
             ((unsigned char *)(uintptr_t)w->rw.dst.sge[0].addr)[-1] ^= 1;
         if (q->used >= q->jfc.jfc_cfg.depth) fail("queue_overflow", 0, k);
         urma_cr_t *cr = q->cq + q->used++;
         cr->user_ctx = w->user_ctx - (!strcmp(fault, "old") ? (uint64_t)MAX_SQ << 32 : 0);
+        if (!strcmp(fault, "old_replay") && step == WARM + 1) cr->user_ctx -= (uint64_t)MAX_SQ << 32;
         if (rank == 1 && !strcmp(fault, "cross")) cr->user_ctx -= UINT64_C(1) << 32;
         if (!strcmp(fault, "duplicate")) cr->user_ctx &= ~UINT64_C(1);
         cr->local_id = jetty->jetty_id.id + (!strcmp(fault, "foreign") ? 1 : 0);
@@ -86,6 +94,7 @@ static int poll_cq(urma_jfc_t *queue, int n, urma_cr_t *cr)
 {
     fake_cq *q = (fake_cq *)queue;
     if (!strcmp(fault, "poll")) return -1;
+    if (q->used && !strcmp(fault, "slow") && ++q->empty_polls % 5) return 0;
     int k = 0;
     while (q->used && k < n) cr[k++] = q->cq[--q->used];
     return k;

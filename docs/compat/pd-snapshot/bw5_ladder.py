@@ -21,16 +21,21 @@ def load_pair(a, b):
     check(left["issuer"] == (args.op == "read"), "unexpected data direction")
     check(left["flows"] == len(args.paths.split(",")), "missing flows")
     for folder, report in ((a, left), (b, right)):
+        args.side = report["side"]
         records = [validate(args, (folder/f"local-{i}.log").read_text(errors="replace"), report["issuer"])
                    for i in range(report["flows"])]
         check(report["results"] == [r for r, _ in records], "summary changed after capture")
         if args.tool == "sparse" and report["issuer"]:
             check(report["aggregate"] == combined(records), "overlap summary mismatch")
+    if args.tool == "sparse":
+        check(all(x["actual_priority"] == y["actual_priority"] for x, y in zip(left["results"], right["results"])),
+              "priority mismatch across endpoints")
+        check((left if left["issuer"] else right)["aggregate"]["all_active_fraction"] > 0, "no overlap")
     return left if left["issuer"] else right
 
 
 def layer(raw, result):
-    from compare_bandwidth import replay_input, summarize
+    from compare_bandwidth import replay_input, route_signature, summarize
 
     cfg, probe = result["config"], raw["config"]
     check(probe["tool"] == "sparse" and probe["op"] == cfg["transport"] == "read"
@@ -45,6 +50,8 @@ def layer(raw, result):
           and (not probe["gap"] or cfg["extra_pct"] == 50)
           and cfg["cycle_windows"] == int(probe["reuse"])
           and raw["flows"] == result.get("processes", 1), "unmatched trace or concurrency")
+    check(not probe["replay"] and probe["perf"] == "off", "replay or instrumented raw series")
+    check(route_signature(result)[0] == 1, "one path per raw process required")
     check(not (probe["trace"] or probe["provider_perf"] or cfg["traced"] or cfg["plan_trace"]
                or result["client_settings"].get("PROFILE")), "keep instrumentation out of the performance ladder")
     report = summarize(result, {})

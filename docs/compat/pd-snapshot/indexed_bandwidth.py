@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -219,7 +219,8 @@ def plans(args, first, digest):
 
 
 def issue(store, indexes, source, jobs, barrier):
-    barrier.wait(timeout=30)
+    if barrier is not None:
+        barrier.wait(timeout=30)
     for task in jobs:
         n = len(task.rows)
         task.started = now()
@@ -230,20 +231,27 @@ def issue(store, indexes, source, jobs, barrier):
 
 def measure(pool, store, indexes, jobs, ports, layout, sync=None):
     tasks = [item for lane in jobs for item in lane]
-    barrier = Barrier(len(jobs) + 1)
+    require(pool is not None or len(jobs) == 1, "inline mode needs one submitter")
+    barrier = Barrier(len(jobs) + 1) if pool is not None else None
     futures = []
     with ExitStack() as cleanup:
         try:
-            for lane in jobs:
-                futures.append(pool.submit(issue, store, indexes, LAYOUTS[layout], lane, barrier))
+            if pool is not None:
+                for lane in jobs:
+                    futures.append(pool.submit(issue, store, indexes, LAYOUTS[layout], lane, barrier))
             if sync is not None:
                 sync.wait()
             before = snapshot(ports)
             if sync is not None:
                 sync.wait()
             spent = cpu()
-            barrier.wait(timeout=30)
-            wait(futures)
+            released = now()
+            if barrier is None:
+                issue(store, indexes, LAYOUTS[layout], jobs[0], None)
+            else:
+                barrier.wait(timeout=30)
+                wait(futures)
+            joined = now()
             spent = cpu() - spent
             if sync is not None:
                 sync.wait()
@@ -251,7 +259,8 @@ def measure(pool, store, indexes, jobs, ports, layout, sync=None):
             for job in futures:
                 job.result()
         finally:
-            barrier.abort()
+            if barrier is not None:
+                barrier.abort()
             if futures:
                 wait(futures)
             for task in tasks:
@@ -272,7 +281,7 @@ def measure(pool, store, indexes, jobs, ports, layout, sync=None):
                       batch_ns=[steps[i][1] - steps[i][0] for i in range(len(steps))],
                       call_step=[t.step for t in tasks], call_start_ns=[t.started - start for t in tasks],
                       call_ns=[t.finished - t.started for t in tasks])
-        record["start_ns"] = start
+        record.update(start_ns=start, dispatch_ns=start - released, join_ns=joined - finish)
     record["verify_release_ns"] = now() - verifying
     for task in tasks:
         task.lease = None
@@ -359,6 +368,10 @@ def check(args, tasks, native, sdk, state):
                 "missing or exceeded per-call WR budget")
     if args.require_rails:
         require(sum(v > 0 for v in rails) >= args.require_rails, "requested logical rails not observed")
+    if getattr(args, "exact_rails", None):
+        n = args.exact_rails
+        require(state.get("rails") == n and all(v > 0 for v in rails[:n]) and not any(rails[n:]),
+                "actual issuer rail count or byte distribution differs from --exact-rails")
     return expected
 
 
@@ -406,7 +419,8 @@ def run(p, d, args, journal):
     sources = []
     try:
         prepare(p, d, args, journal, layout=args.layout, sources=sources)
-        return replay(d, args, sources, ports)
+        with submit_affinity(args):
+            return replay(d, args, sources, ports)
     finally:
         if sources:
             retire(p, d, sources)
@@ -449,7 +463,9 @@ def replay(d, args, sources, ports):
     cycle = templates(args, digest)
     capture = getattr(args, "capture_at", 0)
     clock = {}
-    with row_indexes(d, "indexed", tables) as (indexes, setup), ThreadPoolExecutor(args.submitters) as pool:
+    inline = getattr(args, "inline", False)
+    executor = nullcontext(None) if inline else ThreadPoolExecutor(args.submitters)
+    with row_indexes(d, "indexed", tables) as (indexes, setup), executor as pool:
         for window in range(-args.warmup, args.windows):
             if window == 0:
                 if capture:
@@ -494,7 +510,8 @@ def replay(d, args, sources, ports):
         require(result["totals"].get("trace_overlap_batches", 0) > 0, "no measured issuer overlap")
     run_keys = ("mode", "transport", "write_chain", "layout", "pattern", "requests", "pages", "rows", "submitters", "schedule", "burst",
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
-    policies = ("FAIR_SHARE", "EARLY_CREDIT", "JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
+    policies = ("ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
+                "FAIR_SHARE", "EARLY_CREDIT", "JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
                 "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED",
                 "POST_BURST", "ALIGN_ROWS", "WR_BUDGET", "RADIX_SORT", "DENSE_PLAN", "SPAN_VIEW",
@@ -511,7 +528,8 @@ def replay(d, args, sources, ports):
     result["config"].update(cycle_windows=len(cycle), seed=args.seed, gap=args.gap, extra_pct=args.extra_pct,
                             memory_floor=getattr(args, "memory_floor", {}),
                             plan_trace=args.plan_trace, verify_compact=args.verify_compact, evidence_version=2,
-                            process_cpus=getattr(args, "process_cpus", []))
+                            inline=inline, exact_rails=getattr(args, "exact_rails", None),
+                            poll_cpus=getattr(args, "poll_cpus", []), process_cpus=getattr(args, "process_cpus", []))
     return result
 
 
@@ -592,8 +610,12 @@ def synchronized_totals(streams):
                 for s in samples:
                     merged.update(s[field])
                 windows[-1][field] = dict(merged)
-            for field in ("prepare_ns", "verify_release_ns"):
-                windows[-1][field] = sum(s[field] for s in samples)
+            for field in ("prepare_ns", "verify_release_ns", "dispatch_ns", "join_ns"):
+                if field in samples[0]:
+                    windows[-1][field] = sum(s[field] for s in samples)
+            if "exact_rails" in reference["config"]:
+                windows[-1]["rank_bytes"] = [[s["native"].get(f"rail_{i}_bytes", 0) for i in range(4)]
+                                             for s in samples]
     result = dict(status="pass", processes=len(streams), config=reference["config"],
                 clock=[s.get("clock", {}) for s in streams],
                 client_settings=reference["client_settings"], trace_sha256=reference["trace_sha256"],
@@ -617,7 +639,35 @@ def cpu_groups(groups, count):
     return cpus
 
 
+def poll_groups(args):
+    if not args.poll_cpus:
+        return []
+    groups = cpu_groups(args.poll_cpus, args.processes)
+    require(args.process_cpus and args.exact_rails and
+            all(len(p) == args.exact_rails and set(p) < set(m) for p, m in zip(groups, args.process_cpus)),
+            "each D poller needs one CPU per rail and spare process CPUs")
+    return groups
+
+
+@contextmanager
+def submit_affinity(args):
+    if not getattr(args, "poll_cpus", None):
+        yield
+        return
+    full = os.sched_getaffinity(0)
+    senders = full - set(args.poll_cpus[args.rank])
+    try:
+        os.sched_setaffinity(0, senders)
+        require(os.sched_getaffinity(0) == senders, "D submitter affinity rejected")
+        yield
+    finally:
+        os.sched_setaffinity(0, full)
+
+
 def pin_process(args, rank):
+    args.rank = rank
+    if getattr(args, "poll_cpus", None) and args.mode == "client":
+        os.environ["DS_URMA_POLL_CPUS"] = ",".join(map(str, args.poll_cpus[rank]))
     if getattr(args, "process_cpus", None):
         cpus = set(args.process_cpus[rank])
         os.sched_setaffinity(0, cpus)
@@ -659,7 +709,8 @@ def preview(args, window_bytes):
     require(not args.require_single_call or len(tasks) == 1, "logical input was split into multiple indexed calls")
     size = spec["unique_bytes"] + spec["extra_bytes"]
     require(size <= window_bytes, "increase window_bytes for bounded READ")
-    return dict(status="plan_only", memory_floor=args.memory_floor, first_process_window=spec,
+    return dict(status="plan_only", memory_floor=args.memory_floor, inline=getattr(args,"inline",False),
+                exact_rails=getattr(args,"exact_rails",None), first_process_window=spec,
                 first_process_transfer_bytes=size, first_process_logical_bytes=args.requests*args.burst*args.rows*ROW,
                 first_process_calls=len(tasks), calls_by_python_submitter=[len(lane) for lane in jobs],
                 native_submitters=args.posters, first_process_trace_sha256=digest.hexdigest())
@@ -718,6 +769,9 @@ def main():
     parser.add_argument("--rows", type=int, default=64)
     parser.add_argument("--processes", type=int, choices=range(1, 17), default=1,
                         help="independent D processes on this host, each with its own session and workload")
+    parser.add_argument("--inline", action="store_true", help="direct call on D main thread without a Python pool")
+    parser.add_argument("--exact-rails", type=int, choices=range(1, 5), help="check issuer and every timed process window")
+    parser.add_argument("--poll-cpus", action="append", default=[], help="D direct poller CPUs per process")
     parser.add_argument("--process-cpus", action="append", default=[], help="D CPU ids, one comma list per process")
     parser.add_argument("--memory-budget-mib", type=int, default=0,
                         help="combined host budget for remote KV, local windows and replay bank; required for p>8")
@@ -746,6 +800,11 @@ def main():
     require(not args.verify_compact or (args.layout == "interleaved" and
             os.getenv("DS_NATIVE_READ_C4_PLANES", "0") == "0"), "compact check requires interleaved, no C4 planes")
     args.process_cpus = cpu_groups(args.process_cpus, args.processes)
+    args.poll_cpus = poll_groups(args)
+    require(not args.inline or args.submitters == 1, "inline requires one submitter")
+    if args.exact_rails:
+        require(not args.require_rails or args.require_rails <= args.exact_rails, "conflicting rail limits")
+        args.require_rails = args.exact_rails
     args.fair_share = int(os.getenv("DS_NATIVE_READ_FAIR_SHARE", "0"))
     args.early_credit = int(os.getenv("DS_NATIVE_READ_EARLY_CREDIT", "0"))
     require(args.early_credit in (0, 1) and args.fair_share in (0, 1)
