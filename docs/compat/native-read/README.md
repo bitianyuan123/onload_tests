@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW10 预绑定单边 READ**　[KVAF 调度与队列设计](bw10-design.md) · [共同执行协议](bw10-common.md) · [电组网任务](bw10-electric.md) · [光组网任务](bw10-optical.md)
+
 [电组网 BW8 复核](bw9-results.md) · [BW9 实现](bw9-design.md) · [两套环境共同协议](bw9-common.md) · [电组网任务](bw9-electric.md) · [光组网任务](bw9-optical.md)
 
 [BW8 四口与 WQE 对照](bw8-design.md) · [端口校准](bw8-ports.md) · [隔离 provider](bw8-provider.md) · [现场任务 2I](field.md)

@@ -1,0 +1,95 @@
+# BW10 现场执行协议
+
+你负责获准使用的两台主机。承接本环境的 BW9。先让 BW9 独立跑完、清理自有实例、核对有效结果和原始记录，禁止改动在跑的服务、代码和结果目录。把 BW9 的提交、临时修改、输入、拓扑、构建身份、最佳可复现点和失败项留在现场。确认哪些附加实验实际做过。每个候选在 BW10 新检出上先复现未改调度的对照。必要的现场适配只在新工作树逐个检查和重放，区分适配成本、性能补丁及本轮改动。
+
+任务优先级是预绑定的本机 DS Client 直接单边 READ。先验证裸 URMA，再拆 SDK、代理及框架。B 承载预注册合成 KV，A 读取到已注册目的窗口。一次 batch 只调一次 SDK，确认每步没有为读取重新绑定、刷新元数据或发起远端 RPC。预绑定、续约、写回、回收及异常恢复另计。Worker 代理作为第二条 READ 路径。WRITE 仅在 READ 组完成后作为自选对照，禁止自动回退和把 WRITE 纳入 READ 排名。仅测试 DataSystem B089。UMDK 发行号独立核对。结合后文的电或光任务执行，遇到单项阻塞隔离失败并继续其余部分。
+
+## 工作树和版本
+
+两端只用专用目录、批准的账号、端口、CPU、设备、合成数据和服务实例。使用 HTTPS。禁止修改全局驱动、路由、系统库、页池、时钟、他人进程或全局追踪设置。优先复用本次 BW9 已核准的环境信息，重新核对实际加载库、二进制、内核、网卡固件、绑核、NUMA、内存和 memlock 上限。不能沿用未记录的共享 venv、旧二进制或 RocksDB 目录。先在一端锁定 ONLOAD_REV，另一端使用相同完整 SHA。随消息提供的固定 SHA 优先。
+
+```bash
+set -euo pipefail
+umask 077
+export WORK="$(mktemp -d "$PWD/bw10.XXXXXXXX")"
+export ONLOAD="$WORK/onload_tests" RUN="$WORK/run" RAW="$WORK/raw"
+mkdir -m 700 "$RUN" "$RAW"
+git clone --single-branch --branch codex/bw10-read https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
+export ONLOAD_REV="${ONLOAD_REV:-$(git -C "$ONLOAD" rev-parse HEAD)}"
+git -C "$ONLOAD" switch --detach "$ONLOAD_REV"
+test "$(git -C "$ONLOAD" rev-parse HEAD)" = "$ONLOAD_REV"
+export PD="$ONLOAD/docs/compat/pd-snapshot" GUIDE="$ONLOAD/docs/compat/native-read"
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ONLOAD"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+uname -r
+python3 --version
+rpm -qa | grep -E '^(umdk-urma|libummu|ubctl)' || true
+```
+
+先读 `$GUIDE/bw10-design.md`、`bw9-results.md` 和 `bw8-ports.md`。`field.md` 只按下述章节作操作手册，旧优先级、分支、编号和命令不覆盖本轮。独占保序组尾只用于通过能力与隔离检查的裸 CTP READ。禁止在 DS、bond、共享 JFC 或出现异常的 SQ 上启用。每条 SQ 保留逐 WR 对照，先确认前序错误、部分 post、超时、错序、窗口毒化检查能发现错误。对不能在真机安全制造的故障，用 mock 和专用会话验证并标注边界。
+
+## 双端运行
+
+A 与 B 分别设置 `SIDE=A` 或 `B`。使用同一非敏感 SESSION 别名。按 `field.md` 2I.1、2G.1 设置与现场匹配的 UMDK_PROBE_SRC、开发头和构建环境。头文件位置按实机修正。B089、B131 前端不得混用。
+
+```bash
+export SIDE SESSION
+python3 -B "$PD/bw8_ports.py" scan --side "${SIDE:?}" --session "${SESSION:?}" >"$RUN/inventory-$SIDE.json"
+ubctl ls >"$WORK/ubctl.private"
+urma_admin show topo >"$WORK/topo.private"
+export URMA_INSTALLED_INCLUDE="${URMA_INSTALLED_INCLUDE:-/usr/include/ub/umdk/urma}"
+test -f "$URMA_INSTALLED_INCLUDE/urma_api.h"
+bash "$PD/build_urma_tail_probe.sh" "${UMDK_PROBE_SRC:?}" "$RAW/bin" >"$RAW/build.private" 2>&1
+export PROBE="$RAW/bin/urma_sparse_probe" PT="$(command -v urma_perftest || true)"
+ldd "$PROBE"
+export CFG_RAW="$WORK/paths.private.json"
+bw9() { bash "$PD/bw9_run.sh" "$@"; }
+bw10() { python3 -B "$PD/bw10_cases.py" "$@"; }
+bw10 list u0
+bw10 list u0,u1
+```
+
+复查 BW9 后在每端建立权限 0600 的本地配置 CFG_RAW，无历史时参照 `bw9-common.md` 的双端配置。`paths` 是本端设备及 EID 索引，`peer` 是该机主动发起时的对侧控制地址，`path_cpus` 为每个别名配置足够的允许物理核，`path_nodes` 标明实测目标节点。例如下列结构，按实际核和设备替换。
+
+```json
+{"peer":"LOCAL_REPLACE","paths":{"u0":["udma0",0],"u1":["udma1",0],"bond":["bonding_dev_0",0]},
+ "cpus":[0,1,2,3],"path_cpus":{"u0":[0,1,2,3,4,5,6,7],"u1":[8,9,10,11,12,13,14,15],"bond":[0,1,2,3]},
+ "path_nodes":{"u0":0,"u1":1,"bond":0}}
+```
+
+设置并 export `PORT PRIORITY`，端口从获准的连续空闲范围分配，优先级经双端握手核实。生产路径优先级与 URMA 数值 priority 相互独立。检查 A RX/B TX、拓扑、成员、负载、链路错误、设备可用额度。先按 `bw9 plan 新编号 u0 check --queues 1 --threads 1 --depth 512` 逐窗验数，再跑当前设备的 BW9 最优有效点。计划通过后改 plan 为 run。BW9 的 kvaf 档只改变计数与通知，要用 BW10 的 aiv、pull 档才能复现组序。
+
+每个试验先在两端生成计划并核对 `shape_sha256`、设备能力、总预算和内存。如下定义帮助函数，分别使用本任务的编号。两端参数完全相同，检查计划再各跑一次已确认的命令。READ 先启动 B，WRITE 先 A，监听就绪后再启动主动方，每次都等双端退出。每次重测用全新编号，严禁在一端提前跑完所有编号。
+
+```bash
+preview10() {
+    local paths=$1 name=$2 id=$3
+    shift 3
+    bw10 plan "$paths" "$name" "$id" "$@" > "$RUN/$id.plan"
+    python3 -B "$PD/bw10_caps.py" "$RUN/$id.plan" "$CFG_RAW" > "$RUN/$id.caps"
+    cat "$RUN/$id.caps"
+}
+```
+
+`unknown` 表示 sysfs 未提供的项。交叉核对 `urma_query_device`、建队列回读、`SPARSE_CONFIG`、SGE 上限、JFS/JFC、注册量及实际 Jetty 数。超过上限先记录，再成对降低 `--jfs`、`--jfc` 或规模，不能静默改值。一个大 SGE 列表可能占多个 WQEBB。64K 深度与可一次 post 的链长分开。异常或内容不一致时隔离整案，确认排空才释放。普通 checked 验变化数据，实验调度只允许回放，额外做预热、最终内容和重新污染后的重放。真机错误时禁止继续使用同一窗口。
+
+## 复算、性能剖析与迭代
+
+双方原件仅在现场获准可合读的路径核验，RAW_A 与 RAW_B 分别指含 t编号-A 和 t编号-B 的目录。不能合读时分端保留并明确缺失，不准用外传绕过。以实际编号设置数组 `ids=(...)`、`paired=(...)`，诊断与短测去掉 `--require-sustained`，各自使用新文件名。
+
+```bash
+python3 -B "$PD/bw9_evidence.py" --a-root "$RAW_A" --b-root "$RAW_B" \
+  --trials "${ids[@]}" --require-sustained --out "$RUN/rate.jsonl"
+python3 -B "$PD/bw7_abba.py" --a-root "$RAW_A" --b-root "$RAW_B" \
+  --trials "${paired[@]}" --factor notification --min-ms 1000
+```
+
+- 正式成绩用同一签发主机最早开始到最后结束的单调时钟外包跨度。分开报告有效载荷、实际传输、有效 GB/s、M 行/s、M WR/s、post、实际 CQE、推断 WR、CPU ns/行、每 SQ 工作、交叠与占用。禁止各流独立速率相加、跨机减时钟、把 post 当真实 DB 或把 H2H 当 H2D。多流不同步时不报全批 p99。持续吞吐正式点要求至少 1 s、有效工作和相关重叠各 ≥80%，不足时延长到 `--steps 4096`，仍不足单列短测。Pull 每波主动排空，标 `ordered_group_replay`，另报跨批进度，不能说是持续满队列。
+- 每案先短测 8～32 步。候选开 `--stats` 计算软件实际平均在途、填充率、断供占比、最长空档、首发和组内完成偏差，再开独立 `--trace` 查 stamp、post、poll、reap、等待、慢 SQ。两次均与无插桩对照，量化观测代价。组尾模式不能推导单 WR 的真实完成时间。独立 batch 用至少 1024 窗看 p50/p95/p99/max 和最慢窗前后数据，stream 只看吞吐。小样本标注样本数。
+- 做 A/A，再按 ABBA、ABBA 独立配对。每次只改一项，记录每个块的比值和离散程度。`--factor` 可用 schedule、notification、jettys、issuers、post_width、depth、jfs、jfc、group、pack_rows 等。只对满足复算脚本的组做严格归因。保持拓扑、输入、注册范围、二进制、绑核、工作集、计时一致。用 `--seed 2027` 和高低两档负载做独立保留集。先确认收益超过 A/A 漂移且可重复，再核实 CPU 和关键 p99 无实质退化。
+- 分别使用 `--perf stat`、`--perf record`、`--perf cache`、`--perf spe`。provider 性能计数仅普通非独占路径。按 `field.md` 2G.4 和 6 对本任务进程执行 `bash "$PD/profile_rows.sh" "$PID" 5 "$MODE" "$WORK"`，MODE 依次取 threads、stat、cpu、cache、wait、futex、sched、spe。对签发和轮询线程执行 `python3 -B "$PD/bw9_sched.py" "$PID" "$TID" --seconds 3`。在授权范围内以 perf/BPF/ftrace 区分系统调用、futex 调用栈、唤醒到运行、抢占、迁核、IRQ 干扰和忙轮询。用 perf report、annotate、build-id 和热指令验证 cycles、IPC、cache/TLB miss、NUMA、访存足迹和 SPE 延迟。记录丢样与复用比例。缺 UDMA 计数时，CPU dTLB 不能证明 UDMA miss。
+- 独立完成至少三轮有数据支持的改进。每轮找当前最大限制，提出能推翻假设的实验，在专用工作树改一处、补回归、测错序和异常、无采样配对复测、保留或回滚，再找下一瓶颈。保留失败和无收益项。允许本地开发、编译、测试私有实验库。对最优组合逐项撤销确认贡献，最后在干净副本顺序重放补丁和复验保留集。资源或权限缺失时记录操作、返回码、未测项及影响，不能据此断定硬件上限。
+
+## 归档与保密
+
+禁止向环境外传文件、上传日志、提交或推送代码到远端。仅在现场自有目录留存证据。最终交付每环境不超过 50 个纯文本文件，单文件最多 5000 行，不含二进制、压缩包、perf.data、IP、EID、地址、服务配置、凭据、ticket、真实数据和他人进程信息。原件单独留在现场。交付包含复现命令、版本哈希、资源及拓扑、含失败的矩阵、计数分子分母、典型与最慢窗邻域、分段分布、前几名函数/指令和采样条件、假设与反证、可重放的相对路径脱敏补丁和应用顺序。汇总前检查文件数、行数和敏感内容。会话中仅返回脱敏关键表、证据编号、现场本地路径和未决问题。

@@ -80,12 +80,14 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
+    unset HS_SCHEDULE HS_QUEUE_STATS HS_PACK_ROWS HS_SCHEDULE_AUDIT
     unset HS_BW8_EXCLUSIVE HS_BW8_PROVIDER_SO HS_CQE_GROUP HS_ORDER_GROUP HS_DB_GROUP HS_WQE_REPLAY
     unset HS_PLACE_CPU HS_NUMA_NODE HS_SOURCE_ORDER HS_BW9_FILE HS_BW9_COUNT HS_BW9_RANK
     unset HS_SOURCE_SEED HS_REG_MIB HS_ISSUERS HS_STREAM HS_HUGE_MIB HS_MEMORY HS_DISPATCH HS_WORKSET HS_OFFSET HS_STRIDE HS_SLOTS
     unset HS_PERF_CTL_FD HS_PERF_ACK_FD HS_REPLAY HS_BACKOFF HS_JETTYS HS_CPUS HS_ROWS HS_BYTES HS_GROUP HS_SCATTER HS_SPLIT HS_CHAIN HS_DEPTH HS_REQUESTS HS_PAGES
     unset HS_BURST HS_POLL HS_STEPS HS_REUSE HS_GAP HS_WINDOWS HS_TRACE HS_PATTERN HS_START_NS HS_TRIAL HS_PROVIDER_PERF
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread -DSPARSE_FAKE "$here/urma_sparse_probe.c" -ldl -o "$out/sparse_test"
+    HS_BW10_TEST_BIN="$out/sparse_test" python3 -B "$here/test_bw10_probe.py"
     "$out/sparse_test" read ok
     if HS_PROVIDER_PERF=1 "$out/sparse_test" read ok >"$out/no-provider.txt" 2>&1; then exit 1; fi
     grep -q 'stage=provider_perf_start ' "$out/no-provider.txt"

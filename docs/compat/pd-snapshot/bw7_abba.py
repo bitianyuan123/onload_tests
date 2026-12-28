@@ -8,7 +8,7 @@ from statistics import median
 from bw5_native import check
 from bw6_evidence import collect
 
-FACTORS = ("source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
+FACTORS = ("pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
            "dest_huge_mib","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
 
 
@@ -31,6 +31,17 @@ def analyze(rows, factor):
             check(cfg["op"] == "read" and cfg["pattern"] == "strided" and cfg["source_seed"],
                   "compare the same seeded READ set")
             value = cfg.pop(factor, "input")
+        elif factor == "pack_rows":
+            check(cfg["op"] == "write" and cfg["group"] == 1 and not cfg.get("stream"), "need batch WRITE, one SGE")
+            value = cfg.pop("pack_rows", 0)
+        elif factor == "post_width":
+            check(cfg["order_group"] and not cfg["cqe_group"], "need ordered all-CQE control")
+            value = cfg.pop("chain")
+            cfg["checkpoint_wr"] = cfg.pop("order_group") * value
+        elif factor == "schedule":
+            value = cfg.pop("schedule", "base")
+            check(cfg.get("exclusive"), "schedule comparison needs identical exclusive controls")
+            check(not cfg.pop("queue_stats", False), "timing is diagnostic only")
         elif factor == "notification":
             order, tail = cfg.pop("order_group"), cfg.pop("cqe_group")
             check(bool(order) != bool(tail), "compare ordered all-signaled to ordered tail")
@@ -53,6 +64,10 @@ def analyze(rows, factor):
                     check(fixed.setdefault((arm,side),backing) == backing, "backing changed within arm")
                     backing = None
                 queues = (result.get("jfs_depth"),result.get("jfc_depth"))
+                if factor in ("jfs", "jfc") and peer["issuer"]:
+                    index = int(factor == "jfc")
+                    check(queues[index] == value, "provider rounded the requested queue depth")
+                    queues = queues[1-index]
                 locality = None
                 if cfg.get("placement") in ("bind","first-touch"):
                     place = mem["placement"]

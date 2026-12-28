@@ -47,6 +47,23 @@ def summarize(raw, folder):
         if field in agg:
             series[field] = agg[field]
     series["cpu_scope"] = "issuer_dispatch_only"
+    if cfg.get("pack_rows"):
+        flow, = flows
+        series.update(cpu_scope="issuer_including_pack", pack_rows=cfg["pack_rows"],
+                      pack_ns=flow["pack_ns"], pack_cpu_ns=flow["pack_cpu_ns"], pack_bytes=flow["pack_bytes"],
+                      transport_ns=flow["transport_ns"], transport_only_GBps=payload / flow["transport_ns"])
+    if cfg.get("queue_stats"):
+        lanes = [s for flow in flows for s in flow["sq_timing"]]
+        lane_time = sum(s["active_ns"] for s in lanes)
+        pending = sum(s["pending_wr_ns"] for s in lanes)
+        series["sq"] = dict(mean_unretired_wr_wall=pending / wall,
+                            mean_unretired_wr_per_active_sq=pending / lane_time,
+                            budget_fill_wall=pending / (wall * global_shape["depth"]),
+                            initial_post_fraction=sum(s["initial_post_ns"] for s in lanes) / lane_time,
+                            starved_active_fraction=sum(s["starved_ns"] for s in lanes) / lane_time,
+                            max_starved_ns=max(s["max_starved_ns"] for s in lanes),
+                            max_group_skew_ns=max(s["max_group_skew_ns"] for s in lanes),
+                            group_tails=sum(s["group_tails"] for s in lanes))
     if all("process_cpu_ns" in r for r in flows):
         cpu = sum(r["process_cpu_ns"] for r in flows)
         series.update(process_cpu_ns=cpu,process_cpu_ns_per_row=cpu*cfg["bytes"]/payload,
@@ -61,7 +78,7 @@ def summarize(raw, folder):
             item = {k:result[k] for k in ("actual_priority","memory","peak","lane_posts","lane_wrs","active_ports",
                     "enabled_ports","jfs_depth","jfc_depth","crossings","slot_stalls","cqes","submit_calls",
                     "completed","wrs","posts","useful_bytes","series_ns","all_lanes_ns","process_cpu_ns",
-                    "wqe_stats","encode_ns","lane_cqes","inferred_wrs") if k in result}
+                    "wqe_stats","encode_ns","lane_cqes","inferred_wrs","sq_timing") if k in result}
             item["log_sha256"] = source["log_sha256"]
             if key == side:
                 item.update(begin_ns=result["begin_monotonic_ns"]-first,end_ns=result["end_monotonic_ns"]-first,

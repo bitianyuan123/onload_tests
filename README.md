@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**BW10 预绑定单边 READ**　[KVAF 调度与队列设计](docs/compat/native-read/bw10-design.md) · [共同执行协议](docs/compat/native-read/bw10-common.md) · [电组网任务](docs/compat/native-read/bw10-electric.md) · [光组网任务](docs/compat/native-read/bw10-optical.md)
+
 **持续 decode**　[常驻页表与切片授权](docs/compat/native-read/pd-index.md) · [独立设计文档](docs/compat/native-read/pd-index.html) · [主机分段与回归数据](docs/compat/native-read/pd-results.md) · [原生行计划配对实验](docs/compat/pd-snapshot/ROWS.md) · [B089 现场任务](docs/compat/native-read/field.md)
 
 **P/D 分离与原生 READ**　[HSP4、请求租约与 Extent](docs/compat/native-read/pd-extents.md) · [独立设计文档](docs/compat/native-read/pd-extents.html) · [预绑定和封页设计](docs/compat/native-read/pd-grants.md) · [独立阅读版](docs/compat/native-read/pd-grants.html) ·　[请求页表与引用移交](docs/compat/native-read/pd-runtime.md) · [独立设计文档](docs/compat/native-read/pd-runtime.html) · [NR 现场结果与瓶颈](docs/compat/native-read/pd-results.md) · [B089 并发测试与现场指令](docs/compat/native-read/field.md) · [探针与配套版本](docs/compat/native-read/../pd-snapshot/README.md)

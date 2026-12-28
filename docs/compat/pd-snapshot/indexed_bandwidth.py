@@ -400,10 +400,13 @@ def check(args, tasks, native, sdk, state):
         check_issuer(state, getattr(args, "wr_budget", 0), getattr(args, "posters", 1),
                      getattr(args, "parallel_rails", 0), getattr(args, "require_issuer_config", False))
     if transport != "auto":
-        depth, chain = (1, args.write_chain) if writes else (args.depth, args.chain)
+        depth, chain = (getattr(args, "write_depth", 1), args.write_chain) if writes else (args.depth, args.chain)
         require(state["chain_limit"] == chain and state["pipeline_cap"] == depth,
                 f"issuer pipeline or chain mismatch expected={(depth, chain)} "
                 f"observed={(state['pipeline_cap'], state['chain_limit'])}")
+    if writes and transport == "write" and hasattr(args, "write_depth"):
+        require(1 <= state.get("peak_depth", 0) <= args.write_depth,
+                "missing or impossible per-rail WRITE high water mark")
     maximum = args.chain
     if writes:
         maximum = args.write_chain if writes == calls else max(args.chain, args.write_chain)
@@ -626,7 +629,9 @@ def replay(d, args, sources, ports):
         require(result["totals"].get("trace_overlap_batches", 0) > 0, "no measured issuer overlap")
     run_keys = ("mode", "transport", "write_chain", "layout", "pattern", "requests", "pages", "rows", "submitters", "schedule", "burst",
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
-    policies = ("WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
+    if getattr(args, "transport", "read") == "write" and hasattr(args, "write_depth"):
+        run_keys += ("write_depth",)
+    policies = ("SQ_PIPELINE", "SQ_MIN_PIECES", "QUEUE_STATS", "WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
                 "FAIR_SHARE", "EARLY_CREDIT", "JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
                 "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED",
@@ -889,7 +894,9 @@ def main():
     parser.add_argument("--trusted-client", action="store_true")
     parser.add_argument("--transport", choices=("read", "write", "auto"), default="read",
                         help="check the path selected by A at startup, never change a running worker")
-    parser.add_argument("--write-chain", type=int, choices=range(1, 33), default=20)
+    parser.add_argument("--write-chain", type=int, choices=range(1, 65), default=20)
+    parser.add_argument("--write-depth", type=int, choices=range(1, 9), default=1,
+                        help="expected B Worker per-rail packed WRITE pipeline cap")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--verify-compact", action="store_true",
@@ -934,6 +941,7 @@ def main():
         parser.add_argument(f"--{direction}-bytes", action="append", default=[], metavar="PORT=/path/to/counter")
     args = parser.parse_args()
     require((args.mode == "client") == args.trusted_client, "wrong trust setting")
+    require(args.transport == "write" or args.write_depth == 1, "--write-depth requires forced WRITE")
     require(not args.require_issuer_config or args.transport == "read", "issuer setting proof requires READ")
     require(args.transport == "read" or (args.mode == "worker" and not args.require_overlap),
             "RPC WRITE requires a Worker and does not report READ overlap")

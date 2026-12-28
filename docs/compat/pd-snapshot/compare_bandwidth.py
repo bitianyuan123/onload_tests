@@ -129,14 +129,26 @@ def check_ack(result):
             require(not budget or 0 < state.get("peak_outstanding_wrs", 0) <= budget, "invalid WR budget evidence")
 
 
-def issuer_profile(t):
+def check_write_ack(result):
+    cfg = result["config"]
+    depth = cfg["write_depth"]
+    peaks = result["lifetime_peaks"]
+    peaks = peaks if isinstance(peaks, list) else [peaks]
+    require(1 <= depth <= 8 and len(peaks) == result.get("processes", 1), "bad WRITE depth or rank count")
+    for state in peaks:
+        require(state.get("chain_limit") == cfg["write_chain"] and state.get("pipeline_cap") == depth
+                and 1 <= state.get("peak_depth", 0) <= depth, "wrong WRITE issuer configuration or peak")
+
+
+def issuer_profile(t, independent=False):
     posts = t["posts"]
     waits = t.get("trace_credit_wait_calls", 0)
     blocked, rejected = t.get("trace_credit_wait_ns", 0), t.get("trace_credit_retry_ns", 0)
-    rest = t["post_ns"] - blocked - rejected
-    require(rest >= 0, "credit phases exceed enclosing submission")
+    # Parallel tasks report summed stalls, but post_ns covers the last finisher only.
+    rest = None if independent else t["post_ns"] - blocked - rejected
+    require(rest is None or rest >= 0, "credit phases exceed enclosing submission")
     return dict(wait_calls=waits, wait_ns_per_success=blocked/posts,
-                retry_ns_per_success=rejected/posts, residual_post_ns_per_success=rest/posts,
+                retry_ns_per_success=rejected/posts, residual_post_ns_per_success=rest/posts if rest is not None else None,
                 wait_ns_per_attempt=blocked/waits if waits else None,
                 wait_cpu_ns_per_attempt=t.get("trace_credit_wait_cpu_ns", 0)/waits if waits else None,
                 post_cpu_ns_per_success=t.get("trace_post_cpu_ns", 0)/posts,
@@ -167,6 +179,8 @@ def summarize(result, reference, *, strict_pair=False):
         settings = result["client_settings"]
         if cfg.get("transport") == "read":
             check_ack(result)
+        elif cfg.get("transport") == "write" and "write_depth" in cfg:
+            check_write_ack(result)
         require(cfg["gap"] == settings.get("COALESCE_GAP", 0)
                 and cfg["extra_pct"] == settings.get("MAX_EXTRA_PCT", 0)
                 and cfg["plan_trace"] == settings.get("PLAN_TRACE", 0)
@@ -193,7 +207,7 @@ def summarize(result, reference, *, strict_pair=False):
         writes = native.get("rpc_write_batches", 0)
         transport = cfg.get("transport", "read")
         if "chain" in cfg:
-            require(1 <= cfg["chain"] <= MAX_READ_CHAIN and 1 <= cfg.get("write_chain", 1) <= 32,
+            require(1 <= cfg["chain"] <= MAX_READ_CHAIN and 1 <= cfg.get("write_chain", 1) <= 64,
                     "invalid READ or WRITE chain")
             limit = cfg["chain"] if not writes else cfg["write_chain"]
             if 0 < writes < native["batches"]:
@@ -267,7 +281,12 @@ def summarize(result, reference, *, strict_pair=False):
     calls = counts["batches"]
     fair = counts.get("fair_batches", 0)
     if audited and cfg["traced"] and "post_ns" in counts and not counts.get("rpc_write_batches"):
-        extra["post_profile"] = issuer_profile(counts)
+        extra["post_profile"] = issuer_profile(counts, settings.get("SUBMITTERS", 1) > 1)
+    if audited and counts.get("rpc_write_batches"):
+        extra["remote_write"] = dict(
+            **{k:counts.get(k,0)/counts["rpc_write_batches"] for k in
+               ("rpc_write_ns", "rpc_write_plan_ns", "rpc_write_spans")},
+            mean_spans_per_wr=counts["rpc_write_spans"]/counts["wrs"] if counts["rpc_write_batches"] == calls else None)
     if audited:
         extra.update(sdk_calls=calls, sdk_calls_per_window=calls/cfg["windows"],
                      issuer_policy={k: counts.get(k, 0) for k in (

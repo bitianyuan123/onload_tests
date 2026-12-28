@@ -31,6 +31,19 @@ def active(result, factor, setting):
         peaks = result["lifetime_peaks"]
         for peak in peaks if isinstance(peaks,list) else [peaks]:
             require(peak.get("chain_limit") == setting, "chain limit not confirmed by issuer")
+    if factor in ("SQ_PIPELINE", "JETTIES", "SUBMITTERS"):
+        require(result["config"].get("require_issuer_config") and not result["client_settings"].get("QUEUE_STATS"),
+                "need verified operational settings without queue diagnostics")
+        if factor == "SQ_PIPELINE":
+            require(result["config"]["mode"] == "client" and setting in (0, 1),
+                    "only prebound client uses the captured local scheduler")
+            if setting:
+                require(t.get("parallel_post_groups", 0) == t["batches"]
+                        and t.get("parallel_posts", 0) == t["posts"] and t["posts"] > t["batches"]
+                        and t.get("parallel_overlap_groups", 0) > 0,
+                        "missing independent submitter activity")
+        if factor == "JETTIES":
+            require(t.get("observed_jetty_sum", 0) >= t["batches"]*setting, "not all SQs observed")
     if factor == "WR_BUDGET":
         peaks = result["lifetime_peaks"]
         for peak in peaks if isinstance(peaks,list) else [peaks]:
@@ -106,7 +119,7 @@ def analyze(results, factor, floor):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--factor", required=True, choices=["CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
+    p.add_argument("--factor", required=True, choices=["SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
     p.add_argument("runs", nargs="+", type=Path)
     args = p.parse_args()
     result = analyze([json.loads(path.read_text()) for path in args.runs],args.factor,1000)

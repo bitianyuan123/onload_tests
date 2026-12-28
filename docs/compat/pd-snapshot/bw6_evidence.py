@@ -42,7 +42,7 @@ def coverage(raw, min_time, min_share):
     agg = raw["aggregate"]
     facts = {
         "replay":bool(cfg.replay),
-        "unprofiled":not (cfg.trace or cfg.provider_perf or cfg.perf != "off"),
+        "unprofiled":not (cfg.trace or cfg.provider_perf or cfg.perf != "off" or getattr(cfg, "queue_stats", False)),
         "long_enough":agg["series_ns"] >= min_time * 1000000,
         "busy":agg["duty"] >= min_share,
         "flows":agg["all_active_series_fraction"] >= min_share,
@@ -51,6 +51,10 @@ def coverage(raw, min_time, min_share):
     if getattr(cfg, "stream", False):
         facts["all_issuers"] = agg["global_issuer_fraction"] >= min_share
         facts["all_sq"] = agg["global_lane_fraction"] >= min_share
+        if getattr(cfg, "schedule", "base") in ("pull", "aiv"):
+            # Pull intentionally drains each wave. Never label its samples as a continuously busy ring.
+            return dict(scope="ordered_group_replay", sustained=all(facts.values()), checks=facts,
+                        min_ms=min_time, min_share=min_share, ring_progress=agg["min_crossing_fraction"])
         facts["ring_progress"] = agg["min_crossing_fraction"] >= min_share
         return dict(scope="continuous_fixed_plan", sustained=all(facts.values()), checks=facts,
                     min_ms=min_time, min_share=min_share)

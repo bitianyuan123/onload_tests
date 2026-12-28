@@ -38,6 +38,8 @@ def arguments(argv=None):
     p.add_argument("--trace", action="store_true")
     p.add_argument("--issuers", type=int, help="round-robin SQ owners (default one thread per SQ)")
     p.add_argument("--stream", action="store_true", help="fixed-plan ring with a single timed interval")
+    p.add_argument("--schedule", choices=("base", "aiv", "pull"), default="base")
+    p.add_argument("--queue-stats", action="store_true", help="time-integrate outstanding WRs per SQ")
     p.add_argument("--exclusive", action="store_true", help="dedicated raw CTP SQ experiment, synthetic READ only")
     p.add_argument("--private-provider", action="store_true", help="use paired private provider on issuing endpoint")
     p.add_argument("--wqe-replay", action="store_true", help="pre-encode a fixed plan in the matched private provider")
@@ -56,6 +58,7 @@ def arguments(argv=None):
     p.add_argument("--source-stride", type=int, default=0)
     p.add_argument("--source-seed", type=int, default=0, help="nonzero selects a reproducible slot permutation")
     p.add_argument("--source-reg-mib", type=int, default=0, help="explicit B registration, up to 16384 MiB")
+    p.add_argument("--pack-rows", type=int, default=0)
     p.add_argument("--source-slots", type=int, default=0)
     p.add_argument("--replay", action="store_true", help="reuse one plan, verify before/after only")
     p.add_argument("--backoff", type=int, default=0, help="max relax instructions on repeated empty polls")
@@ -74,7 +77,7 @@ def arguments(argv=None):
     args.private_provider |= args.wqe_replay
     args.replay |= args.stream
     args.reuse |= args.replay
-    args.memory |= bool(args.source_stride or args.source_slots or args.source_reg_mib or args.source_seed or args.source_huge_mib or
+    args.memory |= bool(args.schedule != "base" or args.source_stride or args.source_slots or args.source_reg_mib or args.source_seed or args.source_huge_mib or
                         args.dest_huge_mib or args.stream or args.dispatch == "provider" or
                         args.placement in ("first-touch","bind") or args.source_order != "input" or args.issuers != args.jettys)
     return args
@@ -113,11 +116,22 @@ def experiment(args):
     check(enabled or (not any(getattr(args, name, 0) for name in
           ("private_provider", "wqe_replay", "order_group", "cqe_group"))
           and getattr(args, "db_group", 1) == 1), "BW8 options require --exclusive")
+    schedule = getattr(args, "schedule", "base")
+    check(schedule in ("base", "aiv", "pull"), "unknown SQ scheduler")
+    check(not getattr(args, "queue_stats", False) or args.tool == "sparse", "SQ timing requires sparse probe")
     if not enabled:
+        check(schedule == "base", "KVAF schedules need exclusive SQs")
         return False
-    check(args.tool == "sparse" and args.stream and args.route == "ctp" and args.op == "read"
+    if schedule != "base":
+        group = args.order_group or args.cqe_group
+        chain, waves = (128, 2) if schedule == "aiv" else (32, 1)
+        check(schedule != "aiv" or args.depth < args.jfs * args.jettys, "AIV reserves one free SQ entry")
+        check(group and args.chain == chain and args.db_group == 1 and args.replay
+              and args.rows % (args.jettys*chain) == 0 and args.depth == args.jettys*chain*waves*group,
+              "invalid KVAF schedule, group length or total depth")
+    check(args.tool == "sparse" and (args.stream or schedule != "base") and args.route == "ctp" and args.op == "read"
           and args.dispatch == "api" and not (args.gap or args.split or args.provider_perf)
-          and args.group == 1, "exclusive mode requires raw CTP stream READ with one SGE")
+          and args.group == 1, "exclusive mode requires raw CTP READ with one SGE and a supported replay mode")
     check(not (args.order_group and args.cqe_group), "use only one completion policy")
     check(not args.wqe_replay or args.private_provider, "templates require the matching private provider")
     group = max(1, args.cqe_group, args.order_group, args.db_group)
@@ -196,6 +210,16 @@ def prepare(args, cfg):
         check(not args.source_reg_mib or (args.source_slots and args.reuse), "explicit registration needs fixed slots")
         registration(args,True)
         registration(args,False)
+    if args.pack_rows:
+        slots, stride = source_layout(args)
+        check(args.tool == "sparse" and args.route == "ctp" and len(aliases) == 1
+              and args.op == "write" and args.pattern == "strided" and args.memory and args.source_slots
+              and args.source_seed and args.source_order == "input" and args.replay and not args.stream
+              and not (args.split or args.gap or args.exclusive)
+              and args.burst == args.issuers == args.jettys == args.group == 1
+              and 1 <= args.pack_rows <= min(args.rows, 65536 // args.bytes)
+              and ((slots * stride + 63) & ~63) + args.rows * args.bytes <= args.pool,
+              "CPU pack requires one CTP replay WRITE lane and room for a contiguous source batch")
     sge = max(args.group, 1 + args.split)
     pattern = {"sorted": 2, "input": 1, "strided": 0, "packed": 0}[args.pattern]
     check(0 <= args.backoff <= 256 and (not args.replay or args.steps >= 2), "invalid backoff or replay")
@@ -212,7 +236,7 @@ def prepare(args, cfg):
         check(1 <= args.requests <= 64 and args.rows % args.requests == 0 and 64 <= args.pages <= 4096
               and args.pages & (args.pages - 1) == 0, "logical shape")
         check(0 < args.pool <= 2**28 and args.pool % sge == 0, "perftest pool size / SGE")
-        wrs = 4224 if args.gap else math.ceil(args.rows / args.group)
+        wrs = 4224 if args.gap else math.ceil(args.rows / (getattr(args,"pack_rows",0) or args.group))
         check(args.depth % args.jettys == 0 and args.depth >= args.chain * args.jettys
               and math.ceil(wrs/args.chain) >= args.jettys, "insufficient in-flight capacity or chains per lane")
         series_bytes = (args.rows + (3968 if args.gap else 0)) * args.bytes * args.burst
@@ -254,6 +278,8 @@ def prepare(args, cfg):
                        SPLIT=int(args.split), DEPTH=args.depth, POLL=args.poll, TRACE=int(args.trace),
                        BURST=args.burst, REUSE=int(args.reuse), REPLAY=int(args.replay), BACKOFF=args.backoff, WINDOWS=1)
             env["JETTYS"] = args.jettys
+            if args.pack_rows:
+                env["PACK_ROWS"] = args.pack_rows
             if args.memory:
                 env.update(MEMORY=1, SOURCE_SEED=args.source_seed, ISSUERS=args.issuers, STRIDE=args.source_stride, SLOTS=args.source_slots, HUGE_MIB=huge,
                            DISPATCH=int(args.dispatch == "provider"), STREAM=int(args.stream))
@@ -263,6 +289,9 @@ def prepare(args, cfg):
                 env["PLACE_CPU"] = cpus[index*ncpu]
                 if args.placement == "bind":
                     env["NUMA_NODE"] = cfg["path_nodes"][name]
+            if args.schedule != "base" or args.queue_stats:
+                env.update(SCHEDULE=("base", "aiv", "pull").index(args.schedule),
+                           QUEUE_STATS=int(args.queue_stats))
             if args.exclusive:
                 env.update(BW8_EXCLUSIVE=1, WQE_REPLAY=int(args.wqe_replay), ORDER_GROUP=args.order_group,
                            CQE_GROUP=args.cqe_group, DB_GROUP=args.db_group)
@@ -314,6 +343,10 @@ def signature(args):
         keys.append("source_order")
     if getattr(args,"exclusive",False):
         keys += ["exclusive","private_provider","wqe_replay","order_group","cqe_group","db_group"]
+    if getattr(args, "schedule", "base") != "base" or getattr(args, "queue_stats", False):
+        keys += ["schedule", "queue_stats"]
+    if getattr(args,"pack_rows",0):
+        keys.append("pack_rows")
     plan = {k: getattr(args, k) for k in keys}
     if args.tool == "sparse" and args.pattern in ("packed", "strided"):
         plan["pages"] = 0
@@ -352,6 +385,11 @@ def provider_stats(lines, args, result):
 
 
 def verification(r, args):
+    check(r.get("pack_rows",0) == getattr(args,"pack_rows",0), "wrong CPU pack factor")
+    schedule = getattr(args, "schedule", "base")
+    check(r.get("schedule", 0) == ("base", "aiv", "pull").index(schedule)
+          and r.get("queue_stats", 0) == int(getattr(args, "queue_stats", False)),
+          "unconfirmed SQ scheduling or timing policy")
     if experiment(args):
         check(r.get("exclusive") is True and r.get("wqe_replay") is args.wqe_replay
               and r.get("cqe_group") == args.cqe_group and r.get("order_group") == args.order_group
@@ -370,19 +408,23 @@ def verification(r, args):
         check(r[key] > 0 if args.replay and args.side == "A" else r[key] == 0, "wrong destination checks")
 
 
-def group_accounting(args, r, w, cuts):
+def group_accounting(args, r, windows, cuts):
     batches = args.steps * args.burst
     counts = [end-start for start,end in zip(cuts,cuts[1:])]
     observed = ([math.ceil(count/args.cqe_group)*batches for count in counts] if args.cqe_group
                 else r["lane_wrs"])
     check(r.get("private_provider") is args.private_provider, "wrong loaded provider")
-    for data in (w,r):
-        check(data["lane_cqes"] == observed and data["cqes"] == sum(observed)
-              and data["inferred_wrs"] == data["wrs"]-data["cqes"], "wrong SQ completion count")
-    if args.trace:
-        check([lane["cqes"] for lane in w["lanes"]] == observed, "wrong traced SQ completion count")
     bells = sum(math.ceil(n/args.db_group) for n in counts)
-    check(w["submit_calls"] == r["submit_calls"] == bells*batches, "wrong actual submission count")
+    if isinstance(windows, dict):
+        windows = [windows]
+    for data in [r, *windows]:
+        divisor = 1 if data is r or getattr(args, "stream", False) else args.steps
+        expected = [n // divisor for n in observed]
+        check(data["lane_cqes"] == expected and data["cqes"] == sum(expected)
+              and data["inferred_wrs"] == data["wrs"]-data["cqes"], "wrong SQ completion count")
+        if args.trace and data is not r:
+            check([lane["cqes"] for lane in data["lanes"]] == expected, "wrong traced SQ completion count")
+        check(data["submit_calls"] == bells*batches // divisor, "wrong actual submission count")
     check(r["encode_ns"] > 0 if args.wqe_replay else r["encode_ns"] == 0, "invalid setup time")
     if not args.wqe_replay:
         check(r.get("wqe_stats") is None, "unexpected WQE counters")
@@ -393,6 +435,23 @@ def group_accounting(args, r, w, cuts):
     check(stats["prepared"] == args.rows*args.burst and stats["wrs"] == args.rows*runs
           and stats["posts"] == stats["doorbells"] == bells*runs and stats["wraps"] >= 0
           and stats["rejected"] == stats["deferred"] == 0, "incomplete template or doorbell accounting")
+
+
+def validate_queues(args, result, cuts):
+    lanes = result["sq_timing"]
+    check(len(lanes) == args.jettys, "missing SQ timing")
+    group = getattr(args, "order_group", 0) or getattr(args, "cqe_group", 0)
+    for i, lane in enumerate(lanes):
+        fields = ("sq", "active_ns", "initial_post_ns", "pending_wr_ns", "starved_ns", "max_starved_ns",
+                  "starvations", "peak_wr", "group_tails", "max_group_skew_ns")
+        check(all(type(lane[k]) is int and lane[k] >= 0 for k in fields), "invalid SQ counters")
+        active = lane["active_ns"]
+        tails = math.ceil((cuts[i+1]-cuts[i])/group) * args.steps * args.burst if group else 0
+        check(lane["sq"] == i and 0 < active <= result["active_ns"]
+              and 0 < lane["peak_wr"] <= args.depth // args.jettys
+              and lane["max_starved_ns"] <= lane["starved_ns"] <= active
+              and lane["pending_wr_ns"] <= lane["peak_wr"] * (active-lane["starved_ns"]-lane["initial_post_ns"])
+              and lane["group_tails"] == tails, "inconsistent SQ timing or checkpoint count")
 
 
 def validate_lanes(w, args, issued):
@@ -422,7 +481,8 @@ def validate_lanes(w, args, issued):
     for name, field in (("cpu_ns","issuer_cpu_ns"),("polls","polls"),("empty","empty_polls")):
         if shared and name == "cpu_ns":
             continue
-        check(sum(l[name] for l in lanes) == w[field], "inconsistent SQ counters")
+        packing = w.get("pack_cpu_ns", 0) if name == "cpu_ns" else 0
+        check(sum(l[name] for l in lanes) + packing == w[field], "inconsistent SQ counters")
     if stream:
         check(w["lane_begin_ns"] == w["start_ns"] + max(l["entry"] for l in lanes),
               "inconsistent lane intersection")
@@ -567,7 +627,7 @@ def validate(args, text, issuer):
               and (stream or getattr(args,"issuers",args.jettys) < args.jettys or r["all_lanes_ns"] > 0), "invalid overlap on independent Jettys")
     useful = args.rows * args.bytes * args.burst
     wire = useful + (3968 * args.burst * 584 if args.gap else 0)
-    wrs = 4224 if args.gap else math.ceil(args.rows / args.group)
+    wrs = 4224 if args.gap else math.ceil(args.rows / (getattr(args,"pack_rows",0) or args.group))
     posts = math.ceil(wrs / args.chain)
     batches = args.steps * args.burst
     cuts = [i*posts//args.jettys for i in range(args.jettys+1)]
@@ -575,7 +635,19 @@ def validate(args, text, issuer):
     for field, bounds in (("lane_posts", cuts), ("lane_wrs", issued)):
         check(r[field] == [(b-a)*batches for a,b in zip(bounds, bounds[1:])], "uneven lane assignment")
     if getattr(args, "exclusive", False):
-        group_accounting(args, r, windows[0], cuts)
+        group_accounting(args, r, windows, cuts)
+    if getattr(args, "queue_stats", False):
+        validate_queues(args, r, cuts)
+    else:
+        check(not r.get("sq_timing"), "unexpected SQ timing")
+    if getattr(args, "pack_rows", 0):
+        for w in windows:
+            check(w["pack_ns"] > 0 and w["transport_ns"] > 0 and 0 <= w["pack_cpu_ns"] <= w["issuer_cpu_ns"]
+                  and w["pack_bytes"] == useful and w["pack_ns"] + w["transport_ns"] == w["elapsed_ns"],
+                  "missing packing cost or wrong byte count")
+        for k in ("pack_ns", "pack_cpu_ns", "transport_ns", "pack_bytes"):
+            check(r[k] == sum(w[k] for w in windows), "wrong pack total " + k)
+        check(r["active_ns"] == r["pack_ns"] + r["transport_ns"], "unaccounted pack time")
     check(r["overlap_windows"] == sum(w["all_lanes_ns"] > 0 for w in windows), "wrong lane overlap")
     last = r["begin_monotonic_ns"]
     repeat = args.steps if stream else 1
