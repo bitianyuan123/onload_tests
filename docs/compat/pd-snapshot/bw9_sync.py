@@ -20,7 +20,7 @@ def configure(args, streams, enabled):
 
 def quantiles(values):
     seq = sorted(values)
-    return dict(mean=mean(seq), p50=seq[(len(seq)-1)//2], p99=seq[(99*len(seq)-1)//100], maximum=seq[-1])
+    return dict(mean=mean(seq), p50=seq[(len(seq)-1)//2], p95=seq[(95*len(seq)-1)//100], p99=seq[(99*len(seq)-1)//100], maximum=seq[-1])
 
 
 def aligned_windows(folder, cfg, flows, required=False):

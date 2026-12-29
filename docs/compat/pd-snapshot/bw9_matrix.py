@@ -28,7 +28,7 @@ def plan(argv=None):
                           ("group",1), ("lead",None), ("seed",1337)):
         p.add_argument("--"+name, type=int, default=default)
     v, extra = p.parse_known_args(argv)
-    allowed = {"page-kib","page-count","unique-rows","page-order","progress","linear-cq","config","port","priority","plan-only","schedule","plan-banks","repeat-bank","source-offset","refill-posts","pack-rows","pool","queue-stats","shared-jfc","poll","jfs","jfc","jfs-sge","jfr","trace","provider-perf","perf",
+    allowed = {"order-bits","page-kib","page-count","unique-rows","page-order","progress","linear-cq","config","port","priority","plan-only","schedule","plan-banks","repeat-bank","source-offset","refill-posts","pack-rows","pool","queue-stats","shared-jfc","poll","jfs","jfc","jfs-sge","jfr","trace","provider-perf","perf",
                "timeout","lock-free","exclusive","private-provider","wqe-replay","sq-reuse","backoff","split",
                "cqe-group","order-group","db-group","source-order","source-stride","source-slots",
                "source-reg-mib","dest-reg-mib","source-thp","dest-thp","source-huge-mib","dest-huge-mib","requests","pages","dispatch","min-active"}

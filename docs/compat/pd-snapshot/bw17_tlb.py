@@ -33,7 +33,7 @@ def mappings(text):
     check(sizes and sizes.keys()==hist["calls"].keys() and hist["calls"] == hist["successful"],
           "missing UMMU maps, mismatched returns or another registration path")
     for size,n in sizes.items():
-        check(size in (4096,16384,65536,2<<20,32<<20,512<<20,1<<30) and n % size == 0
+        check(size in (4096,16384,65536,2<<20,32<<20,512<<20,1<<30,16<<30) and n % size == 0
               and n//size >= hist["calls"][size] > 0, "inconsistent mapping sizes")
     return dict(registrations=totals["finished"], calls=hist["calls"], mapped_bytes=sizes,
                 mapped_units={k:n//k for k,n in sizes.items()}, scope="successful_map_operations_not_distinct_pages")

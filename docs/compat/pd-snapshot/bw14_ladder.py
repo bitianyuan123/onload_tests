@@ -159,7 +159,10 @@ def abba(data):
         last = block["clock"]["end_monotonic_ns"]
         reports.append(summarize_scope(block))
     a, b, c, d = [r["calls"]["mean_us"] for r in reports]
-    return dict(blocks=[{k:r[k] for k in ("stage","call_GBps","calls","sdk_rpc_delta")} for r in reports],
+    cpu = [r["d_process"]["dispatch_to_join"]["mean_us"] for r in reports]
+    return dict(blocks=[{k:r[k] for k in ("stage","call_GBps","calls","sdk_rpc_delta","d_process",
+                                          "entire_harness_GBps","sdk_duty")} for r in reports],
+                indexed_minus_prepared_d_cpu_us=[cpu[1]-cpu[0],cpu[2]-cpu[3]],
                 indexed_minus_prepared_us=[b-a,c-d], mean_delta_us=(b+c-a-d)/2,
                 one_time_plan_us=[blocks[i]["clock"]["one_time_plan_ns"]/1000 for i in (0,3)])
 
@@ -186,7 +189,12 @@ def compare(a):
     check(len(set(tags)) == 1, "block input drift")
     times = raw["A"]["streams"][0]["elapsed_ns"]
     avg = sum(times)/len(times)
-    return dict(logical_order=tags[0], raw_shape=raw["shape_sha256"],
+    views = result["blocks"] if "blocks" in result else [result]
+    raw_rate = raw["aggregate"]["useful_GBps"]
+    ratios = [v["call_GBps"]/raw_rate for v in views]
+    return dict(raw_issuer_cpu_ns_per_wr=raw["aggregate"]["cpu_ns_per_wr"],
+                call_to_raw_active_fraction=ratios,
+                logical_order=tags[0], raw_shape=raw["shape_sha256"],
                 raw=distribution(times), raw_active_GBps=raw["aggregate"]["useful_GBps"],
                 raw_series_GBps=raw["aggregate"]["series_GBps"], ds=result,
                 call_minus_raw_mean_us=[(b["elapsed_ns"]/len(times)-avg)/1000 for b in blocks],

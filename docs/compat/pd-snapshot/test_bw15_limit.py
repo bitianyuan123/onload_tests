@@ -193,6 +193,7 @@ class Ceiling(unittest.TestCase):
                    for schedule,mode,engine in itertools.product(("aiv","pull","ring"),("batch","stream"),("resident","static"))
                    if schedule!="ring" or mode=="stream"]
         matrix.append("--schedule ring --engine static --notify tail --db-group 8 --depth 4096")
+        matrix.extend(f"--schedule ring --notify each --group-wr 128 --order-bits {bits}" for bits in range(8))
         for flags in matrix:
             with self.subTest(flags=flags):
                 a = self.args(flags)

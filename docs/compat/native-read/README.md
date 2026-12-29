@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW18 接续 BW17**　[下一轮计划](bw18-next.md) · [结论判据与研发设计](bw18-design.md) · [现场证据复核](bw18-audit.md) · [UMMU 映射](bw18-mapping.md) · [整池与 NUMA](bw18-pool.md) · [共同验收](bw18-field.md) · [光站](bw18-optical.md) · [电站](bw18-electric.md) · [应用分段](bw18-application.md)
+
 **BW17 接续 BW15**　[带宽、页表与 SDK 设计](bw17-design.md) · [CPU 计划实测](bw17-rows.md) · [双端规程](bw17-field.md) · [TLB 与大页采集](bw17-observe.md) · [电侧 B089](bw17-electric.md) · [光侧多设备](bw17-optical.md)
 
 **BW16 复核 BW12 与分阶段复测**　[数据、源码和本地实验](bw16-design.md) · [逐项复算](bw16-audit.csv) · [行排序](bw16-host-rows.csv) · [双端操作](bw16-field.md) · [电侧 B089 单批诊断](bw16-electric.md) · [光侧单进程长测](bw16-optical.md)

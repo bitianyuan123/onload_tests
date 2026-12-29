@@ -55,12 +55,20 @@ def poll_geometry(result, configs, shards):
              for c in configs.values()}
     check(len(shape) == 1, "mixed poller settings")
     batch, spin, spin_us, ordered, stats, runs = shape.pop()
+    policies = {c.get("order_bits", 7 if c["ordered"] else 0) for c in configs.values()}
+    check(len(policies) == 1, "mixed WR policy")
+    bits = policies.pop()
+    check(0 <= bits <= 7 and (ordered or not bits), "invalid WR policy")
     if cfg["mode"] == "client":
+        check(bits == settings.get("ORDER_BITS", 7 if ordered else 0), "issuer WR policy mismatch")
         check(runs == settings["CQE_RUNS"] and stats == int(settings["URMA_POLL_STATS"])
               and ordered == settings.get("ORDERED", 0), "D completion switches do not match issuer")
         check(batch == int(settings["URMA_POLL_BATCH"]) and spin == int(settings["URMA_POLL_SPIN"])
               and spin_us == int(settings.get("URMA_POLL_SPIN_US", 32)), "D settings do not match issuer")
-    return dict(poll_batch_override=batch, spin=spin, spin_us=spin_us, ordered=ordered, stats=stats, cqe_runs=runs)
+    out = dict(poll_batch_override=batch, spin=spin, spin_us=spin_us, ordered=ordered, stats=stats, cqe_runs=runs)
+    if "ORDER_BITS" in settings or any("order_bits" in c for c in configs.values()):
+        out["order_bits"] = bits
+    return out
 
 
 def add_poller(configs, line, shards):

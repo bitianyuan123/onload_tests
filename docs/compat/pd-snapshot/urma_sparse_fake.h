@@ -93,8 +93,9 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
             unsigned index = (uint32_t)w->user_ctx % (end - start);
             unsigned width = group * s->chain;
             int last = index + 1 == end - start || (index + 1) % width == 0;
-            if (!w->flag.bs.comp_order || w->flag.bs.place_order != (last ? URMA_STRONG_ORDER : URMA_RELAX_ORDER) ||
-                w->flag.bs.fence != (last && index % width != 0)) fail("group_flags", step, index);
+            if (w->flag.bs.comp_order != (s->order_bits & 1) ||
+                w->flag.bs.place_order != ((s->order_bits & 2) ? (last ? URMA_STRONG_ORDER : URMA_RELAX_ORDER) : 0) ||
+                w->flag.bs.fence != ((s->order_bits & 4) && last && index % width != 0)) fail("group_flags", step, index);
             expected = !s->cqe_group || last;
         }
         if (w->flag.bs.complete_enable != expected || (read ? w->rw.src.num_sge : w->rw.dst.num_sge) != 1)

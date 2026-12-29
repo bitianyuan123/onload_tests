@@ -668,7 +668,7 @@ def replay(d, args, sources, ports):
     policies = ("FAST_ROWS", "CHAIN_ROUTES", "WAIT_SPIN_US", "ROW_SORT", "SQ_WR_LIMIT", "SERIAL_MAX_PIECES", "SQ_PIPELINE", "SQ_MIN_PIECES", "QUEUE_STATS", "WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
                 "FAIR_SHARE", "EARLY_CREDIT", "JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
-                "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED",
+                "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED", "ORDER_BITS",
                 "POST_BURST", "ALIGN_ROWS", "WR_BUDGET", "RADIX_SORT", "DENSE_PLAN", "SPAN_VIEW",
                 "COALESCE_GAP", "MAX_EXTRA_PCT", "PLAN_TRACE")
     result["client_settings"] = {key: int(os.environ["DS_NATIVE_READ_" + key]) for key in policies
@@ -679,7 +679,7 @@ def replay(d, args, sources, ports):
     result["client_settings"]["CQE_RUNS"] = int(os.getenv("DS_NATIVE_READ_CQE_RUNS", "0"))
     result["client_settings"]["ROW_PAIRS"] = int(getattr(args, "row_pairs", False))
     for key in ("POLL_SPIN", "POLL_SPIN_US", "POLL_BATCH", "POLL_STATS", "MIN_ACTIVE_PORTS",
-                "STRICT_DEVICE", "REQUIRE_BALANCE", "BALANCE_LEVEL", "CLIENT_HUGEPAGE_MB", "CLIENT_THP", "PORT_EIDS"):
+                "STRICT_DEVICE", "REQUIRE_BALANCE", "BALANCE_LEVEL", "CLIENT_HUGEPAGE_MB", "CLIENT_THP", "CLIENT_NUMA_NODE", "PORT_EIDS"):
         val = os.getenv("DS_URMA_" + key)
         if val is not None:
             result["client_settings"]["URMA_" + key] = val

@@ -25,6 +25,8 @@ def parser():
     p.add_argument("--size", type=int, choices=(584,656), default=584)
     p.add_argument("--queues", type=int, choices=(1,2,4,8), default=4)
     p.add_argument("--burst", type=int, choices=(2,4), help="stream plan repetitions per step")
+    p.add_argument("--order-bits", type=int, choices=range(8),
+                   help="system ring each only: 1 completion order, 2 placement, 4 checkpoint fence")
     p.add_argument("--stock-ring", action="store_true", help="ordinary system ring without exclusive policy")
     p.add_argument("--progress", action="store_true", help="sample each SQ during a long ring trial")
     p.add_argument("--linear-cq", action="store_true", help="check exact ordered WR IDs without a slot table")
@@ -40,7 +42,7 @@ def parser():
     p.add_argument("--source-thp", choices=("off","on"))
     p.add_argument("--dest-thp", choices=("off","on"))
     for flag in ("source-huge-mib", "dest-huge-mib"):
-        p.add_argument("--"+flag, type=int, choices=(2,512,1024))
+        p.add_argument("--"+flag, type=int, choices=(2,32,512,1024))
     for flag in ("stats", "shared-jfc", "lock-free", "repeat-bank"):
         p.add_argument("--"+flag, action="store_true")
     pages17.add_options(p)
@@ -53,6 +55,9 @@ def parser():
 def geometry(a):
     check(not (a.source_thp and a.source_huge_mib or a.dest_thp and a.dest_huge_mib),
           "choose THP or HugeTLB per endpoint")
+    if a.order_bits is not None:
+        check(a.schedule == "ring" and a.mode == "stream" and a.engine == "system" and a.notify == "each"
+              and not a.linear_cq, "flag isolation requires system each ring without linear CQ")
     if a.dest_reg_mib is not None:
         check(512 <= a.dest_reg_mib <= 16384, "invalid destination registration")
     aliases = a.paths.split(",")
@@ -108,6 +113,9 @@ def geometry(a):
     if a.engine in RESIDENT:
         check(a.notify=="tail", "resident SQ requires --notify tail")
         sq_period(a.rows//n, j, burst, group)
+    if a.steps is not None:
+        check(1 <= a.steps <= (262144 if stream else 4096) and a.steps*span*j*burst <= 1<<30,
+              "steps or WR total exceeds the per-context limit")
     plan = {}
     if pages17.enabled(a):
         check(a.mode != "checked" and not a.repeat_bank and a.plan_banks in (None,1), "page test needs fixed replay")
@@ -138,6 +146,8 @@ def options(a, env):
         opts.extend(["--source-stride",1024])
         for key in pages17.FIELDS:
             opts.extend(["--"+key.replace("_","-"),getattr(a,key)])
+    if a.order_bits is not None:
+        opts.extend(["--order-bits",a.order_bits])
     if a.progress:
         opts.append("--progress")
     if a.linear_cq:

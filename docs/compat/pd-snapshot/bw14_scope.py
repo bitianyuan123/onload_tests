@@ -24,7 +24,7 @@ def distribution(values):
     v = sorted(values)
     n = len(v)
     return dict(n=n, mean_us=sum(v)/n/1000, p50_us=v[(n-1)//2]/1000,
-                p99_us=v[ceil(n*.99)-1]/1000, max_us=v[-1]/1000)
+                p95_us=v[ceil(n*.95)-1]/1000, p99_us=v[ceil(n*.99)-1]/1000, max_us=v[-1]/1000)
 
 
 def verify_scope(s, window):
@@ -230,6 +230,12 @@ def summarize_scope(data, log=None, require_settle=False):
                   sdk_rpc_delta=None, occupancy=occupancy, calls=distribution(calls),
                   additive={k:distribution(v) for k,v in stages.items()},
                   nested_do_not_sum={k:distribution(v) for k,v in nested.items()})
+    cpu = [s["process_cpu_ns"] for s in samples]
+    check(all(type(x) is int and x>=0 for x in cpu), "bad D process CPU accounting")
+    envelope = active + sum(s["dispatch_ns"]+s["join_ns"] for s in samples)
+    result["d_process"] = dict(dispatch_to_join=distribution(cpu), cpu_ns_per_useful_584B=sum(cpu)*584/useful,
+                               envelope_cores=sum(cpu)/envelope, series_cpu_ns=data["clock"].get("timed_series_cpu_ns"),
+                               scope="D process only, excludes A/B worker CPU")
     outer = ("prepare", "pre_stats", "sync_ports", "dispatch", "join", "verify_release", "post_stats")
     harness = {key:sum(s[key+"_ns"] for s in samples) for key in outer}
     harness["other"] = wall - active - sum(harness.values())
@@ -246,16 +252,22 @@ def summarize_scope(data, log=None, require_settle=False):
     for k in ("native_read", "queue"):
         if k in nested:
             result[k+"_GBps"] = useful/sum(nested[k])
-    result["worst_calls"] = [dict(window_zero_based=i, call_us=calls[i]/1000,
-                                  issuer_batch=scopes[i]["batch"] if scopes[i] else None,
-                                  additive_us={k:v[i]/1000 for k,v in stages.items()},
-                                  nested_us={k:v[i]/1000 for k,v in nested.items()})
-                             for i in sorted(range(len(calls)),key=calls.__getitem__,reverse=True)[:5]]
+
+    def window(i):
+        item = dict(window_zero_based=i, call_us=calls[i]/1000, d_cpu_us=cpu[i]/1000,
+                    issuer_batch=scopes[i]["batch"] if scopes[i] else None,
+                    additive_us={k:v[i]/1000 for k,v in stages.items()},
+                    nested_us={k:v[i]/1000 for k,v in nested.items()})
+        if scopes[i] and "settle" in scopes[i]:
+            row = scopes[i]["settle"]
+            item["settle_us_not_wall"] = {k:row[k+"_ns"]/1000 for k in SETTLE}
+        return item
+
+    ranks = sorted(range(len(calls)), key=calls.__getitem__)
+    result["ranked_calls"] = {f"p{p}":window(ranks[(p*len(ranks)-1)//100]) for p in (50,95,99)}
+    result["worst_calls"] = [window(i) for i in sorted(ranks,key=calls.__getitem__,reverse=True)[:5]]
     if scopes[0] and "settle" in scopes[0]:
         result["settle_chain_totals_not_wall"] = settle_totals(scopes, samples)
-        for item in result["worst_calls"]:
-            row = scopes[item["window_zero_based"]]["settle"]
-            item["settle_us_not_wall"] = {k:row[k+"_ns"]/1000 for k in SETTLE}
     result["thread_totals_us_per_call_not_wall"] = {}
     for name in CPU:
         key = "trace_"+name+"_ns"

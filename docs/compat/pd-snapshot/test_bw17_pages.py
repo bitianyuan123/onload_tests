@@ -112,7 +112,7 @@ class PagePlans(unittest.TestCase):
     def test_bad_shapes(self):
         for phase,flags in (("count","--low 900"),("bucket","--unique-rows 2048"),
                             ("sorted","--page-count 4097"),("count","--unique-rows 3072"),
-                            ("source-huge",""),("source-huge","--source-huge-mib 1024 --reg-mib 1024"),
+                            ("source-huge",""),("source-huge","--source-huge-mib 1024 --reg-mib 512"),
                             ("dest-thp","--dest-huge-mib 2"),("sweep","--steps 65537")):
             with self.subTest(phase=phase,flags=flags),self.assertRaises(ValueError):
                 plans(phase,*flags.split())

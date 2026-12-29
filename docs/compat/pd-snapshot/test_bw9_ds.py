@@ -210,7 +210,11 @@ class IndexedBW9(unittest.TestCase):
                 d = store(endpoint, 8 << 20, native_read_prebind="all", **options)
                 blocks = run(p, d, cfg, lambda *_: None)
             from bw14_ladder import abba
-            self.assertEqual(len(abba(blocks)["blocks"]), 4)
+            summary = abba(blocks)
+            self.assertEqual(len(summary["blocks"]), 4)
+            cpu = [sum(s["process_cpu_ns"] for s in b["samples"])/len(b["samples"])/1000 for b in blocks["blocks"]]
+            self.assertEqual(summary["indexed_minus_prepared_d_cpu_us"], [cpu[1]-cpu[0],cpu[2]-cpu[3]])
+            self.assertEqual([r["d_process"]["dispatch_to_join"]["mean_us"] for r in summary["blocks"]],cpu)
             self.assertEqual(blocks["admission"]["calls"]["prebind"], 1)
             self.assertEqual([b["config"].get("prepared", False) for b in blocks["blocks"]], [True, False, False, True])
             for b in blocks["blocks"]:

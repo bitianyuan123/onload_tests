@@ -1,5 +1,7 @@
 # P/D 交接后的常驻页表与批量读授权
 
+**BW18 接续 BW17**　[下一轮计划](bw18-next.md) · [结论判据与研发设计](bw18-design.md) · [现场证据复核](bw18-audit.md) · [UMMU 映射](bw18-mapping.md) · [整池与 NUMA](bw18-pool.md) · [共同验收](bw18-field.md) · [光站](bw18-optical.md) · [电站](bw18-electric.md) · [应用分段](bw18-application.md)
+
 [最新双机 512 周期、紧凑提交与实测范围](pd-adaptive-results.md) · [B089 复测步骤](field.md)
 
 ## 1　设计目标与实测范围

@@ -33,11 +33,11 @@
 #endif
 
 enum { MAX_ROWS = 65536, MAX_WINDOW = 262144, MAX_PAGES = 4096, WARM = 4,
-       MAX_STEPS = 4096, MAX_STREAM_STEPS = 65536, GUARD = 64, POLL = 64, MAX_CHAIN = 256, MAX_SQ = 8 };
+       MAX_STEPS = 4096, MAX_STREAM_STEPS = 262144, GUARD = 64, POLL = 64, MAX_CHAIN = 256, MAX_SQ = 8 };
 typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
     unsigned stream, issuers, seed, source_order;
-    unsigned progress, linear_cq;
+    unsigned progress, linear_cq, order_bits, isolate_order;
     unsigned exclusive, cqe_group, order_group, wqe_replay, sq_reuse, db_group;
     unsigned schedule, queue_stats, pack_rows, shared_jfc;
     unsigned plan_banks, repeat_bank, source_offset, refill_posts;
@@ -133,6 +133,10 @@ static void experiment(shape *s)
         (s->linear_cq && !s->order_group))) fail("stream_policy", 0, 0);
     if (s->sq_reuse && (!s->exclusive || !s->wqe_replay || !s->cqe_group || s->shared_jfc ||
         s->plan_banks != 1 || s->repeat_bank || s->source_offset)) fail("resident_mode", 0, s->sq_reuse);
+    s->isolate_order = getenv("HS_ORDER_BITS") != NULL;
+    s->order_bits = option("HS_ORDER_BITS", 7, 0, 7);
+    if (s->isolate_order && (!s->order_group || !s->stream || !s->exclusive || s->schedule ||
+                            s->linear_cq || getenv("HS_BW8_PROVIDER_SO"))) fail("order_bits", 0, 0);
     unsigned k = s->cqe_group | s->order_group;
     if ((k & (k - 1)) || (s->cqe_group && s->order_group)) fail("cqe_group", 0, k);
     if (s->refill_posts && (s->schedule || !s->replay || s->issuers >= s->jettys ||
@@ -185,6 +189,10 @@ uint64_t sparse_registered_bytes(uint64_t minimum)
     if (getenv("HS_DEST_REG_MIB")) {
         if (requested) fail("registration_role", 0, 0);
         requested = number("HS_DEST_REG_MIB", 0, 1, 16384) << 20;
+    }
+    if (requested && option("HS_HUGE_MIB", 0, 0, 1024) == 1024 && minimum == (2ull << 30)) {
+        // Sparse READ uses one MR, not perftest's two huge send/receive buffers.
+        minimum = 1ull << 30;
     }
     if (requested && requested < minimum) fail("registration_size", 0, 0);
     return requested ? requested : minimum;
@@ -683,7 +691,7 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                 if (id >= issued || seen[id]) fail("completion", step, j);
                 seen[id] = 1;
             }
-            if (s->order_group && id != done) fail("order_completion", step, j);
+            if (s->order_group && (s->order_bits & 1) && id != done) fail("order_completion", step, j);
             x->reordered += id != done;
             ++done;
         }
@@ -907,9 +915,10 @@ static void stamp(const lane *lanes, const shape *s, unsigned step)
                     unsigned width = (s->order_group | s->cqe_group) * s->chain;
                     if (width) {
                         int last = k + 1 == l->span || (k + 1) % width == 0;
-                        w[k].flag.bs.comp_order = 1;
-                        w[k].flag.bs.place_order = last ? URMA_STRONG_ORDER : URMA_RELAX_ORDER;
-                        w[k].flag.bs.fence = last && k % width != 0;
+                        w[k].flag.bs.comp_order = s->order_bits & 1;
+                        w[k].flag.bs.place_order = (s->order_bits & 2) ?
+                            (last ? URMA_STRONG_ORDER : URMA_RELAX_ORDER) : 0;
+                        w[k].flag.bs.fence = (s->order_bits & 4) && last && k % width != 0;
                         w[k].flag.bs.complete_enable = !s->cqe_group || last;
                     }
                 }
@@ -1283,6 +1292,7 @@ typedef struct {
 
 static void report_checks(const shape *s, checks verified)
 {
+    if (s->isolate_order) printf("\"order_bits\":%u,", s->order_bits);
     printf("\"exclusive\":%s,\"wqe_replay\":%s,\"db_group\":%u,\"cqe_group\":%u,\"order_group\":%u,\"per_wr_status\":%s,",
            s->exclusive ? "true" : "false", s->wqe_replay ? "true" : "false", s->db_group,
            s->cqe_group, s->order_group, s->cqe_group ? "false" : "true");
@@ -1782,7 +1792,7 @@ int main(int argc, char **argv)
     unsigned dispatch = option("HS_DISPATCH", 0, 0, 1);
     unsigned huge = option("HS_HUGE_MIB", 0, 0, 1024);
     unsigned memory = option("HS_MEMORY", 0, 0, 1);
-    if ((huge && huge != 2 && huge != 512 && huge != 1024) || (!memory && (stride || slots || huge || dispatch || s.seed)))
+    if ((huge && huge != 2 && huge != 32 && huge != 512 && huge != 1024) || (!memory && (stride || slots || huge || dispatch || s.seed)))
         fail("memory_options", 0, 0);
     if (dispatch && (getenv("HS_PROVIDER_PERF") || !s.replay)) fail("provider_mode", 0, 0);
 #if !defined(HS_ENABLE_PROVIDER) || defined(SPARSE_FAKE)
@@ -1833,7 +1843,7 @@ int main(int argc, char **argv)
         fail("exclusive_device", 0, 0);
     if (cfg.use_huge_page != !!huge ||
         (huge && cfg.huge_page != (huge == 2 ? UB_HUGE_PAGE_SIZE_2MB :
-                                   huge == 512 ? UB_HUGE_PAGE_SIZE_ANY : UB_HUGE_PAGE_SIZE_1GB)))
+                                   (huge == 32 || huge == 512) ? UB_HUGE_PAGE_SIZE_ANY : UB_HUGE_PAGE_SIZE_1GB)))
         fail("huge_config", 0, 0);
     const char *level = getenv("HS_LEVEL");
     s.bond = bond ? (unsigned)HS_BOND_MODE(cfg) + 1 : 0;

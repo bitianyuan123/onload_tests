@@ -87,6 +87,9 @@ class Cost(unittest.TestCase):
             result = summarize_scope(x, log)
             self.assertAlmostEqual(sum(r["mean_us"] for r in result["additive"].values()), .1)
             self.assertEqual(result["nested_do_not_sum"]["queue"]["mean_us"], .06)
+            for key,window in result["ranked_calls"].items():
+                self.assertEqual(result["calls"][key+"_us"],window["call_us"])
+                self.assertAlmostEqual(sum(window["additive_us"].values()),window["call_us"])
             self.assertEqual(result["occupancy"]["first_batch"], 13)
             self.assertAlmostEqual(result["occupancy"]["mean_held_wr"], 770/60)
             self.assertEqual(result["occupancy"]["mean_cqe_pending_bounds_wr"], [1, 80/60])

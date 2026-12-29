@@ -434,6 +434,15 @@ if source.count(alloc) != 1:
     raise SystemExit("unrecognized data allocation")
 source = source.replace(alloc, "extern size_t sparse_buffer_alignment(size_t);\n"
                         "                ctx->local_buf[i] = memalign(sparse_buffer_alignment(ctx->page_size), ctx->buf_len);")
+for expr, hook in (
+    ("ctx->local_buf[i] = ub_hugemalloc(ctx->buf_len, cfg->huge_page, NULL);",
+     "extern void *sparse_huge_alloc(uint64_t); ctx->local_buf[i] = sparse_huge_alloc(ctx->buf_len);"),
+    ("ret = ub_hugefree(ctx->local_buf[j], ctx->buf_len);",
+     "extern int sparse_huge_free(void *, uint64_t); ret = sparse_huge_free(ctx->local_buf[j], ctx->buf_len);"),
+):
+    if source.count(expr) != 1:
+        raise SystemExit("unrecognized HugeTLB registration")
+    source = source.replace(expr, hook)
 bind = "jetty_cfg.jfs_cfg.jfc = ctx->jfc_s[i];"
 if source.count(bind) != 1:
     raise SystemExit("unrecognized Jetty send JFC assignment")

@@ -8,7 +8,7 @@ import bw15_limit as limit
 
 def cases(args):
     n = len(args.paths.split(","))
-    check(1 <= args.first < 2**32-100 and 2 <= args.steps <= 65536, "trial or duration")
+    check(1 <= args.first < 2**32-100 and 2 <= args.steps <= (262144 if args.phase=="drift" else 65536), "trial or duration")
     base = dict(schedule="ring", size=args.size, seed=args.seed, rows=4096*n, slots=16384,
                 threads=4, queues=4, depth=2048, chain=128, burst=2, steps=args.steps,
                 notify="plain", workers="single")

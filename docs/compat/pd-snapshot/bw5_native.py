@@ -45,6 +45,7 @@ def arguments(argv=None):
     p.add_argument("--schedule", choices=("base", "aiv", "pull"), default="base")
     p.add_argument("--shared-jfc", action="store_true", help="one ordered READ send JFC per issuer")
     p.add_argument("--queue-stats", action="store_true", help="time-integrate outstanding WRs per SQ")
+    p.add_argument("--order-bits", type=int, choices=range(8))
     p.add_argument("--exclusive", action="store_true", help="dedicated raw CTP SQ experiment, synthetic READ only")
     p.add_argument("--private-provider", action="store_true", help="use paired private provider on issuing endpoint")
     p.add_argument("--wqe-replay", action="store_true", help="pre-encode a fixed plan in the matched private provider")
@@ -60,7 +61,7 @@ def arguments(argv=None):
     p.add_argument("--source-thp", choices=("off","on"))
     p.add_argument("--dest-thp", choices=("off","on"))
     for name in ("source-huge-mib", "dest-huge-mib"):
-        p.add_argument("--"+name, type=int, choices=(0,2,512,1024), default=0)
+        p.add_argument("--"+name, type=int, choices=(0,2,32,512,1024), default=0)
     p.add_argument("--placement", choices=("legacy","cpu","first-touch","bind"), default="legacy",
                    help="use per-alias path_cpus; first-touch before registration; bind also enforces path_nodes")
     p.add_argument("--source-order", choices=("input","sorted","mapped"), default="input",
@@ -115,9 +116,9 @@ def thread_count(args):
 
 def registration(args, source):
     huge = args.source_huge_mib if source else args.dest_huge_mib
-    minimum = 2 * max(args.pool, 0 if huge == 512 else huge * 2**20)
+    minimum = max(2 * args.pool, huge * 2**20)
     reg = args.source_reg_mib if source else getattr(args, "dest_reg_mib", None)
-    size = reg * 2**20 if reg else minimum
+    size = reg * 2**20 if reg else 2 * max(args.pool, huge * 2**20 if huge in (2, 1024) else 0)
     check(minimum <= size <= 16*2**30, "registration outside permitted probe bounds")
     check(not huge or size % (huge * 2**20) == 0, "align the registration to the requested HugeTLB page")
     return size
@@ -175,6 +176,9 @@ def sq_period(rows, jettys, burst, group):
 
 def experiment(args):
     enabled = getattr(args, "exclusive", False)
+    if getattr(args, "order_bits", None) is not None:
+        check(enabled and args.stream and args.order_group and not args.cqe_group and args.schedule == "base"
+              and not args.private_provider and not args.linear_cq, "invalid WR order diagnostic")
     if getattr(args,"linear_cq",False) or getattr(args,"progress",False):
         check(enabled and args.stream and getattr(args,"schedule","base") == "base" and args.rows % (args.jettys*args.chain) == 0
               and args.depth <= args.rows*args.burst, "ring diagnostics require equal streams and safe credits")
@@ -325,7 +329,7 @@ def prepare(args, cfg):
     if args.tool == "sparse":
         check(args.cq_mod == 1 and args.jettys in (1, 2, 4, 8), "sparse requires Q=1 and J=1/2/4/8")
         check(args.chain <= args.depth <= args.jfs*args.jettys and 1 <= args.poll <= 64, "sparse depth or poll")
-        check(1 <= args.steps <= (65536 if args.stream else 4096) and 1 <= args.burst <= 64 and 1 <= args.rows <= 65536
+        check(1 <= args.steps <= (262144 if args.stream else 4096) and 1 <= args.burst <= 64 and 1 <= args.rows <= 65536
               and args.burst * args.rows <= 262144 and args.burst * args.rows * args.steps <= 2**30, "window shape")
         check(1 <= args.group <= 13 and (args.group == 1 or args.op == "write")
               and (not args.split or args.op == "read" and args.bytes == 584), "invalid SGE direction")
@@ -402,6 +406,8 @@ def prepare(args, cfg):
             if args.schedule != "base" or args.queue_stats:
                 env.update(SCHEDULE=("base", "aiv", "pull").index(args.schedule),
                            QUEUE_STATS=int(args.queue_stats))
+            if args.order_bits is not None:
+                env["ORDER_BITS"] = args.order_bits
             if args.exclusive:
                 env.update(LINEAR_CQ=int(args.linear_cq), PROGRESS=int(args.progress))
                 env.update(BW8_EXCLUSIVE=1, WQE_REPLAY=int(args.wqe_replay), ORDER_GROUP=args.order_group,
@@ -432,7 +438,7 @@ def prepare(args, cfg):
         if args.tool == "perftest":
             cmd.append("-N")
         if huge:
-            cmd.extend(["--hugepage_size", {2:"2MB",512:"ANY",1024:"1GB"}[huge]])
+            cmd.extend(["--hugepage_size", {2:"2MB",32:"ANY",512:"ANY",1024:"1GB"}[huge]])
         if args.priority is not None:
             cmd.extend(["--priority", args.priority])
         if args.lock_free:
@@ -466,6 +472,8 @@ def signature(args):
     for key in ("progress","linear_cq"):
         if getattr(args,key,False):
             keys.append(key)
+    if getattr(args, "order_bits", None) is not None:
+        keys.append("order_bits")
     if getattr(args,"exclusive",False):
         keys += ["exclusive","private_provider","wqe_replay","order_group","cqe_group","db_group"]
         if getattr(args,"sq_reuse",None) is not None:
@@ -551,6 +559,8 @@ def verification(r, args):
           and r.get("queue_stats", 0) == int(getattr(args, "queue_stats", False)),
           "unconfirmed SQ scheduling or timing policy")
     if experiment(args):
+        expected_bits = getattr(args, "order_bits", None)
+        check(r.get("order_bits") == expected_bits, "WR ordering flags differ from plan")
         check(r.get("exclusive") is True and r.get("wqe_replay") is args.wqe_replay
               and r.get("cqe_group") == args.cqe_group and r.get("order_group") == args.order_group
               and r.get("db_group") == args.db_group and r.get("per_wr_status") is (args.cqe_group == 0),

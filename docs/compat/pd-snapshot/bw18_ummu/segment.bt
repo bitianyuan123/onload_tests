@@ -1,0 +1,54 @@
+// Render with prepare.py. ARM64 only. Arguments are TGID and exact whole segment bytes.
+BEGIN
+{
+    printf("SEG_READY %d %llu\n", {{features}}, $2);
+}
+
+kprobe:udma_register_seg
+/arg2 && ($1 == 0 || $1 == pid)/
+{
+    $cfg = (struct {{config}} *)kptr(arg1);
+    if ($2 > 0 && $cfg->len == $2) {
+        if (@rid[tid]) { @invalid = count(); }
+        $r = nsecs;
+        @rid[tid] = $r;
+        @lr[tid] = 0;
+        @lt[tid] = (uint64)0;
+        @rt[tid] = (uint64)0;
+        @sz[tid] = (uint64)0;
+        @base[tid] = $cfg->va;
+        @open[$r] = 1;
+        {{context}}
+        @registration[$r, pid, $chip, $die, $sep, (uint64)(($cfg->va & 1073741823) == 0),
+                      (uint64)(($cfg->va & 536870911) == 0)] = count();
+    }
+}
+
+kretprobe:udma_register_seg
+/@rid[tid]/
+{
+    $r = @rid[tid];
+    if (!retval || ((int64)retval >= -4095 && (int64)retval < 0) || @sz[tid]) {
+        @invalid = count();
+    } else {
+        @registered[$r] = count();
+    }
+    delete(@open[$r]);
+    delete(@base[tid]);
+    delete(@lr[tid]);
+    delete(@lt[tid]);
+    delete(@rt[tid]);
+    delete(@sz[tid]);
+    delete(@rid[tid]);
+}
+
+END
+{
+    clear(@lt);
+    clear(@rt);
+    clear(@base);
+    clear(@rid);
+    clear(@sz);
+    {{map_clean}}
+    printf("SEG_END\n");
+}

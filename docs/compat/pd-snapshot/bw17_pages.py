@@ -31,14 +31,14 @@ def parser():
     p.add_argument("--threads", type=int, choices=(1,2,4,8))
     p.add_argument("--depth", type=int, default=2048)
     for side in ("source","dest"):
-        p.add_argument(f"--{side}-huge-mib", type=int, choices=(2,512,1024))
+        p.add_argument(f"--{side}-huge-mib", type=int, choices=(2,32,512,1024))
         p.add_argument(f"--{side}-thp", choices=("off","on"))
     return p
 
 
 def registration(mib, huge):
-    minimum = 2048 if huge == 1024 else 512
-    mib = minimum if mib is None else mib
+    minimum = max(512, huge or 0)
+    mib = (2048 if huge == 1024 else minimum) if mib is None else mib
     check(minimum <= mib <= 16384 and (not huge or mib % huge == 0), "invalid registration for backing")
     return mib
 
