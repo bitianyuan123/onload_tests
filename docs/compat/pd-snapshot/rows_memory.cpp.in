@@ -1,4 +1,5 @@
 #include <cstring>
+#include <functional>
 #include "datasystem/common/object_cache/native_row_plan.h"
 #if __has_include("datasystem/common/object_cache/native_row_index.h")
 #include "datasystem/common/object_cache/native_row_index.h"
@@ -52,9 +53,22 @@ struct ObjectClientImpl {
     static auto Planes(const Plan &plan, int) -> decltype(plan.c4Planes) { return plan.c4Planes; }
     template <typename Plan> static bool Planes(const Plan &, long) { return false; }
 
+    static bool RunRowJobs(size_t count, const std::function<void(size_t)> &run)
+    {
+        for (size_t i = 0; i < count; ++i) {
+            run(i);
+        }
+        return true;
+    }
+
+    template <typename Plan>
+    static auto Name(const Plan &plan, size_t i, int) -> decltype(plan.Key(i)) { return plan.Key(i); }
+    template <typename Plan>
+    static const auto &Name(const Plan &plan, size_t i, long) { return plan.keys.at(i); }
+
     Status ReadNativePlan(const std::string &mode, const native_rows::Plan &plan, object_cache::native_read::Window &window)
     {
-        return Read(mode, plan.ranges, window, [&](const auto &r) -> const auto & { return plan.keys.at(r.key); },
+        return Read(mode, plan.ranges, window, [&](const auto &r) -> const auto & { return Name(plan, r.key, 0); },
                     [](const auto &r) { return r.length; }, Planes(plan, 0));
     }
 

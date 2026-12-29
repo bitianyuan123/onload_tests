@@ -213,7 +213,7 @@ class ReadMappings:
                         self._remove(address)
 
 
-def gather_registered(transfer, leases, items, stream):
+def gather_registered(transfer, leases, items, stream, *, pending=None):
     import torch
 
     target = items[0][1]
@@ -237,7 +237,11 @@ def gather_registered(transfer, leases, items, stream):
                 lambda: ReadMappings(transfer.ds_map_bytes, dst.device, lib, ops._pinned_quota))
             if dst.device != cache.device or transfer.ds_map_bytes != cache.limit:
                 raise _Declined("device")
-            with cache.plan(leases, items, len(dst), counters) as (runs, payload):
+            guard = cache.plan(leases, items, len(dst), counters)
+            if pending is not None:
+                from contextlib import nullcontext
+                guard = nullcontext(pending.enter_context(guard))
+            with guard as (runs, payload):
                 plan = _MappedPlan(runs, payload, lib.hisparse_copy_registered, owners=leases, absolute=True)
                 reuse = int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0"))
                 if transfer.profile:
@@ -252,7 +256,10 @@ def gather_registered(transfer, leases, items, stream):
                     if ticket is None:
                         raise _Declined("descriptors")
                 submitted = perf_counter_ns() if transfer.profile else 0
-                ticket.wait()
+                if pending is None:
+                    ticket.wait()
+                else:
+                    pending.callback(ticket.wait)
                 if transfer.profile:
                     counters["read_ds_map_submit_ns"] = submitted - prepared
                     counters["read_ds_map_wait_ns"] = perf_counter_ns() - submitted

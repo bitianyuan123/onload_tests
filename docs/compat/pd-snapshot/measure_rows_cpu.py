@@ -50,7 +50,8 @@ def load_client(ds, binding):
     if hasattr(binding, "NativeRowIndex"):
         api.NativeRowIndex = binding.NativeRowIndex
     stub("yr.datasystem.lib", libds_client_py=api)
-    stub("yr.datasystem.object_client", WriteMode=MagicMock(), CacheType=MagicMock(), ObjectClient=object)
+    stub("yr.datasystem.object_client", WriteMode=MagicMock(), CacheType=MagicMock(), ObjectClient=object,
+         ClientTransportProtocol=MagicMock(), validate_transport_protocols=MagicMock())
     stub("yr.datasystem.service_discovery", ServiceDiscovery=object, CoordinatorServiceDiscovery=object)
     stub("yr.datasystem.util", Validator=MagicMock(), Context=object)
     from yr.datasystem.kv_client import KVClient

@@ -1,5 +1,6 @@
-"""A single native receive window for all selected rows and layers of a forward call."""
+"""Bounded native receive windows shared by compatible targets of one forward call."""
 
+from contextlib import ExitStack
 from time import perf_counter_ns
 from types import SimpleNamespace
 
@@ -86,7 +87,114 @@ def _slots(rows):
     return slots
 
 
+def _stripe(rows, chunk, width):
+    if not width or len(rows) <= chunk or width > chunk:
+        return rows, chunk
+    chunk -= chunk % width
+    windows = (len(rows) + chunk - 1) // chunk
+    blocks, tail = divmod(len(rows), width)
+    source = rows[:blocks*width].reshape(blocks,width,-1)
+    order = np.arange(blocks).reshape(-1)
+    if not blocks % windows:
+        order = order.reshape(-1,windows).T.ravel()
+    else:
+        order = np.argsort(order % windows, kind="stable")
+    ordered = np.empty_like(rows)
+    np.take(source, order, axis=0, out=ordered[:blocks*width].reshape(source.shape))
+    if tail:
+        ordered[-tail:] = rows[-tail:]
+    return ordered, ((blocks + windows - 1)//windows) * width
+
+
+def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
+    capacity = min(t.numel() * t.element_size() if ops._tensor(t) else len(ops._bytes(t, True))
+                   for t, _ in targets)
+    dst = targets[0][1]
+    if (rows.ndim != 2 or rows.shape[1] not in (2, 3) or rows.dtype.kind != "i"
+            or rows[:, -1].min() < 0 or rows[:, -1].max() >= (capacity // dst.page_bytes + 1) * dst.page_rows):
+        raise ValueError("invalid indexed batch")
+    slots = rows[:, -1]
+    if (slots.max() < 4 * len(rows) and np.bincount(slots).max() != 1
+            or slots.max() >= 4 * len(rows) and len(np.unique(slots)) != len(slots)):
+        raise ValueError("indexed windows require disjoint destinations")
+    rows, chunk = _stripe(rows, chunk, getattr(tx, "index_stripe", 0))
+    pending = []
+    issued = 0
+
+    def finish(job):
+        start = perf_counter_ns() if tx.profile else 0
+        job.close()
+        if tx.profile:
+            elapsed = perf_counter_ns() - start
+            with tx._lock:
+                tx._counts["read_row_window_wait_release_ns"] += elapsed
+
+    def submit(part):
+        nonlocal issued
+        if len(pending) == depth:
+            finish(pending.pop(0))
+        job = ExitStack()
+        pending.append(job)
+        if _gather(tx, part, targets, lookup, stream, layout, indexes, pending=job):
+            issued += 1
+            return True
+        pending.pop().close()
+        if len(part) > 256:
+            cut = len(part) // 2
+            return submit(part[:cut]) and submit(part[cut:])
+        if issued:
+            raise RuntimeError("indexed batch declined after submission")
+        return False
+
+    try:
+        return all(submit(rows[i:i + chunk]) for i in range(0, len(rows), chunk))
+    finally:
+        with ExitStack() as drain:
+            for job in reversed(pending):
+                drain.callback(finish, job)
+
+
 def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
+    chunk = getattr(tx, "index_chunk", 0)
+    if chunk and targets and indexes and len(rows) > 0:
+        depth = tx.index_stages
+        window = tx.store.window_bytes // (depth * len(targets) * sum(s.length for s in layout.segments))
+        limit = min(window, chunk, 10000 // (len(layout.segments) * len(targets)))
+        if limit > 0 and len(rows) > min(limit, 256):
+            return _chunks(tx, np.asarray(rows), targets, lookup, stream, layout, indexes, limit, depth)
+    return _gather(tx, rows, targets, lookup, stream, layout, indexes)
+
+
+def _tails_only(tx, rows, targets, layout, dst, indexes, stream):
+    # The SDK intentionally declines a batch with no remote parent.
+    if not getattr(tx, "merge_tails", False) or not indexes:
+        return False
+    slots = _slots(rows)
+    groups = {}
+    for slot, logical, target in slots.tolist():
+        page, row = divmod(logical, layout.page_rows)
+        groups.setdefault((slot, page), []).append((row, target))
+    pending = []
+    for layer, (tensor, _) in zip(indexes, targets, strict=True):
+        for (slot, page), pairs in groups.items():
+            table = layer.get(slot)
+            tail = table.tails.get(page) if isinstance(table, RowIndex) and table._lock is tx._lock else None
+            if tail is None:
+                return False
+            pending.append((tail,tensor,layout,dst,pairs))
+    for item in pending:
+        item[0].gather_batch([item], stream=stream)
+    return True
+
+
+def _release(tx, lease, kind, error, trace):
+    if isinstance(error, ops.DrainError):
+        ops._quarantined.append(lease)
+    else:
+        tx._release_read(lease)
+
+
+def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None):
     clock = perf_counter_ns if tx.profile else None
     start = clock() if clock else 0
     if not targets or len(rows) > 10000 or any(t != targets[0][1] for _, t in targets):
@@ -109,6 +217,12 @@ def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
         selected = resolved = clock() if clock else 0
         lease = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_reads)
     indexed = lease is not None
+    if not indexed and pending is not None:
+        if attempted and all(isinstance(t, RowIndex) and t._layout == layout and t.tails
+                             for layer in indexes for t in layer.values()):
+            if _tails_only(tx, slots, targets, layout, dst, indexes, stream):
+                return True
+        return _decline(tx, "window")
     if indexed:
         count = lease.indexed_count
         page_count = lease.indexed_pages
@@ -156,6 +270,9 @@ def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
             return _decline(tx, "sdk")
         count = selection.count
         page_count = len(pages)
+    if pending is not None:
+        from functools import partial
+        pending.push(partial(_release, tx, lease))
     received = clock() if clock else 0
     try:
         spans = np.frombuffer(lease.spans, dtype=np.int64).reshape(len(targets), count * len(layout.segments), 3)
@@ -167,19 +284,27 @@ def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
             if tx.ds_map_bytes and ops._tensor(tensor) and tensor.is_cuda:
                 from .mapped_read import gather_registered
 
-                if gather_registered(tx, [lease], [(None, tensor, src, dst, slots)], stream) is not None:
+                options = {} if pending is None else {"pending": pending}
+                if gather_registered(tx, [lease], [(None, tensor, src, dst, slots)], stream, **options) is not None:
                     mapped += 1
                     continue
             elif tx.ds_map_required:
                 raise RuntimeError("DS mapped gather requires a CUDA destination")
-            ops.gather_rows(lease.view, tensor, src, dst, slots, stream=stream, mapped=tx.mapped).wait()
+            ticket = ops.gather_rows(lease.view, tensor, src, dst, slots, stream=stream, mapped=tx.mapped)
+            if pending is None:
+                ticket.wait()
+            else:
+                pending.callback(ticket.wait)
         drained = clock() if clock else 0
-    except ops.DrainError:
-        ops._quarantined.append(lease)
-        lease = None
+    except ops.DrainError as error:
+        if pending is None:
+            ops._quarantined.append(lease)
+            lease = None
+        else:
+            pending.__exit__(type(error), error, error.__traceback__)
         raise
     finally:
-        if lease is not None:
+        if lease is not None and pending is None:
             tx._release_read(lease)
     if clock:
         times = dict(read_row_batches=1, read_index_batches=int(indexed), read_row_misses=len(slots), read_row_unique=unique,

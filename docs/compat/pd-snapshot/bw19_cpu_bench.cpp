@@ -7,12 +7,22 @@
 
 namespace {
 using namespace datasystem::native_rows;
+#ifdef BW20_LINEAR_BYTES
+constexpr uint64_t ROW = BW20_LINEAR_BYTES;
+static_assert(ROW == 584 || ROW == 656);
+#else
 constexpr uint64_t ROW = 584;
+#endif
 constexpr uint64_t PAGE = ROW * 64;
 constexpr uint64_t EXTENT = PAGE * 64;
 constexpr int STEPS = 128;
+#ifdef BW20_LINEAR_BYTES
+const Layout source{ 64, PAGE, { { 0, ROW, ROW } } };
+const Layout target{ 1, ROW, { { 0, ROW, ROW } } };
+#else
 const Layout source{ 64, PAGE, { { 0, ROW, 576 }, { 576, ROW, 8 } } };
 const Layout target{ 1, ROW, { { 0, 576, 576 }, { 576, 8, 8 } } };
+#endif
 
 struct Remote {
     uint64_t offset;
@@ -35,10 +45,26 @@ struct Span {
 
 using Bindings = std::unordered_map<std::string, Remote>;
 
-std::vector<Span> Resolve(const Plan &plan, const Bindings &bindings, bool reuse)
+#ifdef BW20_LINEAR_BYTES
+using Index = BindingIndex<Bindings>;
+#else
+struct Index {};
+#endif
+
+std::vector<Span> Resolve(const Plan &plan, const Bindings &bindings, bool reuse, [[maybe_unused]] Index &index)
 {
     std::vector<std::string> cold;
     std::vector<const Remote *> grants;
+#ifdef BW20_LINEAR_BYTES
+    if (!plan.parents.empty()) {
+        size_t hits = 0;
+        grants = index.Resolve(bindings, plan.parents, hits);
+        if (grants.empty()) {
+            throw std::runtime_error("missing indexed grant");
+        }
+        reuse = true;
+    } else
+#endif
     if (reuse) {
         grants = ResolvePlanBindings(plan.keys, bindings, cold);
     } else {
@@ -69,7 +95,12 @@ std::vector<Span> Resolve(const Plan &plan, const Bindings &bindings, bool reuse
 
 void Replay(int64_t requests, int64_t misses, int64_t pages, int64_t active, bool reuse, int fuse)
 {
+    Index index;
+#ifdef BW20_LINEAR_BYTES
+    auto domain = std::make_shared<Domain>(PhysicalIndexEnabled());
+#else
     auto domain = std::make_shared<Domain>();
+#endif
     Tables layers(1);
     Bindings bindings;
     for (int64_t slot = 0; slot < requests; ++slot) {
@@ -106,7 +137,7 @@ void Replay(int64_t requests, int64_t misses, int64_t pages, int64_t active, boo
             throw std::runtime_error("bad row plan");
         }
         const auto t1 = policy.times.Now();
-        auto spans = Resolve(*lease->plan, bindings, reuse);
+        auto spans = Resolve(*lease->plan, bindings, reuse, index);
         const auto t2 = policy.times.Now();
         datasystem::urma_read::Plan plan;
         const bool selectedFuse = fuse == 1 || (fuse == 2 && datasystem::urma_read::PreferFusedPlan(spans));
@@ -126,7 +157,7 @@ void Replay(int64_t requests, int64_t misses, int64_t pages, int64_t active, boo
             feed(span[2]);
         }
         if (step >= 16) {
-            keys += lease->plan->keys.size();
+            keys += lease->plan->sizes.size();
             masks += lease->plan->maskedJoined;
             fused += plan.fusedChecks != 0;
             times[0][step-16] = t1-t0;

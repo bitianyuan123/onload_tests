@@ -680,7 +680,8 @@ def replay(d, args, sources, ports):
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
     if getattr(args, "transport", "read") == "write" and hasattr(args, "write_depth"):
         run_keys += ("write_depth",)
-    policies = ("ROW_MASK", "BOUND_PLAN", "FUSED_PLAN", "FAST_ROWS", "CHAIN_ROUTES", "WAIT_SPIN_US", "ROW_SORT", "SQ_WR_LIMIT", "SERIAL_MAX_PIECES", "SQ_PIPELINE", "SQ_MIN_PIECES", "QUEUE_STATS", "WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
+    policies = ("PHYSICAL_INDEX", "LINEAR_PLAN", "PLAN_THREADS", "BATCH_PIN", "BATCH_PIN_MIN",
+                "GROUP_BLOCK", "CQ_FOLD", "ROW_MASK", "BOUND_PLAN", "FUSED_PLAN", "FAST_ROWS", "CHAIN_ROUTES", "WAIT_SPIN_US", "ROW_SORT", "SQ_WR_LIMIT", "SERIAL_MAX_PIECES", "SQ_PIPELINE", "SQ_MIN_PIECES", "QUEUE_STATS", "WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
                 "FAIR_SHARE", "EARLY_CREDIT", "JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
                 "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED", "ORDER_BITS",

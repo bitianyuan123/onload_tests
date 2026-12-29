@@ -411,6 +411,18 @@ class PageTransfer:
             raise ValueError("native index requires native rows and the updated SDK and bindings")
         tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))
         self.tail_pool = TailPool(tail_bytes) if tail_bytes else None
+        self.write_tail_batch = None
+        if self.tail_pool and os.getenv("HISPARSE_TAIL_BATCH") == "1":
+            from .tail_batch import write_tail_batch
+
+            self.write_tail_batch = write_tail_batch
+        self.index_chunk = int(os.getenv("HISPARSE_INDEX_CHUNK", "0")) if self.native_index else 0
+        self.index_stages = int(os.getenv("HISPARSE_INDEX_STAGES", "1")) if self.native_index else 1
+        self.index_stripe = int(os.getenv("HISPARSE_INDEX_STRIPE", "0")) if self.native_index else 0
+        if not 0 <= self.index_stripe <= self.index_chunk:
+            raise ValueError("invalid indexed stripe width")
+        if not 0 <= self.index_chunk <= 10000 or self.index_stages not in (1, 2):
+            raise ValueError("invalid indexed window or pipeline depth")
         self.merge_tails = bool(tail_bytes and self.scoped_reads and os.getenv("HISPARSE_MERGE_TAILS", "1") == "1")
         self.write_base = write_base if self.tail_pool is None and self.rh2d_mode == "staged" else None
         self.direct_pipeline = None

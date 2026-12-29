@@ -1,0 +1,9 @@
+{"work": "cpu_plan", "python": "3.13.13", "batch": 4, "topk": 1024, "miss": 64, "rows": 254, "count": 32, "before_p50_us": 35.319, "after_p50_us": 35.455}
+{"work": "cpu_plan", "python": "3.13.13", "batch": 64, "topk": 1024, "miss": 64, "rows": 4064, "count": 32, "before_p50_us": 113.382, "after_p50_us": 112.667}
+{"work": "cpu_plan", "python": "3.13.13", "batch": 64, "topk": 1024, "miss": 768, "rows": 49120, "count": 32, "before_p50_us": 1095.5915, "after_p50_us": 208.2255}
+{"work": "cpu_plan", "python": "3.13.13", "batch": 256, "topk": 4096, "miss": 256, "rows": 65408, "count": 32, "before_p50_us": 1481.4075, "after_p50_us": 538.6735}
+{"work": "cpu_plan", "python": "3.13.13", "batch": 256, "topk": 4096, "miss": 4096, "rows": 1048576, "count": 32, "before_p50_us": 2171.687, "after_p50_us": 1339.566}
+{"work": "cpu_plan", "python": "3.13.13", "batch": 256, "topk": 4096, "miss": "skew", "rows": 12256, "count": 32, "before_p50_us": 5512.3585, "after_p50_us": 514.3295}
+{"work": "cpu_tail", "python": "3.13.13", "batch": 4, "row_bytes": 656, "count": 124, "before_p50_us": 129.3165, "after_p50_us": 80.3675}
+{"work": "cpu_tail", "python": "3.13.13", "batch": 64, "row_bytes": 656, "count": 124, "before_p50_us": 2694.6305, "after_p50_us": 657.0705}
+{"work": "cpu_tail", "python": "3.13.13", "batch": 256, "row_bytes": 656, "count": 124, "before_p50_us": 9769.5895, "after_p50_us": 1218.613}

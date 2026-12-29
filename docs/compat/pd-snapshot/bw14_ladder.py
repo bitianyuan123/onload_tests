@@ -63,6 +63,9 @@ def command(a, env):
                "--depth", budget, "--chain", chain, "--jfs", jfs, "--jfc", a.jfc,
                "--poll", 64, "--placement", "first-touch", "--memory",
                "--out", Path(env["RAW"])/f"t{trial}-{side}"]
+        if requests*pages*64*584 > 109051904:
+            check(requests*pages*64*584 <= (1<<28), "raw sparse probe working set exceeds 256 MiB")
+            cmd += ["--pool", 256 << 20]
         if not a.rotating:
             cmd.append("--reuse")
         if not a.stock:
@@ -76,6 +79,9 @@ def command(a, env):
           "measure ABBA on uninstrumented endpoints")
     cmd = ds + [a.action, a.shape, "--windows", a.windows, "--cycle", a.windows if a.rotating else 1,
                 "--stage", a.stage]
+    for key in ("memory_mib", "template_mib"):
+        if getattr(a, key, None):
+            cmd.extend(["--"+key.replace("_","-"), getattr(a,key)])
     if a.action == "run":
         cmd.extend(["--out", a.out])
     return list(map(str,cmd))
@@ -230,7 +236,7 @@ def main():
             for name in ("row-mask","bound-plan","auto-fused","fused-plan","fast-rows","row-sort","chain-routes","lazy-wake","wr-template","cqe-runs"):
                 q.add_argument("--"+name,action="store_true")
             continue
-        q.add_argument("shape", choices=("small","medium","large"))
+        q.add_argument("shape", choices=("small","medium","large","half","fixed4","fixed16","fixed32","fixed64") if op=="raw" else SHAPES)
         q.add_argument("--windows", type=int, default=64)
         q.add_argument("--rotating", action="store_true")
         if op == "raw":
@@ -239,6 +245,8 @@ def main():
             q.add_argument("--stock", action="store_true")
             q.add_argument("--run", action="store_true")
         else:
+            q.add_argument("--memory-mib", type=int)
+            q.add_argument("--template-mib", type=int)
             q.add_argument("--stage", choices=("indexed","prepared","plan-abba"), default="indexed")
         if op == "run":
             q.add_argument("--out", type=Path, required=True)

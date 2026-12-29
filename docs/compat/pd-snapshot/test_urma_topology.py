@@ -259,6 +259,33 @@ class PollEvidence(unittest.TestCase):
             f"cqes={60*i}", "cqes=0").replace(f"full={5*i}", "full=0") for i in (1, 2)]
         self.assertIsNone(ut.poll_deltas(idle)["rails"][0]["cpu_ns_per_cr"])
 
+    def test_folded_counters_per_shard(self):
+        def snapshot(shard, n, enabled):
+            k = n if enabled else 0
+            return (self.snapshot(n=n) + f" shard={shard} run_cqes={10*n} active_poll_ns={100*n}"
+                    f" fold_cqes={40*k} fold_locks={5*k} fold_publishes={3*k} dispatch_ns={60*n}")
+
+        rows = [snapshot(shard, n, shard == 0) for n in (1, 3) for shard in (0, 1)]
+        rails = ut.poll_deltas(rows)["rails"]
+        delta = rails["0/0"]["delta"]
+        self.assertEqual((delta["fold_cqes"], delta["fold_locks"], delta["fold_publishes"]), (80, 10, 6))
+        self.assertEqual(rails["0/1"]["delta"]["fold_cqes"], 0)
+
+    def test_reject_malformed_fold_and_mixed_epochs(self):
+        def old(n):
+            return self.snapshot(n=n) + f" shard=1 run_cqes={10*n} active_poll_ns={100*n} dispatch_ns={60*n}"
+
+        first = old(1) + " fold_cqes=24 fold_locks=4 fold_publishes=2"
+        for tail in ("", " fold_cqes=48", " fold_cqes=48 fold_locks=8 fold_publishes=8",
+                     " fold_cqes=32 fold_locks=16 fold_publishes=4",
+                     " fold_cqes=80 fold_locks=6 fold_publishes=3",
+                     " fold_cqes=48 fold_locks=4 fold_publishes=2"):
+            second = old(2) + tail
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                ut.poll_deltas([first, second])
+        with self.assertRaises(ValueError):
+            ut.poll_deltas([old(1), old(2) + " fold_cqes=0 fold_locks=0 fold_publishes=0"])
+
 
 class FourPorts(unittest.TestCase):
     @staticmethod

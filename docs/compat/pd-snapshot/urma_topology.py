@@ -524,14 +524,18 @@ def poll_deltas(lines):
     """Use one issuer's diagnostic excerpt. Do not copy hostnames or log prefixes."""
     fields = {"rail", "thread_cpu_ns", "calls", "cqes", "full", "empty", "spins", "rests",
               "posted", "rest_ns", "poll_errors"}
+    sharded = fields | {"shard", "run_cqes", "active_poll_ns", "dispatch_ns"}
+    folded = sharded | {"fold_cqes", "fold_locks", "fold_publishes"}
+    schema = None
     first, last, seen = {}, {}, {}
     for number, line in enumerate(lines, 1):
         if "[URMA_POLL_TOTAL]" not in line:
             continue
         tail = line.split("[URMA_POLL_TOTAL]", 1)[1]
         items = re.findall(r"\b([a-z_]+)=(\d+)\b", tail)
-        expected = fields | {"shard", "run_cqes", "active_poll_ns", "dispatch_ns"} if "shard=" in tail else fields
-        check(len(items) == len(expected) and {k for k, _ in items} == expected, "incomplete poll counters")
+        if schema is None:
+            schema = folded if "fold_" in tail else sharded if "shard=" in tail else fields
+        check(len(items) == len(schema) and {k for k, _ in items} == schema, "incomplete or mixed poll counters")
         row = {k: int(v) for k, v in items}
         rail = row.pop("rail")
         check(rail < 4 and row["empty"] + row["full"] + row["poll_errors"] <= row["calls"],
@@ -542,6 +546,12 @@ def poll_deltas(lines):
             rail = f"{rail}/{shard}"
         if rail in last:
             check(all(v >= last[rail][1][k] for k, v in row.items()), "different process epochs or counter reset")
+        if schema == folded:
+            previous = last[rail][1] if rail in last else {}
+            step = {k: v - previous.get(k, 0) for k, v in row.items()}
+            check(step["fold_publishes"] <= step["fold_locks"] <= step["fold_cqes"]
+                  and bool(step["fold_locks"]) == bool(step["fold_cqes"])
+                  and step["fold_cqes"] + step["run_cqes"] <= step["cqes"], "invalid CQE fold counters")
         first.setdefault(rail, (number, row))
         last[rail] = number, row
         seen[rail] = seen.get(rail, 0) + 1

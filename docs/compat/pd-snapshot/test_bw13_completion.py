@@ -76,6 +76,12 @@ class CompletionTests(unittest.TestCase):
                              f"full={2*i} empty={2*i} spins=0 rests=0 posted=0 rest_ns=0 poll_errors=0 "
                              f"run_cqes={64*i} active_poll_ns={50*i} dispatch_ns={150*i}")
         summary=audit(r,lines,2,counters=True)
+        folded = [line + (" fold_cqes=64 fold_locks=2 fold_publishes=1" if "cqes=128 " in line
+                          else " fold_cqes=0 fold_locks=0 fold_publishes=0")
+                  if "[URMA_POLL_TOTAL]" in line else line for line in lines]
+        counters = audit(r, folded, 2, counters=True)["process_snapshot_intervals_not_timed_windows"]
+        self.assertEqual(counters["0/1"]["delta"]["fold_cqes"], 64)
+        self.assertEqual(counters["0/1"]["run_fraction"], .5)
         self.assertTrue(summary["client_rpc_count_verified"])
         self.assertIsNone(summary["client_counter_deltas"]["refreshes"])
         missing = deepcopy(r)

@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW20 接续 BW18.1**　[阶段结论与设计](bw20-design.md) · [物理索引](bw20-index.md) · [版本与本地验证](bw20-verification.md) · [电站 SDK 与真实 Runtime](bw20-electric.md) · [光站裸读](bw20-optical.md)
+
 **BW19 接续 BW18.1**　[两站性能和源码分析](bw19-design.md) · [光侧试次](bw19-optical-audit.md) · [CPU 回放](bw19-cpu.csv) · [双端规程](bw19-field.md) · [电站 B089](bw19-electric.md) · [光站裸读](bw19-optical.md)
 
 **BW18.1 电组网**　[构建缓存和并发](bw18-build.md) · [应用清单与验收](bw18-app-check.md) · [D/A/B CPU](bw18-cpu.md) · [持续 decode 与故障](bw18-flow.md)

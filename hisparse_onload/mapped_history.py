@@ -243,7 +243,9 @@ class MappedHistoryPool:
         refs = tuple(refs)
         if not refs or any(type(r.size) is not int or r.size <= 0 for r in refs):
             raise ValueError("expected nonempty immutable objects")
-        return self._bind_refs(store, refs, None)
+        binding = self._bind_refs(store, refs, None)
+        binding.refs = refs
+        return binding
 
     def _bind_refs(self, store, refs, index_map):
         total = sum(r.size for r in refs)
@@ -449,6 +451,6 @@ class _History:
                 pool._charge("plan_bytes_per_side", -self.plan_bytes)
                 pool._counts["release_ns"] += perf_counter_ns() - started
             self.leases.clear()
-            self.addresses = ()
+            self.addresses = self.refs = ()
             self.ring.clear()
             self.pages = self.layout = None
