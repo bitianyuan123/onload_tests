@@ -17,6 +17,15 @@ from extent_decode import metadata
 from probe_pd import PAGE, delta, require
 
 
+def scalar_json(value):
+    import numpy as np
+    if isinstance(value, (np.bool_, np.integer, np.floating)):
+        plain = value.item()
+        if type(plain) in (bool, int, float):
+            return plain
+    raise TypeError(f"unexpected measurement type {type(value).__name__}")
+
+
 def marker(rank, idx, row):
     return struct.pack("<IHH", idx, rank, row)
 
@@ -208,7 +217,7 @@ def run_config(args, execute):
     recovery = args.output.with_suffix(".private")
     with args.output.open("x") as dst, os.fdopen(os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as log:
         def journal(kind, value):
-            log.write(json.dumps([kind, value]) + "\n")
+            log.write(json.dumps([kind, value], default=scalar_json, allow_nan=False) + "\n")
             log.flush()
             os.fsync(log.fileno())
 
@@ -216,7 +225,7 @@ def run_config(args, execute):
         p = open_store(dict(cfg, native_read_prebind="lazy"))
         d = open_store(cfg)
         result = execute(p, d, args, journal)
-        json.dump(result, dst, separators=(",", ":"))
+        json.dump(result, dst, separators=(",", ":"), default=scalar_json, allow_nan=False)
     recovery.unlink()
     return result
 

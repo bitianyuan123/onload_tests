@@ -21,7 +21,7 @@ import numpy as np
 from compare_extents import quantiles
 from probe_pd import delta, require
 from row_decode import DESTINATION, LAYOUTS, PATTERNS, Lifecycle, access_spec, materialize, packed_bytes, row_indexes, trace
-from shared_decode import C4_STRIDES, marker, prepare, retire, run_config
+from shared_decode import C4_STRIDES, marker, prepare, retire, run_config, scalar_json
 
 ROW = 584
 MAX_READ_CHAIN = 128
@@ -573,6 +573,13 @@ def templates(args, digest):
     return [plans(args, i * args.burst, digest) for i in range(cycle)]
 
 
+def control_counters(before, after):
+    keys = ("rpc_calls", "read_rpc_calls", "bind_rpc_calls", "prepare_rpc_calls", "binds",
+            "refreshes", "rpc_write_batches", "batches", "wrs", "completed", "bytes")
+    return {name: {k: snapshot.get(k) for k in keys}
+            for name, snapshot in (("before", before), ("after", after))}
+
+
 def replay(d, args, sources, ports):
     require(d.native_read_stats()["held_keys"] == args.requests * args.pages // 64, "incomplete admission")
     tables, table_stats = materialize(sources, args.pages, "local")
@@ -617,6 +624,8 @@ def replay(d, args, sources, ports):
             args.stage = "check"
             sample["oracle"] = check(args, tasks, stats, sdk, state)
             if window >= 0:
+                if window == 0:
+                    first_stats = before
                 sample["post_stats_ns"] = now() - start
                 sample["pre_stats_ns"] = pre_stats_ns
                 sample["prepare_ns"] = prepare_ns
@@ -633,6 +642,7 @@ def replay(d, args, sources, ports):
     args.stage = "aggregate"
     result = totals(samples)
     result["clock"] = clock
+    result["client_counter_bounds"] = control_counters(first_stats, state)
     result["workload"] = workload(samples, 1, args.burst)
     if getattr(args, "require_burst", False):
         check_burst(result["totals"], args.posters)
@@ -655,6 +665,8 @@ def replay(d, args, sources, ports):
                                  if os.getenv("DS_NATIVE_READ_" + key)}
     result["client_settings"]["PIPELINE_PINNED"] = int("DS_NATIVE_READ_PIPELINE_CPUS" in os.environ)
     result["client_settings"]["PIPELINE_SPIN_US"] = int(os.getenv("DS_NATIVE_READ_PIPELINE_SPIN_US", "32"))
+    result["client_settings"]["JFC_SHARDS"] = int(os.getenv("DS_NATIVE_READ_JFC_SHARDS", "1"))
+    result["client_settings"]["CQE_RUNS"] = int(os.getenv("DS_NATIVE_READ_CQE_RUNS", "0"))
     result["client_settings"]["ROW_PAIRS"] = int(getattr(args, "row_pairs", False))
     for key in ("POLL_SPIN", "POLL_SPIN_US", "POLL_BATCH", "POLL_STATS", "MIN_ACTIVE_PORTS",
                 "STRICT_DEVICE", "REQUIRE_BALANCE", "BALANCE_LEVEL", "CLIENT_HUGEPAGE_MB", "PORT_EIDS"):
@@ -832,7 +844,7 @@ def run_rank(args, rank, barrier=None):
     except BaseException as error:
         if barrier is not None:
             barrier.abort()
-        print("BW9_FAILURE", json.dumps(failure_record(args, rank, error)), file=sys.stderr, flush=True)
+        print("BW9_FAILURE", json.dumps(failure_record(args, rank, error), default=scalar_json), file=sys.stderr, flush=True)
         raise
 
 
@@ -903,7 +915,7 @@ def run_streams(args):
         if getattr(args, "require_concurrent", False):
             require(result["workload"]["all_process_windows"] == args.windows,
                     "not every window had simultaneous SDK calls from all processes")
-        json.dump(result, dest, separators=(",", ":"))
+        json.dump(result, dest, separators=(",", ":"), default=scalar_json, allow_nan=False)
         return result
 
 def main():
@@ -1043,13 +1055,13 @@ def main():
     window_bytes = json.loads(args.config.read_text())["window_bytes"]
     args.memory_floor = memory_floor(args, window_bytes)
     if args.plan_only:
-        print(json.dumps(preview(args, window_bytes)))
+        print(json.dumps(preview(args, window_bytes), default=scalar_json, allow_nan=False))
         return
     require(args.output, "a measurement requires --output")
     result = run_rank(args, 0) if args.processes == 1 else run_streams(args)
     summary = ("config", "workload", "GBps", "series_GBps", "duty_cycle", "batch_ns", "call_ns", "ports", "lifetime_peaks", "processes", "common_windows",
                "start_skew_ns")
-    print(json.dumps({k: result[k] for k in summary if k in result}))
+    print(json.dumps({k: result[k] for k in summary if k in result}, default=scalar_json, allow_nan=False))
 
 
 if __name__ == "__main__":

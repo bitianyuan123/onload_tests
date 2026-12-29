@@ -36,14 +36,15 @@ def check_plan(plan, cfg, sys_class=Path("/sys/class")):
         caps=live_caps(device,sys_class)
         local_sge=max(c["group"], 1+int(c["split"]))
         requested_sq=devices.count(device)*c["jettys"]
-        required=dict(max_jetty=requested_sq,max_jfc=requested_sq,max_jfs_sge=local_sge,max_jfs_rsge=1,max_jfs_depth=c["jfs"],max_jfc_depth=c["jfc"])
+        required=dict(max_jetty=requested_sq,max_jfc=2*requested_sq,max_jfs_sge=local_sge,max_jfs_rsge=1,max_jfs_depth=c["jfs"],max_jfc_depth=c["jfc"])
         if c["op"]=="read":
             required["max_read_size"]=c["bytes"]*(3 if c["gap"] else 1)
         else:
             required["max_msg_size"]=c["bytes"]*(c.get("pack_rows") or local_sge)
         bad={k:v for k,v in required.items() if k in caps and v>caps[k]}
         unknown=sorted(set(required)-caps.keys())
-        result.append(dict(alias=alias,caps=caps,requested=required,exceeded=bad,unknown=unknown,
+        active_jfc = c["issuers"] if c.get("shared_jfc") else c["jettys"]
+        result.append(dict(active_send_jfc=active_jfc,budget_per_send_jfc=c["depth"]//active_jfc,alias=alias,caps=caps,requested=required,exceeded=bad,unknown=unknown,
                            queues=c["jettys"],issuers=c["issuers"],budget_per_sq=c["depth"]//c["jettys"],
                            min_free_sq=c["jfs"]-c["depth"]//c["jettys"]))
     return dict(side=plan["side"],trial=c["trial"],shape_sha256=plan["shape_sha256"],endpoints=result)

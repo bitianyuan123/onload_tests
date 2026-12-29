@@ -38,7 +38,7 @@ typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
     unsigned stream, issuers, seed, source_order;
     unsigned exclusive, cqe_group, order_group, wqe_replay, db_group;
-    unsigned schedule, queue_stats, pack_rows;
+    unsigned schedule, queue_stats, pack_rows, shared_jfc;
     unsigned plan_banks, repeat_bank, source_offset, refill_posts;
     unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse, replay, backoff;
     unsigned jfs, jfc, lock_free, enabled, active, nwr, wire_rows, trial, bond, jettys;
@@ -93,6 +93,13 @@ static unsigned option(const char *name, unsigned def, unsigned lo, unsigned hi)
     return (unsigned)number(name, def, lo, hi);
 }
 
+static unsigned shared_issuers;
+
+unsigned sparse_send_jfc(unsigned sq)
+{
+    return shared_issuers ? sq % shared_issuers : sq;
+}
+
 static void experiment(shape *s)
 {
     s->refill_posts = option("HS_REFILL_POSTS", 0, 0, 64);
@@ -104,6 +111,10 @@ static void experiment(shape *s)
     s->queue_stats = option("HS_QUEUE_STATS", 0, 0, 1);
     s->exclusive = option("HS_BW8_EXCLUSIVE", 0, 0, 1);
     s->wqe_replay = option("HS_WQE_REPLAY", 0, 0, 1);
+    s->shared_jfc = option("HS_SHARED_JFC", 0, 0, 1);
+    if (s->shared_jfc && (!s->schedule || !s->exclusive || s->issuers >= s->jettys ||
+        s->wqe_replay || getenv("HS_BW8_PROVIDER_SO"))) fail("shared_jfc", 0, 0);
+    shared_issuers = s->shared_jfc ? s->issuers : 0;
     s->cqe_group = option("HS_CQE_GROUP", 0, 0, 64);
     s->order_group = option("HS_ORDER_GROUP", 0, 0, 64);
     s->db_group = option("HS_DB_GROUP", 1, 1, 8);
@@ -276,7 +287,7 @@ typedef struct {
 
 typedef struct {
     uint64_t active_ns, initial_post_ns, pending_wr_ns, starved_ns, max_starved_ns, starvations;
-    uint64_t group_tails, max_group_skew_ns, updated;
+    uint64_t group_tails, max_group_skew_ns, updated, tail_ns[2];
     unsigned enabled, pending, peak_wr, first;
     uint64_t origin, time_ns[16];
     unsigned next_mark, marks, retired[16];
@@ -1175,6 +1186,9 @@ static void report_checks(const shape *s, checks verified)
            s->exclusive ? "true" : "false", s->wqe_replay ? "true" : "false", s->db_group,
            s->cqe_group, s->order_group, s->cqe_group ? "false" : "true");
     printf("\"stream\":%u,\"issuers\":%u,", s->stream, s->issuers);
+    printf("\"shared_jfc\":%u,\"send_jfc_owner\":[", s->shared_jfc);
+    for (unsigned i = 0; i < s->jettys; ++i) printf("%s%u", i ? "," : "", sparse_send_jfc(i));
+    printf("],");
     if (s->pack_rows) printf("\"pack_rows\":%u,", s->pack_rows);
     printf("\"schedule\":%u,\"queue_stats\":%u,", s->schedule, s->queue_stats);
     printf("\"refill_posts\":%u,", s->refill_posts);
@@ -1416,7 +1430,8 @@ static void negotiate(int fd, shape s)
     snprintf(marker, sizeof(marker), "stream-%u-%u-%u-%02u-%02u-%u-%u-%u-%u-%04u", s.stream, s.issuers,
              s.exclusive, s.cqe_group, s.order_group, s.wqe_replay, s.db_group, s.schedule, s.queue_stats, s.pack_rows);
     gate(fd, marker);
-    snprintf(marker, sizeof(marker), "banks-%02u-%u-%02u-%02u", s.plan_banks, s.repeat_bank, s.source_offset, s.refill_posts);
+    snprintf(marker, sizeof(marker), "banks-%02u-%u-%02u-%02u-%u", s.plan_banks, s.repeat_bank, s.source_offset,
+             s.refill_posts, s.shared_jfc);
     gate(fd, marker);
 }
 
@@ -1708,8 +1723,9 @@ int main(int argc, char **argv)
         const urma_jfs_cfg_t *sq = &ctx.jetty[i]->jetty_cfg.jfs_cfg;
         if (s.schedule == 1 && sq->depth <= s.depth / s.jettys) fail("aiv_sq_credit", 0, i);
         if (s.exclusive && (sq->flag.bs.outorder_comp || sq->flag.bs.multi_path)) fail("exclusive_sq", 0, i);
-        if (sq->jfc != ctx.jfc_s[i] || sq->depth != j->depth || sq->jfc->jfc_cfg.depth != j->jfc->jfc_cfg.depth ||
-            sq->depth < s.depth / s.jettys || sq->jfc->jfc_cfg.depth < s.depth / s.jettys ||
+        if (sq->jfc != ctx.jfc_s[sparse_send_jfc(i)] || sq->depth != j->depth ||
+            sq->jfc->jfc_cfg.depth != j->jfc->jfc_cfg.depth ||
+            sq->depth < s.depth / s.jettys || sq->jfc->jfc_cfg.depth < s.depth / (s.shared_jfc ? s.issuers : s.jettys) ||
             sq->max_sge != j->max_sge || sq->max_rsge != j->max_rsge || sq->trans_mode != URMA_TM_RM ||
             sq->priority != cfg.priority || sq->flag.bs.multi_path != j->flag.bs.multi_path ||
             sq->jfc->jfc_cfg.flag.bs.lock_free != j->flag.bs.lock_free ||

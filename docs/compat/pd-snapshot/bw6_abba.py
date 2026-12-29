@@ -12,6 +12,12 @@ from probe_pd import require
 
 def active(result, factor, setting):
     t = result["totals"]
+    if factor in ("JFC_SHARDS", "CQE_RUNS", "URMA_POLL_BATCH", "URMA_POLL_SPIN"):
+        settings = result["client_settings"]
+        require(result["config"]["mode"] == "client" and result["config"]["require_issuer_config"]
+                and not int(settings.get("URMA_POLL_STATS", 0)) and not settings.get("QUEUE_STATS")
+                and t.get("completed") == t["wrs"] and not t.get("rpc_calls"),
+                "require uninstrumented direct READ and separate completion diagnostics")
     if factor in ("PIPELINE_PINNED", "PIPELINE_SPIN_US"):
         settings = result["client_settings"]
         require(result["config"]["mode"] == "client" and settings.get("SQ_PIPELINE") == 1
@@ -146,7 +152,7 @@ def analyze(results, factor, floor):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--factor", required=True, choices=["PIPELINE_PINNED","PIPELINE_SPIN_US","ROW_PAIRS","LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
+    p.add_argument("--factor", required=True, choices=["JFC_SHARDS","CQE_RUNS","URMA_POLL_BATCH","URMA_POLL_SPIN","PIPELINE_PINNED","PIPELINE_SPIN_US","ROW_PAIRS","LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
     p.add_argument("runs", nargs="+", type=Path)
     args = p.parse_args()
     result = analyze([json.loads(path.read_text()) for path in args.runs],args.factor,1000)

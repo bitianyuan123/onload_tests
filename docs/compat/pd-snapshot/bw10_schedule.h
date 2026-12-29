@@ -134,6 +134,8 @@ static inline unsigned bw10_poll(lane *l, unsigned step, unsigned issued, unsign
     return n;
 }
 
+#include "bw13_jfc.h"
+
 static inline void bw10_wait(lane *leader, unsigned step, unsigned issued, unsigned goal,
                              unsigned count, unsigned *next_poll)
 {
@@ -141,7 +143,8 @@ static inline void bw10_wait(lane *leader, unsigned step, unsigned issued, unsig
     const unsigned queues = s->jettys / s->issuers;
     unsigned pending = queues, delay = 0, empty = 0;
     uint64_t last_progress = 0;
-    while (pending) {
+    if (s->shared_jfc) bw13_wait(leader, step, issued, goal, count);
+    else while (pending) {
         unsigned progress = 0;
         lane *idle = NULL;
         for (unsigned k = 0; k < queues; ++k) {
@@ -167,7 +170,14 @@ static inline void bw10_wait(lane *leader, unsigned step, unsigned issued, unsig
     if (leader->clock.enabled) {
         uint64_t first = UINT64_MAX, last = 0;
         for (unsigned i = 0; i < queues; ++i) {
-            uint64_t end = leader[i * s->issuers].clock.updated;
+            sq_clock *q = &leader[i * s->issuers].clock;
+            uint64_t end = q->updated;
+            if (s->shared_jfc) {
+                end = q->tail_ns[0];
+                if (!end) fail("shared_tail_time", step, goal);
+                q->tail_ns[0] = q->tail_ns[1];
+                q->tail_ns[1] = 0;
+            }
             if (end < first) first = end;
             if (end > last) last = end;
         }
@@ -222,7 +232,8 @@ static void bw10_issue(lane *leader, unsigned step)
         if (l->clock.enabled) sq_end(l, x);
     }
     leader->issuer_end = tick(CLOCK_MONOTONIC);
-    leader->issuer_cpu = tick(CLOCK_THREAD_CPUTIME_ID) - cpu;
-    if (queues == 1) leader->x.cpu = leader->issuer_cpu;
+    cpu = tick(CLOCK_THREAD_CPUTIME_ID) - cpu;
+    if (queues == 1) leader->x.cpu = cpu;
+    if (!s->stream || step == WARM) leader->issuer_cpu = cpu;
 }
 #endif

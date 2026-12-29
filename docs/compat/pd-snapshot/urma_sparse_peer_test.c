@@ -71,6 +71,7 @@ int main(int argc, char **argv)
     if (!child && !strcmp(fault, "mismatch")) ++s.trial;
     if (!child && !strcmp(fault, "mode_mismatch")) s.replay ^= 1;
     if (!child && !strcmp(fault, "stream_mismatch")) s.stream ^= 1;
+    if (!child && !strcmp(fault, "jfc_mismatch")) s.shared_jfc ^= 1;
     if (!child && !strcmp(fault, "issuer_mismatch")) ++s.issuers;
     if (!child && !strcmp(fault, "group_mismatch")) ++s.cqe_group;
     if (!child && !strcmp(fault, "db_mismatch")) ++s.db_group;

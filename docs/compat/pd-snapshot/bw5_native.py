@@ -39,6 +39,7 @@ def arguments(argv=None):
     p.add_argument("--issuers", type=int, help="round-robin SQ owners (default one thread per SQ)")
     p.add_argument("--stream", action="store_true", help="fixed-plan ring with a single timed interval")
     p.add_argument("--schedule", choices=("base", "aiv", "pull"), default="base")
+    p.add_argument("--shared-jfc", action="store_true", help="one ordered READ send JFC per issuer")
     p.add_argument("--queue-stats", action="store_true", help="time-integrate outstanding WRs per SQ")
     p.add_argument("--exclusive", action="store_true", help="dedicated raw CTP SQ experiment, synthetic READ only")
     p.add_argument("--private-provider", action="store_true", help="use paired private provider on issuing endpoint")
@@ -150,6 +151,10 @@ def experiment(args):
     schedule = getattr(args, "schedule", "base")
     check(schedule in ("base", "aiv", "pull"), "unknown SQ scheduler")
     check(not getattr(args, "queue_stats", False) or args.tool == "sparse", "SQ timing requires sparse probe")
+    if getattr(args, "shared_jfc", False):
+        check(enabled and schedule != "base" and not args.private_provider and args.issuers < args.jettys,
+              "shared JFC requires a stock ordered READ scheduler with multiple SQs per issuer")
+        check(args.depth <= args.jfc * args.issuers, "shared send JFC cannot hold the outstanding budget")
     if not enabled:
         check(schedule == "base", "KVAF schedules need exclusive SQs")
         return False
@@ -322,6 +327,8 @@ def prepare(args, cfg):
                 env["PLACE_CPU"] = cpus[index*ncpu]
                 if args.placement == "bind":
                     env["NUMA_NODE"] = cfg["path_nodes"][name]
+            if args.shared_jfc:
+                env.update(SHARED_JFC=1)
             if args.schedule != "base" or args.queue_stats:
                 env.update(SCHEDULE=("base", "aiv", "pull").index(args.schedule),
                            QUEUE_STATS=int(args.queue_stats))
@@ -378,6 +385,8 @@ def signature(args):
         keys += ["exclusive","private_provider","wqe_replay","order_group","cqe_group","db_group"]
     if getattr(args, "schedule", "base") != "base" or getattr(args, "queue_stats", False):
         keys += ["schedule", "queue_stats"]
+    if getattr(args, "shared_jfc", False):
+        keys += ["shared_jfc"]
     if getattr(args,"pack_rows",0):
         keys.append("pack_rows")
     plan = {k: getattr(args, k) for k in keys}
@@ -433,6 +442,11 @@ def verify_banks(r, args):
 
 def verification(r, args):
     verify_banks(r, args)
+    shared = getattr(args, "shared_jfc", False)
+    check(r.get("shared_jfc", 0) == shared, "unexpected send JFC policy")
+    if shared or "send_jfc_owner" in r:
+        owners = args.issuers if shared else args.jettys
+        check(r.get("send_jfc_owner") == [i % owners for i in range(args.jettys)], "wrong send JFC owner")
     check(r.get("pack_rows",0) == getattr(args,"pack_rows",0), "wrong CPU pack factor")
     schedule = getattr(args, "schedule", "base")
     check(r.get("schedule", 0) == ("base", "aiv", "pull").index(schedule)
@@ -518,22 +532,26 @@ def validate_lanes(w, args, issued):
     check(len(lanes) == args.jettys, "missing SQ timeline")
     stream = getattr(args,"stream",False)
     shared = getattr(args,"issuers",args.jettys) < args.jettys
+    shared_jfc = getattr(args, "shared_jfc", False)
     for i, lane in enumerate(lanes):
+        owner = i % args.issuers if shared_jfc else i
+        turns = lanes[owner]["polls"]
         if shared:
             check(lane["issuer"] == i % args.issuers, "wrong shared SQ issuer")
         if stream:
             check(lane["issuer"] == i % args.issuers and lane["polls"] == w["lane_turns"][i],
                   "wrong queue owner or service count")
-            check(0 <= lane["crossed"] < args.steps and 0 <= lane["drains"] <= lane["polls"]
+            check(0 <= lane["crossed"] < args.steps and 0 <= lane["drains"] <= turns
                   and 0 <= lane["full_polls"] <= lane["polls"]
-                  and lane["wrs"] <= lane["pending_sum"] <= lane["polls"] * lane["peak"],
+                  and lane["wrs"] <= lane["pending_sum"] <= turns * lane["peak"],
                   "invalid SQ service counters")
         check(0 <= lane["entry"] <= lane["first_cr"] <= lane["last_cr"] <= lane["exit"] <= w["elapsed_ns"]
               and lane["entry"] <= lane["last_post"] <= lane["last_cr"]
               and 0 < lane["peak"] <= args.depth // args.jettys
               and lane["wrs"] == (issued[i+1]-issued[i])*args.burst*(args.steps if getattr(args,"stream",False) else 1)
               and (lane["cpu_ns"] is None if shared else lane["cpu_ns"] >= 0)
-              and 0 <= lane["empty"] < lane["polls"], "invalid SQ trace")
+              and (0 <= lane["empty"] < turns if i == owner else lane["empty"] == lane["polls"] == 0),
+              "invalid SQ trace")
     for name, field in (("cpu_ns","issuer_cpu_ns"),("polls","polls"),("empty","empty_polls")):
         if shared and name == "cpu_ns":
             continue
@@ -671,9 +689,11 @@ def validate(args, text, issuer):
                   "group intersection outside stream")
         for field in ("all_issuers_ns","issuer_cpu_ns_list","lane_turns"):
             check(w[field] == r[field], "inconsistent service evidence")
+        pollers = args.issuers if getattr(args, "shared_jfc", False) else args.jettys
         check(0 <= w["all_issuers_ns"] <= w["elapsed_ns"] and len(w["issuer_cpu_ns_list"]) == args.issuers
               and min(w["issuer_cpu_ns_list"]) >= 0 and sum(w["issuer_cpu_ns_list"]) == w["issuer_cpu_ns"]
-              and len(w["lane_turns"]) == args.jettys and min(w["lane_turns"]) > 0
+              and len(w["lane_turns"]) == args.jettys and min(w["lane_turns"][:pollers]) > 0
+              and not any(w["lane_turns"][pollers:])
               and sum(w["lane_turns"]) == w["polls"], "invalid issuer service accounting")
         check(args.replay and args.burst >= 2 and args.steps == w["steps"] and r["ring_slots"] == w["ring_slots"] == args.burst
               and 0 <= r["crossings"] == w["crossings"] <= (args.steps-1)*args.jettys

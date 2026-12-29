@@ -530,11 +530,16 @@ def poll_deltas(lines):
             continue
         tail = line.split("[URMA_POLL_TOTAL]", 1)[1]
         items = re.findall(r"\b([a-z_]+)=(\d+)\b", tail)
-        check(len(items) == len(fields) and {k for k, _ in items} == fields, "incomplete poll counters")
+        expected = fields | {"shard", "run_cqes", "active_poll_ns", "dispatch_ns"} if "shard=" in tail else fields
+        check(len(items) == len(expected) and {k for k, _ in items} == expected, "incomplete poll counters")
         row = {k: int(v) for k, v in items}
         rail = row.pop("rail")
         check(rail < 4 and row["empty"] + row["full"] + row["poll_errors"] <= row["calls"],
               "invalid rail or poll counts")
+        if "shard" in row:
+            shard = row.pop("shard")
+            check(shard < 8 and row["run_cqes"] <= row["cqes"], "invalid JFC shard or run counts")
+            rail = f"{rail}/{shard}"
         if rail in last:
             check(all(v >= last[rail][1][k] for k, v in row.items()), "different process epochs or counter reset")
         first.setdefault(rail, (number, row))
@@ -552,6 +557,7 @@ def poll_deltas(lines):
         result[rail] = dict(lines=[begin, end], snapshots=seen[rail], delta=change,
                             cpu_ns_per_cr=change["thread_cpu_ns"] / events
                             if events and change["thread_cpu_ns"] else None,
+                            cqes_per_call=events / calls,
                             empty_fraction=change["empty"] / calls,
                             full_fraction_of_nonempty=change["full"] / active if active else None,
                             cr_per_nonempty=events / active if active else None,

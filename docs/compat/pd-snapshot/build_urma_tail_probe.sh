@@ -80,7 +80,7 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
-    unset HS_PLAN_BANKS HS_REPEAT_BANK HS_SOURCE_OFFSET HS_REFILL_POSTS
+    unset HS_SHARED_JFC HS_PLAN_BANKS HS_REPEAT_BANK HS_SOURCE_OFFSET HS_REFILL_POSTS
     unset HS_SCHEDULE HS_QUEUE_STATS HS_PACK_ROWS HS_SCHEDULE_AUDIT
     unset HS_BW8_EXCLUSIVE HS_BW8_PROVIDER_SO HS_CQE_GROUP HS_ORDER_GROUP HS_DB_GROUP HS_WQE_REPLAY
     unset HS_PLACE_CPU HS_NUMA_NODE HS_SOURCE_ORDER HS_BW9_FILE HS_BW9_COUNT HS_BW9_RANK
@@ -194,6 +194,7 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
     if HS_START_NS=1 "$out/sparse_test" read ok > "$out/expired.txt" 2>&1; then exit 1; fi
     grep -q 'stage=start_time ' "$out/expired.txt"
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread "$here/urma_sparse_peer_test.c" -ldl -o "$out/sparse_peer_test"
+    HS_BW13_TEST_BIN="$out/sparse_test" HS_BW13_PEER_BIN="$out/sparse_peer_test" python3 -B "$here/test_bw13_jfc.py" Mock
     (
         export HS_PLAN_BANKS=3 HS_REPLAY=1 HS_REUSE=1 HS_STREAM=1 HS_JETTYS=2 HS_ISSUERS=1
         export HS_STEPS=8 HS_QUEUE_STATS=1 HS_SOURCE_OFFSET=60 HS_CHAIN=32
@@ -416,6 +417,11 @@ from pathlib import Path
 import sys
 path = Path(sys.argv[1])
 source = path.read_text()
+bind = "jetty_cfg.jfs_cfg.jfc = ctx->jfc_s[i];"
+if source.count(bind) != 1:
+    raise SystemExit("unrecognized Jetty send JFC assignment")
+source = source.replace(bind, "extern unsigned sparse_send_jfc(unsigned);\n"
+                        "        jetty_cfg.jfs_cfg.jfc = ctx->jfc_s[sparse_send_jfc(i)];")
 marker = "    if (ctx->urma_ctx->dev->type == URMA_TRANSPORT_UB) {\n        ctx->token_id = calloc("
 if source.count(marker) != 1:
     raise SystemExit("unrecognized pre-registration allocation")

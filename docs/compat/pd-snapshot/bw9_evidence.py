@@ -47,6 +47,13 @@ def summarize(raw, folder):
         if field in agg:
             series[field] = agg[field]
     series["cpu_scope"] = "issuer_dispatch_only"
+    if all("send_jfc_owner" in r for r in flows):
+        productive = t["polls"] - t["empty_polls"]
+        check(productive > 0, "no productive send JFC poll")
+        series.update(active_send_jfc=sum(len(set(r["send_jfc_owner"])) for r in flows),
+                      cqes_per_poll=series["cqes"]/t["polls"],
+                      cqes_per_nonempty_poll=series["cqes"]/productive,
+                      polls_per_wr=t["polls"]/t["wrs"])
     if cfg.get("plan_banks", 1) > 1:
         series["address_stream"] = "repeat_bank" if cfg.get("repeat_bank") else "rotating_banks"
     if cfg.get("refill_posts"):
@@ -82,6 +89,7 @@ def summarize(raw, folder):
         for result, source in zip(ep["results"],ep["streams"],strict=True):
             item = {k:result[k] for k in ("actual_priority","memory","peak","lane_posts","lane_wrs","active_ports",
                     "enabled_ports","jfs_depth","jfc_depth","crossings","slot_stalls","cqes","submit_calls",
+                    "shared_jfc","send_jfc_owner","lane_turns","polls","empty_polls","issuer_cpu_ns_list",
                     "completed","wrs","posts","useful_bytes","series_ns","all_lanes_ns","process_cpu_ns",
                     "wqe_stats","encode_ns","lane_cqes","inferred_wrs","sq_timing","bank_validation_steps",
                     "peak_turn_posts","refill_limit_hits") if k in result}

@@ -35,14 +35,17 @@ static size_t fake_setup(int argc, char **argv, perftest_context_t *c, shape *s)
     s->chain = option("HS_CHAIN", 16, 1, MAX_CHAIN);
     s->jettys = option("HS_JETTYS", 1, 1, MAX_SQ);
     fake_issuers = option("HS_ISSUERS", s->jettys, 1, MAX_SQ);
-    s->jfc = s->jfs = s->depth / s->jettys;
+    s->jfs = s->depth / s->jettys;
+    shared_issuers = option("HS_SHARED_JFC", 0, 0, 1) ? fake_issuers : 0;
+    s->jfc = s->depth / (shared_issuers ? shared_issuers : s->jettys);
+    if (s->jfc > 15000) fail("fake_jfc_depth", 0, s->jfc);
     for (unsigned i = 0; i < s->jettys; ++i) {
         j[i] = &jets[i];
         j[i]->jetty_id.id = i + 1;
         queues[i].rank = i;
         q[i] = &queues[i].jfc;
         q[i]->jfc_cfg.depth = s->jfc;
-        j[i]->jetty_cfg.jfs_cfg.jfc = q[i];
+        j[i]->jetty_cfg.jfs_cfg.jfc = q[sparse_send_jfc(i)];
         target[i] = &targets[i];
     }
     remote.ubva.va = (uintptr_t)peer_buf;
@@ -59,7 +62,7 @@ static size_t fake_setup(int argc, char **argv, perftest_context_t *c, shape *s)
 static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_wr_t **bad)
 {
     unsigned rank = jetty->jetty_id.id - 1;
-    fake_cq *q = &queues[rank];
+    fake_cq *q = (fake_cq *)jetty->jetty_cfg.jfs_cfg.jfc;
     for (unsigned k = 0; w; ++k, w = w->next) {
         if (w->tjetty != &targets[rank]) fail("wrong_target", 0, rank);
         if (k == 3 && !strcmp(fault, "partial")) {
@@ -164,6 +167,15 @@ static int poll_cq(urma_jfc_t *queue, int n, urma_cr_t *cr)
             cr[reverse ? i : batch - 1 - i] = q->cq[slot];
             q->head = (slot + 1) % 15000;
             --q->used;
+        }
+        if (batch && !strcmp(fault, "shared_skew")) {
+            urma_cr_t sorted[POLL];
+            int pos = 0;
+            for (unsigned r = 0; r < fake_shape->jettys; ++r)
+                for (int j = 0; j < batch; ++j)
+                    if (cr[j].local_id == r + 1) sorted[pos++] = cr[j];
+            if (pos != batch) fail("skew_fixture", 0, pos);
+            memcpy(cr, sorted, pos * sizeof(*cr));
         }
         return batch;
     }

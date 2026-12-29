@@ -12,7 +12,7 @@ from bw5_native import check
 HERE = Path(__file__).resolve().parent
 SHAPES = {"tiny": (1, 64, 128), "small": (4, 64, 128), "medium": (16, 64, 128),
           "half": (32, 64, 128), "kvaf": (1, 4096, 2048), "batch": (64, 64, 128),
-          "large": (1, 8192, 2048), "wide": (64, 128, 256), "capacity": (64, 128, 4096)}
+          "large": (1, 8192, 2048), "large_random": (1, 8192, 4096), "wide": (64, 128, 256), "capacity": (64, 128, 4096)}
 
 
 def masks(value, n):
@@ -58,10 +58,20 @@ def config(args, devices):
                   DS_NATIVE_READ_SQ_WR_LIMIT=args.limit, DS_NATIVE_READ_SERIAL_MAX_PIECES=args.serial_max,
                   DS_NATIVE_READ_PIPELINE_SPIN_US=args.spin_us, DS_NATIVE_READ_ALIGN_ROWS=int(args.align_rows),
                   DS_NATIVE_READ_WR_METRICS=int(not args.no_wr_metrics), BW12_ROUTES=n, BW12_MODE=args.mode)
-    poll = masks(args.poll_cpus, n) if args.poll_cpus else set()
+    issuer = args.role == ("D" if args.mode == "client" else "A")
+    shards = getattr(args, "jfc_shards", 1)
+    batch, spin = getattr(args, "poll_batch", 0), getattr(args, "poll_spin", 0)
+    runs, stats = getattr(args, "cqe_runs", False), getattr(args, "poll_stats", False)
+    check(1 <= shards <= j and 0 <= batch <= 64 and spin in (0, 1, 2), "invalid completion geometry")
+    check(shards == 1 or spin != 1, "global inflight spin cannot identify the active JFC")
+    actual = shards if issuer else 1
+    poll = masks(args.poll_cpus, n * actual) if args.poll_cpus else set()
+    check(actual == 1 or poll, "sharded pollers require rail-ordered CPU lists")
     if poll:
         values["DS_URMA_POLL_CPUS"] = args.poll_cpus
-    issuer = args.role == ("D" if args.mode == "client" else "A")
+    values.update(DS_NATIVE_READ_JFC_SHARDS=actual, DS_NATIVE_READ_CQE_RUNS=int(issuer and runs),
+                  DS_URMA_POLL_BATCH=batch if issuer else 0, DS_URMA_POLL_SPIN=spin if issuer else 0,
+                  DS_URMA_POLL_STATS=int(issuer and stats))
     if issuer and args.policy == "pinned":
         cores = masks(args.issue_cpus, t)
         check(poll and not cores & poll and (cores | poll) < os.sched_getaffinity(0),
@@ -122,6 +132,11 @@ def main():
     for name, default in (("queues", 2), ("threads", 1), ("chain", 128), ("depth", 8), ("budget", 4096),
                           ("jfs", 2048), ("limit", 0), ("serial-max", 0), ("spin-us", 32)):
         a.add_argument("--" + name, type=int, default=default)
+    a.add_argument("--jfc-shards", type=int, default=1)
+    a.add_argument("--poll-batch", type=int, default=0)
+    a.add_argument("--poll-spin", type=int, choices=[0, 1, 2], default=0)
+    a.add_argument("--poll-stats", action="store_true")
+    a.add_argument("--cqe-runs", action="store_true")
     a.add_argument("--poll-cpus")
     a.add_argument("--issue-cpus")
     a.add_argument("--trace", action="store_true")

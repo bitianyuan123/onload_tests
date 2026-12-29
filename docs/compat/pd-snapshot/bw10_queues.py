@@ -21,7 +21,8 @@ def parse(lines, n, wrs, posts, queues, pipeline):
             continue
         pairs = re.findall(r"(\w+)=(\d+)(?=\s|$)",line.partition("[URMA_NATIVE_READ_QUEUE]")[2])
         row = {k:int(v) for k,v in pairs}
-        check(set(row)==FIELDS and len(pairs)==len(FIELDS), "malformed SQ counters")
+        check(len(row) == len(pairs) and 0 <= row.pop("shard", 0) < 8 and set(row) == FIELDS,
+              "malformed SQ counters")
         lanes = by_batch[row["batch"]]
         key = row["rail"],row["jetty"]
         check(key not in lanes and row["pipeline"] == pipeline, "repeated SQ or fallback")
