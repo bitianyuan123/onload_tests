@@ -56,6 +56,12 @@ esac
 inc+=(-I"$u/lib/urma/bond/include" -I"$u/common/include" -I"$core")
 mkdir -m 700 "$out"
 opts=("${frontend[@]}" -std=gnu99 -O2 -fno-strict-aliasing -Wall -Werror)
+log_src=()
+if [[ -f $pt/perftest_mgmt_tcp.c ]]; then log_src=("$pt/perftest_log.c"); fi
+"${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread -ffunction-sections -fdata-sections \
+    "$here/bw15_parse_test.c" "$pt/perftest_parameters.c" "$u/common/ub_util.c" "${log_src[@]}" \
+    -Wl,--gc-sections,--wrap=perftest_parse_args -lm -o "$out/bw15_parse_test"
+"$out/bw15_parse_test"
 "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -DCPU_TAIL_TEST "$here/urma_tail_probe.c" -o "$out/feedback_test"
 if [[ ${HS_BUILD_PROVIDER:-0} == 1 ]]; then
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" "$here/urma_sparse_dispatch_test.c" -o "$out/dispatch_test"

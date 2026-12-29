@@ -1,5 +1,9 @@
 # BW15 双端测试与判定规程
 
+**BW15 解析修复版。** 电侧若旧版两端已通过 checked、`SPARSE_CONFIG` 的 CTP、priority、JFR 和方向均正确，保持旧 SHA 跑完。仅在新开或受阻时使用本版。旧测和修复版分开归档。光侧 B131 两端从新目录重建，封存失败样本和尝试过的过滤补丁，不沿用该补丁。重新从 `checked` 起步。保持 `--priority`、`-R` 和 A 端 `-S` 原样。本修复只调整启动解析和构建自测，不改 WQE、热点循环或计时。
+
+`perftest_parameters.c` 的 B131 前端先用 `getopt_long("+hV")` 在 `read_bw` 停下，再设 `optind=2` 解析业务选项。原 `bw14_multi.c` 在 `optind=0` 后用空选项调用 `getopt`，提前将 glibc 的扫描规则初始化为可重排。B131 第一轮随即把业务选项当全局选项，甚至把 `argv[1]` 换成 `-d`。B089 先取命令再解析，未复现此问题。修复后由真实前端初始化扫描规则，保留进程内互斥。构建时直接链接现场 `perftest_parameters.c` 与 `ub_util.c`，4 线程交替验证双方、优先级 0/6 和非默认 JFR。该自测无需设备，不能代替两端验数。
+
 使用当前环境的 BW12 会话。**BW12 完成、原始文件和补丁封存后再启动。先交付裸读上限证据，再恢复软件层。** BW15 已包含 BW14，不再切换到 BW14 的旧提交。禁止并行挤占原测试资源。按本机实际设备、软件及站点核验身份，不用另一站点的 IP、优先级或设备编号。
 
 ## 1. 在两端各自建目录
@@ -12,7 +16,7 @@ umask 077
 export WORK="$(mktemp -d "$PWD/bw15.XXXXXXXX")"
 export ONLOAD="$WORK/onload_tests" RUN="$WORK/run" RAW="$WORK/raw"
 mkdir -m 700 "$RUN" "$RAW"
-git clone --single-branch --branch codex/bw15-urma-ceiling https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
+git clone --single-branch --branch codex/bw15-parser-fix https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
 export ONLOAD_REV="${ONLOAD_REV:-$(git -C "$ONLOAD" rev-parse HEAD)}"
 git -C "$ONLOAD" switch --detach "$ONLOAD_REV"
 test "$(git -C "$ONLOAD" rev-parse HEAD)" = "$ONLOAD_REV"
@@ -33,6 +37,7 @@ lscpu -e=CPU,CORE,SOCKET,NODE,ONLINE >"$WORK/cpus.private"
 export URMA_INSTALLED_INCLUDE="${URMA_INSTALLED_INCLUDE:-/usr/include/ub/umdk/urma}"
 test -f "$URMA_INSTALLED_INCLUDE/urma_api.h"
 bash "$PD/build_urma_tail_probe.sh" "${UMDK_PROBE_SRC:?}" "$RAW/bin" >"$RAW/build.private" 2>&1
+grep -Fx 'BW15_PARSE_OK threads=4 cases=128' "$RAW/build.private"
 export PROBE="$RAW/bin/urma_sparse_probe" CFG_RAW="$WORK/paths.private.json"
 ldd "$RAW/bin/bw14_multi.so"
 sha256sum "$PROBE" "$RAW/bin/bw14_multi.so"

@@ -38,7 +38,7 @@ static char *flow_getenv(const char *key)
 #ifndef SPARSE_FAKE
 extern urma_status_t __real_urma_init(urma_init_attr_t *);
 extern urma_status_t __real_urma_uninit(void);
-extern int __real_perftest_parse_args(int, char **, perftest_config_t *);
+#include "bw15_parse.h"
 
 urma_status_t __wrap_urma_init(urma_init_attr_t *attr)
 {
@@ -52,17 +52,6 @@ urma_status_t __wrap_urma_uninit(void)
     return URMA_SUCCESS;
 }
 
-int __wrap_perftest_parse_args(int argc, char **argv, perftest_config_t *cfg)
-{
-    // libc getopt(3) state is process-wide. Only serialize argument parsing.
-    flockfile(stderr);
-    optind = 0;
-    char *empty[] = {argv[0], NULL};
-    (void)getopt(1, empty, "");
-    int ret = __real_perftest_parse_args(argc, argv, cfg);
-    funlockfile(stderr);
-    return ret;
-}
 #endif
 
 BW14_PUBLIC int bw14_lifecycle(unsigned opening)
