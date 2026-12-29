@@ -108,6 +108,8 @@ def command(args, env):
            "--exact-rails", env["BW12_ROUTES"], "--require-issuer-config"]
     if mode == "client":
         cmd.append("--trusted-client")
+    if getattr(args, "stage", "indexed") != "indexed":
+        cmd.append("--" + args.stage)
     if args.prove:
         cmd += ["--require-parallel", "--require-jetties", env["DS_NATIVE_READ_JETTIES"]]
     if args.pairs:
@@ -145,6 +147,7 @@ def main():
     for action in ("plan", "run"):
         a = sub.add_parser(action)
         a.add_argument("shape", choices=SHAPES)
+        a.add_argument("--stage", choices=("indexed", "prepared", "plan-abba"), default="indexed")
         a.add_argument("--windows", type=int, default=64)
         a.add_argument("--cycle", type=int, default=64)
         a.add_argument("--seed", type=int, default=2026)

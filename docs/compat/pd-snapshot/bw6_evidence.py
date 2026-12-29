@@ -21,6 +21,9 @@ def endpoint(path):
     report = json.loads(original)
     evidence = dict(summary_sha256=sha256(original).hexdigest(), binary_sha256=report["binary_sha256"],
                     results=report["results"], issuer=report["issuer"], streams=[])
+    if "process_model" in report:
+        from bw14_multi import confirm
+        evidence["execution"] = confirm(path,report)
     if "private_build" in report:
         evidence["private_build"] = report["private_build"]
     for i in range(report["flows"]):

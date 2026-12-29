@@ -76,8 +76,10 @@ def summarize(raw, folder):
                             max_starved_ns=max(s["max_starved_ns"] for s in lanes),
                             max_group_skew_ns=max(s["max_group_skew_ns"] for s in lanes),
                             group_tails=sum(s["group_tails"] for s in lanes))
-    if all("process_cpu_ns" in r for r in flows):
+    cpu = issuer.get("execution",{}).get("joint_process_cpu_ns")
+    if cpu is None and all("process_cpu_ns" in r for r in flows):
         cpu = sum(r["process_cpu_ns"] for r in flows)
+    if cpu is not None:
         series.update(process_cpu_ns=cpu,process_cpu_ns_per_row=cpu*cfg["bytes"]/payload,
                       process_cpu_cores=cpu/wall)
     if common:
@@ -98,7 +100,7 @@ def summarize(raw, folder):
                 item.update(begin_ns=result["begin_monotonic_ns"]-first,end_ns=result["end_monotonic_ns"]-first,
                             sample=source["sample"])
             items.append(item)
-        endpoints[key] = {k:ep[k] for k in ("summary_sha256","binary_sha256","private_build") if k in ep}
+        endpoints[key] = {k:ep[k] for k in ("summary_sha256","binary_sha256","private_build","execution") if k in ep}
         endpoints[key]["streams"] = items
     return dict(config=cfg,shape_sha256=raw["shape_sha256"],issuer=side,global_shape=global_shape,
                 coverage=raw["coverage"],series=series,totals=t,batch_ns=latency,alignment=common,**endpoints)

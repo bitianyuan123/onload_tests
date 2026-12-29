@@ -8,7 +8,7 @@ from statistics import median
 from bw5_native import check
 from bw6_evidence import collect
 
-FACTORS = ("shared_jfc","plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
+FACTORS = ("issuer_processes","shared_jfc","plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
            "dest_huge_mib","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
 
 
@@ -24,7 +24,10 @@ def analyze(rows, factor):
         trials.append(trial)
         arm = "ABBA"[i%4]
         node_side = {"source_node":"B","dest_node":"A"}.get(factor)
-        if node_side:
+        if factor == "issuer_processes":
+            check(cfg["op"] == "read" and len(cfg["paths"].split(",")) > 1, "need several issuer contexts")
+            value = row["A"]["execution"]["process_model"]
+        elif node_side:
             check(cfg.get("placement") == "bind", "NUMA controls require verified binding on both hosts")
             value = [r["memory"]["placement"]["observed_node"] for r in row[node_side]["results"]]
         elif factor == "source_order":
@@ -89,7 +92,10 @@ def analyze(rows, factor):
                 caps.append((result["actual_priority"],result["active_ports"],result["enabled_ports"],backing,queues,locality))
             check(not cfg.get("private_provider") or side != "A" or peer.get("private_build"),
                   "private provider not identified")
-            actual[side] = peer["binary_sha256"], caps, peer.get("private_build")
+            execution = peer.get("execution", {})
+            model = None if side == "A" and factor == "issuer_processes" else execution.get("process_model")
+            actual[side] = (peer["binary_sha256"], caps, peer.get("private_build"), model,
+                            execution.get("device_groups"), execution.get("local_contexts"))
         check(fixed.setdefault("capture",(cfg,actual)) == (cfg,actual), "different build, workload, or endpoint")
         agg = row["aggregate"]
         if i%4 == 0:

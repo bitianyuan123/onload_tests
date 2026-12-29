@@ -440,3 +440,12 @@ for probe in urma_tail_probe urma_sparse_probe; do
         "${link[@]}" -l:liburma.so.0 -l:liburma_common.so.0 -pthread -ldl -lm -lrt -o "$out/$probe"
     sha256sum "$out/$probe"
 done
+# Native C per-context modules. Only the private diagnostic frontend is duplicated.
+so=(-fPIC -shared -fvisibility=hidden -ffunction-sections -Wl,--gc-sections,-Bsymbolic,-z,defs)
+"${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" "${so[@]}" -DSPARSE_FAKE -pthread "$here/bw14_multi.c" -ldl -o "$out/bw14_mock.so"
+HS_BW14_MOCK="$out/bw14_mock.so" python3 -B "$here/test_bw14_multi.py"
+"${CC:-cc}" "${opts[@]}" "${extra[@]}" -DUB_ARCH_ARM64 -march=armv8-a+crc "${inc[@]}" "${so[@]}" \
+    -Wl,--wrap=urma_init,--wrap=urma_uninit,--wrap=perftest_parse_args \
+    "$here/bw14_multi.c" "$pt/perftest_parameters.c" "${mgmt[@]}" "$resources" \
+    "${link[@]}" -l:liburma.so.0 -l:liburma_common.so.0 -pthread -ldl -lm -lrt -o "$out/bw14_multi.so"
+sha256sum "$out/bw14_multi.so"

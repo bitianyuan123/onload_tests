@@ -69,6 +69,7 @@ def arguments(argv=None):
     p.add_argument("--backoff", type=int, default=0, help="max relax instructions on repeated empty polls")
     p.add_argument("--priority", type=int, choices=range(16))
     p.add_argument("--perf", choices=("off", "stat", "record", "cache", "spe"), default="off")
+    p.add_argument("--ds-jfs", action="store_true", help="B089 only, match the DataSystem RM send queue request")
     p.add_argument("--reuse", action="store_true")
     p.add_argument("--pattern", choices=("sorted", "input", "strided", "packed"), default="sorted")
     for key, default in (("rows", 8192), ("bytes", 584), ("requests", 1), ("pages", 2048),
@@ -241,6 +242,11 @@ def prepare(args, cfg):
     check(args.dispatch == "api" or (not bond and not args.provider_perf and args.replay),
           "provider experiment requires raw replay and no provider instrumentation")
     experiment(args)
+    if getattr(args, "ds_jfs", False):
+        check(args.tool == "sparse" and args.op == "read" and args.route == "ctp"
+              and args.pattern == "sorted" and args.group == 1 and args.priority is not None
+              and not (args.split or args.lock_free or args.exclusive or args.stream or args.gap)
+              and len(aliases) == 1, "B089 DS JFS requires a single stock indexed CTP READ")
     check_banks(args)
     huge = args.source_huge_mib if args.side == "B" else args.dest_huge_mib
     if args.memory:
@@ -303,6 +309,8 @@ def prepare(args, cfg):
         check(re.fullmatch(r"bonding_dev_[a-zA-Z0-9_]+" if bond else r"udma[a-zA-Z0-9_]+", dev)
               and type(eid) is int and 0 <= eid <= 65535, "local device/EID incompatible with route")
         route = ["--ctp", "--aggr_mode", bond_mode(args)] if bond else ["--single_path"]
+        if getattr(args,"ds_jfs",False):
+            route = []
         if args.route == "ctp":
             route.append("--ctp")
         env = {}
@@ -314,6 +322,8 @@ def prepare(args, cfg):
                        SCATTER=int(args.pattern != "packed"), STEPS=args.steps, GROUP=args.group, GAP=args.gap,
                        SPLIT=int(args.split), DEPTH=args.depth, POLL=args.poll, TRACE=int(args.trace),
                        BURST=args.burst, REUSE=int(args.reuse), REPLAY=int(args.replay), BACKOFF=args.backoff, WINDOWS=1)
+            if getattr(args, "ds_jfs", False):
+                env["DS_JFS"] = 1
             env["JETTYS"] = args.jettys
             env.update({k.upper(): int(v) for k,v in bank_options(args).items()})
             if args.pack_rows:
@@ -389,6 +399,8 @@ def signature(args):
         keys += ["shared_jfc"]
     if getattr(args,"pack_rows",0):
         keys.append("pack_rows")
+    if getattr(args, "ds_jfs", False):
+        keys.append("ds_jfs")
     plan = {k: getattr(args, k) for k in keys}
     for key, value in bank_options(args).items():
         if value != (1 if key == "plan_banks" else 0):
@@ -647,13 +659,20 @@ def validate(args, text, issuer):
     check(0 <= priority <= 15 and args.priority in (None, priority), "actual priority differs")
     pt_version = int(config.get("pt_version", 89))
     check(pt_version in (89,131), "unrecognized resource front-end")
+    matched = getattr(args, "ds_jfs", False)
+    check(not matched or (pt_version == 89 and config.get("ds_jfs") == "1"
+          and int(config["max_sge"]) == 13), "DS send queue request was not honored")
+    check(int(config.get("ds_jfs",0)) == int(matched), "unexpected DS send mode")
     check(int(config["ctp"]) == (args.route != "rtp")
-          and int(config["multi_path"]) == (pt_version == 89 and bond_mode(args) != "none")
+          and int(config["multi_path"]) == (pt_version == 89 and (matched or bond_mode(args) != "none"))
           and config["level"] == bond_level(args) and config["bond_mode"] == bond_mode(args),
           "actual transport differs from requested route")
     check(int(config["jfs"]) >= args.jfs and int(config["jfc"]) >= args.jfc
           and int(config["max_sge"]) >= max(args.group, 1+args.split) and int(config["max_rsge"]) >= 1
           and int(config["lock_free"]) == args.lock_free, "unexpected queue capabilities")
+    if matched:
+        tags = [l for l in lines if l.startswith("SPARSE_DS_ORDER ")]
+        check(len(tags) == 1 and re.fullmatch(r"SPARSE_DS_ORDER [0-9a-f]{16}", tags[0]), "missing DS ordinal tag")
     results = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_RESULT ")]
     windows = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_WINDOW ")]
     segments = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_STREAM ")]
@@ -888,7 +907,7 @@ def stop_group(p, sig):
         pass
 
 
-def run(args):
+def run(args, launcher=None):
     cfg = json.loads(args.config.read_text())
     if cfg.get("bw9_sync"):
         check(cfg["bw9_sync"] is True and args.op == "read" and args.tool == "sparse"
@@ -898,6 +917,8 @@ def run(args):
     plan = signature(args)
     digest = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     common = dict(config=plan, shape_sha256=digest, side=args.side, issuer=issuer)
+    if launcher:
+        common.update(launcher.describe(args,cfg))
     cpus = cpu_schedule(args, cfg)
     if args.placement != "legacy":
         count = thread_count(args)
@@ -923,15 +944,17 @@ def run(args):
     if issuer and args.tool == "sparse" and align:
         from bw9_sync import configure
         configure(args, streams, align)
-    paths = []
+    paths = [args.out / f"local-{i}.log" for i in range(len(streams))]
     procs = []
     until = time.monotonic() + args.timeout
     try:
-        for index, (command, overrides) in enumerate(streams):
-            paths.append(args.out / f"local-{index}.log")
-            env = {k: v for k, v in os.environ.items() if not k.startswith("HS_")}
-            with paths[-1].open("xb") as out:
-                procs.append(launch(args, command, env | overrides, out, index, issuer))
+        if launcher:
+            launcher.launch(args,streams,paths,procs)
+        else:
+            for index, (command, overrides) in enumerate(streams):
+                env = {k: v for k, v in os.environ.items() if not k.startswith("HS_")}
+                with paths[index].open("xb") as out:
+                    procs.append(launch(args, command, env | overrides, out, index, issuer))
         print("local child PIDs", *(proc.pid for proc in procs), flush=True)
         while any(p.poll() is None for p in procs):
             check(all(p.returncode in (0, None) for p in procs), "failed stream, inspect local logs")
@@ -963,6 +986,8 @@ def run(args):
             check(report["aggregate"]["all_active_fraction"] > 0, "streams never simultaneously active")
         else:
             report["content_verified"] = False
+    if launcher:
+        report.update(launcher.measured(args,report))
     with (args.out / "summary.json").open("x") as out:
         json.dump(report, out, separators=(",", ":"))
     return report

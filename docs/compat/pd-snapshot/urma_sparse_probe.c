@@ -1594,7 +1594,11 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     }
     if (issuer) {
         bw9_leave();
+#ifdef BW14_CLOCKS
+        BW14_CLOCKS(cpu_begin, cpu_end);
+#else
         printf("SPARSE_PROCESS cpu_ns=%llu\n", (unsigned long long)(cpu_end - cpu_begin));
+#endif
     }
     if (issuer && s->exclusive) verified.wqe = finish_experiment(lanes, s);
     gate(fd, "sparse-verified");
@@ -1686,6 +1690,20 @@ int main(int argc, char **argv)
         (strncmp(cfg.dev_name, "udma", 4) && (strncmp(cfg.dev_name, "bonding_dev_", 12) ||
          !HS_MODE_SET(cfg) || !cfg.use_ctp || HS_RAW(cfg)))) fail("arguments", 0, 0);
     int bond = !strncmp(cfg.dev_name, "bonding_dev_", 12);
+    const unsigned ds_jfs = option("HS_DS_JFS", 0, 0, 1);
+    if (ds_jfs) {
+#if HS_PT_VERSION == 89
+        if (bond || cfg.use_bonding || !cfg.use_ctp || cfg.single_path || cfg.lock_free ||
+            s.exclusive || cfg.cmd != PERFTEST_READ_BW || s.pattern != 2 || s.group != 1 || s.split)
+            fail("ds_jfs_mode", 0, 0);
+        cfg.sge_num = 13;
+        cfg.err_timeout = 0;
+        cfg.order_type = 0;
+        cfg.inline_size = 0;
+#else
+        fail("ds_jfs_version", 0, 0);
+#endif
+    }
     if (getenv("HS_REG_MIB") && (!memory || !s.reuse || !slots ||
         ((HS_TARGET(cfg) != NULL) != (cfg.cmd == PERFTEST_WRITE_BW)))) fail("source_registration", 0, 0);
     if (dispatch && bond) fail("provider_bond", 0, 0);
@@ -1711,6 +1729,9 @@ int main(int argc, char **argv)
     fd = HS_CONTROL(cfg);
     issuer = HS_TARGET(cfg) != NULL;
     if (!ctx.urma_ctx || !ctx.urma_ctx->dev || strcmp(cfg.dev_name, ctx.urma_ctx->dev->name)) fail("device", 0, 0);
+#ifdef BW14_CLOCKS
+    if (ctx.urma_ctx->eid_index != cfg.eid_idx) fail("context_eid", 0, 0);
+#endif
     if (!ctx.jetty || !ctx.jetty[0] || !ctx.jfc_s || !ctx.jfc_s[0] || !ctx.local_buf || !ctx.local_buf[0] ||
         !ctx.remote_seg || !ctx.import_tseg || !ctx.import_tseg[0] || !ctx.import_tjetty || !ctx.import_tjetty[0] ||
         !ctx.local_tseg || !ctx.local_tseg[0]) fail("resources", 0, 0);
@@ -1722,6 +1743,9 @@ int main(int argc, char **argv)
         if (!ctx.jetty[i] || !ctx.jfc_s[i] || !ctx.import_tjetty[i]) fail("resources", 0, i);
         const urma_jfs_cfg_t *sq = &ctx.jetty[i]->jetty_cfg.jfs_cfg;
         if (s.schedule == 1 && sq->depth <= s.depth / s.jettys) fail("aiv_sq_credit", 0, i);
+        if (ds_jfs && (sq->max_sge != 13 || !sq->flag.bs.multi_path || sq->err_timeout ||
+                       sq->flag.bs.order_type || sq->flag.bs.lock_free || sq->trans_mode != URMA_TM_RM))
+            fail("ds_jfs_readback", 0, i);
         if (s.exclusive && (sq->flag.bs.outorder_comp || sq->flag.bs.multi_path)) fail("exclusive_sq", 0, i);
         if (sq->jfc != ctx.jfc_s[sparse_send_jfc(i)] || sq->depth != j->depth ||
             sq->jfc->jfc_cfg.depth != j->jfc->jfc_cfg.depth ||
@@ -1744,9 +1768,9 @@ int main(int argc, char **argv)
     s.jfc = j->jfc->jfc_cfg.depth;
     s.lock_free = j->flag.bs.lock_free;
     printf("SPARSE_CONFIG pt_version=%u ctp=%u priority=%u multi_path=%u jfs=%u jfc=%u max_sge=%u max_rsge=%u "
-           "bond_mode=%s level=%s enabled_ports=%u active_ports=%u lock_free=%u\n",
+           "bond_mode=%s level=%s enabled_ports=%u active_ports=%u lock_free=%u ds_jfs=%u\n",
            HS_PT_VERSION, cfg.use_ctp, j->priority, j->flag.bs.multi_path, s.jfs, s.jfc, j->max_sge, j->max_rsge,
-           bond_name(&s), s.level, s.enabled, s.active, s.lock_free);
+           bond_name(&s), s.level, s.enabled, s.active, s.lock_free, ds_jfs);
     size_t pool = cfg.size;
 #else
     schedule_audit = option("HS_SCHEDULE_AUDIT", 0, 0, 1);
@@ -1800,9 +1824,22 @@ int main(int argc, char **argv)
     negotiate(fd, s);
     char layout[64];
     snprintf(layout, sizeof(layout), "SP9-%07u-%u-%u-%010u-%u", s.stride, dispatch, memory, s.seed, s.source_order);
+    if (option("HS_DS_JFS", 0, 0, 1)) strcat(layout, "-DS");
     gate(fd, layout);
     if (memory) report_memory(&s, &ctx, source, huge, dispatch && issuer);
     run(&ctx, &s, fd, issuer);
+    if (option("HS_DS_JFS", 0, 0, 1)) {
+        unsigned *order = malloc(s.rows * sizeof(*order));
+        if (!order) fail("ordinal_hash", 0, 0);
+        uint64_t tag = UINT64_C(14695981039346656037);
+        for (unsigned step = 0; step < (s.reuse ? 1 : s.steps); ++step) {
+            positions(&s, step, order);
+            for (unsigned i = 0; i < s.rows; ++i)
+                tag = (tag ^ order[i]) * UINT64_C(1099511628211);
+        }
+        free(order);
+        printf("SPARSE_DS_ORDER %016" PRIx64 "\n", tag);
+    }
 #ifndef SPARSE_FAKE
     destroy_ctx(&ctx, &cfg);
     close_connection(&cfg);

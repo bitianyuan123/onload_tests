@@ -201,6 +201,33 @@ class IndexedBW9(unittest.TestCase):
             self.assertEqual(result["totals"].get("rpc_calls", 0), 4 * int(mode == "worker"))
             self.assertFalse(table or objects or endpoint.bound or d.window_used)
 
+            cfg.plan_abba, cfg.cycle_windows, cfg.processes, cfg.trusted_client = True, 1, 1, mode == "client"
+            with patch.dict(os.environ, {"DS_NATIVE_READ_SPAN_VIEW":"0", "DS_NATIVE_READ_WR_BUDGET":"512",
+                                         "DS_NATIVE_READ_SUBMITTERS":"1", "DS_NATIVE_READ_RAIL_PARALLEL":"0",
+                                         "HISPARSE_NATIVE_READ_SHARD_BYTES":"0", "DS_NATIVE_READ_PLAN_TRACE":"0"}):
+                backend.reset_mock()
+                p = store(LocalEndpoint(objects), 8 << 20, **options)
+                d = store(endpoint, 8 << 20, native_read_prebind="all", **options)
+                blocks = run(p, d, cfg, lambda *_: None)
+            from bw14_ladder import abba
+            self.assertEqual(len(abba(blocks)["blocks"]), 4)
+            self.assertEqual(blocks["admission"]["calls"]["prebind"], 1)
+            self.assertEqual([b["config"].get("prepared", False) for b in blocks["blocks"]], [True, False, False, True])
+            for b in blocks["blocks"]:
+                replay_input(b)
+                self.assertEqual(summarize(b, {})["sdk_calls"], 4)
+            self.assertEqual(backend.PlanIndexedRows.call_count, 12)
+            self.assertEqual(backend.ReadIndexedRows.call_count, 20)
+            self.assertFalse(table or objects or endpoint.bound or d.window_used)
+
+            with patch.dict(os.environ, {"DS_NATIVE_READ_SPAN_VIEW":"0", "DS_NATIVE_READ_PLAN_TRACE":"0"}):
+                backend.ReadIndexedRows.side_effect = RuntimeError("failed prepared read")
+                p = store(LocalEndpoint(objects), 8 << 20, **options)
+                d = store(endpoint, 8 << 20, native_read_prebind="all", **options)
+                with self.assertRaisesRegex(RuntimeError, "failed prepared read"):
+                    run(p, d, cfg, lambda *_: None)
+            self.assertFalse(table or objects or endpoint.bound or d.window_used or cfg.prepared)
+
     def test_private_failure_not_exported(self):
         seen = io.StringIO()
         with patch("indexed_bandwidth.run_config", side_effect=RuntimeError("private-sdk-details")), \

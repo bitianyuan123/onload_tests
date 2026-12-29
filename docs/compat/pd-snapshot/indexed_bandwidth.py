@@ -18,6 +18,7 @@ from time import perf_counter_ns as now, process_time_ns as cpu
 
 import numpy as np
 
+from bw14_prepared import paired_replay, prepared, validate as validate_prepared
 from compare_extents import quantiles
 from probe_pd import delta, require
 from row_decode import DESTINATION, LAYOUTS, PATTERNS, Lifecycle, access_spec, materialize, packed_bytes, row_indexes, trace
@@ -422,24 +423,29 @@ def check(args, tasks, native, sdk, state):
     maximum = args.chain
     if writes:
         maximum = args.write_chain if writes == calls else max(args.chain, args.write_chain)
-    require(sdk.get("read_index_batches") == sdk.get("read_native_calls") == calls == native.get("batches")
-            and native.get(f"event_mode_{args.events}_batches", 0) == calls - writes, "indexed route or event mode mismatch")
-    require(native.get("bytes") == sdk.get("read_index_bytes") == sdk.get(f"read_native_{args.mode}_bytes") == size
-            and sdk.get("read_index_misses", 0) * ROW == logical, "wrong READ coverage or amplification")
-    require(sdk["read_index_intervals"] == expected["intervals"] - expected["saved_intervals"],
-            "wrong indexed intervals")
-    for key, field in (("keys", "parent_keys"), ("pages", "unique_pages")):
-        require(sdk["read_index_" + key] == expected[field], "wrong indexed " + key)
-    if getattr(args, "gap", 0) or "read_index_unique_bytes" in sdk:
-        for field in ("unique_bytes", "extra_bytes", "saved_intervals"):
-            require(sdk.get("read_index_" + field, 0) == expected[field], "wrong indexed " + field)
-    require(not sdk.get("read_index_exact_retries"), "short window changed the READ policy")
-    if getattr(args, "plan_trace", 0):
-        for phase in ("copy", "select", "snapshot", "lock_wait", "dedup", "build", "sort", "merge"):
-            require(sdk.get("read_index_" + phase + "_ns", -1) >= 0, "missing phase " + phase)
-        require(sdk["read_index_sort_ns"] + sdk["read_index_merge_ns"] <= sdk["read_index_build_ns"]
-                and sdk["read_index_lock_wait_ns"] <= sdk["read_index_snapshot_ns"], "invalid nested timing")
-    require(native.get("intervals") == sdk["read_index_intervals"], "transport interval count mismatch")
+    if getattr(args, "prepared", False):
+        require(not sdk.get("read_index_batches") and native.get("batches") == calls == 1
+                and native.get(f"event_mode_{args.events}_batches", 0) == 1 and native.get("bytes") == size
+                and native.get("intervals") == expected["intervals"], "wrong prepared transfer")
+    else:
+        require(sdk.get("read_index_batches") == sdk.get("read_native_calls") == calls == native.get("batches")
+                and native.get(f"event_mode_{args.events}_batches", 0) == calls - writes, "indexed route or event mode mismatch")
+        require(native.get("bytes") == sdk.get("read_index_bytes") == sdk.get(f"read_native_{args.mode}_bytes") == size
+                and sdk.get("read_index_misses", 0) * ROW == logical, "wrong READ coverage or amplification")
+        require(sdk["read_index_intervals"] == expected["intervals"] - expected["saved_intervals"],
+                "wrong indexed intervals")
+        for key, field in (("keys", "parent_keys"), ("pages", "unique_pages")):
+            require(sdk["read_index_" + key] == expected[field], "wrong indexed " + key)
+        if getattr(args, "gap", 0) or "read_index_unique_bytes" in sdk:
+            for field in ("unique_bytes", "extra_bytes", "saved_intervals"):
+                require(sdk.get("read_index_" + field, 0) == expected[field], "wrong indexed " + field)
+        require(not sdk.get("read_index_exact_retries"), "short window changed the READ policy")
+        if getattr(args, "plan_trace", 0):
+            for phase in ("copy", "select", "snapshot", "lock_wait", "dedup", "build", "sort", "merge"):
+                require(sdk.get("read_index_" + phase + "_ns", -1) >= 0, "missing phase " + phase)
+            require(sdk["read_index_sort_ns"] + sdk["read_index_merge_ns"] <= sdk["read_index_build_ns"]
+                    and sdk["read_index_lock_wait_ns"] <= sdk["read_index_snapshot_ns"], "invalid nested timing")
+        require(native.get("intervals") == sdk["read_index_intervals"], "transport interval count mismatch")
     require(0 < native.get("posts", 0) <= native.get("wrs", 0) <= maximum * native["posts"]
             and native["wrs"] == native.get("completed"), "incomplete WR or invalid chain")
     require(not native.get("binds") and not native.get("refreshes")
@@ -534,7 +540,10 @@ def run(p, d, args, journal):
         prepare(p, d, args, journal, layout=args.layout, sources=sources, recorder=admission)
         with submit_affinity(args):
             args.stage = "materialize"
-            result = replay(d, args, sources, ports)
+            if getattr(args, "plan_abba", False):
+                result = paired_replay(replay, d, args, sources, ports)
+            else:
+                result = replay(d, args, sources, ports)
     finally:
         if sources:
             phase = args.stage
@@ -593,7 +602,8 @@ def replay(d, args, sources, ports):
     args.stage = "index"
     inline = getattr(args, "inline", False)
     executor = nullcontext(None) if inline else ThreadPoolExecutor(args.submitters)
-    with row_indexes(d, "indexed", tables) as (indexes, setup), executor as pool:
+    with (row_indexes(d, "indexed", tables) as (indexes, setup), executor as pool,
+          prepared(d, indexes, cycle, args, clock) as reader):
         for window in range(-args.warmup, args.windows):
             args.window = window
             args.stage = "prepare"
@@ -615,7 +625,7 @@ def replay(d, args, sources, ports):
             before, profile = d.native_read_stats(), d.profile_snapshot()
             pre_stats_ns = now() - start
             args.stage = "measure"
-            sample = measure(pool, d, indexes, jobs, ports, args.layout, getattr(args, "sync", None))
+            sample = measure(pool, reader, indexes, jobs, ports, args.layout, getattr(args, "sync", None))
             start = now()
             args.stage = "post_stats"
             state = d.native_read_stats()
@@ -675,6 +685,14 @@ def replay(d, args, sources, ports):
             result["client_settings"]["URMA_" + key] = val
     result.update(status="pass", config={k: getattr(args, k) for k in run_keys}, trace_sha256=digest.hexdigest(),
                   lifetime_peaks={k: state[k] for k in PEAKS + ISSUER if k in state}, index=table_stats | setup, samples=samples)
+    if getattr(args, "prepared", False):
+        result["config"]["prepared"] = True
+    if os.getenv("BW14_MATCH"):
+        match = os.environ["BW14_MATCH"]
+        require(re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,19}/[a-z0-9]{1,12}", match), "bad match key")
+        result["bw14_match"] = match
+    if os.getenv("DS_NATIVE_READ_SCOPE"):
+        result["client_settings"]["SCOPE"] = int(os.environ["DS_NATIVE_READ_SCOPE"])
     result["config"].update(cycle_windows=len(cycle), seed=args.seed, gap=args.gap, extra_pct=args.extra_pct,
                             memory_floor=getattr(args, "memory_floor", {}),
                             plan_trace=args.plan_trace, verify_compact=args.verify_compact, evidence_version=2,
@@ -946,6 +964,9 @@ def main():
     parser.add_argument("--rows", type=int, default=64)
     parser.add_argument("--processes", type=int, choices=range(1, 17), default=1,
                         help="independent D processes on this host, each with its own session and workload")
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--prepared", action="store_true", help="reuse one live native index snapshot, re-read each window")
+    stage.add_argument("--plan-abba", action="store_true", help="prepared/indexed/indexed/prepared in one session")
     parser.add_argument("--inline", action="store_true", help="direct call on D main thread without a Python pool")
     parser.add_argument("--exact-rails", type=int, choices=range(1, 5), help="check issuer and every timed process window")
     parser.add_argument("--poll-cpus", action="append", default=[], help="D direct poller CPUs per process")
@@ -1051,6 +1072,8 @@ def main():
             "not enough work for all submitters")
     for name, value in (("CHAIN", args.chain), ("PIPELINE", args.depth), ("EVENTS", args.events)):
         os.environ["DS_NATIVE_READ_" + name] = str(value)
+    if args.prepared or args.plan_abba:
+        validate_prepared(args)
     check_template_budget(args)
     window_bytes = json.loads(args.config.read_text())["window_bytes"]
     args.memory_floor = memory_floor(args, window_bytes)
@@ -1059,6 +1082,9 @@ def main():
         return
     require(args.output, "a measurement requires --output")
     result = run_rank(args, 0) if args.processes == 1 else run_streams(args)
+    if args.plan_abba:
+        print(json.dumps({"experiment": result["experiment"], "GBps": [x["GBps"] for x in result["blocks"]]}))
+        return
     summary = ("config", "workload", "GBps", "series_GBps", "duty_cycle", "batch_ns", "call_ns", "ports", "lifetime_peaks", "processes", "common_windows",
                "start_skew_ns")
     print(json.dumps({k: result[k] for k in summary if k in result}, default=scalar_json, allow_nan=False))

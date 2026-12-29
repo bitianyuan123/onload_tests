@@ -34,7 +34,7 @@ def check_plan(plan, cfg, sys_class=Path("/sys/class")):
     for alias in aliases:
         device,_=cfg["paths"][alias]
         caps=live_caps(device,sys_class)
-        local_sge=max(c["group"], 1+int(c["split"]))
+        local_sge=13 if c.get("ds_jfs") else max(c["group"], 1+int(c["split"]))
         requested_sq=devices.count(device)*c["jettys"]
         required=dict(max_jetty=requested_sq,max_jfc=2*requested_sq,max_jfs_sge=local_sge,max_jfs_rsge=1,max_jfs_depth=c["jfs"],max_jfc_depth=c["jfc"])
         if c["op"]=="read":

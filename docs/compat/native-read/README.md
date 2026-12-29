@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW14 裸 URMA 与 SDK 逐层对照**　[设计与计时](bw14-design.md) · [执行与验收](bw14-common.md) · [电组网 DS 定位](bw14-electric.md) · [光组网单进程多设备](bw14-optical.md) · [双端 NUMA 与 UMMU](bw14-memory.md)
+
 **BW13 发送完成队列与通知**　[双环境复核](bw13-results.md) · [设计与验证](bw13-design.md) · [保序与故障](bw13-ordering.md) · [执行协议](bw13-common.md) · [电组网](bw13-electric.md) · [光组网](bw13-optical.md) · [裸传输](bw13-raw.md) · [单会话](bw13-session.md)
 
 **BW12 单 Worker 多设备 READ**　[架构与结果](bw12-design.md) · [950DT 参数复核](bw12-kvaf.md) · [编译复用](bw12-build.md) · [执行协议](bw12-common.md) · [电侧](bw12-electric.md) · [光侧](bw12-optical.md) · [裸传输](bw12-raw.md) · [单会话验收](bw12-session.md)
