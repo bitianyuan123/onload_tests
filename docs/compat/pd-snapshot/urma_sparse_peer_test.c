@@ -64,8 +64,12 @@ int main(int argc, char **argv)
     char ns[32];
     snprintf(ns, sizeof(ns), "%" PRIu64, start);
     if (s.write && !strcmp(fault, "ok") && setenv("HS_START_NS", ns, 1)) return 1;
+    // Keep the two endpoint logs separate even when a milestone line exceeds PIPE_BUF.
+    FILE *peer = tmpfile();
+    if (!peer) return 1;
     pid_t child = fork();
     if (child < 0) return 1;
+    if (!child && dup2(fileno(peer), STDOUT_FILENO) < 0) return 1;
     alarm(10);
     close(fds[child != 0]);
     *ctx.local_buf = memory + (child ? 0 : bytes);
@@ -73,6 +77,8 @@ int main(int argc, char **argv)
     if (!child && !strcmp(fault, "mismatch")) ++s.trial;
     if (!child && !strcmp(fault, "mode_mismatch")) s.replay ^= 1;
     if (!child && !strcmp(fault, "stream_mismatch")) s.stream ^= 1;
+    if (!child && !strcmp(fault, "progress_mismatch")) s.progress ^= 1;
+    if (!child && !strcmp(fault, "linear_mismatch")) s.linear_cq ^= 1;
     if (!child && !strcmp(fault, "jfc_mismatch")) s.shared_jfc ^= 1;
     if (!child && !strcmp(fault, "issuer_mismatch")) ++s.issuers;
     if (!child && !strcmp(fault, "group_mismatch")) ++s.cqe_group;
@@ -85,5 +91,12 @@ int main(int argc, char **argv)
     run(&ctx, &s, fds[child == 0], child != 0);
     close(fds[child == 0]);
     if (child && (waitpid(child, &status, 0) != child || status != 0)) return 1;
+    if (child) {
+        char buffer[4096];
+        if (fseek(peer, 0, SEEK_SET)) return 1;
+        while (fgets(buffer, sizeof(buffer), peer)) if (fputs(buffer, stdout) == EOF) return 1;
+        if (ferror(peer)) return 1;
+    }
+    fclose(peer);
     return munmap(memory, 2 * bytes) != 0;
 }

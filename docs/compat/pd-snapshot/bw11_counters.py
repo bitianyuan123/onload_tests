@@ -56,11 +56,18 @@ def counters(text, mapping):
     return values
 
 
-def port_options(ports, module, full):
+def port_options(ports, module, full, ubctl_d="controller", selected=None):
+    up = active(ports)
+    check(ubctl_d in ("controller", "die"), "unknown ubctl -d selector")
+    if selected is not None:
+        check(selected and len(selected) == len(set(selected)) and set(selected) <= set(up),
+              "select distinct UP ports by chip/die/port")
+        up = sorted(selected)
     targets = {}
-    for identity in active(ports):
-        chip, _, port = identity.split("/")
-        targets[identity] = ["-c", chip, "-d", str(ports[identity]["ubctl_id"]), "-m", module, "-p", port]
+    for identity in up:
+        chip, die, port = identity.split("/")
+        selector = die if ubctl_d == "die" else str(ports[identity]["ubctl_id"])
+        targets[identity] = ["-c", chip, "-d", selector, "-m", module, "-p", port]
         if not full:
             targets[identity].extend(["-f", "pkt_stats"])
     check(targets, "no up UB ports")
@@ -165,6 +172,21 @@ def interval(first, last, name, mode):
     return dict(count=count, min_ns=low, max_ns=high)
 
 
+def coverage(doc):
+    selected = sorted(doc["port_options"])
+    if doc["schema"] == 1:
+        return dict(scope="legacy", selected=selected)
+    check(doc["schema"] == 2, "unexpected counter schema")
+    ports = doc["up_ports"]
+    if doc["module"] == "none":
+        check(not ports and not selected, "unexpected ports without module")
+        return dict(scope="none")
+    expected = port_options(ports, doc["module"], doc["full_nl"], doc["ubctl_d"], selected)
+    check(expected == doc["port_options"] and active(ports) == sorted(ports), "inconsistent physical port selection")
+    missing = sorted(set(ports) - set(selected))
+    return dict(scope="partial" if missing else "all", selected=selected, excluded=missing, ubctl_d=doc["ubctl_d"])
+
+
 def port_report(doc):
     options = doc["port_options"]
     if doc["module"] == "none":
@@ -195,6 +217,20 @@ def port_report(doc):
     return result
 
 
+def posted_wrs(results):
+    total = Counter()
+    for r in results:
+        phases = dict(timed=r["steps"], warmup=r["warmup_steps"], postflight=r["postflight_steps"],
+                      bank_validation=r.get("bank_validation_steps", 0))
+        check(all(type(n) is int and n >= 0 for n in phases.values()) and phases["timed"] > 0
+              and type(r["wrs"]) is int and r["wrs"] == r["completed"] > 0, "invalid replay work counts")
+        per_step, remainder = divmod(r["wrs"], phases["timed"])
+        check(not remainder, "inconsistent work per step")
+        for phase, n in phases.items():
+            total[phase] += n * per_step
+    return dict(total, full=sum(total.values()))
+
+
 def workload(path, trial, side, begin, end):
     data = path.read_bytes()
     summary = json.loads(data)
@@ -216,6 +252,7 @@ def workload(path, trial, side, begin, end):
             windows.append(dict(begin=[r["begin_monotonic_ns"], r["begin_wall_ns"]],
                                 end=[r["end_monotonic_ns"], r["end_wall_ns"]]))
         result["windows"] = windows
+        result["posted_wrs"] = posted_wrs(results)
     return result
 
 
@@ -264,6 +301,9 @@ def compare(a, b, skew_ms=None, links=None):
     summary = dict(trial=a["trial"], session=a["session"], module=a["module"], shape_sha256=a["workload"]["shape_sha256"],
                    summary_sha256={d["side"]:d["workload"]["log_sha256"] for d in (a,b)},
                    skew_ms=skew_ms, ummu={d["side"]:sample_report(d, windows, skew_ms) for d in (a,b)})
+    if "posted_wrs" in issuer["workload"]:
+        summary["posted_wrs"] = issuer["workload"]["posted_wrs"]
+    summary["coverage"] = {d["side"]: coverage(d) for d in (a, b)}
     left,right = port_report(a),port_report(b)
     if not left:
         check(not links, "no port pairing without samples")
@@ -271,7 +311,11 @@ def compare(a, b, skew_ms=None, links=None):
     if links is not None:
         check(left.keys() == links.keys() and set(links.values()) == right.keys() and len(left) == len(right),
               "require a complete one-to-one calibrated A-port to B-port map")
-    groups = {"all":(list(left),list(right))}
+    summary["observed"] = {
+        side: {key: {name: [v["net_min"], v["net_max"]] for name, v in row.items()} for key, row in data.items()}
+        for side, data in (("A", left), ("B", right))}
+    partial = any(x["scope"] == "partial" for x in summary["coverage"].values())
+    groups = {} if partial else {"all":(list(left),list(right))}
     for src,dest in (links or {}).items():
         groups[src+"="+dest] = ([src],[dest])
     summary["counts"] = {}
@@ -294,7 +338,8 @@ def capture(a):
     check(0.1 <= a.idle <= 30 and 50 <= a.sample_ms <= 10000, "invalid sampling window")
     check(a.work[:1] == ["--"] and len(a.work) > 1, "provide -- followed by the replay command")
     check(not a.full_nl or a.module == "nl", "full NL requires --module nl")
-    check(not a.labels or a.module != "none", "labels require a port module")
+    check(a.module != "none" or (a.labels is None and a.ports is None and a.ubctl_d is None),
+          "labels, ports and -d selectors require a port module")
     check(a.module != "none" or not a.no_perf, "no counters selected")
     check(not a.run or not a.inventory, "offline inventory only allowed for a preview")
     check(a.module == "none" or (a.semantics and (not a.run or a.exclusive_counters)),
@@ -304,12 +349,14 @@ def capture(a):
     ports, targets, layout = {}, {}, {}
     if a.module != "none":
         ports = parse_ubctl(a.inventory.read_text() if a.inventory else query([a.ubctl,"ls"]))
-        targets = port_options(ports, a.module, a.full_nl)
+        targets = port_options(ports, a.module, a.full_nl, a.ubctl_d or "controller", a.ports)
         layout = labels(a.module, json.loads(a.labels.read_text()) if a.labels else None)
-    data = dict(schema=1, trial=a.trial, side=a.side, session=a.session, module=a.module, semantics=a.semantics,
+    data = dict(schema=2, trial=a.trial, side=a.side, session=a.session, module=a.module, semantics=a.semantics,
+                up_ports={k:ports[k] for k in active(ports)}, ubctl_d=a.ubctl_d or "controller", full_nl=a.full_nl,
                 port_options=targets, labels=layout, sample_ms=a.sample_ms, idle_seconds=a.idle,
                 pmu={"events":pmu,"samples":[]} if collect else {}, snapshots=[],
                 command_sha256=digest(a.work[1:]), status="preview")
+    data["coverage"] = coverage(data)
     if not a.run:
         print(json.dumps(data, separators=(",",":")))
         return
@@ -376,6 +423,10 @@ def main(argv=None):
     p.add_argument("--full-nl",action="store_true",help="use ubctl -m nl without restricting to -f pkt_stats")
     p.add_argument("--labels",type=Path,help="local four-field label mapping for this release")
     p.add_argument("--ubctl",default="ubctl")
+    p.add_argument("--ubctl-d", choices=("controller","die"),
+                   help="local ubctl -d semantics, default controller. Calibrate separately, never retry read-clear queries")
+    p.add_argument("--ports", type=lambda s:s.split(","),
+                   help="explicit chip/die/port list, e.g. 0/1/4,0/1/5. Partial coverage disables all-port totals")
     p.add_argument("--inventory",type=Path,help="saved ubctl ls for preview")
     p.add_argument("--perf",default="perf")
     p.add_argument("--pmus",default="0,1")

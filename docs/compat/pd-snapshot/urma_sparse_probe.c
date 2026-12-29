@@ -37,6 +37,7 @@ enum { MAX_ROWS = 65536, MAX_WINDOW = 262144, MAX_PAGES = 4096, WARM = 4,
 typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
     unsigned stream, issuers, seed, source_order;
+    unsigned progress, linear_cq;
     unsigned exclusive, cqe_group, order_group, wqe_replay, sq_reuse, db_group;
     unsigned schedule, queue_stats, pack_rows, shared_jfc;
     unsigned plan_banks, repeat_bank, source_offset, refill_posts;
@@ -111,6 +112,8 @@ static void experiment(shape *s)
     s->queue_stats = option("HS_QUEUE_STATS", 0, 0, 1);
     s->exclusive = option("HS_BW8_EXCLUSIVE", 0, 0, 1);
     s->wqe_replay = option("HS_WQE_REPLAY", 0, 0, 1);
+    s->linear_cq = option("HS_LINEAR_CQ", 0, 0, 1);
+    s->progress = option("HS_PROGRESS", 0, 0, 1);
     s->sq_reuse = option("HS_SQ_REUSE", 0, 0, BW8_STATIC_ID);
     s->shared_jfc = option("HS_SHARED_JFC", 0, 0, 1);
     if (s->shared_jfc && (!s->schedule || !s->exclusive || s->issuers >= s->jettys ||
@@ -121,6 +124,8 @@ static void experiment(shape *s)
     s->db_group = option("HS_DB_GROUP", 1, 1, 8);
     if ((s->db_group & (s->db_group - 1)) || (!s->exclusive && s->db_group != 1))
         fail("db_group", 0, s->db_group);
+    if ((s->progress || s->linear_cq) && (!s->exclusive || !s->stream || s->schedule ||
+        (s->linear_cq && !s->order_group))) fail("stream_policy", 0, 0);
     if (s->sq_reuse && (!s->exclusive || !s->wqe_replay || !s->cqe_group || s->shared_jfc ||
         s->plan_banks != 1 || s->repeat_bank || s->source_offset)) fail("resident_mode", 0, s->sq_reuse);
     unsigned k = s->cqe_group | s->order_group;
@@ -140,6 +145,9 @@ static void check_group(const shape *s)
 {
     if (!s->exclusive) return;
     if (s->write || s->bond) fail("exclusive_read", 0, 0);
+    if ((s->progress || s->linear_cq) &&
+        (s->nwr % (s->jettys * s->chain) || s->depth > s->nwr * s->burst))
+        fail("stream_credits", 0, s->depth);
     if (s->sq_reuse) {
         unsigned g = s->chain * s->cqe_group;
         unsigned period = s->nwr / s->jettys * s->burst;
@@ -317,6 +325,8 @@ typedef struct {
     unsigned char *seen;
     chain_slot *chains;
     wr_slot *records;
+    struct bw16_mark *marks;
+    unsigned nmarks, next_mark;
     sample x;
     sq_clock clock;
     uint64_t wrs_done, posts, cqes;
@@ -329,6 +339,7 @@ typedef struct {
 } __attribute__((aligned(128))) lane;
 
 #include "bw11_banks.h"
+#include "bw16_progress.h"
 
 static inline void sq_begin(lane *l, unsigned step, uint64_t now)
 {
@@ -425,6 +436,7 @@ static void allocate_ring(lane *l)
     unsigned chains = (l->span + width - 1) / width;
     unsigned cqe_width = s->cqe_group * s->chain;
     l->expected_cqes = s->burst * (cqe_width ? (l->span + cqe_width - 1) / cqe_width : l->span);
+    if (s->linear_cq) return;
     l->chains = calloc((size_t)chains * s->burst, sizeof(*l->chains));
     l->records = calloc((size_t)l->span * s->burst, sizeof(*l->records));
     if (!l->chains || !l->records) fail("ring", 0, l->rank);
@@ -472,7 +484,8 @@ static inline unsigned retire_group(lane *l, unsigned step, uint64_t token, unsi
 
 typedef struct {
     unsigned base, issued, boundary, pos, progress;
-    uint64_t epoch, progress_ns;
+    uint64_t epoch, progress_ns, expected;
+    unsigned next_period;
 } cursor;
 
 static inline void poll_delay(const shape *s, sample *x, unsigned *delay, int progress)
@@ -499,6 +512,8 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
     const unsigned count = period * rounds(s, step);
     const int stream = s->stream && step == WARM;
     uint64_t epoch = tag(step, l->rank);
+    uint64_t expected = epoch;
+    unsigned next_period = period;
     unsigned base = 0;
     urma_jetty_t *jetty = l->ctx->jetty[l->rank];
     urma_jfc_t *jfc = l->ctx->jfc_s[l->rank];
@@ -517,12 +532,15 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
         issued = resume->issued;
         done = x->completed;
         epoch = resume->epoch;
+        expected = resume->expected;
+        next_period = resume->next_period;
         pos = resume->pos;
         base = resume->base;
         boundary = resume->boundary;
         progress = resume->progress;
         progress_ns = resume->progress_ns;
     }
+    if (stream && l->marks && !l->nmarks) bw16_mark(l, x, 0, 0, count);
     const unsigned turn = resume && s->refill_posts ? x->submissions + s->refill_posts : UINT_MAX;
     while (done < count) {
         unsigned start_posts = x->submissions;
@@ -546,6 +564,12 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                     g->generation = epoch >> 32;
                     g->pending = g->count;
                 }
+            } else if (stream && s->linear_cq) {
+                if (x->submissions == turn) {
+                    ++l->refill_limit_hits;
+                    break;
+                }
+                if (!id && issued > done) ++x->crossings;
             } else if (stream) {
                 chain_slot *slot = &l->chains[l->records[id].slot];
                 if (slot->pending) {
@@ -633,6 +657,15 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                 done += retire_group(l, step, cr[j].user_ctx, period, done, issued);
                 continue;
             }
+            if (s->linear_cq) {
+                if (done == issued || cr[j].user_ctx != expected) fail("linear_completion", step, done);
+                ++expected;
+                if (++done == next_period) {
+                    expected += ((uint64_t)MAX_SQ << 32) - period;
+                    next_period += period;
+                }
+                continue;
+            }
             uint64_t id;
             if (stream) {
                 id = stream_completion(l, cr[j].user_ctx, period);
@@ -645,6 +678,7 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
             x->reordered += id != done;
             ++done;
         }
+        if (stream && l->marks && done >= l->next_mark) bw16_mark(l, x, issued, done, count);
         if (n && l->clock.enabled) {
             sq_reap(&l->clock, received, issued - done, done, count);
             if (s->cqe_group) l->clock.group_tails += n;
@@ -677,6 +711,7 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
         }
         if (resume && done < count) {
             *resume = (cursor){.issued = issued, .epoch = epoch, .pos = pos, .base = base,
+                               .expected = expected, .next_period = next_period,
                                .boundary = boundary, .progress = progress, .progress_ns = progress_ns};
             x->completed = done;
             return;
@@ -806,6 +841,10 @@ static void start_pool(lane *lanes, pthread_barrier_t *gate, const shape *s, per
                     .span=end-first, .depth=s->depth/n, .cpu=-1};
         l->seen = malloc(l->span * s->burst);
         if (!l->seen) fail("allocate", 0, i);
+        if (s->progress) {
+            l->marks = calloc(BW16_MARKS + 1, sizeof(*l->marks));
+            if (!l->marks) fail("progress_alloc", 0, i);
+        }
         if (s->schedule) {
             unsigned width = s->cqe_group * s->chain;
             l->expected_cqes = s->burst * (width ? (l->span + width - 1) / width : l->span);
@@ -835,6 +874,7 @@ static void stop_pool(lane *lanes, unsigned n)
         if (pthread_barrier_destroy(lanes->gate)) fail("barrier_destroy", 0, 0);
     }
     for (unsigned i = 0; i < n; ++i) {
+        free(lanes[i].marks);
         free(lanes[i].records);
         free(lanes[i].chains);
         free(lanes[i].seen);
@@ -1231,6 +1271,7 @@ static void report_checks(const shape *s, checks verified)
     printf("\"exclusive\":%s,\"wqe_replay\":%s,\"db_group\":%u,\"cqe_group\":%u,\"order_group\":%u,\"per_wr_status\":%s,",
            s->exclusive ? "true" : "false", s->wqe_replay ? "true" : "false", s->db_group,
            s->cqe_group, s->order_group, s->cqe_group ? "false" : "true");
+    if (s->progress || s->linear_cq) printf("\"progress\":%u,\"linear_cq\":%u,", s->progress, s->linear_cq);
     printf("\"stream\":%u,\"issuers\":%u,", s->stream, s->issuers);
     printf("\"shared_jfc\":%u,\"send_jfc_owner\":[", s->shared_jfc);
     for (unsigned i = 0; i < s->jettys; ++i) printf("%s%u", i ? "," : "", sparse_send_jfc(i));
@@ -1453,6 +1494,7 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
         if (!peak || peak > s->refill_posts) fail("refill_limit", 0, peak);
         printf("\"peak_turn_posts\":%u,\"refill_limit_hits\":%" PRIu64 ",", peak, hits);
     }
+    if (s->progress) bw16_report(s, lanes);
     if (s->queue_stats) report_queue_stats(s, lanes);
     if (s->exclusive) printf("\"encode_ns\":%" PRIu64 ",", verified.encode_ns);
     printf("\"private_provider\":%s,\"wqe_stats\":", private_provider ? "true" : "false");
@@ -1481,8 +1523,8 @@ static void negotiate(int fd, shape s)
     snprintf(marker, sizeof(marker), "stream-%u-%u-%u-%02u-%02u-%u-%u-%u-%u-%04u", s.stream, s.issuers,
              s.exclusive, s.cqe_group, s.order_group, s.wqe_replay + s.sq_reuse, s.db_group, s.schedule, s.queue_stats, s.pack_rows);
     gate(fd, marker);
-    snprintf(marker, sizeof(marker), "banks-%02u-%u-%02u-%02u-%u", s.plan_banks, s.repeat_bank, s.source_offset,
-             s.refill_posts, s.shared_jfc);
+    snprintf(marker, sizeof(marker), "banks-%02u-%u-%02u-%02u-%u-%u-%u", s.plan_banks, s.repeat_bank, s.source_offset,
+             s.refill_posts, s.shared_jfc, s.progress, s.linear_cq);
     gate(fd, marker);
 }
 

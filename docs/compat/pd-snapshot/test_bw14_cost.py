@@ -1,8 +1,11 @@
 """The attribution must fail closed on an unpaired application, queue or physical configuration."""
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
@@ -39,6 +42,23 @@ def diagnostic(mode):
     return x, log
 
 
+def settled(mode="client", spin=True):
+    x, log = diagnostic(mode)
+    for i in range(9, 15):
+        enter, handoff, erase, after = (3, 6, 4, 3) if i == 14 else (1, 3, 3, 2)
+        total = enter + handoff + erase + after
+        spin_ns = 2 if spin else 0
+        log += (f"I 0 [URMA_NATIVE_READ_SETTLE] batch={i} chains=8 spins={2 if spin else 0} "
+                f"spin_hits={int(spin)} wait_calls=2 spin_ns={spin_ns} notify_return_ns={total} "
+                f"enter_ns={enter} handoff_ns={handoff} erase_ns={erase} after_ns={after}\n")
+        if i >= 13:
+            x["samples"][i-13]["native"].update(trace_chains=8, trace_wait_ready=4, trace_wait_pending=4,
+                                               trace_notify_to_return_ns=total, trace_pending_ns=6, wait_ns=6+total,
+                                               trace_group_wait_ns=10, trace_event_reap_ns=erase)
+    x.update(totals(x["samples"]))
+    return x, log
+
+
 def fixture():
     x = capture()
     x["config"].update(inline=True, cycle_windows=1, depth=16)
@@ -70,6 +90,58 @@ class Cost(unittest.TestCase):
             self.assertEqual(result["occupancy"]["first_batch"], 13)
             self.assertAlmostEqual(result["occupancy"]["mean_held_wr"], 770/60)
             self.assertEqual(result["occupancy"]["mean_cqe_pending_bounds_wr"], [1, 80/60])
+
+    def test_settle_is_chain_sum_not_wall(self):
+        for mode in ("client", "worker"):
+            x, log = settled(mode)
+            result = summarize_scope(x, log, require_settle=True)
+            detail = result["settle_chain_totals_not_wall"]
+            self.assertEqual(detail["chains"], 16)
+            self.assertEqual(detail["notify_return"]["total_ns"], 25)
+            self.assertEqual(detail["phases"]["handoff"]["fraction_of_notify_return"], 9/25)
+            self.assertEqual(detail["phases"]["erase"]["ns_per_chain"], 7/16)
+            self.assertEqual(detail["spin_hit_fraction"], .5)
+            self.assertEqual(detail["spin_fraction_of_group_wait"], .2)
+            self.assertEqual(detail["wait_calls_per_chain"], .25)
+            self.assertAlmostEqual(sum(r["mean_us"] for r in result["additive"].values()), .1)
+            self.assertEqual(result["worst_calls"][0]["settle_us_not_wall"]["handoff"], .003)
+        plain = summarize_scope(*settled(spin=False))
+        self.assertIsNone(plain["settle_chain_totals_not_wall"]["spin_hit_fraction"])
+
+    def test_require_settle_and_cross_checks(self):
+        data, log = settled()
+        tag = "[URMA_NATIVE_READ_SETTLE]"
+        last = log.splitlines()[-1]
+        for bad in (None, diagnostic("client")[1], log+last, log.replace(last, ""),
+                    log.replace("batch=9 chains=8", "batch=9 chains=9"),
+                    log.replace(tag, "[URMA_NATIVE_READ_SETTLE_INCOMPLETE]"),
+                    log.replace("spins=2", "spins=0"), log.replace("spin_hits=1", "spin_hits=3"),
+                    log.replace("spin_ns=2", "spin_ns=11"), log.replace("wait_calls=2", "wait_calls=8"),
+                    log.replace("enter_ns=1", "enter_ns=1.5"), log.replace("after_ns=2", "after_ns=1"),
+                    log.replace("erase_ns=3", "x=3"), log.replace("after_ns=3", "after_ns=3 after_ns=3")):
+            with self.assertRaises(ValueError):
+                summarize_scope(data, bad, require_settle=True)
+        for key in ("trace_event_reap_ns", "trace_notify_to_return_ns", "trace_chains",
+                    "trace_wait_pending", "trace_pending_ns"):
+            bad = deepcopy(data)
+            bad["samples"][1]["native"][key] += 1
+            bad.update(totals(bad["samples"]))
+            with self.assertRaisesRegex(ValueError, "SDK and settle"):
+                summarize_scope(bad, log)
+        with self.assertRaises(ValueError):
+            summarize_scope(data, log.replace(last, ""))
+
+    def test_settle_cli(self):
+        data, log = settled("worker")
+        with TemporaryDirectory() as tmp:
+            result, lines = Path(tmp)/"result", Path(tmp)/"issuer"
+            result.write_text(json.dumps(data))
+            lines.write_text(log)
+            run = [sys.executable, "-B", str(Path(__file__).with_name("bw14_scope.py")), str(result),
+                   "--issuer-log", str(lines), "--require-settle"]
+            report = json.loads(subprocess.check_output(run, timeout=30))
+            self.assertEqual(report["settle_chain_totals_not_wall"]["spins"], 4)
+            self.assertEqual(len(report["log_sha256"]), 64)
 
     def test_wrong_clock(self):
         x, log = diagnostic("client")

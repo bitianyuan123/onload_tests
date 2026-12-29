@@ -24,7 +24,9 @@ ps -L -p "$pid" -o tid,comm,psr,stat,pcpu,policy,pri > threads
 printf '%s\n' "$tid" > target-tid
 case "$mode" in
 threads)
-    "${PYTHON:-python3}" -B "$here/profile_threads.py" "$pid" "$seconds" > thread-deltas.json
+    file=thread-deltas.json
+    if [[ ${ROW_INTERVAL_MS:-0} != 0 ]]; then file=thread-deltas.jsonl; fi
+    "${PYTHON:-python3}" -B "$here/profile_threads.py" "$pid" "$seconds" --period-ms "${ROW_INTERVAL_MS:-0}" > "$file"
     ;;
 stat)
     perf stat -x, -o stat.csv -e "${ROW_EVENTS:-task-clock,cycles,instructions,context-switches,cpu-migrations,page-faults,cache-references,cache-misses}" "${target[@]}" -- sleep "$seconds"

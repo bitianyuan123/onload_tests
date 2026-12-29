@@ -59,6 +59,13 @@ def config(args, devices):
                   DS_NATIVE_READ_PIPELINE_SPIN_US=args.spin_us, DS_NATIVE_READ_ALIGN_ROWS=int(args.align_rows),
                   DS_NATIVE_READ_WR_METRICS=int(not args.no_wr_metrics), BW12_ROUTES=n, BW12_MODE=args.mode)
     issuer = args.role == ("D" if args.mode == "client" else "A")
+    wait = getattr(args, "wait_spin_us", 0)
+    check(0 <= wait <= 1000, "wait spin must be in [0,1000] us")
+    values.update(DS_NATIVE_READ_CHAIN_ROUTES=int(issuer and getattr(args,"chain_routes",False)),
+                  DS_NATIVE_READ_WAIT_SPIN_US=wait if issuer else 0,
+                  DS_NATIVE_READ_LAZY_WAKE=int(issuer and getattr(args,"lazy_wake",False)),
+                  DS_NATIVE_READ_WR_TEMPLATE=int(issuer and getattr(args,"wr_template",False)),
+                  DS_NATIVE_READ_ROW_SORT=int(args.role=="D" and getattr(args,"row_sort",False)))
     shards = getattr(args, "jfc_shards", 1)
     batch, spin = getattr(args, "poll_batch", 0), getattr(args, "poll_spin", 0)
     runs, stats = getattr(args, "cqe_runs", False), getattr(args, "poll_stats", False)
@@ -138,6 +145,9 @@ def main():
     a.add_argument("--poll-batch", type=int, default=0)
     a.add_argument("--poll-spin", type=int, choices=[0, 1, 2], default=0)
     a.add_argument("--poll-stats", action="store_true")
+    a.add_argument("--wait-spin-us", type=int, default=0)
+    for flag in ("chain-routes","row-sort","lazy-wake","wr-template"):
+        a.add_argument("--"+flag, action="store_true")
     a.add_argument("--cqe-runs", action="store_true")
     a.add_argument("--poll-cpus")
     a.add_argument("--issue-cpus")

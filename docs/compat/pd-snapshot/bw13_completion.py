@@ -19,7 +19,59 @@ def fields(line, tag):
     return values
 
 
-def audit(result, lines, shards, *, pinned=False, counters=False):
+BW16_FACTORS = ("CHAIN_ROUTES", "WAIT_SPIN_US", "ROW_SORT")
+
+
+def issuer_policy(result, configs, *, required=False, chain_routes=None, wait_spin_us=None):
+    """D settings only describe the issuer in direct mode. Keep older captures readable as a pair."""
+    settings = result["client_settings"]
+    new_fields = ("chain_routes", "wait_spin_us", "pid")
+    if not (required or chain_routes is not None or wait_spin_us is not None
+            or any(k in settings for k in BW16_FACTORS) or any(k in c for c in configs for k in new_fields)):
+        return {}
+    check(all(k in settings for k in BW16_FACTORS) and all(k in c for c in configs for k in new_fields),
+          "missing BW16 switches or old issuer binary")
+    versions = {tuple(c[k] for k in new_fields) for c in configs}
+    check(len(versions) == 1, "mixed issuer processes or completion policies")
+    routes, wait, pid = versions.pop()
+    check(routes in (0, 1) and 0 <= wait <= 1000 and pid > 0, "invalid issuer policy")
+    client = result["config"]["mode"] == "client"
+    client_pid = result.get("clock", {}).get("client_pid", 0)
+    check(client_pid > 0 and (pid == client_pid) == client, "issuer PID does not match Client/Worker role")
+    check((settings["CHAIN_ROUTES"], settings["WAIT_SPIN_US"]) == ((routes, wait) if client else (0, 0)),
+          "completion switches must be applied on the issuer only")
+    check((chain_routes is None or chain_routes == routes) and (wait_spin_us is None or wait_spin_us == wait),
+          "unexpected issuer policy")
+    return dict(chain_routes=routes, wait_spin_us=wait, issuer_pid=pid)
+
+
+def poll_geometry(result, configs, shards):
+    settings, cfg = result["client_settings"], result["config"]
+    r = cfg["exact_rails"]
+    keys = {(a, b) for a in range(r) for b in range(shards)}
+    check(keys == configs.keys() and len({c["cpu"] for c in configs.values()}) == r * shards,
+          "missing poller or shared poll CPU")
+    shape = {(c["batch_override"], c["spin"], c["spin_us"], c["ordered"], c["stats"], c["cqe_runs"])
+             for c in configs.values()}
+    check(len(shape) == 1, "mixed poller settings")
+    batch, spin, spin_us, ordered, stats, runs = shape.pop()
+    if cfg["mode"] == "client":
+        check(runs == settings["CQE_RUNS"] and stats == int(settings["URMA_POLL_STATS"])
+              and ordered == settings.get("ORDERED", 0), "D completion switches do not match issuer")
+        check(batch == int(settings["URMA_POLL_BATCH"]) and spin == int(settings["URMA_POLL_SPIN"])
+              and spin_us == int(settings.get("URMA_POLL_SPIN_US", 32)), "D settings do not match issuer")
+    return dict(poll_batch_override=batch, spin=spin, spin_us=spin_us, ordered=ordered, stats=stats, cqe_runs=runs)
+
+
+def add_poller(configs, line, shards):
+    c = fields(line, "[URMA_POLL_CONFIG]")
+    key = c["rail"], c["shard"]
+    check(c["shards"] == shards and c["cpu"] >= 0 and c["pin_ok"] == 1 and key not in configs,
+          "unverified or repeated JFC poller")
+    configs[key] = c
+
+
+def audit(result, lines, shards, *, pinned=False, counters=False, chain_routes=None, wait_spin_us=None):
     cfg, settings = result["config"], result["client_settings"]
     r, j, pipe = cfg["exact_rails"], settings["JETTIES"], settings["SQ_PIPELINE"]
     check(result["status"] == "pass" and cfg["traced"] and settings["QUEUE_STATS"]
@@ -37,11 +89,7 @@ def audit(result, lines, shards, *, pinned=False, counters=False):
         check("[URMA_NATIVE_READ_QUEUE_INCOMPLETE]" not in line and "[URMA_POLL_ERROR]" not in line,
               "incomplete capture or failed poll")
         if "[URMA_POLL_CONFIG]" in line:
-            c = fields(line, "[URMA_POLL_CONFIG]")
-            key = c["rail"], c["shard"]
-            check(c["shards"] == shards and c["cpu"] >= 0 and c["pin_ok"] == 1 and key not in configs,
-                  "unverified or repeated JFC poller")
-            configs[key] = c
+            add_poller(configs, line, shards)
         elif "[URMA_POLL_TOTAL]" in line:
             totals.append(line)
         elif "[URMA_NATIVE_READ_QUEUE]" in line:
@@ -50,18 +98,10 @@ def audit(result, lines, shards, *, pinned=False, counters=False):
             extra.append(line)
         elif "[URMA_NATIVE_READ_ROUTES]" in line:
             extra.append(line)
-    keys = {(a, b) for a in range(r) for b in range(shards)}
-    check(keys == configs.keys() and len({c["cpu"] for c in configs.values()}) == r * shards,
-          "missing poller or shared poll CPU")
-    shape = {(c["batch_override"], c["spin"], c["spin_us"], c["ordered"], c["stats"], c["cqe_runs"]) for c in configs.values()}
-    check(len(shape) == 1, "mixed poller settings")
-    batch, spin, spin_us, ordered, stats, runs = shape.pop()
-    check(not counters or stats, "poll statistics were disabled")
-    if cfg["mode"] == "client":
-        check(runs == settings["CQE_RUNS"] and stats == int(settings["URMA_POLL_STATS"]),
-              "D completion switches do not match issuer")
-        check(batch == int(settings["URMA_POLL_BATCH"]) and spin == int(settings["URMA_POLL_SPIN"]),
-              "D settings do not match issuer")
+    keys = set(configs)
+    shape = poll_geometry(result, configs, shards)
+    policy = issuer_policy(result, configs.values(), chain_routes=chain_routes, wait_spin_us=wait_spin_us)
+    check(not counters or shape["stats"], "poll statistics were disabled")
     warm = cfg["warmup"]
     n = cfg["windows"]
     check(len(result["samples"]) == n and n > 0 and len(batches) == warm+n
@@ -90,7 +130,7 @@ def audit(result, lines, shards, *, pinned=False, counters=False):
             wrs[key] += q["wrs"]
             posts[key] += q["posts"]
     out = dict(contexts=r, jetties_per_context=j, shards_per_context=shards, windows=n,
-               poll_batch_override=batch, spin=spin, spin_us=spin_us, ordered=ordered, cqe_runs=runs,
+               **shape, **policy,
                timed_wrs=wrs, timed_posts=posts, max_min_wr_ratio=max(wrs.values())/min(wrs.values()))
     bounds = result["client_counter_bounds"]
     before, after = bounds["before"], bounds["after"]
@@ -114,7 +154,7 @@ def audit(result, lines, shards, *, pinned=False, counters=False):
               "mismatched JFC totals")
         for entry in report["rails"].values():
             d = entry["delta"]
-            check((runs or not d["run_cqes"]) and d["cqes"] > 0 and 0 <= d["run_cqes"] <= d["cqes"], "no usable poll interval")
+            check((shape["cqe_runs"] or not d["run_cqes"]) and d["cqes"] > 0 and 0 <= d["run_cqes"] <= d["cqes"], "no usable poll interval")
             entry.update(run_fraction=d["run_cqes"]/d["cqes"],
                          active_poll_ns_per_cr=d["active_poll_ns"]/d["cqes"],
                          dispatch_ns_per_cr=d["dispatch_ns"]/d["cqes"])
@@ -129,6 +169,8 @@ if __name__ == "__main__":
     p.add_argument("--shards", required=True, type=int)
     p.add_argument("--pinned", action="store_true")
     p.add_argument("--counters", action="store_true")
+    p.add_argument("--chain-routes", type=int, choices=(0, 1), help="expected on the issuing process")
+    p.add_argument("--wait-spin-us", type=int, help="expected on the issuing process")
     args = p.parse_args()
     digest = sha256()
 
@@ -138,6 +180,7 @@ if __name__ == "__main__":
                 digest.update(line)
                 yield line.decode(errors="replace")
     data = args.result.read_bytes()
-    summary = audit(json.loads(data), lines(), args.shards, pinned=args.pinned, counters=args.counters)
+    summary = audit(json.loads(data), lines(), args.shards, pinned=args.pinned, counters=args.counters,
+                    chain_routes=args.chain_routes, wait_spin_us=args.wait_spin_us)
     print(json.dumps(summary | dict(log_sha256=digest.hexdigest(), result_sha256=sha256(data).hexdigest()),
                      allow_nan=False))

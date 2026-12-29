@@ -69,6 +69,41 @@ class CounterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bc.counters(bad,bc.labels("nl"))
 
+    def test_explicit_selector_subset(self):
+        up = bc.parse_ubctl(UB)
+        key = "1/1/4"
+        self.assertEqual(bc.port_options(up, "nl", False)[key][3], "0")
+        self.assertEqual(bc.port_options(up, "nl", False, "die")[key][3], "1")
+        for selected in ([], [key,key], ["0/1/6"], ["0/0/4"], ["-1"]):
+            with self.assertRaises(ValueError):
+                bc.port_options(up, "nl", False, "die", selected)
+        a,b = report("A"), report("B")
+        for doc in (a, b):
+            doc.update(schema=2, up_ports={k:up[k] for k in bc.active(up)}, ubctl_d="die", full_nl=True,
+                       port_options=bc.port_options(up, "nl", True, "die", [key]))
+            for snap in doc["snapshots"]:
+                del snap["0/1/4"]
+        result = bc.compare(a,b)
+        self.assertEqual(result["coverage"]["A"],dict(selected=[key],excluded=["0/1/4"],scope="partial",ubctl_d="die"))
+        self.assertEqual(result["observed"]["B"][key]["tx_ctph"],[460,480])
+        self.assertEqual(result["counts"],{})
+        self.assertEqual(set(bc.compare(a,b,links={key:key})["counts"]),{key+"="+key})
+        b["ubctl_d"]="controller"
+        with self.assertRaises(ValueError):
+            bc.compare(a,b)
+
+    def test_issued_wr_denominator(self):
+        flow = dict(wrs=536870912,completed=536870912,steps=65536,warmup_steps=4,postflight_steps=1)
+        self.assertEqual(bc.posted_wrs([flow])["full"],536911872)
+        self.assertEqual(bc.posted_wrs([flow|dict(bank_validation_steps=2)])["full"],536928256)
+        resident = dict(wrs=4194304,completed=4194304,steps=128,warmup_steps=4,postflight_steps=4)
+        totals = bc.posted_wrs([resident]*4)
+        self.assertEqual(totals,dict(timed=16777216, warmup=524288, postflight=524288,
+                                     bank_validation=0, full=17825792))
+        for bad in (dict(steps=0),dict(steps=7),dict(warmup_steps=-1),dict(completed=1)):
+            with self.assertRaises(ValueError):
+                bc.posted_wrs([flow|bad])
+
     def test_custom_labels(self):
         layout=dict(tx_pkt="data_pkt(TX)",rx_pkt="data_pkt(RX)",tx_flit="f_tx",rx_flit="f_rx")
         values=bc.counters("data_pkt(TX): 12\ndata_pkt(RX): 100\nf_tx=0x15\nf_rx=22\n",bc.labels("dl",layout))
@@ -147,6 +182,11 @@ class CounterTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as out:
                 bc.main(args+["--inventory",str(local),"--","false"])
             self.assertEqual(json.loads(out.getvalue())["status"],"preview")
+            with redirect_stdout(io.StringIO()) as out:
+                bc.main(args+["--inventory",str(local),"--ubctl-d","die","--ports","1/1/4","--","false"])
+            preview = json.loads(out.getvalue())
+            self.assertEqual(preview["coverage"]["scope"],"partial")
+            self.assertEqual(preview["port_options"]["1/1/4"][3],"1")
             with self.assertRaises(ValueError):
                 bc.main(args+["--run","--","false"])
             run.assert_not_called()
@@ -175,12 +215,16 @@ class CounterTests(unittest.TestCase):
             """)
             for side in ("A","B"):
                 summary=dict(config=cfg,shape_sha256=bc.digest(cfg),issuer=side=="A",status="local_complete",
-                             flows=1,side=side,results=[dict(final_verified=True,backend="urma",trial=42)])
+                             flows=1,side=side,results=[dict(final_verified=True,backend="urma",trial=42,
+                                                            wrs=128,completed=128,steps=8,warmup_steps=4,postflight_steps=1)])
                 bc.main(["capture","--side",side,"--session","e","--trial","42","--idle",".1","--module","nl",
                          "--semantics","clear","--out",str(root/side),"--run","--exclusive-counters",
                          "--perf",str(perf),"--ubctl",str(ub),"--raw-root",str(root),"--",sys.executable,
                          "-c",emit,str(root/("t42-"+side)),json.dumps(summary)])
             response=bc.compare(*[json.loads((root/s).read_text()) for s in ("A","B")])
+            self.assertEqual(response["posted_wrs"]["full"],208)
+            self.assertEqual(response["coverage"]["A"]["scope"],"all")
+            self.assertEqual(set(response["counts"]),{"all"})
             self.assertEqual(response["ummu"]["A"]["status"],"contained")
             self.assertEqual(response["ummu"]["B"]["status"],"clock_bound_required")
 

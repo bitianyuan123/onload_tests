@@ -45,7 +45,7 @@ def coverage(raw, min_time, min_share):
     agg = raw["aggregate"]
     facts = {
         "replay":bool(cfg.replay),
-        "unprofiled":not (cfg.trace or cfg.provider_perf or cfg.perf != "off" or getattr(cfg, "queue_stats", False)),
+        "unprofiled":not (cfg.trace or cfg.provider_perf or cfg.perf != "off" or getattr(cfg, "queue_stats", False) or getattr(cfg, "progress", False)),
         "long_enough":agg["series_ns"] >= min_time * 1000000,
         "busy":agg["duty"] >= min_share,
         "flows":agg["all_active_series_fraction"] >= min_share,

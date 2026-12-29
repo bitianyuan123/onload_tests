@@ -197,10 +197,11 @@ def reserve(ds, p):
 
 
 def verify_release(ds, wheel):
-    cache = (ds / "build/CMakeCache.txt").read_text()
-    flags = dict(re.findall(r"^(\w+):BOOL=(.*)$", cache, re.M))
+    cache = (ds / "build/CMakeCache.txt").read_bytes()
     for name in ("BUILD_WITH_URMA", "BUILD_PIPLN_H2D", "BUILD_PYTHON_API"):
-        check(flags.get(name, "").lower() in ("1", "on", "true"), "inactive build flag " + name)
+        values = re.findall(rb"^" + name.encode("ascii") + rb":BOOL=([^\n]*)$", cache, re.M)
+        check(len(values) == 1 and values[0].rstrip(b"\r").lower() in (b"1", b"on", b"true"),
+              "inactive or ambiguous build flag " + name)
     required = {"datasystem_worker", "lib/libdatasystem.so", "lib/libdatasystem_worker.so", "lib/libds_client_py.so"}
     with zipfile.ZipFile(wheel) as package:
         for item in required:

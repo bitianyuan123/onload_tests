@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from math import ceil
 from pathlib import Path
+import re
 
 from bw5_native import check
 from bw10_queues import parse
@@ -13,6 +14,7 @@ from compare_bandwidth import replay_input, summarize
 
 PHASES = "setup plan validate launch run report".split()
 QUEUE = "submit_span cq_drain return".split()
+SETTLE = "enter handoff erase after".split()
 UNIONS = "prepare event post provider wait reap busy overlap".split()
 CLIENT = "build admit capacity proxy_rpc proxy_map direct_lookup direct_alloc direct_execute finish".split()
 CPU = ("post_cpu", "wait_cpu", "post_call", "event_build", "event_index", "event_reap", "credit_wait", "prepare")
@@ -39,20 +41,67 @@ def verify_scope(s, window):
           and sum(unions) >= s["busy_union_ns"], "invalid phase overlap")
 
 
-def queue_windows(data, log):
+def verify_settle(row, scope, native=None):
+    keys = {"batch", "chains", "spins", "spin_hits", "wait_calls", "spin_ns", "notify_return_ns"}
+    check(row.keys() == keys | {k+"_ns" for k in SETTLE} and min(row.values()) >= 0,
+          "partial or malformed settlement")
+    chains = row["chains"]
+    check(chains == scope["posts"] > 0 and row["spin_hits"] <= row["spins"] <= chains
+          and row["spin_hits"] + row["wait_calls"] <= chains and (row["spins"] or not row["spin_ns"]),
+          "invalid settle chain counts")
+    check(sum(row[k+"_ns"] for k in SETTLE) == row["notify_return_ns"] <= chains*scope["queue_ns"]
+          and scope["reap_union_ns"] <= row["erase_ns"] <= chains*scope["reap_union_ns"]
+          and max(row["spin_ns"], row["handoff_ns"]) <= chains*scope["wait_union_ns"],
+          "broken settle timings")
+    if native is not None:
+        check(native.get("trace_chains") == chains == native.get("trace_wait_ready",0) + native.get("trace_wait_pending",0)
+              and row["notify_return_ns"] == native.get("trace_notify_to_return_ns",0)
+              and row["notify_return_ns"] + native.get("trace_pending_ns",0) == native.get("wait_ns",0)
+              and row["erase_ns"] == native.get("trace_event_reap_ns",0)
+              and row["spin_ns"] <= native.get("trace_group_wait_ns",0),
+              "SDK and settle trace disagree")
+
+
+def settle_totals(scopes, samples):
+    rows = [scope["settle"] for scope in scopes]
+    counts = {k:sum(row[k] for row in rows) for k in ("chains","spins","spin_hits","wait_calls")}
+    ready = sum(row["notify_return_ns"] for row in rows)
+    wait = sum(sample["native"].get("trace_group_wait_ns",0) for sample in samples)
+    spin = sum(row["spin_ns"] for row in rows)
+
+    def times(key):
+        values = [row[key+"_ns"] for row in rows]
+        return dict(distribution(values), total_ns=sum(values), ns_per_chain=sum(values)/counts["chains"])
+
+    phases = {k:times(k) for k in SETTLE}
+    for phase in phases.values():
+        phase["fraction_of_notify_return"] = phase["total_ns"]/ready if ready else None
+    return dict(**counts, notify_return=times("notify_return"), phases=phases,
+                spin=times("spin"), spin_fraction_of_group_wait=spin/wait if wait else None,
+                spin_hit_fraction=counts["spin_hits"]/counts["spins"] if counts["spins"] else None,
+                wait_calls_per_chain=counts["wait_calls"]/counts["chains"])
+
+
+def queue_windows(data, log, require_settle=False):
     cfg = data["config"]
     check(cfg["traced"] == 1, "queue log needs a traced SDK run")
-    by_seq, scopes = defaultdict(list), {}
+    by_seq, scopes, settles = defaultdict(list), {}, {}
     for line in log.splitlines():
         check(not any(f"[URMA_{tag}]" in line for tag in
-                      ("NATIVE_READ_QUEUE_INCOMPLETE", "NATIVE_READ_SCOPE_INCOMPLETE", "POLL_ERROR")),
+                      ("NATIVE_READ_QUEUE_INCOMPLETE", "NATIVE_READ_SCOPE_INCOMPLETE",
+                       "NATIVE_READ_SETTLE_INCOMPLETE", "POLL_ERROR")),
               "poll error or incomplete diagnostic trace")
-        for tag in ("[URMA_NATIVE_READ_QUEUE]", "[URMA_NATIVE_READ_SCOPE]"):
+        for tag in ("[URMA_NATIVE_READ_QUEUE]", "[URMA_NATIVE_READ_SCOPE]", "[URMA_NATIVE_READ_SETTLE]"):
             if tag not in line:
                 continue
             item = fields(line, tag)
+            check("batch" in item, "missing issuer batch number")
             key = item["batch"]
-            if tag.endswith("QUEUE]"):
+            if tag.endswith("SETTLE]"):
+                check(key not in settles and re.fullmatch(r"(?:\s+[a-z_]+=[0-9]+)+\s*", line.partition(tag)[2]),
+                      "malformed or duplicate settlement")
+                settles[key] = item
+            elif tag.endswith("QUEUE]"):
                 by_seq[key].append((item, line))
             else:
                 check(key not in scopes, "duplicate issuer scope")
@@ -63,6 +112,8 @@ def queue_windows(data, log):
           "need a dedicated issuer log with all warmup and timed batches")
     if scopes or data["client_settings"].get("SCOPE"):
         check(set(ids) == scopes.keys(), "unpaired issuer scope")
+    if require_settle or settles:
+        check(set(ids) == settles.keys() == scopes.keys(), "unpaired issuer settlement")
     out, held, low, high, gap, lanes_ns = [], 0, 0, 0, 0, 0
     for idx, key in enumerate(ids):
         pairs = by_seq[key]
@@ -74,6 +125,9 @@ def queue_windows(data, log):
         if s:
             check((s["wrs"], s["posts"]) == (wrs, posts), "issuer queue count mismatch")
             verify_scope(s, window)
+            if settles:
+                verify_settle(settles[key], s, None if idx < warm else data["samples"][idx-warm]["native"])
+                s["settle"] = settles[key]
         if idx < warm:
             continue
         m = data["samples"][idx-warm]["native"]
@@ -145,7 +199,7 @@ def breakdown(sample, cfg, scope):
     return stages, nested
 
 
-def summarize_scope(data, log=None):
+def summarize_scope(data, log=None, require_settle=False):
     cfg, samples = data["config"], data["samples"]
     check(data["status"] == "pass" and cfg["transport"] == "read" and cfg["mode"] in ("client", "worker")
           and data.get("processes", 1) == 1 and cfg["burst"] == cfg["submitters"] == 1
@@ -153,8 +207,8 @@ def summarize_scope(data, log=None):
     replay_input(data)
     summarize(data, {})
     settings = data["client_settings"]
-    check(not settings.get("SCOPE") or log is not None, "scope requires dedicated issuer log")
-    scopes, occupancy = queue_windows(data, log) if log is not None else ([None]*len(samples), None)
+    check(log is not None or not (settings.get("SCOPE") or require_settle), "scope requires dedicated issuer log")
+    scopes, occupancy = queue_windows(data, log, require_settle) if log is not None else ([None]*len(samples), None)
     stages, nested = defaultdict(list), defaultdict(list)
     for sample, scope in zip(samples, scopes, strict=True):
         check(not settings.get("PROFILE") or "client_total_ns" in sample["native"], "missing client profile")
@@ -197,6 +251,11 @@ def summarize_scope(data, log=None):
                                   additive_us={k:v[i]/1000 for k,v in stages.items()},
                                   nested_us={k:v[i]/1000 for k,v in nested.items()})
                              for i in sorted(range(len(calls)),key=calls.__getitem__,reverse=True)[:5]]
+    if scopes[0] and "settle" in scopes[0]:
+        result["settle_chain_totals_not_wall"] = settle_totals(scopes, samples)
+        for item in result["worst_calls"]:
+            row = scopes[item["window_zero_based"]]["settle"]
+            item["settle_us_not_wall"] = {k:row[k+"_ns"]/1000 for k in SETTLE}
     result["thread_totals_us_per_call_not_wall"] = {}
     for name in CPU:
         key = "trace_"+name+"_ns"
@@ -209,10 +268,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result", type=Path)
     parser.add_argument("--issuer-log", type=Path)
+    parser.add_argument("--require-settle", action="store_true", help="require BW16 SETTLE for every issuer batch")
     args = parser.parse_args()
     inputs = args.result.read_bytes()
     log = args.issuer_log.read_bytes() if args.issuer_log else None
-    out = summarize_scope(json.loads(inputs), None if log is None else log.decode(errors="replace"))
+    out = summarize_scope(json.loads(inputs), None if log is None else log.decode(errors="replace"), args.require_settle)
     out["input_sha256"] = sha256(inputs).hexdigest()
     if log is not None:
         out["log_sha256"] = sha256(log).hexdigest()

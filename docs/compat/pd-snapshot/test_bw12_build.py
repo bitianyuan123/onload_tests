@@ -118,6 +118,17 @@ fi
                     self.assertEqual(report["compiled"], ["brpc"])
                     self.assertTrue(Path(report["wheel"]).is_file())
                     self.assertEqual(report["wheel_sha256"], sha256((ds / "fixture.zip").read_bytes()).hexdigest())
+            flags = ds / "build/CMakeCache.txt"
+            cache_data = flags.read_bytes()
+            wheel = Path(report["wheel"])
+            flags.write_bytes(b"CURL_VERSION:STRING=\xff\xfe\n" + cache_data.replace(b"\n", b"\r\n"))
+            self.assertEqual(b.verify_release(ds,wheel), report["wheel_sha256"])
+            for invalid in (cache_data.replace(b"=on", b"=on\xff"),
+                            cache_data + b"BUILD_WITH_URMA:BOOL=on\n",
+                            cache_data.replace(b"BUILD_WITH_URMA:BOOL=on", b"")):
+                flags.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    b.verify_release(ds,wheel)
             self.assertEqual((ds / "build.sh").read_text(), driver)
             self.assertEqual((scripts / "build_cmake.sh").read_text(), helper)
             self.assertEqual(len(list((ds / "output").glob("*/*.whl"))), 2)

@@ -86,7 +86,7 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
-    unset HS_SQ_REUSE HS_FAKE_JFS
+    unset HS_SQ_REUSE HS_FAKE_JFS HS_PROGRESS HS_LINEAR_CQ
     unset HS_SHARED_JFC HS_PLAN_BANKS HS_REPEAT_BANK HS_SOURCE_OFFSET HS_REFILL_POSTS
     unset HS_SCHEDULE HS_QUEUE_STATS HS_PACK_ROWS HS_SCHEDULE_AUDIT
     unset HS_BW8_EXCLUSIVE HS_BW8_PROVIDER_SO HS_CQE_GROUP HS_ORDER_GROUP HS_DB_GROUP HS_WQE_REPLAY
@@ -203,6 +203,7 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread "$here/urma_sparse_peer_test.c" -ldl -o "$out/sparse_peer_test"
     HS_BW13_TEST_BIN="$out/sparse_test" HS_BW13_PEER_BIN="$out/sparse_peer_test" python3 -B "$here/test_bw13_jfc.py" Mock
     HS_BW10_TEST_BIN="$out/sparse_test" HS_BW13_PEER_BIN="$out/sparse_peer_test" python3 -B "$here/test_bw15_sq.py"
+    HS_BW10_TEST_BIN="$out/sparse_test" HS_BW13_PEER_BIN="$out/sparse_peer_test" python3 -B "$here/test_bw16_raw.py"
     (
         export HS_PLAN_BANKS=3 HS_REPLAY=1 HS_REUSE=1 HS_STREAM=1 HS_JETTYS=2 HS_ISSUERS=1
         export HS_STEPS=8 HS_QUEUE_STATS=1 HS_SOURCE_OFFSET=60 HS_CHAIN=32

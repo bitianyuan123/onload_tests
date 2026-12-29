@@ -18,7 +18,9 @@ from bw14_scope import distribution, summarize_scope
 
 HERE = Path(__file__).resolve().parent
 # SQ, submitters, WR/chain, global outstanding WR budget, JFS
-CASES = {"base": (1, 1, 32, 512, 4096), "long": (1, 1, 128, 512, 4096),
+CASES = {"q2": (2, 2, 128, 512, 4096), "q4": (4, 4, 128, 1024, 4096),
+         "q4d384": (4, 4, 128, 1536, 4096), "q8": (8, 4, 128, 2048, 4096),
+         "base": (1, 1, 32, 512, 4096), "long": (1, 1, 128, 512, 4096),
          "deep": (1, 1, 128, 2048, 4096), "j4": (4, 1, 128, 2048, 4096),
          "j8": (8, 1, 128, 2048, 4096), "p1t": (4, 2, 128, 2048, 4096)}
 
@@ -37,6 +39,10 @@ def command(a, env):
                     "--jfc-shards", j, "--poll-cpus", a.poll_cpus]
         if t > 1 and issuer:
             cmd.extend(["--issue-cpus", a.issue_cpus])
+        for key in ("row_sort","chain_routes","lazy_wake","wr_template","cqe_runs"):
+            if getattr(a,key,False):
+                cmd.append("--"+key.replace("_","-"))
+        cmd.extend(["--wait-spin-us", getattr(a,"wait_spin_us",0)])
         if a.diag:
             cmd.extend(["--trace", "--poll-stats"])
         return list(map(str,cmd))
@@ -127,7 +133,7 @@ def check_pair(raw, block, log):
                   and f["bound"] == f["multi_path"] == f["rm"] == 1
                   and f["err_timeout"] == f["ordered"] == f["lock_free"] == 0 for f in sq)
           and all(f["shards"] == j and f["batch_override"] == 64 and f["pin_ok"] == 1
-                  and f["rail"] == 0 and f["spin"] == 2 and f["stats"] == f["cqe_runs"] == 0 for f in polls),
+                  and f["rail"] == 0 and f["spin"] == 2 and f["stats"] == 0 and f["cqe_runs"] == s.get("CQE_RUNS",0) for f in polls),
           "confirm actual JFS/JFC/priority, poll CPU binding and batch in the isolated issuer startup log")
     return order_tag(c)
 
@@ -200,6 +206,9 @@ def main():
             q.add_argument("--poll-cpus", required=True)
             q.add_argument("--issue-cpus", default="")
             q.add_argument("--diag", action="store_true")
+            q.add_argument("--wait-spin-us",type=int,default=0)
+            for name in ("row-sort","chain-routes","lazy-wake","wr-template","cqe-runs"):
+                q.add_argument("--"+name,action="store_true")
             continue
         q.add_argument("shape", choices=("small","medium","large"))
         q.add_argument("--windows", type=int, default=64)

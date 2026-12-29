@@ -68,6 +68,8 @@ def arguments(argv=None):
     p.add_argument("--repeat-bank", action="store_true")
     p.add_argument("--source-offset", type=int, default=0)
     p.add_argument("--refill-posts", type=int, default=0)
+    p.add_argument("--progress", action="store_true")
+    p.add_argument("--linear-cq", action="store_true")
     p.add_argument("--pack-rows", type=int, default=0)
     p.add_argument("--source-slots", type=int, default=0)
     p.add_argument("--replay", action="store_true", help="reuse one plan, verify before/after only")
@@ -161,6 +163,10 @@ def sq_period(rows, jettys, burst, group):
 
 def experiment(args):
     enabled = getattr(args, "exclusive", False)
+    if getattr(args,"linear_cq",False) or getattr(args,"progress",False):
+        check(enabled and args.stream and getattr(args,"schedule","base") == "base" and args.rows % (args.jettys*args.chain) == 0
+              and args.depth <= args.rows*args.burst, "ring diagnostics require equal streams and safe credits")
+        check(not getattr(args,"linear_cq",False) or args.order_group, "linear CQ requires explicitly ordered completions")
     check(enabled or (not any(getattr(args, name, 0) for name in
           ("private_provider", "wqe_replay", "order_group", "cqe_group"))
           and getattr(args, "db_group", 1) == 1), "BW8 options require --exclusive")
@@ -375,6 +381,7 @@ def prepare(args, cfg):
                 env.update(SCHEDULE=("base", "aiv", "pull").index(args.schedule),
                            QUEUE_STATS=int(args.queue_stats))
             if args.exclusive:
+                env.update(LINEAR_CQ=int(args.linear_cq), PROGRESS=int(args.progress))
                 env.update(BW8_EXCLUSIVE=1, WQE_REPLAY=int(args.wqe_replay), ORDER_GROUP=args.order_group,
                            CQE_GROUP=args.cqe_group, DB_GROUP=args.db_group,
                            SQ_REUSE=SQ_REUSE.get(getattr(args,"sq_reuse",None),0))
@@ -426,6 +433,9 @@ def signature(args):
         keys.append("placement")
     if getattr(args,"source_order","input") != "input":
         keys.append("source_order")
+    for key in ("progress","linear_cq"):
+        if getattr(args,key,False):
+            keys.append(key)
     if getattr(args,"exclusive",False):
         keys += ["exclusive","private_provider","wqe_replay","order_group","cqe_group","db_group"]
         if getattr(args,"sq_reuse",None) is not None:
@@ -493,6 +503,13 @@ def verify_banks(r, args):
 
 def verification(r, args):
     verify_banks(r, args)
+    for key in ("progress","linear_cq"):
+        check(r.get(key,0) == int(getattr(args,key,False)), "mismatched ring option: "+key)
+    if "wrs" in r and r.get("progress"):
+        from bw16_progress import validate
+        validate(r, args.jettys, args.rows*args.burst*args.steps, args.depth, args.issuers)
+    else:
+        check("milestones" not in r, "unexpected progress instrumentation")
     shared = getattr(args, "shared_jfc", False)
     check(r.get("shared_jfc", 0) == shared, "unexpected send JFC policy")
     if shared or "send_jfc_owner" in r:

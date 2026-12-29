@@ -23,6 +23,10 @@ def parser():
     p.add_argument("--placement", choices=("first-touch", "bind"), default="first-touch")
     p.add_argument("--size", type=int, choices=(584,656), default=584)
     p.add_argument("--queues", type=int, choices=(1,2,4,8), default=4)
+    p.add_argument("--burst", type=int, choices=(2,4), help="stream plan repetitions per step")
+    p.add_argument("--stock-ring", action="store_true", help="ordinary system ring without exclusive policy")
+    p.add_argument("--progress", action="store_true", help="sample each SQ during a long ring trial")
+    p.add_argument("--linear-cq", action="store_true", help="check exact ordered WR IDs without a slot table")
     for key in ("threads", "db-group"):
         p.add_argument("--"+key, type=int, choices=(1,2,4,8), default=1 if key=="db-group" else None)
     p.add_argument("--chain", type=int, choices=(16,32,64,128,256))
@@ -52,20 +56,27 @@ def geometry(a):
     check(a.rows > 0 and a.rows % (n*j*chain) == 0, "assign whole posts to every SQ")
     span = a.rows//(n*j)
     stream = a.mode == "stream"
+    check(not a.stock_ring or (a.engine=="system" and stream and a.schedule=="ring" and a.notify=="plain"
+          and a.db_group==1 and not a.progress), "stock ring requires an unmodified system stream")
+    check(stream or a.burst is None, "burst override is for streams")
+    burst = (a.burst or 4) if stream else 1
+    check(not a.progress or (a.schedule=="ring" and stream), "progress requires continuous ring")
+    check(not a.linear_cq or (a.schedule=="ring" and stream and a.notify=="each"),
+          "linear retirement requires ordered all-signaled ring")
     budget = a.depth if a.depth is not None else (4096 if pull else 2048)
     check(budget > 0 and budget % j == 0, "split the WR budget evenly")
     depth = min(budget//j, span) if not stream else budget//j
-    check(not stream or depth <= span, "increase --rows to cover the requested stream depth")
+    check(not stream or depth <= span*(burst if a.schedule=="ring" else 1), "increase --rows to cover the requested stream depth")
     check(chain <= depth <= a.jfs <= a.jfc and (not aiv or depth < a.jfs), "inconsistent SQ/JFC capacity")
     check(a.jfs % chain == 0 and 1 <= a.jfs_sge <= 13 and 1 <= a.jfr <= 32768
           and not a.jfr & (a.jfr-1) and 1 <= a.poll <= 64, "resource configuration")
-    check(span*j*(4 if stream else 1) <= a.slots, "insufficient source footprint")
+    check(span*j*burst <= a.slots, "insufficient source footprint")
     check(0 < a.seed < 2**32 and a.slots > 0 and not a.slots & (a.slots-1), "source geometry")
     check(a.workers=="single" or n>1, "split requires multiple contexts")
     check(not a.repeat_bank or (a.plan_banks or 0)>1, "repeat-bank requires multiple banks")
     if a.plan_banks is not None:
         check(1 <= a.plan_banks <= 64 and a.engine in ("system","private") and a.mode!="checked"
-              and span*j*(4 if stream else 1)*a.plan_banks <= a.slots, "rotating bank footprint or replay mode")
+              and span*j*burst*a.plan_banks <= a.slots, "rotating bank footprint or replay mode")
     scheduled = aiv or pull
     check(not scheduled or (a.notify != "plain" and a.db_group == 1), "schedulers require ordered groups and one post per submit")
     check(not a.shared_jfc or (scheduled and a.engine=="system" and t < j), "shared send JFC requires stock scheduler and T<J")
@@ -87,13 +98,13 @@ def geometry(a):
     check(span % (chain*a.db_group) == 0 and chain*a.db_group <= depth, "incomplete submit")
     if a.engine in RESIDENT:
         check(a.notify=="tail", "resident SQ requires --notify tail")
-        sq_period(a.rows//n, j, 4 if stream else 1, group)
-    return dict(contexts=n, sqs=n*j, plan_period_per_sq=span*(4 if stream else 1), issuers=n*t,
+        sq_period(a.rows//n, j, burst, group)
+    return dict(contexts=n, sqs=n*j, plan_period_per_sq=span*burst, issuers=n*t,
                 chain=chain, group_wr=group, requested_budget_per_context=budget,
                 budget_per_sq=depth, total_budget=n*j*depth, rows=a.rows, payload_bytes=a.rows*a.size,
                 logical_posts=a.rows//chain, submits=a.rows//(chain*a.db_group),
                 success_cqes=a.rows//group if a.notify=="tail" else a.rows,
-                burst=4 if stream else 1)
+                burst=burst)
 
 
 def options(a, env):
@@ -106,6 +117,11 @@ def options(a, env):
             "--chain",g["chain"],"--steps",steps,"--bytes",a.size,"--poll",a.poll,
             "--seed",a.seed,"--source-slots",a.slots,"--jfs",a.jfs,"--jfc",a.jfc,
             "--jfr",a.jfr,"--jfs-sge",a.jfs_sge,"--placement",a.placement]
+    opts.extend(["--burst",g["burst"]])
+    if a.progress:
+        opts.append("--progress")
+    if a.linear_cq:
+        opts.append("--linear-cq")
     for key in ("source_reg_mib","source_huge_mib","dest_huge_mib","plan_banks","refill_posts"):
         if getattr(a,key) is not None:
             opts.extend(["--"+key.replace("_","-"),getattr(a,key)])
@@ -113,7 +129,7 @@ def options(a, env):
         opts.append("--repeat-bank")
     if not a.run:
         opts.append("--plan-only")
-    if a.mode == "stream" or a.schedule != "ring":
+    if (a.mode == "stream" and not a.stock_ring) or a.schedule != "ring":
         opts.append("--exclusive")
     if a.schedule != "ring":
         opts.extend(["--schedule",a.schedule])

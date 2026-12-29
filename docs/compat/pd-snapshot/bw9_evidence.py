@@ -93,7 +93,7 @@ def summarize(raw, folder):
                     "enabled_ports","jfs_depth","jfc_depth","crossings","slot_stalls","cqes","submit_calls",
                     "shared_jfc","send_jfc_owner","lane_turns","polls","empty_polls","issuer_cpu_ns_list",
                     "completed","wrs","posts","useful_bytes","series_ns","all_lanes_ns","process_cpu_ns",
-                    "wqe_stats","encode_ns","postflight_steps","postflight_verify_ns","lane_cqes","inferred_wrs","sq_timing","bank_validation_steps",
+                    "progress","linear_cq","milestones","begin_monotonic_ns","end_monotonic_ns","wqe_stats","encode_ns","postflight_steps","postflight_verify_ns","lane_cqes","inferred_wrs","sq_timing","bank_validation_steps",
                     "peak_turn_posts","refill_limit_hits") if k in result}
             item["log_sha256"] = source["log_sha256"]
             if key == side:

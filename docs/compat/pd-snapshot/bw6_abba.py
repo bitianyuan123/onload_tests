@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from statistics import median
 
+from bw13_completion import BW16_FACTORS, add_poller, fields, issuer_policy, poll_geometry
+from shared_decode import C4_STRIDES
 from compare_bandwidth import match_layouts, replay_input, route_signature, summarize
 from compare_extents import quantiles
 from probe_pd import require
@@ -12,7 +14,24 @@ from probe_pd import require
 
 def active(result, factor, setting):
     t = result["totals"]
-    if factor in ("JFC_SHARDS", "CQE_RUNS", "URMA_POLL_BATCH", "URMA_POLL_SPIN"):
+    if factor in BW16_FACTORS:
+        cfg, settings = result["config"], result["client_settings"]
+        require(all(k in settings for k in BW16_FACTORS) and settings["CHAIN_ROUTES"] in (0, 1)
+                and settings["ROW_SORT"] in (0, 1) and 0 <= settings["WAIT_SPIN_US"] <= 1000
+                and settings[factor] == setting, "need explicit BW16 settings")
+        require(cfg.get("inline") and cfg["burst"] == cfg["submitters"] == result.get("processes", 1) == 1
+                and cfg["events"] == 3 and settings.get("GROUP_WAIT") == 1
+                and not (settings.get("SCOPE") or cfg.get("adaptive")) and cfg["warmup"] > 0
+                and all(w["native"].get("event_mode_3_batches") == w["native"]["batches"] == 1
+                        for w in result["samples"]), "need single-process grouped mode 3 without tracing or adaptation")
+        if factor == "CHAIN_ROUTES":
+            require(cfg["chain"] > 32 and t["wrs"] > t["posts"] * 32, "need chains crossing 32-WR route slots")
+        if factor == "ROW_SORT":
+            n = cfg["rows"] * cfg["requests"]
+            require(not cfg.get("prepared") and cfg["layout"] in C4_STRIDES and 1024 <= n <= min(8192, cfg["plan_rows"])
+                    and settings.get("RADIX_SORT") == settings.get("COMPACT_PLAN") == 1,
+                    "need indexed compact C4 plans and active radix sort")
+    if factor in BW16_FACTORS + ("JFC_SHARDS", "CQE_RUNS", "URMA_POLL_BATCH", "URMA_POLL_SPIN"):
         settings = result["client_settings"]
         require(result["config"]["mode"] == "client" and result["config"]["require_issuer_config"]
                 and not int(settings.get("URMA_POLL_STATS", 0)) and not settings.get("QUEUE_STATS")
@@ -75,7 +94,36 @@ def active(result, factor, setting):
             require(0 < peak["peak_outstanding_wrs"] <= setting, "invalid maximum outstanding WRs")
 
 
-def analyze(results, factor, floor):
+def timing_issuer(result, lines):
+    cfg, settings = result["config"], result["client_settings"]
+    shards = settings["JFC_SHARDS"]
+    require(1 <= shards <= settings["JETTIES"] <= 8, "invalid issuer completion geometry")
+    configs, sorts = {}, []
+    for line in lines:
+        require(not any(tag in line for tag in ("[URMA_POLL_ERROR]", "[URMA_NATIVE_READ_QUEUE",
+                                                 "[URMA_NATIVE_READ_SETTLE]", "[URMA_POLL_TOTAL]")),
+                "use a clean timing run, separate from diagnostics")
+        if "[URMA_POLL_CONFIG]" in line:
+            add_poller(configs, line, shards)
+        if "[URMA_NATIVE_ROW_SORT]" in line:
+            sorts.append(fields(line, "[URMA_NATIVE_ROW_SORT]"))
+    geometry = poll_geometry(result, configs, shards)
+    policy = issuer_policy(result, configs.values(), required=True)
+    require(len(sorts) == settings["ROW_SORT"], "missing or unexpected first joined-row sort on D")
+    if sorts:
+        marker = sorts[0]
+        require(marker["pid"] == policy["issuer_pid"] and marker["stride"] == C4_STRIDES.get(cfg["layout"])
+                and marker["pieces"] == cfg["requests"] * cfg["rows"] and 1 <= marker["keys"] <= 4096,
+                "wrong D process, row stride, request size or key count")
+    return dict(**geometry, **policy, first_row_sort=sorts[0] if sorts else None,
+                poll_cpus=[configs[k]["cpu"] for k in sorted(configs)])
+
+
+def analyze(results, factor, floor, issuer_logs=None):
+    require((factor in BW16_FACTORS and issuer_logs is not None and len(issuer_logs) == len(results))
+            or (factor not in BW16_FACTORS and issuer_logs is None),
+            "for BW16 factors supply one D startup log per trial in the same order")
+    evidence = []
     require(len(results) >= 8 and len(results)%4 == 0, "need at least two complete ABBA blocks")
     reference, values, groups, pairs = {}, {}, {"A":[], "B":[]}, []
     if factor == "LAYOUT":
@@ -87,6 +135,8 @@ def analyze(results, factor, floor):
         require(cfg.get("exact_rails") and not (cfg["traced"] or cfg["plan_trace"] or settings.get("PROFILE"))
                 and cfg["transport"] == "read", "need uninstrumented READ with verified topology")
         fixed_cfg = dict(cfg)
+        if factor in BW16_FACTORS:
+            require(factor in settings, "old capture lacks the BW16 treatment")
         if factor == "ROW_PAIRS":
             fixed_cfg.pop("memory_floor", None)
         if factor == "LAYOUT":
@@ -96,6 +146,11 @@ def analyze(results, factor, floor):
             value = fixed_cfg.pop("chain") if factor == "CHAIN" else settings.pop(factor)
         require(values.setdefault(arm, value) == value, "changed treatment within arm")
         active(r, factor, value)
+        if issuer_logs is not None:
+            observed = timing_issuer(r, issuer_logs[i])
+            require(reference.setdefault("cpu", observed["poll_cpus"]) == observed["poll_cpus"],
+                    "poller placement changed between runs")
+            evidence.append(observed)
         replay_input(r)
         summary = summarize(r,reference,strict_pair=factor != "LAYOUT")
         signature = (settings, fixed_cfg, route_signature(r), [(None if factor in ("CHAIN", "LAYOUT") else w["native"]["posts"],
@@ -147,14 +202,34 @@ def analyze(results, factor, floor):
                          issuer_policy=[s["issuer_policy"] for _,s in runs])
     return dict(factor=factor, settings=values, trace_sha256=results[0]["trace_sha256"], blocks=pairs,
                 median_block_ratios={k:median(v[k] for v in pairs) for k in pairs[0]},
-                tail_floor=floor, arms=data)
+                tail_floor=floor, arms=data, **({"issuers": evidence} if evidence else {}))
+
+
+def hashed_lines(path, digest):
+    with path.open("rb") as stream:
+        for line in stream:
+            digest.update(line)
+            yield line.decode(errors="replace")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--factor", required=True, choices=["JFC_SHARDS","CQE_RUNS","URMA_POLL_BATCH","URMA_POLL_SPIN","PIPELINE_PINNED","PIPELINE_SPIN_US","ROW_PAIRS","LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
+    p.add_argument("--factor", required=True, choices=[*BW16_FACTORS,"JFC_SHARDS","CQE_RUNS","URMA_POLL_BATCH","URMA_POLL_SPIN","PIPELINE_PINNED","PIPELINE_SPIN_US","ROW_PAIRS","LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
     p.add_argument("runs", nargs="+", type=Path)
+    p.add_argument("--issuer-logs", nargs="+", type=Path, help="after RUNs, same order, one isolated D log per RUN")
     args = p.parse_args()
-    result = analyze([json.loads(path.read_text()) for path in args.runs],args.factor,1000)
-    result["input_sha256"] = [sha256(path.read_bytes()).hexdigest() for path in args.runs]
+    logs = None
+    if args.issuer_logs:
+        require(len({path.resolve() for path in args.issuer_logs}) == len(args.issuer_logs), "reused issuer log")
+        hashes = [sha256() for _ in args.issuer_logs]
+        logs = [hashed_lines(path, digest) for path, digest in zip(args.issuer_logs, hashes)]
+    runs, inputs = [], []
+    for path in args.runs:
+        payload = path.read_bytes()
+        runs.append(json.loads(payload))
+        inputs.append(sha256(payload).hexdigest())
+    result = analyze(runs, args.factor, 1000, logs)
+    if logs:
+        result["issuer_log_sha256"] = [digest.hexdigest() for digest in hashes]
+    result["input_sha256"] = inputs
     print(json.dumps(result,separators=(",",":")))
