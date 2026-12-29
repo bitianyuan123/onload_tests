@@ -108,7 +108,7 @@ static inline unsigned bw10_poll(lane *l, unsigned step, unsigned issued, unsign
         if (x->completed >= goal || cr[j].flag.bs.s_r || !cr[j].flag.bs.jetty ||
             cr[j].local_id != l->ctx->jetty[l->rank]->jetty_id.id) fail("completion", step, j);
         unsigned last = s->cqe_group ? goal - 1 : x->completed;
-        if (cr[j].user_ctx != tag(step + last / period, l->rank) + last % period)
+        if (cr[j].user_ctx != tail_token(l, step, period, last))
             fail("schedule_completion", step, last);
         x->completed = last + 1;
     }

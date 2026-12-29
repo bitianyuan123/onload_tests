@@ -13,5 +13,5 @@ int main(void)
     int rc = bw8_load(&api);
     printf("BW8_LOADER init=%d before=%d after=%d\n", (int)init, before, rc);
     if (init == URMA_SUCCESS && urma_uninit() != URMA_SUCCESS) return 2;
-    return init != URMA_SUCCESS || rc || !api.prepare || !api.post || !api.stats || !api.release;
+    return init != URMA_SUCCESS || rc || !api.prepare || !api.post || !api.stats || !api.release || !api.prefill;
 }

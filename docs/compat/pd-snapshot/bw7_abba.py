@@ -8,7 +8,7 @@ from statistics import median
 from bw5_native import check
 from bw6_evidence import collect
 
-FACTORS = ("private_provider","jfr","jfs_sge","issuer_processes","shared_jfc","plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
+FACTORS = ("sq_reuse","private_provider","jfr","jfs_sge","issuer_processes","shared_jfc","plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
            "dest_huge_mib","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
 
 
@@ -27,6 +27,13 @@ def analyze(rows, factor):
         if factor == "issuer_processes":
             check(cfg["op"] == "read" and len(cfg["paths"].split(",")) > 1, "need several issuer contexts")
             value = row["A"]["execution"]["process_model"]
+        elif factor == "sq_reuse":
+            check(cfg["op"] == "read" and cfg.get("exclusive") and cfg.get("wqe_replay")
+                  and cfg.get("private_provider") and cfg.get("cqe_group") and not cfg.get("order_group"),
+                  "SQ reuse comparison requires matched, tail-only pre-encoded READs")
+            mode = cfg.pop("sq_reuse",None)
+            check(mode in (None,"tail","static"), "unknown SQ reuse policy")
+            value = {None:"encoded","tail":"resident","static":"static"}[mode]
         elif factor == "private_provider":
             check(cfg["op"] == "read" and cfg.get("exclusive") and not cfg.get("wqe_replay"),
                   "use non-template exclusive READ for the provider comparison")

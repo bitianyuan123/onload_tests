@@ -33,7 +33,7 @@ urma_status_t udma_u_post_jetty_send_wr(urma_jetty_t *j, urma_jfs_wr_t *first, u
 
 struct ring {
     struct udma_u_jetty j;
-    struct bw8_block blocks[DEPTH];
+    _Alignas(64) struct bw8_block blocks[DEPTH];
     uintptr_t ids[DEPTH];
     uint32_t db[UDMA_DOORBELL_OFFSET / 4 + 1];
 };
@@ -52,6 +52,7 @@ static void init(struct ring *ring, unsigned pi, bool lock_free)
     q->qbuf_end = ring->blocks + DEPTH;
     q->qbuf_size = sizeof(ring->blocks);
     q->baseblk_cnt = DEPTH;
+    q->baseblk_mask = DEPTH - 1;
     q->baseblk_shift = UDMA_JFS_WQEBB_SHIFT;
     q->wrid = ring->ids;
     q->db.addr = ring->db;
@@ -163,6 +164,109 @@ static void check(bw8_api *api, unsigned mode)
     pthread_spin_destroy(&golden.j.sq.lock);
 }
 
+enum { PERIOD = 512, GROUP = 32, RANK = 3 };
+
+static void same_ring(const struct ring *a, const struct ring *b)
+{
+    assert(!memcmp(a->blocks, b->blocks, sizeof(a->blocks)));
+    assert(!memcmp(a->ids, b->ids, sizeof(a->ids)));
+    assert(!memcmp(a->db, b->db, sizeof(a->db)));
+    assert(a->j.sq.pi == b->j.sq.pi && a->j.sq.ci == b->j.sq.ci);
+    assert(a->j.sq.qbuf_curr == &a->blocks[a->j.sq.pi % DEPTH]);
+}
+
+static void reject_prefill(bw8_api *api, unsigned mode, unsigned count, unsigned pi)
+{
+    static struct ring actual, empty;
+    inputs(mode);
+    init(&actual, pi, true);
+    init(&empty, pi, true);
+    void *plan = NULL;
+    uint32_t slots = 0;
+    assert(!api->prepare(&actual.j.base, wr, count, &plan));
+    assert(api->prefill(plan, 1, GROUP, RANK, &slots));
+    same_ring(&actual, &empty);
+    assert(!api->release(plan));
+    pthread_spin_destroy(&actual.j.sq.lock);
+    pthread_spin_destroy(&empty.j.sq.lock);
+}
+
+static void stock_post(struct ring *q, unsigned offset, unsigned n, uint64_t first, bool dynamic_tail)
+{
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned slot = (q->j.sq.pi + i) % DEPTH;
+        bool tail = (offset + i + 1) % GROUP == 0;
+        wr[offset+i].user_ctx = dynamic_tail && tail ? first+i : bw8_slot_id(RANK, slot);
+        wr[offset+i].next = i+1 == n ? NULL : wr + offset+i+1;
+    }
+    urma_jfs_wr_t *bad = NULL;
+    assert(!udma_u_post_jetty_send_wr(&q->j.base, wr+offset, &bad));
+}
+
+static void check_prefill(bw8_api *api, unsigned reuse)
+{
+    static struct ring actual, golden;
+    inputs(2);
+    init(&actual, 0, reuse == 2);
+    init(&golden, 0, reuse == 2);
+    actual.j.base.jetty_cfg.jfs_cfg.depth = golden.j.base.jetty_cfg.jfs_cfg.depth = PERIOD;
+    void *plan = NULL;
+    uint32_t slots = 0;
+    assert(!api->prepare(&actual.j.base, wr, PERIOD, &plan));
+    assert(api->prefill(plan, 3, GROUP, RANK, &slots));
+    assert(api->prefill(plan, reuse, 1, RANK, &slots));
+    assert(api->prefill(plan, reuse, GROUP / 2, RANK, &slots));
+    actual.j.sq.baseblk_mask = 0;
+    assert(api->prefill(plan, reuse, GROUP, RANK, &slots));
+    actual.j.sq.baseblk_mask = DEPTH - 1;
+    same_ring(&actual, &golden);
+    assert(!api->prefill(plan, reuse, GROUP, RANK, &slots) && slots == DEPTH);
+    assert(api->prefill(plan, reuse, GROUP, RANK, &slots));
+
+    // Generate every physical slot with the unmodified encoder, then invalidate it.
+    for (unsigned i = 0; i < DEPTH; i += PERIOD) {
+        stock_post(&golden, 0, PERIOD, 0, false);
+        golden.j.sq.ci = golden.j.sq.pi;
+    }
+    for (unsigned i = 0; i < DEPTH; ++i) golden.blocks[i].ctl.owner = 0;
+    golden.j.sq.pi = golden.j.sq.ci = 0;
+    memset(golden.db, 0, sizeof(golden.db));
+    same_ring(&actual, &golden);
+    assert(api->post(plan, 1, GROUP, 0));
+    assert(api->post(plan, 0, PERIOD+1, 0));
+    actual.j.sq.need_ring_db = true;
+    assert(api->post(plan, 0, GROUP, 0) == EBUSY);
+    actual.j.sq.need_ring_db = false;
+    same_ring(&actual, &golden);
+
+    const unsigned sizes[] = {7, 25, 95, 1, 32, 352};
+    const unsigned turns = 9;
+    for (unsigned t = 0; t < turns; ++t) {
+        unsigned offset = 0;
+        for (unsigned k = 0; k < sizeof(sizes)/sizeof(sizes[0]); ++k) {
+            unsigned n = sizes[k];
+            uint64_t tag = ((uint64_t)(t+1) << 32) + offset;
+            assert(!api->post(plan, offset, n, tag));
+            stock_post(&golden, offset, n, tag, reuse == 1);
+            same_ring(&actual, &golden);
+            offset += n;
+        }
+        assert(offset == PERIOD && api->release(plan) == EBUSY);
+        assert(api->post(plan, 0, GROUP, 0) == EAGAIN);
+        same_ring(&actual, &golden);
+        actual.j.sq.ci = golden.j.sq.ci = golden.j.sq.pi;
+    }
+    bw8_stats s = {0};
+    assert(!api->stats(plan, &s));
+    assert(s.reuse == reuse && s.ring_slots == DEPTH && s.prefilled == DEPTH);
+    assert(s.prepared == PERIOD && s.wrs == turns*PERIOD && s.owner_stores == s.wrs);
+    assert(s.wrid_stores == (reuse == 1 ? s.wrs/GROUP : 0));
+    assert(s.wraps == s.wrs/DEPTH && s.posts == turns*6 && s.doorbells == s.posts);
+    assert(!api->release(plan));
+    pthread_spin_destroy(&actual.j.sq.lock);
+    pthread_spin_destroy(&golden.j.sq.lock);
+}
+
 int main(void)
 {
     static struct urma_ops ops = {.post_jetty_send_wr = udma_u_post_jetty_send_wr};
@@ -176,5 +280,12 @@ int main(void)
     assert(!bw8_provider_v1(sizeof(api), sizeof(bw8_stats), sizeof(wr[0]), sizeof(urma_jetty_t), &api));
     for (unsigned mode = 0; mode < 3; ++mode) check(&api, mode);
     puts("BW8 SQ RAM parity OK: 3 modes, 29952 READs, 117 doorbells, wraps and rejection paths");
+    reject_prefill(&api, 0, PERIOD, 0);
+    reject_prefill(&api, 1, PERIOD, 0);
+    reject_prefill(&api, 2, N, 0);
+    reject_prefill(&api, 2, PERIOD, 1);
+    check_prefill(&api, 1);
+    check_prefill(&api, 2);
+    puts("BW15 SQ RAM parity OK: 2 resident modes, 9216 READs, 108 doorbells");
     return 0;
 }

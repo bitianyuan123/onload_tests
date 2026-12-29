@@ -10,13 +10,22 @@
 
 typedef struct {
     uint64_t prepared, posts, wrs, doorbells, wraps, rejected, deferred;
+    uint64_t reuse, ring_slots, prefilled, owner_stores, wrid_stores;
 } bw8_stats;
+
+enum { BW8_TAIL_ID = 1, BW8_STATIC_ID = 2 };
+
+static inline uint64_t bw8_slot_id(uint32_t rank, uint32_t slot)
+{
+    return UINT64_C(0xb815000000000000) | ((uint64_t)rank << 32) | slot;
+}
 
 typedef struct {
     int (*prepare)(urma_jetty_t *, const urma_jfs_wr_t *, uint32_t, void **);
     int (*post)(void *, uint32_t, uint32_t, uint64_t);
     int (*stats)(void *, bw8_stats *);
     int (*release)(void *);
+    int (*prefill)(void *, uint32_t, uint32_t, uint32_t, uint32_t *);
 } bw8_api;
 
 typedef int (*bw8_lookup_fn)(size_t, size_t, size_t, size_t, bw8_api *);

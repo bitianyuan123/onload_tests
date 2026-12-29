@@ -30,6 +30,8 @@ int main(int argc, char **argv)
     if (memory == MAP_FAILED || socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return 1;
     shape s = { .rows = 256, .requests = 4, .pages = 128, .bytes = 584, .stride = 584, .slots = 32768,
                 .pattern = 2, .scatter = 1, .burst = 3, .poll = 32, .depth = 64, .level = "none", .wire_rows = 256 };
+    s.sq_reuse = option("HS_SQ_REUSE", 0, 0, BW8_STATIC_ID);
+    if (s.sq_reuse) s.burst = 2;
     const int banks = option("HS_PLAN_BANKS", 1, 1, 64) > 1;
     if (banks) {
         s.depth = 1024;
@@ -75,6 +77,7 @@ int main(int argc, char **argv)
     if (!child && !strcmp(fault, "issuer_mismatch")) ++s.issuers;
     if (!child && !strcmp(fault, "group_mismatch")) ++s.cqe_group;
     if (!child && !strcmp(fault, "db_mismatch")) ++s.db_group;
+    if (!child && !strcmp(fault, "reuse_mismatch")) s.sq_reuse = 3 - s.sq_reuse;
     if (!child && !strcmp(fault, "wqe_mismatch")) s.wqe_replay ^= 1;
     if (!child && !strcmp(fault, "bank_mismatch")) ++s.plan_banks;
     negotiate(fds[child == 0], s);

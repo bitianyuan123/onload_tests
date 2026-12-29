@@ -59,4 +59,4 @@
 
 - [bw14_floor.py](../pd-snapshot/bw14_floor.py) L20–74 的 `aiv --size 656 --rows 8192 --threads 2 --queues 4 --depth 2048 --tail-only` 表示单上下文 2 × 2 的调度参数片段。改为 4 个线程得到 4 × 1。默认深度为 4096。线程、SQ 和预算均按上下文配置，行数按全局配置。双上下文各 1 线程、2 SQ、深度 1024 即使总量相同，每线程也只驱动本地两条 SQ，与 KVAF 每核跨 FE 的映射不同。
 - [bw10_schedule.h](../pd-snapshot/bw10_schedule.h) L6–54、78–90、139–160、191–221 的 AIV 固定双组允许连续流跨批重叠。2048 行、4 × 1、预算 2048 时每批摊到 8 个组尾，KVAF 单次调用为 4 个。独立 CQ 下组尾模式每次 poll 的 AIV 上限 1、Pull 上限 8。命令中的 `--poll 64` 不保证每次可收 64 项。
-- [urma_sparse_probe.c](../pd-snapshot/urma_sparse_probe.c) L136–154、816–839 采用主机保序与尾项屏障。[BW14](bw14-design.md) 的 AIV/Pull 调度走系统 provider，预编码 WQE 和批量门铃另用普通环。已有对照能分开测调度或降低构造成本，尚缺同一调度、同一排空边界、同一工作集下两者同时启用的现场证据。固定地址流的上界也不能直接代替逐批 TopK、租约校验及推理同步后的有效吞吐。
+- [urma_sparse_probe.c](../pd-snapshot/urma_sparse_probe.c) 的 `check_group` 和 `stamp` 采用主机保序与尾项屏障。[BW14](bw14-design.md) 的 AIV/Pull 调度走系统 provider，预编码 WQE 和批量门铃另用普通环。BW15 允许双组和 Pull 在[预填 SQ](bw15-sq.md)上运行，进一步减少主机提交工作，尚缺同一调度、同一排空边界、同一工作集下两者同时启用的现场证据。固定地址流的上界也不能直接代替逐批 TopK、租约校验及推理同步后的有效吞吐。

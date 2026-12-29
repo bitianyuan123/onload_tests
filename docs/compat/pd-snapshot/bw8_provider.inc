@@ -19,7 +19,8 @@ struct bw8_plan {
     urma_target_seg_t *source, *destination;
     struct bw8_block *images;
     struct bw8_plan *next;
-    uint32_t cursor, pi, count;
+    uint32_t cursor, pi, count, group;
+    uint32_t publish[2][2];
     bool busy;
     bw8_stats counters;
 };
@@ -112,12 +113,18 @@ static int bw8_encode(struct bw8_plan *p, const urma_jfs_wr_t *wrs, uint64_t max
     return pending ? EINVAL : 0;
 }
 
-static void bw8_destroy(struct bw8_plan *p)
+static void bw8_free_images(struct bw8_plan *p)
 {
     if (p->images) {
         explicit_bzero(p->images, (size_t)p->count * 2 * sizeof(*p->images));
         free(p->images);
+        p->images = NULL;
     }
+}
+
+static void bw8_destroy(struct bw8_plan *p)
+{
+    bw8_free_images(p);
     free(p);
 }
 
@@ -179,6 +186,91 @@ static int bw8_prepare(urma_jetty_t *j, const urma_jfs_wr_t *w, uint32_t count, 
     return rc;
 }
 
+// Use the encoder's first words for both owner phases. Only the ordered tails may signal.
+static int bw8_headers(struct bw8_plan *p, uint32_t group)
+{
+    for (uint32_t i = 0; i < p->count; ++i) {
+        const unsigned tail = (i + 1) % group == 0;
+        urma_jfs_wr_flag_t expected = {0};
+        expected.bs.comp_order = 1;
+        expected.bs.place_order = tail ? URMA_STRONG_ORDER : URMA_RELAX_ORDER;
+        expected.bs.fence = tail;
+        expected.bs.complete_enable = tail;
+        for (unsigned phase = 0; phase < 2; ++phase) {
+            const struct udma_jfs_sqe_ctl *ctl = &p->images[phase * p->count + i].ctl;
+            uint32_t word;
+            memcpy(&word, ctl, sizeof(word));
+            if (ctl->owner != phase || ctl->sqe_bb_idx || ctl->flag != expected.value)
+                return EINVAL;
+            if (i == (tail ? group - 1 : 0)) p->publish[phase][tail] = word;
+            if (p->publish[phase][tail] != word) return ENOTSUP;
+        }
+    }
+    return 0;
+}
+
+static int bw8_prefill(void *opaque, uint32_t mode, uint32_t group, uint32_t rank, uint32_t *slots)
+{
+    struct bw8_plan *p = opaque;
+    if (!p || !slots || rank >= 8 || (mode != BW8_TAIL_ID && mode != BW8_STATIC_ID) ||
+        group < 2 || p->count % group) return EINVAL;
+    if (__atomic_test_and_set(&p->busy, __ATOMIC_ACQUIRE)) return EBUSY;
+    struct udma_u_jetty_queue *sq = p->sq;
+    if (!sq->lock_free) pthread_spin_lock(&sq->lock);
+    const uint32_t ring = sq->baseblk_cnt;
+    int rc = 0;
+    if (p->group || !p->images || p->counters.posts || sq->pi || sq->ci || sq->flush_flag ||
+        sq->db_status || sq->need_ring_db || sq->qbuf_curr != sq->qbuf) {
+        rc = EBUSY;
+#ifdef UDMA_CCU_SQE_BB_CNT
+    } else if (sq->is_wqe_lock_buf_jetty) {
+        rc = ENOTSUP;
+#endif
+    } else if (sq->pi_type || ring > 65536 || sq->baseblk_mask != ring - 1 || ring % p->count ||
+               (uintptr_t)sq->qbuf % UDMA_JFS_WQEBB || group > p->jetty->jetty_cfg.jfs_cfg.depth) {
+        rc = ENOTSUP;
+    } else {
+        rc = bw8_headers(p, group);
+    }
+    if (!rc) {
+        // PI=CI=0. The first traversal expects owner=1. Nothing is live until post.
+        for (uint32_t i = 0; i < ring; i += p->count)
+            memcpy((uint8_t *)sq->qbuf + i * UDMA_JFS_WQEBB, p->images, p->count * sizeof(*p->images));
+        for (uint32_t i = 0; i < ring; ++i) sq->wrid[i] = bw8_slot_id(rank, i);
+        UDMA_TO_DEVICE_BARRIER();
+        p->group = group;
+        p->counters.reuse = mode;
+        p->counters.ring_slots = p->counters.prefilled = *slots = ring;
+        bw8_free_images(p);
+    }
+    if (!sq->lock_free) pthread_spin_unlock(&sq->lock);
+    __atomic_clear(&p->busy, __ATOMIC_RELEASE);
+    return rc;
+}
+
+static inline void bw8_publish(struct bw8_plan *p, uint32_t offset, uint32_t index, uint32_t n,
+                               uint32_t owner, uint64_t first_id)
+{
+    struct udma_u_jetty_queue *sq = p->sq;
+    const uint32_t *header = p->publish[owner];
+    uint8_t *base = sq->qbuf_curr;
+    uint32_t i = 0, next = (p->group - 1) & ~offset;
+    while (i < n) {
+        const uint32_t stop = UDMA_MIN(n, next);
+        for (; i < stop; ++i)
+            __atomic_store_n((uint32_t *)(base + i * UDMA_JFS_WQEBB), header[0], __ATOMIC_RELAXED);
+        if (i == n) break;
+        if (p->counters.reuse == BW8_TAIL_ID) {
+            sq->wrid[index + i] = first_id + i;
+            ++p->counters.wrid_stores;
+        }
+        __atomic_store_n((uint32_t *)(base + i * UDMA_JFS_WQEBB), header[1], __ATOMIC_RELAXED);
+        next += p->group;
+        ++i;
+    }
+    p->counters.owner_stores += n;
+}
+
 // Each span stays within one owner generation. No SQ memory is modified until the entire post fits.
 static void bw8_copy(struct bw8_plan *p, uint32_t offset, uint32_t n, uint64_t first_id)
 {
@@ -186,8 +278,12 @@ static void bw8_copy(struct bw8_plan *p, uint32_t offset, uint32_t n, uint64_t f
     const uint32_t index = sq->pi & (sq->baseblk_cnt - 1);
     const uint32_t owner = !(sq->pi & sq->baseblk_cnt);
     uint32_t size = n * UDMA_JFS_WQEBB;
-    memcpy(sq->qbuf_curr, &p->images[owner * p->count + offset], size);
-    for (uint32_t i = 0; i < n; ++i) sq->wrid[index + i] = first_id + i;
+    if (p->group) {
+        bw8_publish(p, offset, index, n, owner, first_id);
+    } else {
+        memcpy(sq->qbuf_curr, &p->images[owner * p->count + offset], size);
+        for (uint32_t i = 0; i < n; ++i) sq->wrid[index + i] = first_id + i;
+    }
     sq->qbuf_curr = udma_inc_ptr_wrap(sq->qbuf_curr, size, sq->qbuf, sq->qbuf_end);
     sq->pi += n;
     p->counters.wraps += index + n == sq->baseblk_cnt;
@@ -212,7 +308,8 @@ static int bw8_post(void *opaque, uint32_t offset, uint32_t n, uint64_t first_id
     } else if (sq->db_status || sq->need_ring_db) {
         ++p->counters.deferred;
         rc = EBUSY;
-    } else if (used > depth || n > depth - used || used > sq->baseblk_cnt ||
+    } else if ((p->group && (used > p->count || n > p->count - used)) ||
+               used > depth || n > depth - used || used > sq->baseblk_cnt ||
                n > sq->baseblk_cnt - used || udma_sq_overflow(sq, n)) {
         rc = EAGAIN;
     } else {
@@ -271,6 +368,6 @@ int bw8_provider_v1(size_t api_size, size_t stats_size, size_t wr_size, size_t j
     if (!exclusive || strcmp(exclusive, "1")) return ENOTSUP;
     if (!api || api_size != sizeof(*api) || stats_size != sizeof(bw8_stats) ||
         wr_size != sizeof(urma_jfs_wr_t) || jetty_size != sizeof(urma_jetty_t)) return EPROTO;
-    *api = (bw8_api){bw8_prepare, bw8_post, bw8_get_stats, bw8_release};
+    *api = (bw8_api){bw8_prepare, bw8_post, bw8_get_stats, bw8_release, bw8_prefill};
     return 0;
 }

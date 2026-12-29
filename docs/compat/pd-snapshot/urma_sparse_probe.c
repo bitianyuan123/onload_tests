@@ -37,7 +37,7 @@ enum { MAX_ROWS = 65536, MAX_WINDOW = 262144, MAX_PAGES = 4096, WARM = 4,
 typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
     unsigned stream, issuers, seed, source_order;
-    unsigned exclusive, cqe_group, order_group, wqe_replay, db_group;
+    unsigned exclusive, cqe_group, order_group, wqe_replay, sq_reuse, db_group;
     unsigned schedule, queue_stats, pack_rows, shared_jfc;
     unsigned plan_banks, repeat_bank, source_offset, refill_posts;
     unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse, replay, backoff;
@@ -111,6 +111,7 @@ static void experiment(shape *s)
     s->queue_stats = option("HS_QUEUE_STATS", 0, 0, 1);
     s->exclusive = option("HS_BW8_EXCLUSIVE", 0, 0, 1);
     s->wqe_replay = option("HS_WQE_REPLAY", 0, 0, 1);
+    s->sq_reuse = option("HS_SQ_REUSE", 0, 0, BW8_STATIC_ID);
     s->shared_jfc = option("HS_SHARED_JFC", 0, 0, 1);
     if (s->shared_jfc && (!s->schedule || !s->exclusive || s->issuers >= s->jettys ||
         s->wqe_replay || getenv("HS_BW8_PROVIDER_SO"))) fail("shared_jfc", 0, 0);
@@ -120,6 +121,8 @@ static void experiment(shape *s)
     s->db_group = option("HS_DB_GROUP", 1, 1, 8);
     if ((s->db_group & (s->db_group - 1)) || (!s->exclusive && s->db_group != 1))
         fail("db_group", 0, s->db_group);
+    if (s->sq_reuse && (!s->exclusive || !s->wqe_replay || !s->cqe_group || s->shared_jfc ||
+        s->plan_banks != 1 || s->repeat_bank || s->source_offset)) fail("resident_mode", 0, s->sq_reuse);
     unsigned k = s->cqe_group | s->order_group;
     if ((k & (k - 1)) || (s->cqe_group && s->order_group)) fail("cqe_group", 0, k);
     if (s->refill_posts && (s->schedule || !s->replay || s->issuers >= s->jettys ||
@@ -137,6 +140,13 @@ static void check_group(const shape *s)
 {
     if (!s->exclusive) return;
     if (s->write || s->bond) fail("exclusive_read", 0, 0);
+    if (s->sq_reuse) {
+        unsigned g = s->chain * s->cqe_group;
+        unsigned period = s->nwr / s->jettys * s->burst;
+        if (g < 2 || s->nwr % (g * s->jettys) || !period || (period & (period - 1)) ||
+            period > 65536 || s->depth / s->jettys > period)
+            fail("resident_shape", 0, period);
+    }
     unsigned k = s->cqe_group | s->order_group;
     if (s->schedule) {
         unsigned slots = s->schedule == 1 ? 2 : 1;
@@ -311,6 +321,7 @@ typedef struct {
     sq_clock clock;
     uint64_t wrs_done, posts, cqes;
     void *wqe_plan;
+    uint32_t physical_slots;
     unsigned expected_cqes;
     uint64_t issuer_start, issuer_end, issuer_cpu, turns;
     unsigned next_poll, peak_turn_posts;
@@ -382,6 +393,13 @@ static uint64_t tag(unsigned step, unsigned rank)
     return (uint64_t)((step + 1) * MAX_SQ + rank) << 32;
 }
 
+static inline uint64_t tail_token(const lane *l, unsigned step, unsigned period, unsigned last)
+{
+    if (l->s->sq_reuse == BW8_STATIC_ID)
+        return bw8_slot_id(l->rank, ((uint64_t)step * period + last) & (l->physical_slots - 1));
+    return tag(step + last / period, l->rank) + last % period;
+}
+
 static inline void relax_cpu(unsigned cycles)
 {
     for (unsigned i = 0; i < cycles; ++i) {
@@ -439,14 +457,14 @@ static inline unsigned stream_completion(lane *l, uint64_t token, unsigned perio
 static inline unsigned retire_group(lane *l, unsigned step, uint64_t token, unsigned period,
                                     unsigned done, unsigned issued)
 {
-    unsigned id = (uint32_t)token;
-    if (id >= period) fail("group_token", step, id);
-    chain_slot *g = l->chains + l->records[id].slot;
+    const unsigned first = done % period;
+    chain_slot *g = l->chains + l->records[first].slot;
     unsigned width = l->s->cqe_group * l->s->chain;
     unsigned n = g->pending < width ? g->pending : width;
-    if (!n || done % period + n != id + 1 || g->generation != token >> 32 ||
-        token != tag(step + done / period, l->rank) + id ||
-        g->first + g->count - g->pending != done % period || n > issued - done)
+    const unsigned id = first + n - 1;
+    if (!n || id >= period || g->generation != tag(step + done / period, l->rank) >> 32 ||
+        token != tail_token(l, step, period, done + n - 1) ||
+        g->first + g->count - g->pending != first || n > issued - done)
         fail("group_completion", step, id);
     g->pending -= n;
     return n;
@@ -744,15 +762,23 @@ static void pin(lane *l)
         fail("pin", 0, l->rank);
 }
 
+// With a resident plan, poison and verify every physical slot in both owner phases.
+static unsigned postflight_count(const lane *l)
+{
+    return l->s->sq_reuse ? 2 * l->physical_slots / (l->span * l->s->burst) : l->s->replay;
+}
+
 static void *submitter(void *arg)
 {
     lane *l = arg;
     pin(l);
-    for (unsigned step = 0; step < WARM + l->s->steps + l->s->replay + validation_rounds(l->s); step += rounds(l->s, step)) {
+    unsigned stop = WARM + l->s->steps + l->s->replay + validation_rounds(l->s);
+    for (unsigned step = 0; step < stop; step += rounds(l->s, step)) {
         if (l->s->stream && step == WARM) meet(l);
         meet(l);
         run_issuer(l, step);
         meet(l);
+        if (!step && l->s->sq_reuse) stop += postflight_count(l) - 1;
     }
     meet(l);
     return NULL;
@@ -857,6 +883,12 @@ static void prepare_wqes(lane *lanes, const shape *s)
         int rc = api.prepare(l->ctx->jetty[i], w, count, &l->wqe_plan);
         if (rc || !l->wqe_plan) provider_error("wqe_prepare", 0, i, rc ? rc : EPROTO);
         free(w);
+        if (s->sq_reuse) {
+            rc = api.prefill(l->wqe_plan, s->sq_reuse, s->chain * s->cqe_group, i, &l->physical_slots);
+            if (rc) provider_error("sq_prefill", 0, i, rc);
+            if (!l->physical_slots || l->physical_slots % count || l->physical_slots != lanes[0].physical_slots)
+                fail("sq_period", 0, i);
+        }
     }
 }
 
@@ -872,12 +904,23 @@ static bw8_stats finish_experiment(lane *lanes, const shape *s)
         unsigned n = l->span * s->burst;
         unsigned width = s->chain * s->db_group;
         unsigned posts = (l->span + width - 1) / width * s->burst;
-        unsigned runs = WARM + s->steps + 1;
+        unsigned runs = WARM + s->steps + postflight_count(l);
         int rc = api.stats(l->wqe_plan, &t);
         if (rc) provider_error("wqe_stats", 0, i, rc);
         if (t.prepared != n || t.wrs != n * runs ||
             t.posts != posts * runs || t.doorbells != t.posts || t.rejected || t.deferred)
             fail("wqe_stats", 0, i);
+        if (s->sq_reuse) {
+            uint64_t ids = s->sq_reuse == BW8_TAIL_ID ? t.wrs / (s->chain * s->cqe_group) : 0;
+            if (t.reuse != s->sq_reuse || t.ring_slots != l->physical_slots || t.prefilled != t.ring_slots ||
+                t.owner_stores != t.wrs || t.wrid_stores != ids || t.wraps != t.wrs / t.ring_slots)
+                fail("sq_reuse_stats", 0, i);
+            total.reuse = t.reuse;
+            total.ring_slots += t.ring_slots;
+            total.prefilled += t.prefilled;
+            total.owner_stores += t.owner_stores;
+            total.wrid_stores += t.wrid_stores;
+        }
         rc = api.release(l->wqe_plan);
         if (rc) provider_error("wqe_release", 0, i, rc);
         l->wqe_plan = NULL;
@@ -1178,6 +1221,7 @@ static const char *bond_name(const shape *s)
 
 typedef struct {
     uint64_t final_ns, postflight_ns;
+    unsigned postflight_steps;
     bw8_stats wqe;
     uint64_t encode_ns;
 } checks;
@@ -1199,7 +1243,7 @@ static void report_checks(const shape *s, checks verified)
     printf("\"replay\":%u,\"backoff\":%u,\"warmup_steps\":%u,\"verified_steps\":%u,"
            "\"postflight_steps\":%u,\"final_verify_ns\":%" PRIu64 ",\"postflight_verify_ns\":%" PRIu64
            ",\"final_verified\":true,\"verified\":%s}\n", s->replay, s->backoff, WARM,
-           s->replay ? 0 : s->steps, s->replay, verified.final_ns, verified.postflight_ns,
+           s->replay ? 0 : s->steps, verified.postflight_steps, verified.final_ns, verified.postflight_ns,
            s->replay ? "false" : "true");
 }
 
@@ -1416,7 +1460,12 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
         bw8_stats t = verified.wqe;
         printf("{\"prepared\":%" PRIu64 ",\"posts\":%" PRIu64 ",\"wrs\":%" PRIu64
                ",\"doorbells\":%" PRIu64 ",\"wraps\":%" PRIu64 ",\"rejected\":%" PRIu64
-               ",\"deferred\":%" PRIu64 "},", t.prepared, t.posts, t.wrs, t.doorbells, t.wraps, t.rejected, t.deferred);
+               ",\"deferred\":%" PRIu64, t.prepared, t.posts, t.wrs, t.doorbells, t.wraps, t.rejected, t.deferred);
+        if (t.reuse)
+            printf(",\"reuse\":%" PRIu64 ",\"ring_slots\":%" PRIu64 ",\"prefilled\":%" PRIu64
+                   ",\"owner_stores\":%" PRIu64 ",\"wrid_stores\":%" PRIu64,
+                   t.reuse, t.ring_slots, t.prefilled, t.owner_stores, t.wrid_stores);
+        printf("},");
     } else printf("null,");
     report_checks(s, verified);
 }
@@ -1430,7 +1479,7 @@ static void negotiate(int fd, shape s)
              s.jettys, s.replay, s.backoff);
     gate(fd, marker);
     snprintf(marker, sizeof(marker), "stream-%u-%u-%u-%02u-%02u-%u-%u-%u-%u-%04u", s.stream, s.issuers,
-             s.exclusive, s.cqe_group, s.order_group, s.wqe_replay, s.db_group, s.schedule, s.queue_stats, s.pack_rows);
+             s.exclusive, s.cqe_group, s.order_group, s.wqe_replay + s.sq_reuse, s.db_group, s.schedule, s.queue_stats, s.pack_rows);
     gate(fd, marker);
     snprintf(marker, sizeof(marker), "banks-%02u-%u-%02u-%02u-%u", s.plan_banks, s.repeat_bank, s.source_offset,
              s.refill_posts, s.shared_jfc);
@@ -1448,14 +1497,14 @@ static void report_peer(const shape *s, uint64_t checked, checks verified)
 static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
 {
     static sample samples[MAX_STEPS];
-    checks verified = {0};
+    checks verified = {.postflight_steps = s->replay};
     if (s->exclusive && issuer && (s->wqe_replay || getenv("HS_BW8_PROVIDER_SO"))) {
 #ifdef SPARSE_FAKE
         int rc = fake_provider(&api);
 #else
         int rc = bw8_load(&api);
 #endif
-        if (rc || !api.prepare || !api.post || !api.stats || !api.release)
+        if (rc || !api.prepare || !api.post || !api.stats || !api.release || !api.prefill)
             provider_error("wqe_load", 0, 0, rc ? rc : EPROTO);
         private_provider = 1;
     }
@@ -1515,7 +1564,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     uint64_t begin = 0, wall = 0, end = 0, finish = 0, cpu_begin = 0, cpu_end = 0;
     unsigned limit = WARM + s->steps;
     uint64_t *banks = NULL;
-    for (unsigned step = 0; step < limit + s->replay + validation_rounds(s); step += rounds(s, step)) {
+    for (unsigned step = 0; step < limit + verified.postflight_steps + validation_rounds(s); step += rounds(s, step)) {
         int timed = step >= WARM && step < limit;
         int replay = s->replay && timed;
         int first = step == WARM, last = step + rounds(s, step) == limit;
@@ -1535,6 +1584,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
             if (issuer && s->wqe_replay && !step) {
                 uint64_t start = tick(CLOCK_MONOTONIC);
                 prepare_wqes(lanes, s);
+                verified.postflight_steps = postflight_count(lanes);
                 verified.encode_ns = tick(CLOCK_MONOTONIC) - start;
             }
             if (check) poison(&p, s->burst);
@@ -1583,7 +1633,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
             verify(&p, s->burst, step);
             uint64_t elapsed = tick(CLOCK_MONOTONIC) - t;
             if (replay) verified.final_ns = elapsed;
-            else if (step == limit) verified.postflight_ns = elapsed;
+            else if (step >= limit && step - limit < verified.postflight_steps) verified.postflight_ns += elapsed;
             else x->verify_ns = elapsed;
         }
         if (issuer && last && !replay) {

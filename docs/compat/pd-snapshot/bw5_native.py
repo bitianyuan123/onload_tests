@@ -16,6 +16,9 @@ import time
 from urma_topology import perftest
 
 
+SQ_REUSE = {"tail":1, "static":2}
+
+
 def check(ok, reason):
     if not ok:
         raise ValueError(reason)
@@ -44,6 +47,8 @@ def arguments(argv=None):
     p.add_argument("--exclusive", action="store_true", help="dedicated raw CTP SQ experiment, synthetic READ only")
     p.add_argument("--private-provider", action="store_true", help="use paired private provider on issuing endpoint")
     p.add_argument("--wqe-replay", action="store_true", help="pre-encode a fixed plan in the matched private provider")
+    p.add_argument("--sq-reuse", choices=tuple(SQ_REUSE),
+                   help="pre-fill a private SQ, refresh only tail WRIDs or leave all WRIDs fixed")
     for key in ("order-group", "cqe-group"):
         p.add_argument("--"+key, choices=(0,1,2,4,8,16,32,64), type=int, default=0,
                        help="ordered chains per SQ group, with all notifications or tail-only")
@@ -146,6 +151,14 @@ def check_banks(args):
               "per-turn limit requires shared issuer and complete notification groups")
 
 
+def sq_period(rows, jettys, burst, group):
+    check(rows > 0 and jettys > 0 and burst > 0 and group >= 2 and rows % (jettys*group) == 0,
+          "SQ reuse requires whole, multi-WR completion groups per SQ")
+    period = rows//jettys * burst
+    check(period <= 65536 and not period & (period-1), "the fixed plan must divide a 16-bit, power-of-two SQ ring")
+    return period
+
+
 def experiment(args):
     enabled = getattr(args, "exclusive", False)
     check(enabled or (not any(getattr(args, name, 0) for name in
@@ -158,6 +171,14 @@ def experiment(args):
         check(enabled and schedule != "base" and not args.private_provider and args.issuers < args.jettys,
               "shared JFC requires a stock ordered READ scheduler with multiple SQs per issuer")
         check(args.depth <= args.jfc * args.issuers, "shared send JFC cannot hold the outstanding budget")
+    reuse = getattr(args, "sq_reuse", None)
+    if reuse is not None:
+        check(reuse in SQ_REUSE and enabled and args.private_provider and args.wqe_replay
+              and args.replay and args.reuse and not getattr(args,"shared_jfc",False)
+              and getattr(args,"plan_banks",1) == 1 and not getattr(args,"repeat_bank",False),
+              "SQ reuse requires a fixed pre-encoded plan and exclusive private queues")
+        period = sq_period(args.rows,args.jettys,args.burst,args.chain*args.cqe_group)
+        check(0 < args.depth <= period*args.jettys, "SQ reuse budget exceeds the fixed plan period")
     if not enabled:
         check(schedule == "base", "KVAF schedules need exclusive SQs")
         return False
@@ -355,7 +376,8 @@ def prepare(args, cfg):
                            QUEUE_STATS=int(args.queue_stats))
             if args.exclusive:
                 env.update(BW8_EXCLUSIVE=1, WQE_REPLAY=int(args.wqe_replay), ORDER_GROUP=args.order_group,
-                           CQE_GROUP=args.cqe_group, DB_GROUP=args.db_group)
+                           CQE_GROUP=args.cqe_group, DB_GROUP=args.db_group,
+                           SQ_REUSE=SQ_REUSE.get(getattr(args,"sq_reuse",None),0))
             if args.source_reg_mib and args.side == "B":
                 env["REG_MIB"] = args.source_reg_mib
             if issuer and args.issuers > 1:
@@ -406,6 +428,8 @@ def signature(args):
         keys.append("source_order")
     if getattr(args,"exclusive",False):
         keys += ["exclusive","private_provider","wqe_replay","order_group","cqe_group","db_group"]
+        if getattr(args,"sq_reuse",None) is not None:
+            keys.append("sq_reuse")
     if getattr(args, "schedule", "base") != "base" or getattr(args, "queue_stats", False):
         keys += ["schedule", "queue_stats"]
     if getattr(args, "shared_jfc", False):
@@ -489,10 +513,15 @@ def verification(r, args):
               and r.get("db_group", 1) == 1 and r.get("per_wr_status", True) is True, "unexpected BW8 mode")
     check(r.get("issuers",args.jettys) == getattr(args,"issuers",args.jettys), "issuer count differs")
     check(r.get("stream", 0) == getattr(args,"stream",False), "unexpected stream mode")
+    postflight = int(args.replay)
+    if getattr(args,"sq_reuse",None) and "wqe_stats" in r:
+        ring = (r["wqe_stats"] or {}).get("ring_slots")
+        check(type(ring) is int and ring > 0, "missing physical SQ size")
+        postflight = 2*ring//(args.rows*args.burst)
     check(r.get("verified") is (not args.replay) and r.get("final_verified") is True
           and r["replay"] == args.replay and r["backoff"] == args.backoff and r["warmup_steps"] == 4
           and r["verified_steps"] == (0 if args.replay else args.steps)
-          and r["postflight_steps"] == int(args.replay), "inconsistent verification or replay policy")
+          and r["postflight_steps"] == postflight, "inconsistent verification or replay policy")
     for key in ("final_verify_ns", "postflight_verify_ns"):
         check(r[key] > 0 if args.replay and args.side == "A" else r[key] == 0, "wrong destination checks")
 
@@ -521,6 +550,24 @@ def group_accounting(args, r, windows, cuts):
     stats = r["wqe_stats"]
     runs = (args.steps + r["warmup_steps"] + r["postflight_steps"]) * args.burst
     check(isinstance(stats, dict), "missing provider counters")
+    reuse = getattr(args,"sq_reuse",None)
+    fields = ("reuse","ring_slots","prefilled","owner_stores","wrid_stores")
+    if reuse is None:
+        check(not any(k in stats for k in fields), "unexpected resident SQ counters")
+    else:
+        check(all(type(stats.get(k)) is int for k in (*fields,"wraps")) and stats["reuse"] == SQ_REUSE[reuse],
+              "missing or mismatched SQ reuse counters")
+        group = args.chain * args.cqe_group
+        period = sq_period(args.rows,args.jettys,args.burst,group)
+        ring, remainder = divmod(stats["ring_slots"],args.jettys)
+        check(not remainder and 0 < args.jfs <= ring <= 65536 and not ring & (ring-1) and ring % period == 0,
+              "provider SQ ring cannot hold an integral number of fixed plans")
+        check(r["postflight_steps"] == 2*ring//period, "incomplete physical SQ verification")
+        wrs = args.rows * runs
+        check(stats["prefilled"] == stats["ring_slots"] and stats["owner_stores"] == wrs
+              and stats["wrid_stores"] == (wrs//group if reuse=="tail" else 0)
+              and stats["wraps"] == wrs//args.jettys//ring * args.jettys,
+              "resident SQ stores or wrap count mismatch")
     check(stats["prepared"] == args.rows*args.burst and stats["wrs"] == args.rows*runs
           and stats["posts"] == stats["doorbells"] == bells*runs and stats["wraps"] >= 0
           and stats["rejected"] == stats["deferred"] == 0, "incomplete template or doorbell accounting")

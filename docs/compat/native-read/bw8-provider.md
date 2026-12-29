@@ -7,15 +7,16 @@
 | 入口 | 输入和检查 | 输出 |
 |---|---|---|
 | `bw8_provider.py` 的 build | 已安装 RPM、匹配的 UMDK 源码、全新私有目录 | 同版核心库副本、实验 provider、manifest.json |
-| `bw8_load_test.c` 与 `bw8_provider.h` | 核对 `urma_init` 前后 `RTLD_NOLOAD` 与 ABI 大小 | `bw8_provider_v1` 的四个函数指针，拒绝临时加载另一份驱动 |
+| `bw8_load_test.c` 与 `bw8_provider.h` | 核对 `urma_init` 前后 `RTLD_NOLOAD` 与 ABI 大小 | `bw8_provider_v1` 的五个函数指针，拒绝临时加载另一份驱动 |
 | `urma_sparse_probe.c` 的 stamp / prepare_wqes | 每条 SQ 取 `span × burst` 个连续 WR 描述符，已有导入句柄和注册区 | 一份固定计划，生命周期跨预热、计时和末次复核 |
-| `bw8_provider.inc` 的 prepare | 单路径 RM Jetty、空 SQ、合法源和目的区间、单源单目的、非 inline、每 WR 恰好一个 64 B 块 | 每 WR 两份 owner 位不同的发送描述符，常驻约 128 B/WR |
-| post(plan, offset, n, first_id) | 顺序游标、队列容量、未完成数、flush、延迟门铃标志 | 一次完整提交或完全未提交，成功时推进 PI、记录 WRID 与一次普通门铃 |
+| `bw8_provider.inc` 的 prepare | 单路径 RM Jetty、空 SQ、合法源和目的区间、单源单目的、非 inline、每 WR 恰好一个 64 B 块 | 每 WR 两份 owner 位不同的发送描述符，预编码约 128 B/WR。全环预填完成后释放模板 |
+| prefill(plan, mode, group, rank, slots) | 仅 BW15 全环实验。必须是新建 SQ、组尾通知、物理环是固定周期的整数倍 | 将无效相位的 READ 和初始 WRID 填入全环，返回物理槽数 |
+| post(plan, offset, n, first_id) | 顺序游标、队列容量、未完成数、flush、延迟门铃标志 | 一次完整提交或完全未提交，成功时按模式更新控制字与 WRID、推进 PI、更新一次普通门铃 |
 | stats / release | 调用方先停止提交，按原生 JFC 和探针完成规则确认全部已退役 | 计数和回收。队列仍忙或 flush 时拒绝释放 |
 
 `bw8_provider.py` 复制源码中的 UDMA 子目录，在副本 `udma_u_jfs.c` 末尾包含实验代码。构建期间只在临时目录写入文件。预编码调用原始 `udma_u_post_one_wr`，它使用该版本的 opcode、SGE 检查和 `udma_set_sqe`，写到内存中的模拟 SQ。它从已导入的源段和目标 Jetty 取得授权和路由字段。没有导入、远端不允许 READ、地址越界、源目的长度不一致、跨上下文、混用句柄、非 RM、共享多路径或乱序完成时拒绝准备。
 
-真正提交时，独占 SQ 的发送者一次预检整批容量。可提交数同时受 `jetty_cfg.jfs_cfg.depth - (pi - ci)` 和实际可用 WQEBB 限制。一个 post 可超过 256 个 WR，无权越过该 SQ 的安全余量。环尾最多分两次复制。每段选 `owner = !(pi & baseblk_cnt)`，按相同索引写入 `first_id + i`，推进 `qbuf_curr` 和 `pi`。最后调用原 provider 的 `UDMA_TO_DEVICE_BARRIER()` 与 `udma_update_sq_db`。计数记录实际调用该门铃函数的次数，不测量总线上的 MMIO 事务数。单条 WR 不使用直写 DWQE，对比以多 WR 为主。
+真正提交时，独占 SQ 的发送者一次预检整批容量。可提交数同时受 `jetty_cfg.jfs_cfg.depth - (pi - ci)` 和实际可用 WQEBB 限制。一个 post 可超过 256 个 WR，无权越过该 SQ 的安全余量。默认预编码模式在环尾最多分两次复制。每段选 `owner = !(pi & baseblk_cnt)`，按相同索引写入 `first_id + i`，推进 `qbuf_curr` 和 `pi`。最后调用原 provider 的 `UDMA_TO_DEVICE_BARRIER()` 与 `udma_update_sq_db`。计数记录实际调用该门铃函数的次数，不测量总线上的 MMIO 事务数。单条 WR 不使用直写 DWQE，对比以多 WR 为主。
 
 ### 生命周期和失败处理
 
@@ -25,6 +26,8 @@
 - 默认逐 WR 完成。分组对照为每条 WR 开启 `comp_order`，组尾用 `URMA_STRONG_ORDER`，多 WR 组尾设置 fence，控制组逐条通知，实验组仅组尾通知。门铃批次与通知组是两个变量。原 `udma_u_jfc.c` 通过 `entry_idx` 推进 CI 和读取 WRID。组尾成功不能单独证明所有前序 WR 均成功，字节核验也不替代逐条错误状态。组尾模式只用于单独实验，在故障与完成契约验证前不得进入生产路径。
 
 ## A 侧私有构建和版本核对
+
+BW15 增加了 [SQ 预填接口与计数](bw15-sq.md)，私有结构大小发生变化。探针与私库必须使用同一提交重新构建，禁止复用旧目录中的二进制。系统 provider 不需要改动。
 
 在可信的本机实验目录运行，需要同版 UMDK 源码、系统 URMA 运行库、匹配的 libummu 及开发头、cc、nm 和 rpm。B131 取 `umdk-25.12.0-B131.oe2403sp3.src.rpm` 内的 `umdk-25.12.0.tar.gz`，展开至含 `src/urma` 的根目录。B089 使用打完该发行版补丁的工作树。DataSystem 的兼容基线名不能用于判断现场 UMDK 的发行版本。
 

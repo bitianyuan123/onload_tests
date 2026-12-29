@@ -10,6 +10,8 @@ static __thread unsigned rotation;
 typedef struct {
     urma_jfc_t jfc;
     unsigned used, empty_polls, head, rank, timed, late;
+    unsigned sq_slots, next_wr;
+    uint64_t posted_id[15000];
     urma_jfs_wr_t *posted[15000];
     urma_cr_t cq[15000];
 } fake_cq;
@@ -35,7 +37,7 @@ static size_t fake_setup(int argc, char **argv, perftest_context_t *c, shape *s)
     s->chain = option("HS_CHAIN", 16, 1, MAX_CHAIN);
     s->jettys = option("HS_JETTYS", 1, 1, MAX_SQ);
     fake_issuers = option("HS_ISSUERS", s->jettys, 1, MAX_SQ);
-    s->jfs = s->depth / s->jettys;
+    s->jfs = s->sq_reuse ? option("HS_FAKE_JFS", 8192, 1, 32768) : s->depth / s->jettys;
     shared_issuers = option("HS_SHARED_JFC", 0, 0, 1) ? fake_issuers : 0;
     s->jfc = s->depth / (shared_issuers ? shared_issuers : s->jettys);
     if (s->jfc > 15000) fail("fake_jfc_depth", 0, s->jfc);
@@ -71,13 +73,17 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
         }
         unsigned step = (unsigned)(w->user_ctx >> 32) / MAX_SQ - 1;
         q->timed = step >= WARM && step <= last_timed;
-        if (step == last_timed + 1 && !strcmp(fault, "late_error")) q->late = 1;
+        const shape *s = fake_shape;
+        if (!strcmp(fault, "late_error") && step == last_timed +
+            (s->sq_reuse ? 2 * q->sq_slots / (s->nwr / s->jettys * s->burst) : 1)) q->late = 1;
+        if (step == last_timed + 1 && !strcmp(fault, "residual_error")) q->late = 1;
         int drop = !strcmp(fault, "missing") ||
                    (!strcmp(fault, "no_replay") && step >= WARM && step <= last_timed) ||
                    (!strcmp(fault, "no_postflight") && step == last_timed + 1) ||
+                   (!strcmp(fault, "second_lap") && s->sq_reuse && step == last_timed + 1 +
+                       q->sq_slots / (s->nwr / s->jettys * s->burst)) ||
                    (!strcmp(fault, "no_bank") && step == last_timed + 3);
         const int read = w->opcode == URMA_OPC_READ;
-        const shape *s = fake_shape;
         unsigned group = s->order_group | s->cqe_group;
         unsigned expected = 1;
         if (group) {
@@ -114,13 +120,17 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
             (!strcmp(fault, "guard") || (!strcmp(fault, "final_guard") && step == last_timed)))
             ((unsigned char *)(uintptr_t)w->rw.dst.sge[0].addr)[-1] ^= 1;
         int early = !expected && q->timed && (!strcmp(fault, "prefix_error") || !strcmp(fault, "non_tail"));
+        unsigned physical = q->next_wr++ & (q->sq_slots - 1);
         if ((!expected && !early) || (step == WARM && !strcmp(fault, "missing_tail"))) continue;
         if (q->used >= q->jfc.jfc_cfg.depth) fail("queue_overflow", 0, k);
         unsigned tail = (q->head + q->used) % 15000;
         ++q->used;
         q->posted[tail] = w;
+        q->posted_id[tail] = w->user_ctx;
         urma_cr_t *cr = q->cq + tail;
-        cr->user_ctx = w->user_ctx - (!strcmp(fault, "old") ? (uint64_t)MAX_SQ << 32 : 0);
+        cr->user_ctx = s->sq_reuse == BW8_STATIC_ID ? bw8_slot_id(rank, physical) : w->user_ctx;
+        if (!strcmp(fault, "old")) cr->user_ctx -= (uint64_t)MAX_SQ << 32;
+        if (q->timed && !strcmp(fault, "wrong_slot")) cr->user_ctx ^= 1;
         if (!strcmp(fault, "old_replay") && step == WARM + 1) cr->user_ctx -= (uint64_t)MAX_SQ << 32;
         if (step == WARM + 1 && !strcmp(fault, "stream_duplicate")) cr->user_ctx &= ~UINT64_C(1);
         if (step == WARM + 1 && !strcmp(fault, "stream_future")) cr->user_ctx += (uint64_t)MAX_SQ << 32;
@@ -161,7 +171,7 @@ static int poll_cq(urma_jfc_t *queue, int n, urma_cr_t *cr)
         int batch = q->used < (unsigned)n ? (int)q->used : n;
         for (int i = batch - 1; i >= 0; --i) {
             unsigned slot = q->head;
-            if (rolling && q->posted[slot]->user_ctx != q->cq[slot].user_ctx)
+            if (rolling && q->posted[slot]->user_ctx != q->posted_id[slot])
                 fail("premature_reuse", 0, slot);
             int reverse = !ordered || (!strcmp(fault, "out_of_order") && q->timed);
             cr[reverse ? i : batch - 1 - i] = q->cq[slot];
@@ -182,7 +192,7 @@ static int poll_cq(urma_jfc_t *queue, int n, urma_cr_t *cr)
     int k = 0;
     while (q->used && k < n) {
         unsigned slot = --q->used;
-        if (!strcmp(fault, "held") && q->posted[slot]->user_ctx != q->cq[slot].user_ctx)
+        if (!strcmp(fault, "held") && q->posted[slot]->user_ctx != q->posted_id[slot])
             fail("premature_reuse", 0, slot);
         cr[k++] = q->cq[slot];
     }
@@ -208,6 +218,18 @@ static int fake_prepare(urma_jetty_t *j, const urma_jfs_wr_t *w, uint32_t n, voi
     return 0;
 }
 
+static int fake_prefill(void *plan, uint32_t mode, uint32_t group, uint32_t rank, uint32_t *slots)
+{
+    fake_plan *p = plan;
+    unsigned ring = 2 * fake_shape->jfs;
+    if (!strcmp(fault, "prefill_fail") || rank != p->jetty->jetty_id.id - 1 || !group ||
+        (ring & (ring - 1)) || ring % p->stats.prepared || p->stats.prepared % group)
+        return EINVAL;
+    p->stats.reuse = mode;
+    p->stats.prefilled = p->stats.ring_slots = queues[rank].sq_slots = *slots = ring;
+    return 0;
+}
+
 static int fake_post(void *plan, uint32_t first, uint32_t n, uint64_t token)
 {
     fake_plan *p = plan;
@@ -223,6 +245,14 @@ static int fake_post(void *plan, uint32_t first, uint32_t n, uint64_t token)
     urma_jfs_wr_t *bad = NULL;
     if (post_list(p->jetty, w, &bad) != URMA_SUCCESS || bad) return EIO;
     unsigned depth = p->jetty->jetty_cfg.jfs_cfg.jfc->jfc_cfg.depth;
+    if (t->reuse) {
+        depth = t->ring_slots;
+        t->owner_stores += n;
+        if (t->reuse == BW8_TAIL_ID) {
+            unsigned width = fake_shape->chain * fake_shape->cqe_group;
+            t->wrid_stores += (first + n) / width - first / width;
+        }
+    }
     t->wraps += (t->wrs % depth + n) >= depth;
     ++t->doorbells;
     ++t->posts;
@@ -235,6 +265,8 @@ static int fake_stats(void *plan, bw8_stats *stats)
 {
     *stats = ((fake_plan *)plan)->stats;
     if (!strcmp(fault, "deferred")) ++stats->deferred;
+    if (!strcmp(fault, "bad_owner")) ++stats->owner_stores;
+    if (!strcmp(fault, "bad_wrid")) ++stats->wrid_stores;
     if (!strcmp(fault, "bad_db")) ++stats->doorbells;
     return 0;
 }
@@ -249,6 +281,6 @@ static int fake_release(void *plan)
 
 static int fake_provider(bw8_api *a)
 {
-    *a = (bw8_api){fake_prepare, fake_post, fake_stats, fake_release};
+    *a = (bw8_api){fake_prepare, fake_post, fake_stats, fake_release, fake_prefill};
     return !strcmp(fault, "load_fail");
 }

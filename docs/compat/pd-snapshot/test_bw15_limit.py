@@ -58,14 +58,91 @@ class Ceiling(unittest.TestCase):
             for paths in ("u0","u0,u1","u0,u1,u2,u3"):
                 if phase == "kvaf" and paths != "u0":
                     continue
-                for engine in ("system","encoded"):
+                for engine in ("system","encoded","resident","static"):
                     spec = bw15_sweep.parser().parse_args([paths,"101",phase,"--engine",engine])
                     for point in bw15_sweep.plans(spec):
                         with self.subTest(paths=paths,phase=phase,engine=engine,trial=point["trial"]):
                             opts = options(parser().parse_args(point["argv"]),self.env)
                             i = opts.index("--workers")
                             args = plan(opts[:i]+opts[i+2:])
-                            self.assertEqual(len(native.prepare(args,self.cfg)[1]),point["geometry"]["contexts"])
+                            streams = native.prepare(args,self.cfg)[1]
+                            self.assertEqual(len(streams),point["geometry"]["contexts"])
+                            if engine in ("resident","static"):
+                                self.assertEqual(args.sq_reuse,"tail" if engine=="resident" else "static")
+                                self.assertTrue(args.private_provider and args.wqe_replay and args.cqe_group)
+                                self.assertEqual(2*args.jfs%point["geometry"]["plan_period_per_sq"],0)
+                                self.assertEqual(streams[0][1]["HS_SQ_REUSE"],"1" if engine=="resident" else "2")
+
+    def test_reuse_pairs(self):
+        spec = bw15_sweep.parser().parse_args(["u0,u1","101","reuse"])
+        series = list(bw15_sweep.plans(spec))
+        self.assertEqual([s["trial"] for s in series],list(range(101,125)))
+        for x,y in itertools.combinations(("encoded","resident","static"),2):
+            pair = [point for point in series if point["axis"]==x+"_"+y]
+            rows = []
+            for i,point in enumerate(pair):
+                arg = parser().parse_args(point["argv"])
+                self.assertEqual(arg.engine,x if "ABBA"[i%4]=="A" else y)
+                opts = options(arg,self.env)
+                idx = opts.index("--workers")
+                cfg = plan(opts[:idx]+opts[idx+2:])
+                self.assertEqual(cfg.sq_reuse,{"encoded":None,"resident":"tail","static":"static"}[arg.engine])
+                a,r,w,mem = fixture()
+                a.sq_reuse = cfg.sq_reuse
+                result = dict(r,memory=mem,begin_monotonic_ns=i*500,end_monotonic_ns=i*500+120,
+                              active_ports=0,enabled_ports=0)
+                peer = dict(binary_sha256="b",results=[result])
+                rows.append(dict(config=native.signature(a)|dict(trial=cfg.trial),aggregate=native.combined([(r,[w])]),
+                                 coverage=dict(sustained=True),A=peer|dict(private_build={"hash":"same"}),B=peer))
+            self.assertEqual(analyze(rows,"sq_reuse")["settings"],dict(A=x,B=y))
+            rows[2]["config"]["cqe_group"] = 8
+            with self.assertRaises(ValueError):
+                analyze(rows,"sq_reuse")
+
+    def test_resident_accounting(self):
+        a,r,w,mem = fixture()
+        a.jfs = r["jfs_depth"] = 8192
+        a.jfc = r["jfc_depth"] = 16384
+        def verify():
+            raw = stream_log(r,w,mem).replace("jfs=1024 jfc=4096","jfs=8192 jfc=16384")
+            native.validate(a,raw,True)
+        stats = r["wqe_stats"]
+        r["postflight_steps"] = 2
+        stats.update(wraps=8,wrs=8*16384,posts=8*256,doorbells=8*256)
+        for mode in ("tail","static"):
+            a.sq_reuse = mode
+            stats.update(reuse=1 if mode=="tail" else 2,ring_slots=16384,prefilled=16384,
+                         owner_stores=stats["wrs"],wrid_stores=stats["wrs"]//64 if mode=="tail" else 0)
+            verify()
+            for field in ("reuse","ring_slots","prefilled","owner_stores","wrid_stores","wraps"):
+                with self.subTest(mode=mode,field=field),self.assertRaises(ValueError):
+                    stats[field] += 1
+                    verify()
+                stats[field] -= 1
+            stats.update(ring_slots=8192,prefilled=8192,wraps=14)
+            with self.assertRaises(ValueError):
+                verify()
+            stats.update(ring_slots=16384,prefilled=16384,wraps=8)
+            a.sq_reuse = None
+            with self.assertRaises(ValueError):
+                verify()
+        del stats["reuse"]
+        a.sq_reuse = "static"
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_resident_gates(self):
+        for flags in ("", "--notify each", "--notify tail --rows 6144", "--notify tail --plan-banks 2",
+                      "--notify tail --shared-jfc", "--notify plain --schedule ring"):
+            with self.subTest(flags=flags),self.assertRaises(ValueError):
+                geometry(self.args("--engine static "+flags))
+        for key,value in (("exclusive",False),("shared_jfc",True),("private_provider",False),
+                          ("wqe_replay",False),("cqe_group",0),("rows",8191),("plan_banks",2),("depth",16385),("rows",65536)):
+            a,*_ = fixture()
+            a.sq_reuse = "tail"
+            setattr(a,key,value)
+            with self.subTest(field=key),self.assertRaises(ValueError):
+                native.experiment(a)
 
     def test_pair_resources(self):
         for axis in ("jfr","jfs_sge","private_provider"):
@@ -112,6 +189,10 @@ class Ceiling(unittest.TestCase):
                    "--shared-jfc --notify tail --stats","--schedule pull --shared-jfc --stats",
                    "--schedule ring --engine encoded --notify plain --db-group 2 --jfs-sge 13 --lock-free",
                    "--schedule ring --engine encoded --notify tail --db-group 8 --depth 4096"]
+        matrix += [f"--schedule {schedule} --mode {mode} --engine {engine} --notify tail"
+                   for schedule,mode,engine in itertools.product(("aiv","pull","ring"),("batch","stream"),("resident","static"))
+                   if schedule!="ring" or mode=="stream"]
+        matrix.append("--schedule ring --engine static --notify tail --db-group 8 --depth 4096")
         for flags in matrix:
             with self.subTest(flags=flags):
                 a = self.args(flags)
@@ -126,6 +207,8 @@ class Ceiling(unittest.TestCase):
                 env["HS_CHAIN"] = str(cfg.chain)
                 if cfg.private_provider:
                     env["HS_BW8_PROVIDER_SO"] = "/mock"
+                if cfg.sq_reuse:
+                    env["HS_FAKE_JFS"] = str(cfg.jfs)
                 output = subprocess.check_output([os.environ["HS_BW10_TEST_BIN"],"read","ok"],env=env,text=True,timeout=15)
                 result, = [json.loads(l.split(" ",1)[1]) for l in output.splitlines() if l.startswith("SPARSE_RESULT ")]
                 windows = [json.loads(l.split(" ",1)[1]) for l in output.splitlines() if l.startswith(("SPARSE_STREAM ","SPARSE_WINDOW "))]

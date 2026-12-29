@@ -4,7 +4,11 @@ import json
 import os
 
 import bw14_multi
-from bw5_native import check
+from bw5_native import check, sq_period
+
+
+RESIDENT = {"resident":"tail", "static":"static"}
+ENGINES = ("system", "private", "encoded", *RESIDENT)
 
 
 def parser():
@@ -12,7 +16,7 @@ def parser():
     p.add_argument("paths")
     p.add_argument("trial", type=int)
     p.add_argument("--schedule", choices=("aiv", "pull", "ring"), default="aiv")
-    p.add_argument("--engine", choices=("system", "private", "encoded"), default="system")
+    p.add_argument("--engine", choices=ENGINES, default="system")
     p.add_argument("--notify", choices=("plain", "each", "tail"), default="each")
     p.add_argument("--mode", choices=("batch", "stream", "checked"), default="stream")
     p.add_argument("--workers", choices=("single", "split"), default="single")
@@ -60,7 +64,7 @@ def geometry(a):
     check(a.workers=="single" or n>1, "split requires multiple contexts")
     check(not a.repeat_bank or (a.plan_banks or 0)>1, "repeat-bank requires multiple banks")
     if a.plan_banks is not None:
-        check(1 <= a.plan_banks <= 64 and a.engine!="encoded" and a.mode!="checked"
+        check(1 <= a.plan_banks <= 64 and a.engine in ("system","private") and a.mode!="checked"
               and span*j*(4 if stream else 1)*a.plan_banks <= a.slots, "rotating bank footprint or replay mode")
     scheduled = aiv or pull
     check(not scheduled or (a.notify != "plain" and a.db_group == 1), "schedulers require ordered groups and one post per submit")
@@ -81,7 +85,11 @@ def geometry(a):
               and span % group == 0 and group <= depth, "partial or unsupported checkpoint group")
         check(not scheduled or group == depth//waves, "scheduler depth must match group and wave count")
     check(span % (chain*a.db_group) == 0 and chain*a.db_group <= depth, "incomplete submit")
-    return dict(contexts=n, sqs=n*j, issuers=n*t, chain=chain, group_wr=group, requested_budget_per_context=budget,
+    if a.engine in RESIDENT:
+        check(a.notify=="tail", "resident SQ requires --notify tail")
+        sq_period(a.rows//n, j, 4 if stream else 1, group)
+    return dict(contexts=n, sqs=n*j, plan_period_per_sq=span*(4 if stream else 1), issuers=n*t,
+                chain=chain, group_wr=group, requested_budget_per_context=budget,
                 budget_per_sq=depth, total_budget=n*j*depth, rows=a.rows, payload_bytes=a.rows*a.size,
                 logical_posts=a.rows//chain, submits=a.rows//(chain*a.db_group),
                 success_cqes=a.rows//group if a.notify=="tail" else a.rows,
@@ -111,7 +119,9 @@ def options(a, env):
         opts.extend(["--schedule",a.schedule])
     if g["group_wr"]:
         opts.extend(["--cqe-group" if a.notify=="tail" else "--order-group",g["group_wr"]//g["chain"]])
-    for enabled, flag in ((a.engine!="system","--private-provider"), (a.engine=="encoded","--wqe-replay"),
+    if a.engine in RESIDENT:
+        opts.extend(["--sq-reuse",RESIDENT[a.engine]])
+    for enabled, flag in ((a.engine!="system","--private-provider"), (a.engine in ("encoded",*RESIDENT),"--wqe-replay"),
                           (a.shared_jfc,"--shared-jfc"),(a.lock_free,"--lock-free"),(a.stats,"--queue-stats")):
         if enabled:
             opts.append(flag)
