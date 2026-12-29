@@ -3,10 +3,11 @@
 import argparse
 import itertools
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from bw5_native import check
-from bw20_linear import BATCHES
+from bw20_linear import BATCHES, Shape, window_signatures
 from bw20_runtime import cases
 from bw20_sdk import ARMS
 
@@ -22,15 +23,34 @@ def paired(data, labels, keys):
         check(all(d[key] == data[0][key] for d in data), "changed " + key)
 
 
-def linear(root, arm):
+def linear(root, arm, require_holdout=False):
     result = []
+    groups = [("linear-", 2027)]
+    if require_holdout:
+        groups.append(("linear-holdout-", 3037))
     for batch in BATCHES:
-        paths = [root / ("linear-" + label) / f"b{batch}.json" for label in ("a1", "b1", "b2", "a2")]
-        data = [json.loads(p.read_text()) for p in paths]
-        paired(data, ["base", arm, arm, "base"], ("trace", "shape"))
-        check(len({d["pid"] for d in data}) == 4, "linear baseline or candidate reused")
-        totals = [sum(c["ns"] for s in d["samples"] for c in s["calls"]) for d in data]
-        result.append({"batch": batch, "duration_ratios": [totals[1] / totals[0], totals[2] / totals[3]]})
+        prior = None
+        for prefix, seed in groups:
+            paths = [root / (prefix + label) / f"b{batch}.json" for label in ("a1", "b1", "b2", "a2")]
+            data = [json.loads(p.read_text()) for p in paths]
+            paired(data, ["base", arm, arm, "base"], ("trace", "shape"))
+            check(len({d["pid"] for d in data}) == 4, "linear baseline or candidate reused")
+            if require_holdout:
+                shape = Shape(**data[0]["shape"])
+                check(shape.batch == batch and shape.seed == seed and 128 <= shape.windows <= 1024,
+                      "wrong linear batch or seed")
+                signature, windows = window_signatures(shape)
+                check(data[0]["trace"] == signature, "linear trace does not match recorded seed")
+                if prior is None:
+                    prior = (shape, windows, data)
+                else:
+                    check(shape == replace(prior[0], seed=seed)
+                          and windows.isdisjoint(prior[1]), "linear holdout overlaps tuning or shape changed")
+                    check([d["settings"] for d in data] == [d["settings"] for d in prior[2]],
+                          "linear holdout policy drift")
+            totals = [sum(c["ns"] for s in d["samples"] for c in s["calls"]) for d in data]
+            result.append({"batch": batch, "seed": data[0]["shape"]["seed"],
+                           "duration_ratios": [totals[1] / totals[0], totals[2] / totals[3]]})
     return result
 
 
@@ -79,10 +99,11 @@ if __name__ == "__main__":
     p.add_argument("arm", choices=ARMS)
     p.add_argument("--export", default="packed")
     p.add_argument("--local-mib", type=int)
+    p.add_argument("--require-holdout", action="store_true")
     a = p.parse_args()
     print(
         json.dumps(
-            linear(a.directory, a.arm)
+            linear(a.directory, a.arm, a.require_holdout)
             if a.stage == "linear"
             else runtime(a.directory, a.arm, a.local_mib, a.export)
         )

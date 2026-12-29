@@ -82,6 +82,16 @@ class Task:
     pairs: object = None
 
 
+def scatter_rotation(args, step):
+    if not getattr(args, "seeded_scatter", False):
+        return None
+    # Training has page-row == slot (mod 2) at i=0. Flip page parity only,
+    # so no held-out window can be a cyclic shift of the training replay.
+    rng = np.random.Generator(np.random.PCG64([args.seed, step]))
+    return (2 * rng.integers(args.pages // 2, size=args.requests) + 1,
+            2 * rng.integers(32, size=args.requests))
+
+
 def inputs(args, step):
     if args.pattern == "first128":
         require(args.pages >= 128 and args.rows <= 128, "need at least 128 pages and at most 128 rows")
@@ -99,7 +109,8 @@ def inputs(args, step):
             tags[seg] = ((pos >> 6) | (slot << 32) | ((pos % 64) << 48))[:, None]
         tags[:, -1] += 64 << 48
         return rows, tags.tobytes()
-    if args.rows <= args.pages or args.pattern != "scatter":
+    rotation = scatter_rotation(args, step)
+    if rotation is None and (args.rows <= args.pages or args.pattern != "scatter"):
         return trace(args.pages, args.requests, args.rows, step, args.pattern)
     # Keep the short replay's page stride. On wrap choose the next unused row in that page.
     rows = np.empty((args.requests * args.rows, 3), np.int64)
@@ -108,6 +119,9 @@ def inputs(args, step):
         for i in range(args.rows):
             page = (step * 17 + i * 67) % args.pages
             row = (step + slot + i * 13 + (i // args.pages) * 31) % 64
+            if rotation is not None:
+                page = (page + int(rotation[0][slot])) % args.pages
+                row = (row + int(rotation[1][slot])) % 64
             pos = slot * args.rows + i
             rows[pos] = slot, page * 64 + row, pos
             expected.append(marker(slot, page, row) * 72 + marker(slot, page, row + 64))
@@ -211,6 +225,10 @@ def compact_scatter(args, step, batch, digest):
     pages = 128 if args.pattern == "first128" else args.pages
     page = (step * 17 + i * 67) % pages
     row = (step + slot + i * 13 + (i // pages) * 31) % 64
+    rotation = scatter_rotation(args, step)
+    if rotation is not None:
+        page = (page + rotation[0][slot]) % pages
+        row = (row + rotation[1][slot]) % 64
     logical = page * 64 + row
     keys = (slot << 32) | (page >> 6)
     _, first, group, counts = np.unique(keys, return_index=True, return_inverse=True, return_counts=True)
@@ -715,6 +733,8 @@ def replay(d, args, sources, ports):
             result["bw18_issuer"] = policy
     if os.getenv("DS_NATIVE_READ_SCOPE"):
         result["client_settings"]["SCOPE"] = int(os.environ["DS_NATIVE_READ_SCOPE"])
+    if getattr(args, "seeded_scatter", False):
+        result["config"]["seeded_scatter"] = True
     result["config"].update(cycle_windows=len(cycle), seed=args.seed, gap=args.gap, extra_pct=args.extra_pct,
                             memory_floor=getattr(args, "memory_floor", {}),
                             plan_trace=args.plan_trace, verify_compact=args.verify_compact, evidence_version=2,
@@ -976,7 +996,8 @@ def main():
                         help="compute the first window and memory floor offline without opening a DS client")
     parser.add_argument("--layout", choices=LAYOUTS, default="interleaved")
     parser.add_argument("--pattern", choices=(*PATTERNS, "random", "first128"), default="scatter")
-    parser.add_argument("--seed", type=int, default=2026, help="PCG64 seed for uniform sampling without replacement")
+    parser.add_argument("--seed", type=int, default=2026, help="PCG64 seed for random or seeded scatter")
+    parser.add_argument("--seeded-scatter", action="store_true")
     parser.add_argument("--template-mib", type=int, default=128, help="per-process trace bank expected row payload limit")
     parser.add_argument("--require-issuer-config", action="store_true", help="require WR and parallelism ACK settings")
     parser.add_argument("--require-concurrent", action="store_true", help="require all process SDK calls to overlap in each window")
@@ -1014,6 +1035,8 @@ def main():
     for direction in ("rx", "tx"):
         parser.add_argument(f"--{direction}-bytes", action="append", default=[], metavar="PORT=/path/to/counter")
     args = parser.parse_args()
+    require(not args.seeded_scatter or (args.pattern == "scatter" and args.pages >= 2 and args.pages % 2 == 0),
+            "seeded scatter needs an even page count and the scatter pattern")
     require((args.mode == "client") == args.trusted_client, "wrong trust setting")
     require(not args.row_pairs or args.requests == 1, "row pairs assume a single global slot zero")
     require(args.transport == "write" or args.write_depth == 1, "--write-depth requires forced WRITE")

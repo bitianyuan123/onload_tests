@@ -17,7 +17,8 @@ from bw20_sources import placement, source_layer
 from shared_decode import scalar_json
 
 MODES = ("hbm", "pinned", "local", "remote")
-GROUPS = ("smoke", "batch", "context", "locality", "mixed", "mixed128", "cache", "tune", "holdout")
+GROUPS = ("smoke", "batch", "context", "locality", "mixed", "mixed128", "cache", "tune", "holdout",
+          "fixedhot", "long", "long256", "pool", "observer", "working")
 MIB = 1 << 20
 
 
@@ -89,6 +90,23 @@ def cases(group, seed=2027, high=256, export="packed", width=656, sample=0, loca
     elif group in ("batch", "holdout"):
         for b in (1, 4, 16, 64, 256):
             add(b)
+    elif group == "fixedhot":
+        for k in (512, 1024, 4096):
+            add(64, 131072, k, hot=4096)
+    elif group == "long":
+        for b in (1, 4, 16, 64):
+            add(b, 131072)
+    elif group == "long256":
+        add(256, 131072)
+    elif group == "pool":
+        add(64, 131072, modes=(*MODES, 50))
+    elif group == "observer":
+        for pattern in ("seal", "reuse90"):
+            for verify in (0, 32):
+                add(64, 16384, pattern=pattern, verify_rows=verify)
+    elif group == "working":
+        for n in (16384, 65536, 131072, 262144):
+            add(16, n)
     elif group == "context":
         for c in (16384, 131072):
             for k in (512, 1024, 4096):
@@ -188,6 +206,9 @@ def builds():
         result[name + "_diff"] = sha256(
             subprocess.check_output(["git", "-C", root, "diff", "HEAD", "--"])
         ).hexdigest()
+    so = os.environ.get("HISPARSE_OPS_LIBRARY")
+    if so:
+        result["onload_ops_sha256"] = sha256(Path(so).read_bytes()).hexdigest()
     return result
 
 

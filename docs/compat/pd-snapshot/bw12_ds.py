@@ -134,6 +134,8 @@ def command(args, env):
         cmd.append("--" + args.stage)
     if args.prove:
         cmd += ["--require-parallel", "--require-jetties", env["DS_NATIVE_READ_JETTIES"]]
+    if getattr(args, "seeded_scatter", False):
+        cmd.append("--seeded-scatter")
     if args.pairs:
         cmd.append("--row-pairs")
     if args.action == "plan":
@@ -176,6 +178,7 @@ def main():
         a.add_argument("--windows", type=int, default=64)
         a.add_argument("--cycle", type=int, default=64)
         a.add_argument("--seed", type=int, default=2026)
+        a.add_argument("--seeded-scatter", action="store_true")
         a.add_argument("--memory-mib", type=int, default=0)
         a.add_argument("--template-mib", type=int, default=384)
         a.add_argument("--pairs", action="store_true")

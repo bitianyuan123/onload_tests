@@ -56,6 +56,8 @@ class Run:
     pattern: str
     arm: str
     windows: int
+    seed: int = 2026
+    seeded_scatter: bool = False
 
     def cmd(self, action, root, memory):
         cmd = [
@@ -75,6 +77,9 @@ class Run:
             "--memory-mib",
             str(memory),
         ]
+        cmd.extend(("--seed", str(self.seed)))
+        if self.seeded_scatter:
+            cmd.append("--seeded-scatter")
         if action == "run":
             cmd.extend(("--out", str(root)))
         return cmd
@@ -88,7 +93,8 @@ def matrix(group, arm, windows):
         for pattern in ("first128", "scatter") if shape == "capacity80" and group == "deep" else ("scatter",):
             candidates = list(ARMS) if group == "scan" else ["base", arm, arm, "base"]
             for a in candidates:
-                yield Run(shape, pattern, a, windows)
+                holdout = group == "holdout"
+                yield Run(shape, pattern, a, windows, 3037 if holdout else 2026, holdout)
 
 
 def score(test, data):
@@ -103,6 +109,8 @@ def score(test, data):
         "unexpected SDK call",
     )
     cfg = data["config"]
+    check(cfg["seed"] == test.seed and cfg.get("seeded_scatter", False) is test.seeded_scatter,
+          "wrong SDK trace seed or scatter policy")
     settings = data["client_settings"]
     check(all(settings.get(k) == v for k, v in ARMS[test.arm].items()), "unexpected SDK policy")
     samples = data["samples"]

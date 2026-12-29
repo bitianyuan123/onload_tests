@@ -2,6 +2,7 @@
 # Only clone missing repositories. Never change an existing checkout.
 set -euo pipefail
 base=$(cd "${1:?provide an existing workspace root}" && pwd)
+case "${2:-all}" in all|sdk) ;; *) echo "use all or sdk" >&2; exit 2;; esac
 github=https://github.com/bitianyuan123
 native_checkout() {
     local name=$1 url=$2 ref=$3 revision=$4
@@ -20,4 +21,6 @@ native_checkout() {
     printf '%s %s %s\n' "$name" "$ref" "$revision"
 }
 native_checkout ds-b089 "$github/yuanrong-datasystem.git" codex/bw21-cpu-b089 3f68294873c4970b0b3d5972b51991633cf73208
-native_checkout vllm "$github/vllm.git" codex/bw20-batch-vllm f936d37dd4d069dd480934ce00a31710eb15d0f2
+if [[ ${2:-all} == all ]]; then
+    native_checkout vllm "$github/vllm.git" codex/bw20-batch-vllm f936d37dd4d069dd480934ce00a31710eb15d0f2
+fi

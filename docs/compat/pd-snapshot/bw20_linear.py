@@ -121,6 +121,17 @@ def window(shape, step):
     return pairs, ((rank << 22) | pos).astype(np.uint32)
 
 
+def window_signatures(shape):
+    """Fingerprint complete ordered windows, independently of duration and filenames."""
+    digest = sha256()
+    signatures = set()
+    for step in range(shape.windows):
+        pairs, _ = window(shape, step)
+        digest.update(pairs)
+        signatures.add(sha256(pairs).digest())
+    return digest.hexdigest(), signatures
+
+
 def verify(lease, pairs, tags):
     n = len(tags)
     spans = np.frombuffer(lease.spans, dtype=np.int64).reshape(-1, 3)

@@ -132,6 +132,7 @@ def metrics(report, c):
             check(tx.get("read_ds_map_linear_batches",0)>0,"no native window plans")
     active = sum(r["wall_ns"] for r in rows)
     check(report["replay_ns"] >= active + report["drain_ns"], "invalid replay interval")
+    workload = c.footprint()
     steady = [r for r in rows if r["step"] > 0 and (r["step"] + 1) % 64]
     result = {
         "mode": c.mode,
@@ -149,6 +150,18 @@ def metrics(report, c):
         "steps": c.steps,
         "row_bytes": c.row_bytes,
         "verify_rows": c.verify_rows,
+        "history_request_B": workload["history_per_request"],
+        "history_total_B": c.batch * workload["history_per_request"],
+        "local_history_B": len(local) * workload["history_per_request"] if c.mode in ("local", "mixed") else 0,
+        "remote_history_B": (c.batch - len(local)) * workload["history_per_request"] if c.mode in ("remote", "mixed") else 0,
+        "shm_registered_B": info.get("local_map", {}).get("mapped_history_registered_bytes", 0),
+        "hbm_payload_B": workload["hbm"],
+        "pinned_payload_B": workload["pinned"],
+        "cache_B": workload["cache"],
+        "measured_steps_ns": active,
+        "gap_us": (report["replay_ns"] - active - report["drain_ns"]) / 1000,
+        "post_step_us": sum(r["verify_ns"] for r in rows) / 1000,
+        "steady_hits": 1 - sum(s["misses"] for s in steady) / (len(steady) * c.batch * c.topk),
         "hits": 1 - misses / (c.steps * c.batch * c.topk),
         "misses": misses,
         "local_miss_pct": 100 * local_misses / misses if misses else 0,
@@ -184,6 +197,7 @@ def metrics(report, c):
         "finish",
         "gpu_onload",
         "gpu_write",
+        "gpu_span",
     ):
         values = [r[k + "_ns"] for r in rows]
         for p in (50, 95, 99):
@@ -254,7 +268,8 @@ def audit(matrix, out, group):
         if not path.exists():
             missing.append(c.key())
             continue
-        check(not path.with_suffix(".private").exists(), "unresolved private recovery state")
+        check(not path.with_suffix(".private").exists() and not path.with_suffix(".unchecked").exists(),
+              "unresolved private recovery state or unchecked run")
         doc = json.loads(path.read_text())
         check(
             doc["group"] == group and all(len(doc["builds"][k]) == 40 for k in ("VLLM", "DS_B089", "ONLOAD")),
@@ -282,8 +297,8 @@ def audit(matrix, out, group):
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    if group in ("batch", "mixed", "mixed128", "holdout"):
-        axis = "local_pct" if group.startswith("mixed") else "batch"
+    if group in ("batch", "mixed", "mixed128", "holdout", "working", "long", "fixedhot"):
+        axis = "local_pct" if group.startswith("mixed") else {"working": "context", "fixedhot": "topk"}.get(group, "batch")
         body = "".join(
             chart(rows, k, axis)
             for k in (
@@ -300,6 +315,6 @@ def audit(matrix, out, group):
             "margin:auto;max-width:1160px}svg{max-width:100%}</style><h1>HiSparseRuntime · "
             + html.escape(group)
             + "</h1><p>单层 KV 路径，128 步。吞吐含末次排空。active_GBps 为 READ 字节除以同步步骤总时间。"
-            "GPU 事件跨度包含主机供给间隙。横轴 batch 按实测档位等距排列。</p>" + body
+            "GPU 事件跨度包含主机供给间隙。除本地占比外，横轴按实测档位等距排列。</p>" + body
         )
     print(json.dumps({"checked": len(rows), "group": group, "status": "verified"}))
