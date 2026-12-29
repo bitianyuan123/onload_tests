@@ -5,13 +5,24 @@ import json
 from pathlib import Path
 from statistics import median
 
-from compare_bandwidth import replay_input, route_signature, summarize
+from compare_bandwidth import match_layouts, replay_input, route_signature, summarize
 from compare_extents import quantiles
 from probe_pd import require
 
 
 def active(result, factor, setting):
     t = result["totals"]
+    if factor in ("SERIAL_MAX_PIECES", "SQ_WR_LIMIT"):
+        cfg = result["config"]
+        require(cfg["mode"] == "client" and cfg.get("require_issuer_config") and
+                not result["client_settings"].get("QUEUE_STATS") and 0 <= setting <= 65536,
+                "use uninstrumented Client with matching issuer configuration")
+        if factor == "SERIAL_MAX_PIECES":
+            require(result["client_settings"]["SUBMITTERS"] > 1 and
+                    bool(t.get("parallel_posts")) == (setting == 0),
+                    "compare active parallel posting to effective small-plan serialization")
+        if factor == "SQ_WR_LIMIT":
+            require(not setting or setting >= cfg["chain"], "isolate limit from chain shortening")
     if factor == "WR_TEMPLATE":
         count, reuse = t.get("template_posts",0), t.get("template_reuses",0)
         require((setting == 0 and count == reuse == 0) or
@@ -53,6 +64,8 @@ def active(result, factor, setting):
 def analyze(results, factor, floor):
     require(len(results) >= 8 and len(results)%4 == 0, "need at least two complete ABBA blocks")
     reference, values, groups, pairs = {}, {}, {"A":[], "B":[]}, []
+    if factor == "LAYOUT":
+        match_layouts(results)
     previous_end = -1
     for i, r in enumerate(results):
         arm = "ABBA"[i%4]
@@ -60,13 +73,17 @@ def analyze(results, factor, floor):
         require(cfg.get("exact_rails") and not (cfg["traced"] or cfg["plan_trace"] or settings.get("PROFILE"))
                 and cfg["transport"] == "read", "need uninstrumented READ with verified topology")
         fixed_cfg = dict(cfg)
-        value = fixed_cfg.pop("chain") if factor == "CHAIN" else settings.pop(factor)
+        if factor == "LAYOUT":
+            value = fixed_cfg.pop("layout")
+            fixed_cfg.pop("memory_floor", None)
+        else:
+            value = fixed_cfg.pop("chain") if factor == "CHAIN" else settings.pop(factor)
         require(values.setdefault(arm, value) == value, "changed treatment within arm")
         active(r, factor, value)
         replay_input(r)
-        summary = summarize(r,reference,strict_pair=True)
-        signature = (settings, fixed_cfg, route_signature(r), [(None if factor == "CHAIN" else w["native"]["posts"],
-                     w["native"]["wrs"],
+        summary = summarize(r,reference,strict_pair=factor != "LAYOUT")
+        signature = (settings, fixed_cfg, route_signature(r), [(None if factor in ("CHAIN", "LAYOUT") else w["native"]["posts"],
+                     None if factor == "LAYOUT" else w["native"]["wrs"],
                      w["call_step"]) for w in r["samples"]])
         require(reference.setdefault("same",signature) == signature, "changed workload, rails or other setting")
         clocks = r["clock"] if isinstance(r["clock"],list) else [r["clock"]]
@@ -119,7 +136,7 @@ def analyze(results, factor, floor):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--factor", required=True, choices=["SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
+    p.add_argument("--factor", required=True, choices=["LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
     p.add_argument("runs", nargs="+", type=Path)
     args = p.parse_args()
     result = analyze([json.loads(path.read_text()) for path in args.runs],args.factor,1000)

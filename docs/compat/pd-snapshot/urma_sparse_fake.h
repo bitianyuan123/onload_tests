@@ -30,7 +30,7 @@ static size_t fake_setup(int argc, char **argv, perftest_context_t *c, shape *s)
     check_rotation = !strcmp(fault, "rotate");
     rolling = check_rotation || !strcmp(fault, "rolling");
     s->write = !strcmp(argv[1], "write");
-    s->steps = option("HS_STEPS", 8, 1, MAX_STEPS);
+    s->steps = option("HS_STEPS", 8, 1, s->stream ? MAX_STREAM_STEPS : MAX_STEPS);
     last_timed = WARM + s->steps - 1;
     s->chain = option("HS_CHAIN", 16, 1, MAX_CHAIN);
     s->jettys = option("HS_JETTYS", 1, 1, MAX_SQ);
@@ -71,7 +71,8 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
         if (step == last_timed + 1 && !strcmp(fault, "late_error")) q->late = 1;
         int drop = !strcmp(fault, "missing") ||
                    (!strcmp(fault, "no_replay") && step >= WARM && step <= last_timed) ||
-                   (!strcmp(fault, "no_postflight") && step == last_timed + 1);
+                   (!strcmp(fault, "no_postflight") && step == last_timed + 1) ||
+                   (!strcmp(fault, "no_bank") && step == last_timed + 3);
         const int read = w->opcode == URMA_OPC_READ;
         const shape *s = fake_shape;
         unsigned group = s->order_group | s->cqe_group;
@@ -91,6 +92,11 @@ static urma_status_t post_list(urma_jetty_t *jetty, urma_jfs_wr_t *w, urma_jfs_w
             fail("sg_shape", 0, k);
         urma_sge_t *many = read ? w->rw.dst.sge : w->rw.src.sge;
         urma_sge_t *one = read ? w->rw.src.sge : w->rw.dst.sge;
+        if (read && !strcmp(fault, "audit_banks") && q->timed) {
+            uintptr_t off = (uintptr_t)many->addr - (uintptr_t)local_buf - GUARD;
+            uintptr_t src = (uintptr_t)one->addr - (uintptr_t)peer_buf - s->source_offset;
+            printf("BW11_ROW %u %zu %zu\n", step - WARM, (size_t)off, (size_t)src);
+        }
         if (s->source_order && w->next && one->addr >= w->next->rw.src.sge[0].addr)
             fail("unsorted_source", 0, k);
         size_t off = 0;

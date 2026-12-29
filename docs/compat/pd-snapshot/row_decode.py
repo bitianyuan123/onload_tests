@@ -20,7 +20,7 @@ from compare_extents import quantiles
 from probe_pd import PAGE, delta, require
 from replay_gc import ReplayGC, coincidence, policy
 from row_tails import access_summary, amortization, check_event_mode, check_events, slow_windows, tail, validate_trace
-from shared_decode import check_step, marker, payload, prepare, retire, run_config
+from shared_decode import C4_STRIDES, check_step, marker, payload, prepare, retire, run_config
 
 ARMS = ("grouped", "native_rows", "indexed")
 PAIRS = {"grouped": ("grouped", "native_rows"), "indexed": ("native_rows", "indexed")}
@@ -29,7 +29,7 @@ PATTERNS = ("scatter", "contiguous", "hot", "mixed")
 SOURCE = (64, PAGE, [(0, 576, 576), (36864, 8, 8)])
 LAYOUTS = {
     "c4": SOURCE,
-    "interleaved": (64, 64 * 584, [(0, 584, 576), (576, 584, 8)]),
+    **{key: (64, 64 * s, [(0, s, 576), (576, s, 8)]) for key, s in C4_STRIDES.items()},
 }
 DESTINATION = (1, 584, [(0, 576, 576), (576, 8, 8)])
 TIMINGS = ("wall_ns", "cpu_ns", "plan_ns", "acquire_ns", "release_ns", "release_cpu_ns",
@@ -40,10 +40,12 @@ WRITE = ("owner", "repack", "put_extent", "assemble", "publish", "owner_close")
 HANDOFF = ("claim", "adopt", "prebind", "ack", "finish")
 
 
-def interleave(source):
-    rows = np.empty((len(source), 64, 584), np.uint8)
+def interleave(source, stride=584):
+    rows = np.empty((len(source), 64, stride), np.uint8)
+    if stride > 584:
+        rows[:, :, 584:] = 0
     rows[:, :, :576] = source[:, :36864].reshape(-1, 64, 576)
-    rows[:, :, 576:] = source[:, 36864:37376].reshape(-1, 64, 8)
+    rows[:, :, 576:584] = source[:, 36864:37376].reshape(-1, 64, 8)
     return rows.reshape(len(source), -1)
 
 
@@ -66,7 +68,7 @@ class Lifecycle:
         raw = b"".join(payload(rank, i) for i in range(start, start + 64))
         self.input.update(raw)
         source = np.frombuffer(raw, np.uint8).reshape(64, PAGE)
-        return self.call("repack", interleave, source) if layout == "interleaved" else source
+        return self.call("repack", interleave, source, C4_STRIDES[layout]) if layout in C4_STRIDES else source
 
     def summary(self, args):
         pages = args.requests * args.pages
@@ -96,7 +98,7 @@ def check_lifecycle(info):
     n, pages = info["requests"], info["requests"] * info["pages"]
     calls = dict.fromkeys((*WRITE, *HANDOFF), n)
     calls.update(put_extent=pages // 64, assemble=pages // 64, retire=1)
-    if info["layout"] == "interleaved":
+    if info["layout"] in C4_STRIDES:
         calls["repack"] = pages // 64
     else:
         del calls["repack"]
@@ -226,7 +228,7 @@ def grouped_plan(sources, rows, local, layout="c4"):
     for slot, logical, dst in rows.tolist():
         scope, table, _ = sources[slot]
         page, row = divmod(logical, 64)
-        ranges = ((row * 576, 576), (36864 + row * 8, 8)) if layout == "c4" else ((row * 584, 584),)
+        ranges = ((row * 576, 576), (36864 + row * 8, 8)) if layout == "c4" else ((row * C4_STRIDES[layout], 584),)
         plan[dst] = (scope, table[page if local else role(page)], ranges)
     return plan
 
@@ -398,7 +400,7 @@ def check(args, sample):
                 "two-plane destination requires interleaved compact row READ and DST_SGE=2")
     planes = planes and (not access or access["plane_eligible"])
     require(native.get("c4_plane_batches", 0) == int(planes), "unexpected C4 destination plan")
-    if layout == "interleaved":
+    if layout in C4_STRIDES:
         require(native.get("dst_sges") == native["wrs"] * (2 if planes else 1),
                 "unexpected interleaved destination SGE count")
     depth, chain = getattr(args, "depth", 4), getattr(args, "chain", 16)

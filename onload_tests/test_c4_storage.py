@@ -17,6 +17,13 @@ class C4StorageTests(TestCase):
         self.assertNotEqual(native.identity, packed.identity)
         self.assertEqual(native.storage, DEVICE)
         self.assertEqual(packed.storage.page_bytes, 37376)
+        identities = {native.identity, packed.identity}
+        for stride in (640, 1024):
+            fmt = C4Storage.create(DEVICE, f"stride{stride}")
+            self.assertEqual(fmt.storage.page_bytes, 64 * stride)
+            self.assertEqual(fmt.storage.end(63,fmt.storage.segments[1]), 63 * stride + 584)
+            identities.add(fmt.identity)
+        self.assertEqual(len(identities), 4)
         for layout, mode in ((RowLayout.linear(64, 584), "interleaved"), (DEVICE, "auto")):
             with self.assertRaises(ValueError):
                 C4Storage.create(layout, mode)
@@ -25,7 +32,7 @@ class C4StorageTests(TestCase):
                 HISPARSE_SCOPED_READS="1", HISPARSE_ACQUIRE_PAGES="8")
     def test_extent_and_private_tail(self):
         for mode in ("worker", "client"):
-            for fmt in ("native", "interleaved"):
+            for fmt in ("native", "interleaved", "stride640", "stride1024"):
                 with self.subTest(mode=mode, layout=fmt):
                     self.roundtrip(mode, C4Storage.create(DEVICE, fmt).storage)
 

@@ -48,6 +48,8 @@ def coverage(raw, min_time, min_share):
         "flows":agg["all_active_series_fraction"] >= min_share,
         "lanes":agg["lane_overlap_fraction"] >= min_share,
     }
+    rotating = getattr(cfg, "plan_banks", 1) > 1 and not getattr(cfg, "repeat_bank", False)
+    plan = "rotating_plan" if rotating else "fixed_plan"
     if getattr(cfg, "stream", False):
         facts["all_issuers"] = agg["global_issuer_fraction"] >= min_share
         facts["all_sq"] = agg["global_lane_fraction"] >= min_share
@@ -56,9 +58,9 @@ def coverage(raw, min_time, min_share):
             return dict(scope="ordered_group_replay", sustained=all(facts.values()), checks=facts,
                         min_ms=min_time, min_share=min_share, ring_progress=agg["min_crossing_fraction"])
         facts["ring_progress"] = agg["min_crossing_fraction"] >= min_share
-        return dict(scope="continuous_fixed_plan", sustained=all(facts.values()), checks=facts,
+        return dict(scope="continuous_" + plan, sustained=all(facts.values()), checks=facts,
                     min_ms=min_time, min_share=min_share)
-    return dict(scope="fixed_plan" if cfg.replay else "per_window_checked",
+    return dict(scope=plan if cfg.replay else "per_window_checked",
                 sustained=all(facts.values()), checks=facts, min_ms=min_time, min_share=min_share)
 
 

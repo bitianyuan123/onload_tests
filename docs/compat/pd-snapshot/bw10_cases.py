@@ -83,7 +83,7 @@ def cases(n=1):
         yield f"write-g{g}", ["write", *pool, "--threads", "1", "--queues", "1", "--depth", "512", "--group", str(g), "--chain", "32"]
 
 
-def main():
+def main(catalog_fn=cases):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("action", choices=("list", "plan", "run"))
     ap.add_argument("paths", help="comma-separated path aliases")
@@ -94,12 +94,12 @@ def main():
     ap.add_argument("--steps", type=int)
     ap.add_argument("--seed", type=int)
     ap.add_argument("--placement", choices=("first-touch","bind"))
-    for knob in ("poll", "jfs", "jfc"):
+    for knob in ("poll", "jfs", "jfc", "burst", "source-huge-mib", "dest-huge-mib", "source-reg-mib"):
         ap.add_argument("--"+knob, type=int)
     ap.add_argument("--perf", choices=("stat", "record", "cache", "spe"))
     ap.add_argument("--template", action="store_true")
     args = ap.parse_args()
-    catalog = dict(cases(len(args.paths.split(","))))
+    catalog = dict(catalog_fn(len(args.paths.split(","))))
     if args.action == "list":
         for name, flags in catalog.items():
             print(name, shlex.join(flags))
@@ -112,10 +112,10 @@ def main():
         extra.append("--trace")
     if args.perf:
         extra.extend(["--perf", args.perf])
-    for knob in ("steps", "seed", "placement", "poll", "jfs", "jfc"):
+    for knob in ("steps", "seed", "placement", "poll", "jfs", "jfc", "burst", "source_huge_mib", "dest_huge_mib", "source_reg_mib"):
         value = getattr(args, knob)
         if value is not None:
-            extra.extend(["--"+knob, str(value)])
+            extra.extend(["--"+knob.replace("_", "-"), str(value)])
     if args.template:
         extra.append("--wqe-replay")
     cmd = ["bash", str(Path(__file__).with_name("bw9_run.sh")), args.action, str(args.trial),

@@ -21,10 +21,14 @@ def marker(rank, idx, row):
     return struct.pack("<IHH", idx, rank, row)
 
 
+C4_STRIDES = {"interleaved": 584, "stride640": 640, "stride1024": 1024}
+
+
 def payload(rank, idx, layout="c4"):
     tags = [marker(rank, idx, row) for row in range(64)]
-    if layout == "interleaved":
-        return b"".join(tag * 72 + marker(rank, idx, row + 64) for row, tag in enumerate(tags))
+    if layout in C4_STRIDES:
+        padding = bytes(C4_STRIDES[layout] - 584)
+        return b"".join(tag * 72 + marker(rank, idx, row + 64) + padding for row, tag in enumerate(tags))
     require(layout == "c4", "unsupported replay layout")
     scales = b"".join(marker(rank, idx, row + 64) for row in range(64))
     return b"".join(tag * 72 for tag in tags) + scales + bytes(64)
@@ -51,8 +55,8 @@ def prepare(p, d, args, journal, *, layout="c4", recorder=None, sources=None):
             invoke("assemble", assemble, start, refs, entries)
             del pages
         meta = metadata(rank, args.pages)
-        if layout == "interleaved":
-            meta.update(layout="C4/64/interleaved", page_bytes=64 * 584)
+        if layout in C4_STRIDES:
+            meta.update(layout=f"C4/64/{layout}", page_bytes=64 * C4_STRIDES[layout])
         require(all(ref.size == meta["page_bytes"] for _, ref in entries.values()), "wrong storage page size")
         invoke("publish", p.publish_request, ticket, entries, meta)
         invoke("owner_close", owner.close)

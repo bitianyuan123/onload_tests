@@ -76,10 +76,11 @@ class C4Storage:
             raise ValueError("C4 requires 64 rows with separate 576-byte value and 8-byte scale planes")
         if mode == "native":
             storage = device
-        elif mode == "interleaved":
-            storage = RowLayout(64, 64 * 584, (Segment(0, 584, 576), Segment(576, 584, 8)))
+        elif mode in ("interleaved", "stride640", "stride1024"):
+            stride = 584 if mode == "interleaved" else int(mode[6:])
+            storage = RowLayout(64, 64 * stride, (Segment(0, stride, 576), Segment(576, stride, 8)))
         else:
-            raise ValueError("C4 storage must be native or interleaved")
+            raise ValueError("C4 storage must be native, interleaved, stride640 or stride1024")
         return cls(device, storage, f"c4-{mode}-{storage.page_bytes}-v1")
 
 

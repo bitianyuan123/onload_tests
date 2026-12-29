@@ -125,7 +125,7 @@ static page_info inspect_mapping(uintptr_t base, size_t length)
 static void report_memory(const shape *s, perftest_context_t *ctx, int source, unsigned huge, unsigned dispatch)
 {
     size_t span = (size_t)s->wire_rows * s->bytes + 2 * GUARD;
-    size_t region = source ? (size_t)s->slots * s->stride : s->burst * span;
+    size_t region = source ? (size_t)s->slots * s->stride + s->source_offset : s->burst * span;
     uintptr_t base = (uintptr_t)ctx->local_buf[0];
     page_info info = inspect_mapping(base, region);
     if (huge && (!info.hugetlb || info.kernel_kib != huge * 1024)) fail("hugetlb", 0, info.kernel_kib);
@@ -137,7 +137,7 @@ static void report_memory(const shape *s, perftest_context_t *ctx, int source, u
     for (unsigned b = 0; b < s->burst; ++b) {
         if (source) positions(s, b, pos);
         for (unsigned i = 0; i < (source ? s->rows : 1); ++i) {
-            size_t offset = source ? (size_t)pos[i] * s->stride : b * span + GUARD;
+            size_t offset = source ? (size_t)pos[i] * s->stride + s->source_offset : b * span + GUARD;
             size_t bytes = source ? s->bytes : span - 2 * GUARD;
             if (source && s->gap && i+1 < s->rows && pos[i+1] == pos[i]+2 && pos[i]/64 == pos[i+1]/64) {
                 bytes *= 3;
@@ -159,6 +159,12 @@ static void report_memory(const shape *s, perftest_context_t *ctx, int source, u
            info.kernel_kib, info.mmu_kib, info.hugetlb, info.anon_huge_kib, count, crossings);
     const char *orders[] = {"input", "sorted", "mapped"};
     printf(",\"source_order\":\"%s\"", orders[s->source_order]);
+    long os_page = sysconf(_SC_PAGESIZE);
+    if (os_page <= 0) fail("os_page", 0, errno);
+    printf(",\"os_page_bytes\":%ld,\"plan_banks\":%u,\"repeat_bank\":%u,\"source_offset\":%u",
+           os_page, s->plan_banks, s->repeat_bank, s->source_offset);
+    if (source && s->replay && s->seed && !s->write)
+        report_footprint(s, base, (size_t)os_page, page);
     report_placement(base);
     puts("}");
     free(bitmap);

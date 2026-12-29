@@ -80,6 +80,7 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
+    unset HS_PLAN_BANKS HS_REPEAT_BANK HS_SOURCE_OFFSET HS_REFILL_POSTS
     unset HS_SCHEDULE HS_QUEUE_STATS HS_PACK_ROWS HS_SCHEDULE_AUDIT
     unset HS_BW8_EXCLUSIVE HS_BW8_PROVIDER_SO HS_CQE_GROUP HS_ORDER_GROUP HS_DB_GROUP HS_WQE_REPLAY
     unset HS_PLACE_CPU HS_NUMA_NODE HS_SOURCE_ORDER HS_BW9_FILE HS_BW9_COUNT HS_BW9_RANK
@@ -88,6 +89,7 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
     unset HS_BURST HS_POLL HS_STEPS HS_REUSE HS_GAP HS_WINDOWS HS_TRACE HS_PATTERN HS_START_NS HS_TRIAL HS_PROVIDER_PERF
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread -DSPARSE_FAKE "$here/urma_sparse_probe.c" -ldl -o "$out/sparse_test"
     HS_BW10_TEST_BIN="$out/sparse_test" python3 -B "$here/test_bw10_probe.py"
+    HS_BW11_TEST_BIN="$out/sparse_test" python3 -B "$here/test_bw11_probe.py"
     "$out/sparse_test" read ok
     if HS_PROVIDER_PERF=1 "$out/sparse_test" read ok >"$out/no-provider.txt" 2>&1; then exit 1; fi
     grep -q 'stage=provider_perf_start ' "$out/no-provider.txt"
@@ -192,6 +194,21 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
     if HS_START_NS=1 "$out/sparse_test" read ok > "$out/expired.txt" 2>&1; then exit 1; fi
     grep -q 'stage=start_time ' "$out/expired.txt"
     "${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -pthread "$here/urma_sparse_peer_test.c" -ldl -o "$out/sparse_peer_test"
+    (
+        export HS_PLAN_BANKS=3 HS_REPLAY=1 HS_REUSE=1 HS_STREAM=1 HS_JETTYS=2 HS_ISSUERS=1
+        export HS_STEPS=8 HS_QUEUE_STATS=1 HS_SOURCE_OFFSET=60 HS_CHAIN=32
+        HS_REFILL_POSTS=1 "$out/sparse_peer_test" read ok > "$out/rotate-base.txt"
+        export HS_BW8_EXCLUSIVE=1
+        HS_SCHEDULE=1 HS_CHAIN=128 HS_ORDER_GROUP=2 "$out/sparse_peer_test" read ok > "$out/rotate-aiv.txt"
+        HS_SCHEDULE=2 HS_CQE_GROUP=16 "$out/sparse_peer_test" read ok > "$out/rotate-pull.txt"
+        for kind in base aiv pull; do
+            test "$(grep -c '"bank_validation_steps":3' "$out/rotate-$kind.txt")" = 2
+            grep -q '"retire_ns_wr":' "$out/rotate-$kind.txt"
+            grep -q '"unique_rows":1536' "$out/rotate-$kind.txt"
+        done
+        if "$out/sparse_peer_test" read bank_mismatch > "$out/rotate-reject.txt" 2>&1; then exit 1; fi
+        grep -q 'stage=sync ' "$out/rotate-reject.txt"
+    )
     for op in read write; do
         HS_TRIAL=4294967295 "$out/sparse_peer_test" "$op" ok > "$out/peer-$op.txt"
         test "$(grep -c '"trial":4294967295' "$out/peer-$op.txt")" = 2

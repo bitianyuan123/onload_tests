@@ -15,8 +15,18 @@ bw10_read() {
     export DS_NATIVE_READ_JETTIES="$1" DS_NATIVE_READ_SUBMITTERS="$2" DS_NATIVE_READ_CHAIN="$3"
     export DS_NATIVE_READ_PIPELINE="$4" DS_NATIVE_READ_WR_BUDGET="$5" DS_NATIVE_READ_JFS_DEPTH="$6"
     export DS_NATIVE_READ_SQ_PIPELINE="$7" DS_NATIVE_READ_QUEUE_STATS=0 DS_NATIVE_READ_SQ_MIN_PIECES=0
+    export DS_NATIVE_READ_SQ_WR_LIMIT=0 DS_NATIVE_READ_SERIAL_MAX_PIECES=0
     BW10_WRITE_FLAGS=()
     BW10_TRANSPORT=read
+}
+
+bw11_limits() {
+    if [[ $# != 2 || ! "$*" =~ ^(0|[1-9][0-9]{0,4})\ (0|[1-9][0-9]{0,4})$ ||
+          $1 -gt 65536 || $2 -gt 65536 || ${BW10_TRANSPORT:-} != read ]]; then
+        echo 'configure READ first, then bw11_limits PER_SQ_WR_LIMIT SERIAL_MAX_PIECES' >&2
+        return 2
+    fi
+    export DS_NATIVE_READ_SQ_WR_LIMIT=$1 DS_NATIVE_READ_SERIAL_MAX_PIECES=$2
 }
 
 bw10_trace() {
@@ -44,11 +54,11 @@ bw10_write_control() {
 bw10_indexed() {
     if [[ $# != 5 || ! "$1" =~ ^(plan|run)$ || ! "$2" =~ ^(client|worker)$ ||
           ! "$4" =~ ^[1-9][0-9]*$ || $4 -gt 1024 || -e "$5" ]]; then
-        echo 'bw10_indexed plan|run client|worker small|medium|large WINDOWS NEW_FILE' >&2
+        echo 'bw10_indexed plan|run client|worker small|medium|large|capacity WINDOWS NEW_FILE' >&2
         return 2
     fi
     local -a opt=(--config "${CFG5:?}" --mode "$2" --transport "${BW10_TRANSPORT:?configure issuer first}"
-                  --layout interleaved --pattern scatter --schedule batches --plan-rows 8192
+                  --layout "${BW11_LAYOUT:-interleaved}" --pattern "${BW11_PATTERN:-scatter}" --schedule batches --plan-rows 8192
                   --seed "${BW10_SEED:-2026}" --warmup 4 --windows "$4" --cycle-windows "$(( $4 < 64 ? $4 : 64 ))"
                   --template-mib 384 --submitters 1 --burst 1 --inline --require-single-call
                   --verify-compact --exact-rails 1)
@@ -56,6 +66,7 @@ bw10_indexed() {
         small) opt+=(--requests 4 --rows 64 --pages 128) ;;
         medium) opt+=(--requests 16 --rows 64 --pages 128) ;;
         large) opt+=(--requests 1 --rows 8192 --pages 2048) ;;
+        capacity) opt+=(--requests 64 --rows 128 --pages 4096 --memory-budget-mib "${BW11_MIB:?capacity test needs a local budget}") ;;
         *) return 2 ;;
     esac
     if [[ $2 == client ]]; then

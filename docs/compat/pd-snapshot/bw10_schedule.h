@@ -43,7 +43,7 @@ static inline void bw10_post(lane *l, unsigned step, unsigned issued)
         if (rc) provider_error("wqe_post", step, l->rank, rc);
     } else {
         urma_jfs_wr_t *wr = l->wrs + l->first + id / l->span * s->nwr + id % l->span, *bad = NULL;
-        for (unsigned i = 0; i < s->chain; ++i) wr[i].user_ctx = token + i;
+        stamp_chain(l, wr, s->chain, token);
         if (s->trace) {
             uint64_t now = tick(CLOCK_MONOTONIC);
             x->stamp_ns += now - t;
@@ -123,7 +123,7 @@ static inline unsigned bw10_poll(lane *l, unsigned step, unsigned issued, unsign
             printf("BW10_RETIRE %u %u\n", l->rank, goal);
 #endif
         if (l->clock.enabled) {
-            sq_reap(&l->clock, now, issued - x->completed);
+            sq_reap(&l->clock, now, issued - x->completed, x->completed, count);
             l->clock.group_tails += x->completed == goal;
         }
     }

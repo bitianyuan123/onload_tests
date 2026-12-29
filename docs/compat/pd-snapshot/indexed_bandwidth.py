@@ -21,7 +21,7 @@ import numpy as np
 from compare_extents import quantiles
 from probe_pd import delta, require
 from row_decode import DESTINATION, LAYOUTS, PATTERNS, Lifecycle, access_spec, materialize, packed_bytes, row_indexes, trace
-from shared_decode import marker, prepare, retire, run_config
+from shared_decode import C4_STRIDES, marker, prepare, retire, run_config
 
 ROW = 584
 MAX_READ_CHAIN = 128
@@ -110,11 +110,12 @@ def inputs(args, step):
 
 
 def chunks(rows, args):
-    limit = 256 if args.layout == "interleaved" else 128
+    limit = 256 if args.layout in C4_STRIDES else 128
+    split = args.pattern != "contiguous" or C4_STRIDES.get(args.layout, ROW) != ROW
     counts, start = Counter(), 0
     for i, (slot, logical, _) in enumerate(rows.tolist()):
         key = (slot, logical // 4096)
-        if i - start == args.plan_rows or (args.pattern != "contiguous" and counts[key] == limit):
+        if i - start == args.plan_rows or (split and counts[key] == limit):
             yield start, i
             counts.clear()
             start = i
@@ -216,11 +217,13 @@ def compact_scatter(args, step, batch, digest):
     same_page = same_parent & (np.diff(page[order]) == 0)
     delta = np.diff(logical[order])
     require(not np.any(same_parent & (delta == 0)), "unexpected duplicate in trace")
-    intervals = n - np.count_nonzero(same_parent & (delta == 1))
+    tight = args.layout == "interleaved"
+    intervals = n - (np.count_nonzero(same_parent & (delta == 1)) if tight else 0)
     spec = dict(requested_rows=n, unique_rows=n, unique_pages=n - np.count_nonzero(same_page),
-                parent_keys=len(counts), intervals=intervals, unique_bytes=n * ROW, plane_eligible=intervals == n,
+                parent_keys=len(counts), intervals=intervals, unique_bytes=n * ROW, plane_eligible=tight and intervals == n,
                 batch_unique_bytes=n * ROW, extra_bytes=0, saved_intervals=0,
-                gap1=np.count_nonzero(same_page & (delta == 2)), gap2=np.count_nonzero(same_page & (delta == 3)))
+                gap1=np.count_nonzero(same_page & (delta == 2)) if tight else 0,
+                gap2=np.count_nonzero(same_page & (delta == 3)) if tight else 0)
     rows = np.column_stack((slot, logical, dst))
     tags = np.empty((n, ROW // 8), dtype="<u8")
     tags[:] = (page | (slot << 32) | (row << 48))[:, None]
@@ -238,7 +241,7 @@ def compact_scatter(args, step, batch, digest):
 
 def plans(args, first, digest, *, vectorized=True):
     jobs = [[] for _ in range(args.submitters)]
-    compact = (vectorized and getattr(args, "verify_compact", False) and args.layout == "interleaved"
+    compact = (vectorized and getattr(args, "verify_compact", False) and args.layout in C4_STRIDES
                and args.schedule == "batches" and args.pattern == "scatter" and not getattr(args, "gap", 0))
     for step in range(args.burst):
         if compact:
@@ -263,6 +266,8 @@ def plans(args, first, digest, *, vectorized=True):
                         "unexpected duplicate in trace")
                 if args.layout == "interleaved":
                     spec.update(gap_oracle(selected, getattr(args, "gap", 0), getattr(args, "extra_pct", 0)))
+                elif args.layout in C4_STRIDES:
+                    spec.update(holes=[], saved_intervals=0, gap1=0, gap2=0)
                 spec["batch_unique_bytes"], useful = useful, 0
                 spec["extra_bytes"] = len(spec.get("holes", ())) * ROW
                 task = Task(step, selected, expected[offset:offset + len(selected) * ROW], spec)
@@ -631,7 +636,7 @@ def replay(d, args, sources, ports):
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
     if getattr(args, "transport", "read") == "write" and hasattr(args, "write_depth"):
         run_keys += ("write_depth",)
-    policies = ("SQ_PIPELINE", "SQ_MIN_PIECES", "QUEUE_STATS", "WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
+    policies = ("SQ_WR_LIMIT", "SERIAL_MAX_PIECES", "SQ_PIPELINE", "SQ_MIN_PIECES", "QUEUE_STATS", "WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
                 "FAIR_SHARE", "EARLY_CREDIT", "JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
                 "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED",
@@ -945,7 +950,7 @@ def main():
     require(not args.require_issuer_config or args.transport == "read", "issuer setting proof requires READ")
     require(args.transport == "read" or (args.mode == "worker" and not args.require_overlap),
             "RPC WRITE requires a Worker and does not report READ overlap")
-    require(not args.verify_compact or (args.layout == "interleaved" and
+    require(not args.verify_compact or (args.layout in C4_STRIDES and
             os.getenv("DS_NATIVE_READ_C4_PLANES", "0") == "0"), "compact check requires interleaved, no C4 planes")
     args.process_cpus = cpu_groups(args.process_cpus, args.processes)
     args.poll_cpus = poll_groups(args)
@@ -970,6 +975,8 @@ def main():
              and os.getenv("DS_NATIVE_READ_COMPACT_PLAN", "1") == "1"),
             "bounded gaps require interleaved C4, no planes, GAP 584/1168 and MAX_EXTRA_PCT 1..50")
     args.jetties = int(os.getenv("DS_NATIVE_READ_JETTIES", "0"))
+    for key in ("SQ_WR_LIMIT", "SERIAL_MAX_PIECES"):
+        require(0 <= int(os.getenv("DS_NATIVE_READ_" + key, "0")) <= 65536, "invalid " + key)
     args.posters = int(os.getenv("DS_NATIVE_READ_SUBMITTERS", "1"))
     args.wr_budget = int(os.getenv("DS_NATIVE_READ_WR_BUDGET", "0"))
     post_burst = int(os.getenv("DS_NATIVE_READ_POST_BURST", "1"))
@@ -1008,7 +1015,7 @@ def main():
             and 1 <= args.rows <= args.pages * 64 and args.requests * args.rows <= 65536,
             "use power-of-two pages and at most 65536 rows per logical batch")
     require(1 <= args.windows <= 1024 and 1 <= args.warmup <= 64 and 1 <= args.burst <= 64
-            and args.requests * args.rows * args.burst <= 262144 and 1 <= args.plan_rows <= (10000 if args.layout == "interleaved" else 5000),
+            and args.requests * args.rows * args.burst <= 262144 and 1 <= args.plan_rows <= (10000 if args.layout in C4_STRIDES else 5000),
             "invalid measurement dimensions")
     require((args.requests * args.rows if args.schedule == "split" else args.burst) >= args.submitters,
             "not enough work for all submitters")

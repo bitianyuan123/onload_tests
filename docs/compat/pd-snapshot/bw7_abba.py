@@ -8,7 +8,7 @@ from statistics import median
 from bw5_native import check
 from bw6_evidence import collect
 
-FACTORS = ("pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
+FACTORS = ("plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
            "dest_huge_mib","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
 
 
@@ -31,6 +31,9 @@ def analyze(rows, factor):
             check(cfg["op"] == "read" and cfg["pattern"] == "strided" and cfg["source_seed"],
                   "compare the same seeded READ set")
             value = cfg.pop(factor, "input")
+        elif factor in ("plan_banks","source_offset","repeat_bank","refill_posts"):
+            check(cfg["op"] == "read", "expected sparse READ")
+            value = cfg.pop(factor, 1 if factor == "plan_banks" else 0)
         elif factor == "pack_rows":
             check(cfg["op"] == "write" and cfg["group"] == 1 and not cfg.get("stream"), "need batch WRITE, one SGE")
             value = cfg.pop("pack_rows", 0)

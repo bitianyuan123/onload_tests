@@ -58,6 +58,10 @@ def arguments(argv=None):
     p.add_argument("--source-stride", type=int, default=0)
     p.add_argument("--source-seed", type=int, default=0, help="nonzero selects a reproducible slot permutation")
     p.add_argument("--source-reg-mib", type=int, default=0, help="explicit B registration, up to 16384 MiB")
+    p.add_argument("--plan-banks", type=int, default=1)
+    p.add_argument("--repeat-bank", action="store_true")
+    p.add_argument("--source-offset", type=int, default=0)
+    p.add_argument("--refill-posts", type=int, default=0)
     p.add_argument("--pack-rows", type=int, default=0)
     p.add_argument("--source-slots", type=int, default=0)
     p.add_argument("--replay", action="store_true", help="reuse one plan, verify before/after only")
@@ -107,8 +111,35 @@ def source_layout(args):
     check(args.bytes <= stride <= 2**21 and stride <= args.pool, "invalid source stride")
     slots = args.source_slots or (1 << ((args.pool//stride).bit_length()-1))
     limit = registration(args,True) if args.source_slots and args.reuse else args.pool
-    check(args.rows <= slots <= 2**22 and slots & (slots-1) == 0 and slots*stride <= limit, "invalid source slots")
+    check(args.rows <= slots <= 2**24 and slots & (slots-1) == 0 and slots*stride + getattr(args, "source_offset", 0) <= limit, "invalid source slots")
     return slots, stride
+
+
+def bank_options(args):
+    banks = getattr(args, "plan_banks", 1)
+    repeat = getattr(args, "repeat_bank", False)
+    phase = getattr(args, "source_offset", 0)
+    refill = getattr(args, "refill_posts", 0)
+    return dict(plan_banks=banks, repeat_bank=repeat, source_offset=phase, refill_posts=refill)
+
+
+def check_banks(args):
+    check(1 <= args.plan_banks <= 64 and 0 <= args.source_offset < 64
+          and (not args.repeat_bank or args.plan_banks > 1), "invalid bank geometry")
+    if args.plan_banks > 1 or args.source_offset:
+        check(args.tool == "sparse" and args.replay and args.memory and args.op == "read"
+              and args.pattern == "strided" and args.source_slots and args.source_seed
+              and args.source_order == "input" and args.group == 1
+              and not (args.gap or args.split or args.pack_rows or args.wqe_replay),
+              "rotating addresses need replay of seeded, discrete READs without templates")
+        if args.plan_banks > 1:
+            check(args.plan_banks <= args.steps and args.plan_banks * args.rows * args.burst <= args.source_slots,
+                  "need room and steps for every source bank")
+    if args.refill_posts:
+        check(1 <= args.refill_posts <= 64 and args.tool == "sparse" and args.op == "read"
+              and args.replay and args.schedule == "base" and args.issuers < args.jettys and args.db_group == 1
+              and args.refill_posts % max(args.order_group, args.cqe_group, 1) == 0,
+              "per-turn limit requires shared issuer and complete notification groups")
 
 
 def experiment(args):
@@ -205,6 +236,7 @@ def prepare(args, cfg):
     check(args.dispatch == "api" or (not bond and not args.provider_perf and args.replay),
           "provider experiment requires raw replay and no provider instrumentation")
     experiment(args)
+    check_banks(args)
     huge = args.source_huge_mib if args.side == "B" else args.dest_huge_mib
     if args.memory:
         check(not args.source_reg_mib or (args.source_slots and args.reuse), "explicit registration needs fixed slots")
@@ -227,8 +259,8 @@ def prepare(args, cfg):
     if args.tool == "sparse":
         check(args.cq_mod == 1 and args.jettys in (1, 2, 4, 8), "sparse requires Q=1 and J=1/2/4/8")
         check(args.chain <= args.depth <= args.jfs*args.jettys and 1 <= args.poll <= 64, "sparse depth or poll")
-        check(1 <= args.steps <= 4096 and 1 <= args.burst <= 64 and 1 <= args.rows <= 65536
-              and args.burst * args.rows <= 262144, "window shape")
+        check(1 <= args.steps <= (65536 if args.stream else 4096) and 1 <= args.burst <= 64 and 1 <= args.rows <= 65536
+              and args.burst * args.rows <= 262144 and args.burst * args.rows * args.steps <= 2**30, "window shape")
         check(1 <= args.group <= 13 and (args.group == 1 or args.op == "write")
               and (not args.split or args.op == "read" and args.bytes == 584), "invalid SGE direction")
         check(args.gap == 0 or (args.gap == 584 and pattern == 2 and args.op == "read" and not args.split
@@ -278,6 +310,7 @@ def prepare(args, cfg):
                        SPLIT=int(args.split), DEPTH=args.depth, POLL=args.poll, TRACE=int(args.trace),
                        BURST=args.burst, REUSE=int(args.reuse), REPLAY=int(args.replay), BACKOFF=args.backoff, WINDOWS=1)
             env["JETTYS"] = args.jettys
+            env.update({k.upper(): int(v) for k,v in bank_options(args).items()})
             if args.pack_rows:
                 env["PACK_ROWS"] = args.pack_rows
             if args.memory:
@@ -348,6 +381,9 @@ def signature(args):
     if getattr(args,"pack_rows",0):
         keys.append("pack_rows")
     plan = {k: getattr(args, k) for k in keys}
+    for key, value in bank_options(args).items():
+        if value != (1 if key == "plan_banks" else 0):
+            plan[key] = value
     if args.tool == "sparse" and args.pattern in ("packed", "strided"):
         plan["pages"] = 0
     return plan
@@ -384,7 +420,19 @@ def provider_stats(lines, args, result):
                 poll_coverage=rows[top+"POLL_JFC"]["samples"]/(result["polls"] + (1 if getattr(args, "stream", False) else args.steps)*args.jettys))
 
 
+def verify_banks(r, args):
+    opts = bank_options(args)
+    for key, value in opts.items():
+        check(r.get(key, 1 if key == "plan_banks" else 0) == value, "unconfirmed " + key)
+    banks = opts["plan_banks"]
+    check(r.get("bank_validation_steps", 0) == (banks if banks > 1 else 0), "missing bank postflight")
+    if opts["refill_posts"] and "wrs" in r:
+        check(1 <= r["peak_turn_posts"] <= opts["refill_posts"] and 0 <= r["refill_limit_hits"] <= r["posts"],
+              "impossible per-turn refill accounting")
+
+
 def verification(r, args):
+    verify_banks(r, args)
     check(r.get("pack_rows",0) == getattr(args,"pack_rows",0), "wrong CPU pack factor")
     schedule = getattr(args, "schedule", "base")
     check(r.get("schedule", 0) == ("base", "aiv", "pull").index(schedule)
@@ -446,6 +494,14 @@ def validate_queues(args, result, cuts):
                   "starvations", "peak_wr", "group_tails", "max_group_skew_ns")
         check(all(type(lane[k]) is int and lane[k] >= 0 for k in fields), "invalid SQ counters")
         active = lane["active_ns"]
+        if "retire_ns_wr" in lane:
+            marks = lane["retire_ns_wr"]
+            check(args.stream and 0 < len(marks) <= 16 and marks[-1][1] == result["lane_wrs"][i],
+                  "missing final SQ progress")
+            before = (-1, 0)
+            for ns, retired in marks:
+                check(before[0] < ns <= active and before[1] < retired, "non-monotonic SQ progress")
+                before = (ns, retired)
         tails = math.ceil((cuts[i+1]-cuts[i])/group) * args.steps * args.burst if group else 0
         check(lane["sq"] == i and 0 < active <= result["active_ns"]
               and 0 < lane["peak_wr"] <= args.depth // args.jettys
@@ -491,6 +547,30 @@ def validate_lanes(w, args, issued):
     check(w["all_lanes_ns"] == max(0,overlap), "inconsistent SQ overlap")
 
 
+def verify_footprint(info, args, source, size):
+    opts = bank_options(args)
+    banks = opts["plan_banks"]
+    if "os_page_bytes" not in info and banks == 1 and not opts["source_offset"]:
+        return
+    page = info["os_page_bytes"]
+    check(page > 0 and page & (page-1) == 0
+          and all(info[k] == opts[k] for k in ("plan_banks","repeat_bank","source_offset")),
+          "wrong page or bank metadata")
+    if not (source and args.op == "read" and args.source_seed and args.replay):
+        return
+    fp = info["footprint"]
+    rows = args.rows * args.burst
+    unique = min(info["slots"], rows if opts["repeat_bank"] else rows * banks)
+    payload = unique * args.bytes
+    check(fp["plan_rows"] == rows * banks and fp["unique_rows"] == unique
+          and fp["unique_bytes"] == payload and payload <= fp["span_bytes"] <= size
+          and 0 <= fp["aligned64_rows"] <= unique and 0 <= fp["cross64k_rows"] <= unique,
+          "invalid source working set")
+    for field, width in (("os_pages",page), ("kernel_pages",info["kernel_kib"]*1024), ("line64_count",64)):
+        check(math.ceil(payload/width) <= fp[field] <= math.ceil(fp["span_bytes"]/width)+1,
+              "invalid unique " + field)
+
+
 def verify_memory(lines, args, issuer):
     cases = [json.loads(line.split(" ",1)[1]) for line in lines if line.startswith("SPARSE_MEMORY ")]
     check(len(cases) == int(getattr(args,"memory",False)), "missing or unexpected memory information")
@@ -500,7 +580,7 @@ def verify_memory(lines, args, issuer):
     source = args.side == "B"
     huge = args.source_huge_mib if source else args.dest_huge_mib
     slots, stride = source_layout(args)
-    size = slots * stride if source else ((args.rows + (3968 if args.gap else 0))*args.bytes + 128)*args.burst
+    size = slots * stride + getattr(args,"source_offset",0) if source else ((args.rows + (3968 if args.gap else 0))*args.bytes + 128)*args.burst
     check(info["role"] == ("source" if source else "destination") and info["region_bytes"] == size
           and info["buffer_bytes"] == registration(args,source) and info["slots"] == slots and info["stride"] == stride
           and info["seed"] == args.source_seed and info["dispatch"] == (issuer and args.dispatch == "provider"), "incorrect mapping or dispatch")
@@ -523,6 +603,7 @@ def verify_memory(lines, args, issuer):
                   "unconfirmed NUMA placement")
         else:
             check(loc["target_node"] == -1, "unexpected NUMA policy")
+    verify_footprint(info, args, source, size)
     return {"memory":info}
 
 

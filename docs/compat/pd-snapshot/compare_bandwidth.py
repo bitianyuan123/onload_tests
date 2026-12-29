@@ -93,6 +93,26 @@ def match_routes(results):
         require(signature == ref, "different route workload, topology settings, WRs or post count")
 
 
+def match_layouts(results):
+    from shared_decode import C4_STRIDES
+    layouts = set()
+    ref = None
+    for x in results:
+        cfg = dict(x["config"])
+        mode = cfg.pop("layout")
+        cfg.pop("memory_floor", None)
+        require(mode in C4_STRIDES and cfg.get("transport") == "read" and cfg.get("evidence_version") == 2
+                and not cfg["gap"] and not cfg["extra_pct"] and cfg.get("verify_compact"),
+                "compare tight or padded C4 with exact READ validation")
+        layouts.add(mode)
+        shape = (cfg, x["trace_sha256"], x["client_settings"], x.get("processes", 1), route_signature(x),
+                 [len(w["call_ns"]) for w in x["samples"]])
+        if ref is None:
+            ref = shape
+        require(shape == ref, "changed workload, routing, settings or call shape")
+    require(len(layouts) >= 2, "need at least two different storage layouts")
+
+
 def match_rails(results):
     counts, reference = set(), None
     for result in results:
@@ -353,6 +373,7 @@ def export_evidence(target, i, result, report):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path)
+    parser.add_argument("--layout-pair", action="store_true", help="only change C4 storage stride")
     parser.add_argument("--route-pair", action="store_true", help="only issuer changes, require both Client and Worker")
     parser.add_argument("--rail-pair", action="store_true", help="matched work across different logical rail counts")
     parser.add_argument("--strict-pair", action="store_true", help="require matched process, issuer and call shape")
@@ -362,7 +383,9 @@ if __name__ == "__main__":
     reference = {}
     require(not args.strict_pair or len(args.runs) >= 2, "strict pairing needs at least two runs")
     results = [json.loads(path.read_text()) for path in args.runs]
-    require(args.route_pair + args.rail_pair + args.strict_pair <= 1, "use one pairing policy")
+    require(args.route_pair + args.rail_pair + args.strict_pair + args.layout_pair <= 1, "use one pairing policy")
+    if args.layout_pair:
+        match_layouts(results)
     if args.route_pair:
         match_routes(results)
     if args.rail_pair:

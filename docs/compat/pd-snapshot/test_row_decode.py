@@ -73,7 +73,7 @@ class Rows(unittest.TestCase):
                 record = life.summary(args)
                 info = dict(**vars(args), lifecycle=record, page_bytes=LAYOUTS[layout][1])
                 check_lifecycle(info)
-                self.assertEqual(record["calls"].get("repack", 0), 8 if layout == "interleaved" else 0)
+                self.assertEqual(record["calls"].get("repack", 0), 8 if layout != "c4" else 0)
                 hashes.add(record["input_sha256"])
                 with patch.dict(record, write_ns=record["write_ns"] + 1), self.assertRaisesRegex(RuntimeError, "timing"):
                     check_lifecycle(info)
@@ -146,7 +146,7 @@ class Rows(unittest.TestCase):
                 for slot, parent, start, end in sorted(ranges):
                     count += (slot, parent, start) != prev
                     prev = slot, parent, end
-                self.assertEqual(count, n * misses * (1 if layout == "interleaved" else 2))
+                self.assertEqual(count, n * misses * (1 if layout != "c4" else 2))
 
     def test_interleaved_policy_checks_actual_segments_without_fixing_wr_count(self):
         args = SimpleNamespace(mode="client", arm="indexed", profile=False, table="local", layout="interleaved",

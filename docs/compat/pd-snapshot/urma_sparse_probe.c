@@ -33,12 +33,13 @@
 #endif
 
 enum { MAX_ROWS = 65536, MAX_WINDOW = 262144, MAX_PAGES = 4096, WARM = 4,
-       MAX_STEPS = 4096, GUARD = 64, POLL = 64, MAX_CHAIN = 256, MAX_SQ = 8 };
+       MAX_STEPS = 4096, MAX_STREAM_STEPS = 65536, GUARD = 64, POLL = 64, MAX_CHAIN = 256, MAX_SQ = 8 };
 typedef struct {
     unsigned rows, bytes, steps, stride, slots, chain, depth, group, split, write, scatter;
     unsigned stream, issuers, seed, source_order;
     unsigned exclusive, cqe_group, order_group, wqe_replay, db_group;
     unsigned schedule, queue_stats, pack_rows;
+    unsigned plan_banks, repeat_bank, source_offset, refill_posts;
     unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse, replay, backoff;
     unsigned jfs, jfc, lock_free, enabled, active, nwr, wire_rows, trial, bond, jettys;
     const char *level;
@@ -94,6 +95,10 @@ static unsigned option(const char *name, unsigned def, unsigned lo, unsigned hi)
 
 static void experiment(shape *s)
 {
+    s->refill_posts = option("HS_REFILL_POSTS", 0, 0, 64);
+    s->plan_banks = option("HS_PLAN_BANKS", 1, 1, 64);
+    s->repeat_bank = option("HS_REPEAT_BANK", 0, 0, 1);
+    s->source_offset = option("HS_SOURCE_OFFSET", 0, 0, 63);
     s->schedule = option("HS_SCHEDULE", 0, 0, 2);
     s->pack_rows = option("HS_PACK_ROWS", 0, 0, 1024);
     s->queue_stats = option("HS_QUEUE_STATS", 0, 0, 1);
@@ -106,6 +111,8 @@ static void experiment(shape *s)
         fail("db_group", 0, s->db_group);
     unsigned k = s->cqe_group | s->order_group;
     if ((k & (k - 1)) || (s->cqe_group && s->order_group)) fail("cqe_group", 0, k);
+    if (s->refill_posts && (s->schedule || !s->replay || s->issuers >= s->jettys ||
+        s->db_group != 1 || (k && s->refill_posts % k))) fail("refill_shape", 0, s->refill_posts);
     if (!s->exclusive) {
         if (k || s->schedule || s->wqe_replay || getenv("HS_BW8_PROVIDER_SO")) fail("exclusive", 0, 0);
         return;
@@ -271,6 +278,8 @@ typedef struct {
     uint64_t active_ns, initial_post_ns, pending_wr_ns, starved_ns, max_starved_ns, starvations;
     uint64_t group_tails, max_group_skew_ns, updated;
     unsigned enabled, pending, peak_wr, first;
+    uint64_t origin, time_ns[16];
+    unsigned next_mark, marks, retired[16];
 } sq_clock;
 
 typedef struct {
@@ -278,6 +287,7 @@ typedef struct {
     pthread_barrier_t *gate;
     perftest_context_t *ctx;
     urma_jfs_wr_t *wrs;
+    const uint64_t *bank_addr;
     const shape *s;
     unsigned rank, first, span, depth;
     int cpu;
@@ -290,8 +300,11 @@ typedef struct {
     void *wqe_plan;
     unsigned expected_cqes;
     uint64_t issuer_start, issuer_end, issuer_cpu, turns;
-    unsigned next_poll;
+    unsigned next_poll, peak_turn_posts;
+    uint64_t refill_limit_hits;
 } __attribute__((aligned(128))) lane;
+
+#include "bw11_banks.h"
 
 static inline void sq_begin(lane *l, unsigned step, uint64_t now)
 {
@@ -299,6 +312,10 @@ static inline void sq_begin(lane *l, unsigned step, uint64_t now)
     q->enabled = l->s->queue_stats && step >= WARM && step < WARM + l->s->steps;
     q->updated = now;
     q->first = 1;
+    if (q->enabled && l->s->stream) {
+        q->origin = now;
+        q->next_mark = 1 + (l->span * l->s->burst * l->s->steps - 1) / 16;
+    }
 }
 
 static inline void sq_post(sq_clock *q, uint64_t now, unsigned pending)
@@ -318,8 +335,18 @@ static inline void sq_post(sq_clock *q, uint64_t now, unsigned pending)
     if (pending > q->peak_wr) q->peak_wr = pending;
 }
 
-static inline void sq_reap(sq_clock *q, uint64_t now, unsigned pending)
+static inline void sq_reap(sq_clock *q, uint64_t now, unsigned pending, unsigned done, unsigned count)
 {
+    if (q->next_mark && done >= q->next_mark) {
+        unsigned i = q->marks;
+        if (i && q->time_ns[i - 1] == now - q->origin) --i;
+        if (i >= 16) fail("retirement", 0, done);
+        q->time_ns[i] = now - q->origin;
+        q->retired[i] = done;
+        q->marks = i + 1;
+        const uint64_t next = (uint64_t)done * 16 / count + 1;
+        q->next_mark = done == count ? 0 : (unsigned)((next * count + 15) / 16);
+    }
     q->pending_wr_ns += (now - q->updated) * q->pending;
     q->updated = now;
     q->pending = pending;
@@ -465,7 +492,9 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
         progress = resume->progress;
         progress_ns = resume->progress_ns;
     }
+    const unsigned turn = resume && s->refill_posts ? x->submissions + s->refill_posts : UINT_MAX;
     while (done < count) {
+        unsigned start_posts = x->submissions;
         while (issued < count) {
             unsigned n = boundary - issued < max_post ? boundary - issued : max_post;
             if (issued - done + n > l->depth) break;
@@ -478,6 +507,10 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                         ++x->slot_stalls;
                         break;
                     }
+                    if (turn != UINT_MAX && g->count > (turn - x->submissions) * s->chain) {
+                        ++l->refill_limit_hits;
+                        break;
+                    }
                     if (stream && !id && issued > done) ++x->crossings;
                     g->generation = epoch >> 32;
                     g->pending = g->count;
@@ -488,14 +521,21 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                     ++x->slot_stalls;
                     break;
                 }
+                if (x->submissions == turn) {
+                    ++l->refill_limit_hits;
+                    break;
+                }
                 if (!id && issued > done) ++x->crossings;
                 slot->generation = epoch >> 32;
                 slot->pending = n;
+            } else if (x->submissions == turn) {
+                ++l->refill_limit_hits;
+                break;
             }
             urma_jfs_wr_t *bad = NULL;
             uint64_t t = s->trace ? tick(CLOCK_MONOTONIC) : 0;
-            if (replay && !l->wqe_plan) {
-                for (unsigned k = 0; k < n; ++k) l->wrs[pos + k].user_ctx = epoch + id + k;
+            if ((replay && !l->wqe_plan) || l->bank_addr) {
+                stamp_chain(l, l->wrs + pos, n, epoch + id);
                 if (s->trace) {
                     uint64_t now = tick(CLOCK_MONOTONIC);
                     x->stamp_ns += now - t;
@@ -530,6 +570,10 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
                 }
             }
             if (issued - done > x->peak) x->peak = issued - done;
+        }
+        if (turn != UINT_MAX) {
+            unsigned posted = x->submissions - start_posts;
+            if (posted > l->peak_turn_posts) l->peak_turn_posts = posted;
         }
         uint64_t t = s->trace ? tick(CLOCK_MONOTONIC) : 0;
         int n = poll_cq(jfc, s->poll, cr);
@@ -571,7 +615,7 @@ static inline __attribute__((always_inline)) void drive(lane *l, unsigned step, 
             ++done;
         }
         if (n && l->clock.enabled) {
-            sq_reap(&l->clock, received, issued - done);
+            sq_reap(&l->clock, received, issued - done, done, count);
             if (s->cqe_group) l->clock.group_tails += n;
             if (s->order_group) {
                 unsigned width = s->order_group * s->chain;
@@ -691,7 +735,7 @@ static void *submitter(void *arg)
 {
     lane *l = arg;
     pin(l);
-    for (unsigned step = 0; step < WARM + l->s->steps + l->s->replay; step += rounds(l->s, step)) {
+    for (unsigned step = 0; step < WARM + l->s->steps + l->s->replay + validation_rounds(l->s); step += rounds(l->s, step)) {
         if (l->s->stream && step == WARM) meet(l);
         meet(l);
         run_issuer(l, step);
@@ -997,7 +1041,8 @@ static void fill_source(const shape *s, unsigned char *base, size_t n)
     }
     unsigned *pos = malloc(s->rows * sizeof(*pos));
     if (!pos) fail("source_plan", 0, 0);
-    for (unsigned b = 0; b < s->burst; ++b) {
+    unsigned batches = s->burst * (s->repeat_bank ? 1 : s->plan_banks);
+    for (unsigned b = 0; b < batches; ++b) {
         positions(s, b, pos);
         for (unsigned i = 0; i < s->rows; ++i)
             fill_slot(base + (size_t)pos[i] * s->stride, s->bytes, pos[i]);
@@ -1005,6 +1050,7 @@ static void fill_source(const shape *s, unsigned char *base, size_t n)
     free(pos);
 }
 
+#include "bw11_source.h"
 #include "urma_sparse_memory.h"
 #include "bw10_pack.h"
 
@@ -1131,6 +1177,9 @@ static void report_checks(const shape *s, checks verified)
     printf("\"stream\":%u,\"issuers\":%u,", s->stream, s->issuers);
     if (s->pack_rows) printf("\"pack_rows\":%u,", s->pack_rows);
     printf("\"schedule\":%u,\"queue_stats\":%u,", s->schedule, s->queue_stats);
+    printf("\"refill_posts\":%u,", s->refill_posts);
+    printf("\"plan_banks\":%u,\"repeat_bank\":%u,\"source_offset\":%u,\"bank_validation_steps\":%u,",
+           s->plan_banks, s->repeat_bank, s->source_offset, validation_rounds(s));
     printf("\"replay\":%u,\"backoff\":%u,\"warmup_steps\":%u,\"verified_steps\":%u,"
            "\"postflight_steps\":%u,\"final_verify_ns\":%" PRIu64 ",\"postflight_verify_ns\":%" PRIu64
            ",\"final_verified\":true,\"verified\":%s}\n", s->replay, s->backoff, WARM,
@@ -1156,9 +1205,16 @@ static void report_queue_stats(const shape *s, const lane *lanes)
         const sq_clock *q = &lanes[i].clock;
         printf("%s{\"sq\":%u,\"active_ns\":%" PRIu64 ",\"initial_post_ns\":%" PRIu64 ",\"pending_wr_ns\":%" PRIu64
                ",\"starved_ns\":%" PRIu64 ",\"max_starved_ns\":%" PRIu64 ",\"starvations\":%" PRIu64
-               ",\"peak_wr\":%u,\"group_tails\":%" PRIu64 ",\"max_group_skew_ns\":%" PRIu64 "}",
+               ",\"peak_wr\":%u,\"group_tails\":%" PRIu64 ",\"max_group_skew_ns\":%" PRIu64,
                i ? "," : "", i, q->active_ns, q->initial_post_ns, q->pending_wr_ns, q->starved_ns, q->max_starved_ns,
                q->starvations, q->peak_wr, q->group_tails, q->max_group_skew_ns);
+        if (s->stream) {
+            printf(",\"retire_ns_wr\":[");
+            for (unsigned j = 0; j < q->marks; ++j)
+                printf("%s[%" PRIu64 ",%u]", j ? "," : "", q->time_ns[j], q->retired[j]);
+            printf("]");
+        }
+        printf("}");
     }
     printf("],");
 }
@@ -1327,6 +1383,16 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
         report_pack(&total, useful);
         putchar(',');
     }
+    if (s->refill_posts) {
+        unsigned peak = 0;
+        uint64_t hits = 0;
+        for (unsigned i = 0; i < s->jettys; ++i) {
+            if (lanes[i].peak_turn_posts > peak) peak = lanes[i].peak_turn_posts;
+            hits += lanes[i].refill_limit_hits;
+        }
+        if (!peak || peak > s->refill_posts) fail("refill_limit", 0, peak);
+        printf("\"peak_turn_posts\":%u,\"refill_limit_hits\":%" PRIu64 ",", peak, hits);
+    }
     if (s->queue_stats) report_queue_stats(s, lanes);
     if (s->exclusive) printf("\"encode_ns\":%" PRIu64 ",", verified.encode_ns);
     printf("\"private_provider\":%s,\"wqe_stats\":", private_provider ? "true" : "false");
@@ -1342,13 +1408,15 @@ static void report(const shape *s, const sample *samples, uint64_t begin, uint64
 static void negotiate(int fd, shape s)
 {
     char marker[160];
-    snprintf(marker, sizeof(marker), "SP8-%u-%05u-%07u-%04u-%02u-%u-%u-%06u-%03u-%08u-%02u-%03u-%u-%02u-%04u-%u-%u-%010u-%u-%u-%03u",
+    snprintf(marker, sizeof(marker), "SP8-%u-%05u-%07u-%05u-%02u-%u-%u-%06u-%03u-%08u-%02u-%03u-%u-%02u-%04u-%u-%u-%010u-%u-%u-%03u",
              s.write, s.rows, s.bytes, s.steps, s.group, s.split, s.scatter, s.depth, s.chain, s.slots,
              s.burst, s.gap, s.pattern, s.requests, s.pages, s.reuse, 2 * s.bond + !strcmp(s.level, "port"), s.trial,
              s.jettys, s.replay, s.backoff);
     gate(fd, marker);
     snprintf(marker, sizeof(marker), "stream-%u-%u-%u-%02u-%02u-%u-%u-%u-%u-%04u", s.stream, s.issuers,
              s.exclusive, s.cqe_group, s.order_group, s.wqe_replay, s.db_group, s.schedule, s.queue_stats, s.pack_rows);
+    gate(fd, marker);
+    snprintf(marker, sizeof(marker), "banks-%02u-%u-%02u-%02u", s.plan_banks, s.repeat_bank, s.source_offset, s.refill_posts);
     gate(fd, marker);
 }
 
@@ -1383,9 +1451,16 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     plan p = { .from = s->write ? (uintptr_t)local : remote, .to = s->write ? remote : (uintptr_t)local,
                .payload = s->wire_rows * (size_t)s->bytes, .out = local };
     p.span = p.payload + 2 * GUARD;
-    if (!check) fill_source(s, local, size);
+    p.from += s->source_offset;
+    if (!check) fill_source(s, local + s->source_offset, size);
 #if defined(SPARSE_FAKE) && !defined(SPARSE_PEER)
     if (!s->write) fill_source(s, (void *)(uintptr_t)p.from, size);
+    if (schedule_audit && s->seed && s->replay && !s->write) {
+        size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        printf("BW11_SOURCE {\"page_bytes\":%zu,\"offset_64k\":%zu", page, (size_t)(remote % 65536));
+        report_footprint(s, remote, page, page);
+        puts("}");
+    }
     p.out = (void *)(uintptr_t)p.to;
     check = 1;
 #endif
@@ -1422,7 +1497,8 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     int profile = issuer && option("HS_PROVIDER_PERF", 0, 0, 1);
     uint64_t begin = 0, wall = 0, end = 0, finish = 0, cpu_begin = 0, cpu_end = 0;
     unsigned limit = WARM + s->steps;
-    for (unsigned step = 0; step < limit + s->replay; step += rounds(s, step)) {
+    uint64_t *banks = NULL;
+    for (unsigned step = 0; step < limit + s->replay + validation_rounds(s); step += rounds(s, step)) {
         int timed = step >= WARM && step < limit;
         int replay = s->replay && timed;
         int first = step == WARM, last = step + rounds(s, step) == limit;
@@ -1433,6 +1509,11 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
             unsigned phase = s->reuse ? 0 : (step < WARM ? WARM - step : step - WARM);
             if (!s->reuse || !step) prepare(c, s, &p, phase, !step, issuer);
             if (issuer && s->schedule && !step) bw10_layout(s, p.wr);
+            if (issuer && s->plan_banks > 1 && !step) {
+                banks = prepare_banks(s, &p);
+                for (unsigned i = 0; i < s->jettys; ++i) lanes[i].bank_addr = banks;
+            }
+            if (banks && step >= limit) bank_expected(s, &p, source_bank(s, step));
             if (issuer && !replay && (!s->wqe_replay || !step)) stamp(lanes, s, step);
             if (issuer && s->wqe_replay && !step) {
                 uint64_t start = tick(CLOCK_MONOTONIC);
@@ -1480,6 +1561,7 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
         }
         if (check) {
             uint64_t t = tick(CLOCK_MONOTONIC);
+            if (replay && banks) bank_expected(s, &p, source_bank(s, limit - 1));
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             verify(&p, s->burst, step);
             uint64_t elapsed = tick(CLOCK_MONOTONIC) - t;
@@ -1506,9 +1588,10 @@ static void run(perftest_context_t *c, const shape *s, int fd, int issuer)
     if (issuer) stop_pool(lanes, s->jettys);
     if (!issuer) {
         uint64_t checked = 0;
-        for (unsigned i = 0; i < s->steps; ++i) checked += samples[i].verify_ns;
+        for (unsigned i = 0; i < (s->stream ? 1u : s->steps); ++i) checked += samples[i].verify_ns;
         report_peer(s, checked, verified);
     }
+    free(banks);
     free(samples[0].lanes);
     free(p.gold); free(p.expected); free(p.wr); free(p.src); free(p.dst); free(p.pos);
 }
@@ -1559,7 +1642,7 @@ int main(int argc, char **argv)
     s.level = "none";
     s.stride = s.scatter && !s.pattern ? (s.bytes + 63) & ~63u : s.bytes;
     unsigned stride = option("HS_STRIDE", 0, 0, 2u << 20);
-    unsigned slots = option("HS_SLOTS", 0, 0, 1u << 22);
+    unsigned slots = option("HS_SLOTS", 0, 0, 1u << 24);
     s.seed = option("HS_SOURCE_SEED", 0, 0, UINT32_MAX);
     s.source_order = option("HS_SOURCE_ORDER", 0, 0, 2);
     if ((s.seed && (!s.scatter || s.pattern)) || (s.pattern && (stride || slots)) || (slots & (slots - 1)) ||
@@ -1654,14 +1737,15 @@ int main(int argc, char **argv)
     size_t pool = fake_setup(argc, argv, &ctx, &s);
     sparse_place_buffer(ctx.local_buf[0], ctx.buf_len);
 #endif
-    s.steps = option("HS_STEPS", s.steps, 1, MAX_STEPS);
+    s.steps = option("HS_STEPS", s.steps, 1, s.stream ? MAX_STREAM_STEPS : MAX_STEPS);
+    if (s.refill_posts && s.write) fail("refill_shape", 0, s.refill_posts);
     if (s.replay && (!s.reuse || s.steps < 2)) fail("replay", 0, 0);
     if (s.stream && (!s.replay || s.burst < 2)) fail("stream", 0, 0);
     if (s.source_order && (!s.seed || !s.replay || !memory || s.write || s.split || s.group != 1 || s.gap))
         fail("source_order", 0, s.source_order);
     if (!memory && getenv("HS_PLACE_CPU")) fail("placement", 0, 0);
     if ((!s.write && s.group != 1) || (s.split && (s.write || s.bytes != 584)) ||
-        s.chain > s.depth || !s.steps || s.steps > MAX_STEPS || !s.chain || ctx.buf_len < pool ||
+        s.chain > s.depth || !s.steps || (uint64_t)s.rows * s.burst * s.steps > (1ull << 30) || !s.chain || ctx.buf_len < pool ||
         ctx.remote_seg[0].len < pool || s.rows * s.burst > MAX_WINDOW ||
         (!s.pattern && s.requests != 1) ||
         (s.pattern && (!s.scatter || s.bytes != 584 || (s.pages & (s.pages - 1)) ||
@@ -1692,7 +1776,9 @@ int main(int argc, char **argv)
     while ((size_t)s.slots * 2 * s.stride <= pool) s.slots *= 2;
     if (slots) s.slots = slots;
     if (s.pattern) s.slots = s.requests * s.pages * 64;
-    if (s.slots < s.rows || (size_t)s.slots * s.stride > source_limit) fail("working_set", 0, 0);
+    check_banks(&s, slots);
+    if (s.slots < s.rows || (size_t)s.slots * s.stride + s.source_offset > source_limit)
+        fail("working_set", 0, 0);
     if (s.pack_rows && pack_offset(&s) + (size_t)s.rows * s.bytes > pool)
         fail("pack_region", 0, s.pack_rows);
     negotiate(fd, s);

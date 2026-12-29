@@ -47,6 +47,11 @@ def summarize(raw, folder):
         if field in agg:
             series[field] = agg[field]
     series["cpu_scope"] = "issuer_dispatch_only"
+    if cfg.get("plan_banks", 1) > 1:
+        series["address_stream"] = "repeat_bank" if cfg.get("repeat_bank") else "rotating_banks"
+    if cfg.get("refill_posts"):
+        series["refill_limit_hits"] = sum(r["refill_limit_hits"] for r in flows)
+        series["peak_turn_posts"] = max(r["peak_turn_posts"] for r in flows)
     if cfg.get("pack_rows"):
         flow, = flows
         series.update(cpu_scope="issuer_including_pack", pack_rows=cfg["pack_rows"],
@@ -78,7 +83,8 @@ def summarize(raw, folder):
             item = {k:result[k] for k in ("actual_priority","memory","peak","lane_posts","lane_wrs","active_ports",
                     "enabled_ports","jfs_depth","jfc_depth","crossings","slot_stalls","cqes","submit_calls",
                     "completed","wrs","posts","useful_bytes","series_ns","all_lanes_ns","process_cpu_ns",
-                    "wqe_stats","encode_ns","lane_cqes","inferred_wrs","sq_timing") if k in result}
+                    "wqe_stats","encode_ns","lane_cqes","inferred_wrs","sq_timing","bank_validation_steps",
+                    "peak_turn_posts","refill_limit_hits") if k in result}
             item["log_sha256"] = source["log_sha256"]
             if key == side:
                 item.update(begin_ns=result["begin_monotonic_ns"]-first,end_ns=result["end_monotonic_ns"]-first,
