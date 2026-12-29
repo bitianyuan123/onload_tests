@@ -7,7 +7,7 @@ from time import perf_counter_ns as now
 
 import numpy as np
 
-from . import ops
+from . import cpu_plan, ops
 from .packed_reads import _MappedPlan, _submit
 
 
@@ -35,6 +35,7 @@ class ResidentSource:
         self.reuse = int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0"))
         self._closed = False
         self._bindings = []
+        self.cpu_plan = cpu_plan.library()
 
     def __getattr__(self, name):
         return getattr(self.primary, name)
@@ -88,6 +89,10 @@ class ResidentSource:
 
     def split(self, rows, slots):
         a = np.asarray(rows)
+        if self.cpu_plan is not None and a.ndim == 2 and a.shape[1] == 2:
+            result = cpu_plan.route(self, a, slots)
+            if result is not None:
+                return result
         if (
             a.ndim != 2
             or a.shape[1] != 2
@@ -165,7 +170,10 @@ class ResidentSource:
                     absolute=absolute,
                 )
                 begin = now()
-                ticket = _submit(plan, raw, stream, None, None, self.reuse)
+                detail = Counter() if self.primary.public.profile else None
+                ticket = _submit(plan, raw, stream, None, detail, self.reuse)
+                if detail is not None:
+                    self.counters.update(detail)
                 if ticket is None:
                     raise BufferError("insufficient pinned descriptor budget")
                 if self.overlap:

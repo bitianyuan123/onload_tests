@@ -13,7 +13,7 @@ if [[ -n "${CCCL_INCLUDE:-}" ]]; then flags+=(-I"$CCCL_INCLUDE"); fi
 case "$target" in
     shared)
         native="$root/hisparse_onload/native"
-        "$compiler" "${flags[@]}" -std=c++17 --cudart=shared --shared \
+        "$compiler" "${flags[@]}" -std=c++17 -O3 --cudart=shared --shared \
             "$native/spans.cpp" "$native/spans.cu" -o "$output/libhisparse_copy.so"
         ;;
     vllm)

@@ -16,7 +16,7 @@ constexpr uint64_t ROW = 584;
 constexpr uint64_t PAGE = ROW * 64;
 constexpr uint64_t EXTENT = PAGE * 64;
 constexpr int STEPS = 128;
-#ifdef BW20_LINEAR_BYTES
+#if defined(BW20_LINEAR_BYTES) && !defined(BW21_DUAL)
 const Layout source{ 64, PAGE, { { 0, ROW, ROW } } };
 const Layout target{ 1, ROW, { { 0, ROW, ROW } } };
 #else
@@ -119,7 +119,12 @@ void Replay(int64_t requests, int64_t misses, int64_t pages, int64_t active, boo
     const RowPolicy policy{ 0, 0, RowTimings{ true } };
     const std::vector<uint64_t> bounds{ requests * misses * ROW };
     std::vector<Row> rows(requests * misses);
-    std::array<std::array<uint64_t, STEPS>, 4> times{};
+#ifdef BW21_PROFILE
+    constexpr size_t PHASES = 10;
+#else
+    constexpr size_t PHASES = 4;
+#endif
+    std::array<std::array<uint64_t, STEPS>, PHASES> times{};
     uint64_t hash = 0, keys = 0, masks = 0, fused = 0;
     auto feed = [&](uint64_t v) { hash = (hash ^ v) * 1099511628211ULL; };
     for (int step = 0; step < STEPS + 16; ++step) {
@@ -132,6 +137,9 @@ void Replay(int64_t requests, int64_t misses, int64_t pages, int64_t active, boo
         }
         const auto t0 = policy.times.Now();
         auto selected = Select(rows, source.rows, rows.size());
+#ifdef BW21_PROFILE
+        auto ts = policy.times.Now();
+#endif
         auto lease = Lookup(domain, *selected, layers, source, target, bounds, policy);
         if (!lease || !ValidReadPlan(*lease->plan) || lease->plan->size != bounds.front()) {
             throw std::runtime_error("bad row plan");
@@ -164,6 +172,15 @@ void Replay(int64_t requests, int64_t misses, int64_t pages, int64_t active, boo
             times[1][step-16] = t2-t1;
             times[2][step-16] = t3-t2;
             times[3][step-16] = t3-t0;
+#ifdef BW21_PROFILE
+            const auto &x = lease->plan->times;
+            times[4][step-16] = ts-t0;
+            times[5][step-16] = x.snapshot;
+            times[6][step-16] = x.dedup;
+            times[7][step-16] = x.build;
+            times[8][step-16] = x.sort;
+            times[9][step-16] = x.merge;
+#endif
         }
     }
     std::printf("%ld,%ld,%ld,%ld,%lu,%lu,%lu,%lu", requests, misses, pages, active, keys, masks, fused, hash);
@@ -182,7 +199,14 @@ int main()
     const auto *mode = std::getenv("DS_NATIVE_READ_FUSED_PLAN");
     const int fuse = mode ? std::stoi(mode) : 0;
     std::thread([] {}).join();
+#ifdef BW21_PROFILE
+    std::puts("batch,miss,pages,working_pages,total_keys,mask_hits,fused_hits,checksum,index_ns,bind_ns,plan_ns,total_ns,select_ns,snapshot_ns,dedup_ns,build_ns,sort_ns,merge_ns");
+    Replay(16, 64, 256, 256, reuse, fuse);
+    Replay(256, 32, 64, 64, reuse, fuse);
+    Replay(64, 128, 2048, 2048, reuse, fuse);
+#else
     std::puts("batch,miss,pages,working_pages,total_keys,mask_hits,fused_hits,checksum,index_ns,bind_ns,plan_ns,total_ns");
+#endif
     Replay(4, 64, 128, 128, reuse, fuse);
     Replay(1, 8192, 2048, 2048, reuse, fuse);
     Replay(64, 128, 256, 256, reuse, fuse);

@@ -112,6 +112,9 @@ class _PinnedBudget:
         self.used = 0
         self.peak = 0
         self.lock = Lock()
+        self.pack_slots = int(os.getenv("HISPARSE_PACK_SLOTS", "1"))
+        if not 1 <= self.pack_slots <= 4:
+            raise ValueError("HISPARSE_PACK_SLOTS must be in [1, 4]")
         self.idle = OrderedDict()
         self.idle_bytes = 0
         self.events = OrderedDict()
@@ -144,30 +147,42 @@ class _PinnedBudget:
         with self.lock:
             if self.used + size > self.limit:
                 raise BufferError("HiSparse process pinned budget exhausted")
-            slot = self.idle.pop(key, None)
+            match = None
+            capacity = min(maximum, self.limit - self.used)
+            for index in range(self.pack_slots):
+                candidate = self.idle.get((key, index))
+                if candidate is not None and size <= candidate.capacity <= capacity:
+                    match, capacity = index, candidate.capacity
+            slot = self.idle.pop((key, match)) if match is not None else None
             if slot is not None:
                 self.idle_bytes -= slot.capacity
-            reuse = slot is not None and size <= slot.capacity <= maximum
-            self.used += slot.capacity if reuse else size
+            self.used += slot.capacity if slot is not None else size
             evicted = self._trim(min(maximum, self.limit - self.used))
             self.peak = max(self.peak, self.used + self.idle_bytes)
-            count = len(evicted) + int(slot is not None and not reuse)
-            return slot if reuse else None, self.epoch, count
+            return slot, self.epoch, len(evicted)
 
     def retire_pack(self, key, slot, maximum, epoch):
         with self.lock:
             self.used -= slot.capacity
-            if self.epoch != epoch:
+            if self.epoch != epoch or slot.capacity > maximum:
                 return 0
-            old = self.idle.get(key)
-            if old is not None:
-                if old.capacity >= slot.capacity:
+            victim, smallest = 0, slot.capacity
+            for index in range(self.pack_slots):
+                item = self.idle.get((key, index))
+                if item is None:
+                    victim = index
+                    break
+                if item.capacity < smallest:
+                    victim, smallest = index, item.capacity
+            else:
+                if smallest == slot.capacity:
                     return 0
+            old = self.idle.pop((key, victim), None)
+            if old is not None:
                 self.idle_bytes -= old.capacity
-            self.idle[key] = slot
-            self.idle.move_to_end(key)
+            self.idle[key, victim] = slot
             self.idle_bytes += slot.capacity
-            evicted = self._trim(maximum)
+            evicted = self._trim(min(maximum, self.limit - self.used))
             return len(evicted) + int(old is not None)
 
     def clear_packs(self):

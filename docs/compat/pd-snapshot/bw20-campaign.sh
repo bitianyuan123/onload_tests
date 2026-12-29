@@ -4,10 +4,10 @@ set -euo pipefail
 umask 077
 pd=$(cd "$(dirname "$0")" && pwd)
 action=${1:?plan, run or audit}
-phase=${2:?probe, sdk, smoke, runtime, or all}
+phase=${2:?probe, sdk, smoke, runtime, compare, or all}
 out=${3:?dedicated campaign directory}
 case "$action" in plan|run|audit) ;; *) exit 2;; esac
-case "$phase" in probe|sdk|smoke|runtime|all) ;; *) exit 2;; esac
+case "$phase" in probe|sdk|smoke|runtime|compare|all) ;; *) exit 2;; esac
 : "${CFG5:?}" "${BW20_MEMORY_MIB:?}"
 mkdir -p "$out"
 winner=${BW20_ARM:-full}
@@ -58,7 +58,7 @@ if [[ $phase == sdk || $phase == all ]]; then
     fi
     sdk20 holdout 512
 fi
-if [[ $phase == smoke || $phase == runtime || $phase == all ]]; then
+if [[ $phase == compare || $phase == smoke || $phase == runtime || $phase == all ]]; then
     set_arm "$winner"
     export HISPARSE_NATIVE_INDEX=1 HISPARSE_NATIVE_ROWS=1 HISPARSE_NATIVE_ROWS_MIN=1
     export HISPARSE_INDEXED_PAIRS=1 HISPARSE_SCOPED_READS=1 HISPARSE_MERGE_TAILS=1
@@ -68,6 +68,19 @@ if [[ $phase == smoke || $phase == runtime || $phase == all ]]; then
     export HISPARSE_ASYNC_SEAL_DEPTH=${BW20_SEAL:-32} HISPARSE_ASYNC_SEAL_WORKERS=2
     export HISPARSE_DS_MAP_BYTES=268435456 HISPARSE_DS_MAP_REQUIRED=0
     export HISPARSE_PACK_REUSE_BYTES=33554432 HISPARSE_REUSE_EVENTS=1
+    if [[ $phase == compare ]]; then
+        case "${BW21_GROUP:?}" in smoke|batch|mixed|mixed128) ;; *) exit 2;; esac
+        export HISPARSE_VERIFY_MAPPED=1
+        for leg in a1 b1 b2 a2; do
+            assignments=$(python3 -B "$pd/bw21_compare.py" env "${BW21_AXIS:?}" "$leg")
+            eval "$assignments"
+            rt20 "$BW21_GROUP" "$leg"
+        done
+        if [[ $action != plan ]]; then
+            python3 -B "$pd/bw21_compare.py" audit "$BW21_AXIS" "$BW21_GROUP" "$out" "$BW20_LOCAL_MIB" "${BW20_EXPORT:-packed}"
+        fi
+        exit 0
+    fi
     rt20 smoke smoke
     if [[ $phase != smoke ]]; then
         for group in batch context locality cache tune mixed mixed128; do rt20 "$group" "$group"; done

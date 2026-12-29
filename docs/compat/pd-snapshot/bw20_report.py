@@ -120,6 +120,16 @@ def metrics(report, c):
                 expected = (misses - local_misses - routes.get("cache_rows", 0)) * c.row_bytes
                 check(not n.get("bind_rpc_calls") and not n.get("refreshes"), "cold bind on prebound history")
                 check(n["bytes"] == expected, "remote bytes diverged from exact history")
+    if report["settings"].get("HISPARSE_VERIFY_MAPPED") == "1" and c.mode in ("remote", "mixed"):
+        tx = info["remote_tx"]
+        check(tx.get("read_row_layers",0) > 0
+              and tx.get("read_row_layers") == tx.get("read_row_mapped_layers")
+              and not any(v for k,v in tx.items() if k.startswith("read_ds_map_fallback_")),
+              "unproven mapped READ, fallback or partial coverage")
+        if c.pattern != "seal":
+            check(tx.get("read_ds_map_bytes") == n["bytes"],"missing mapped bytes")
+        if report["settings"].get("HISPARSE_CPU_PLANS") == "1":
+            check(tx.get("read_ds_map_linear_batches",0)>0,"no native window plans")
     active = sum(r["wall_ns"] for r in rows)
     check(report["replay_ns"] >= active + report["drain_ns"], "invalid replay interval")
     steady = [r for r in rows if r["step"] > 0 and (r["step"] + 1) % 64]
@@ -184,6 +194,12 @@ def metrics(report, c):
         "acquire_ns",
         "read_row_gather_ns",
         "read_row_release_ns",
+        "route_ns", "native_route_batches", "local_submit_ns",
+        "read_row_layers", "read_row_mapped_layers",
+        "read_ds_map_prepare_ns", "read_ds_map_submit_ns", "read_ds_map_register_ns",
+        "read_ds_map_hits", "read_ds_map_evictions", "read_ds_map_bytes",
+        "read_ds_map_linear_batches", "read_ds_map_linear_blocks", "read_ds_map_split_rows",
+        "read_pack_allocate_ns", "read_pack_cpu_ns", "read_pack_reuse_hits", "read_pack_reuse_misses",
         "read_row_window_wait_release_ns",
         "write_tail_batches",
         "write_tail_batch_rows",

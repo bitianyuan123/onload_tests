@@ -15,7 +15,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 
-def build(ds, directory, includes):
+def build(ds, directory, includes, *, shm=False):
     source = (ds / "src/datasystem/pybind_api/pybind_register_kv.cpp").read_text()
 
     def section(a, b):
@@ -28,7 +28,7 @@ def build(ds, directory, includes):
                                             "        (void)py::class_<ReadOnlyMemoryViewBuffer"))
     cpp = cpp.replace("// METHODS", section('        .def("ReadNativeIntervals"', '        .def("PrepareNativeReads"'))
     path = Path(directory) / "rows_memory.cpp"
-    path.write_text(cpp)
+    path.write_text(("#define BW21_SHM 1\n" if shm else "") + cpp)
     run([os.getenv("CXX", "g++"), "-std=c++17", "-O1", "-g0", "-fPIC", "-shared",
          "-I" + sysconfig.get_paths()["include"], "-I" + str(includes), "-I" + str(ds / "src"),
          str(path), "-o", str(path.with_suffix(".so"))], check=True)

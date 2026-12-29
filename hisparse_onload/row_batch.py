@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from . import ops
+from . import cpu_plan, ops
 from .layout import CompactSource
 from .private_tail import PrivateTail
 
@@ -98,7 +98,9 @@ def _stripe(rows, chunk, width):
     if not blocks % windows:
         order = order.reshape(-1,windows).T.ravel()
     else:
-        order = np.argsort(order % windows, kind="stable")
+        height = (blocks + windows - 1) // windows
+        grid = np.arange(height * windows).reshape(height, windows).T.ravel()
+        order = grid[grid < blocks]
     ordered = np.empty_like(rows)
     np.take(source, order, axis=0, out=ordered[:blocks*width].reshape(source.shape))
     if tail:
@@ -114,9 +116,11 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
             or rows[:, -1].min() < 0 or rows[:, -1].max() >= (capacity // dst.page_bytes + 1) * dst.page_rows):
         raise ValueError("invalid indexed batch")
     slots = rows[:, -1]
-    if (slots.max() < 4 * len(rows) and np.bincount(slots).max() != 1
-            or slots.max() >= 4 * len(rows) and len(np.unique(slots)) != len(slots)):
-        raise ValueError("indexed windows require disjoint destinations")
+    bound = ((capacity + dst.page_bytes - 1) // dst.page_bytes) * dst.page_rows
+    if not cpu_plan.disjoint(rows, bound):
+        if slots.max() >= bound or (slots.max() < 4 * len(rows) and np.bincount(slots).max() != 1
+                                    or slots.max() >= 4 * len(rows) and len(np.unique(slots)) != len(slots)):
+            raise ValueError("indexed windows require disjoint destinations")
     rows, chunk = _stripe(rows, chunk, getattr(tx, "index_stripe", 0))
     pending = []
     issued = 0

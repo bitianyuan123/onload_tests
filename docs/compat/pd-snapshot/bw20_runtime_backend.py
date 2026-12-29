@@ -278,6 +278,10 @@ class Runtime:
             return {}
         plan = self.source.guard.exporter.counters or {}
         values = {key: plan.get(key, 0) for key in ("plan_ns", "plan_wait_ns")}
+        route = getattr(self.source, "counters", {})
+        for name in ("route_ns", "native_route_batches", "local_submit_ns", "read_pack_allocate_ns",
+                     "read_pack_reuse_hits", "read_pack_reuse_misses", "read_pack_cpu_ns"):
+            values[name] = route.get(name, 0)
         local = getattr(self.source, "local", None)
         other = local if local is not None and self.source.public is not local.public else None
         for layer in (self.source, other):
@@ -287,6 +291,11 @@ class Runtime:
                     "acquire_ns",
                     "read_row_gather_ns",
                     "read_row_release_ns",
+                    "read_row_layers", "read_row_mapped_layers",
+                    "read_ds_map_prepare_ns", "read_ds_map_submit_ns", "read_ds_map_register_ns",
+                    "read_ds_map_hits", "read_ds_map_evictions", "read_ds_map_bytes",
+                    "read_ds_map_linear_batches", "read_ds_map_linear_blocks", "read_ds_map_split_rows",
+                    "read_pack_allocate_ns", "read_pack_cpu_ns", "read_pack_reuse_hits", "read_pack_reuse_misses",
                     "read_row_window_wait_release_ns",
                     "write_tail_batch_rows",
                     "write_tail_batches",

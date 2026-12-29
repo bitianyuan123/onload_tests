@@ -31,6 +31,9 @@ namespace native_read {
 struct Window {
     std::vector<uint64_t> sizes;
     std::shared_ptr<void> mapping;
+#ifdef BW21_SHM
+    std::shared_ptr<void> owner;
+#endif
     uintptr_t base;
     size_t length;
     const uint8_t *data;
@@ -40,7 +43,129 @@ struct Window {
 struct Status {
     bool IsOk() const { return true; }
 };
+#ifdef BW21_SHM
+#include <chrono>
+#include <mutex>
+#include <sys/mman.h>
+#include <unordered_map>
+#include <unistd.h>
+
+struct SharedArena {
+    using Clock = std::chrono::steady_clock;
+    struct Slice {
+        const uint8_t *data;
+        uint64_t length;
+    };
+    struct Slot {
+        uint8_t *data;
+        std::vector<Slice> slices;
+    };
+
+    SharedArena(size_t bytes, size_t stride, size_t depth)
+        : capacity(bytes), pitch(stride), length(stride * depth)
+    {
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        if (!capacity || capacity > (1ULL << 34) || capacity % page || !pitch ||
+            pitch > (1U << 28) || pitch % page || !depth || depth > 8) {
+            throw std::invalid_argument("bad shared arena geometry");
+        }
+        slots.reserve(depth);
+        for (size_t i = 0; i < depth; ++i) {
+            slots.push_back(std::make_shared<Slot>());
+        }
+        auto *mem = mmap(nullptr, capacity + length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        source = static_cast<uint8_t *>(mem);
+        dest = source + capacity;
+        for (size_t i = 0; i < depth; ++i) {
+            slots[i]->data = dest + pitch * i;
+        }
+        memset(dest, 0, length);
+    }
+    SharedArena(const SharedArena &) = delete;
+    ~SharedArena() { munmap(source, capacity + length); }
+
+    void Save(const std::string &key, py::bytes value)
+    {
+        char *ptr = nullptr;
+        Py_ssize_t size = 0;
+        std::lock_guard<std::mutex> lock(gate);
+        if (frozen || PyBytes_AsStringAndSize(value.ptr(), &ptr, &size) || size <= 0 ||
+            static_cast<size_t>(size) > capacity - used ||
+            !objects.emplace(key, Slice{source + used, static_cast<size_t>(size)}).second) {
+            throw std::invalid_argument("invalid shared object or frozen arena");
+        }
+        memcpy(source + used, ptr, size);
+        used += size;
+    }
+
+    std::shared_ptr<Slot> Acquire()
+    {
+        std::lock_guard<std::mutex> lock(gate);
+        frozen = true;
+        for (const auto &slot : slots) {
+            if (slot.use_count() == 1) {
+                return slot;
+            }
+        }
+        throw std::runtime_error("all shared windows in use");
+    }
+
+    void Read(const native_rows::Plan &plan, object_cache::native_read::Window &window)
+    {
+        if (PyGILState_Check() || !plan.size || plan.size > pitch || plan.c4Planes) {
+            throw std::invalid_argument("expected an unlocked linear batch fitting a shared window");
+        }
+        auto begin = Clock::now();
+        auto slot = Acquire();
+        auto &slices = slot->slices;
+        slices.clear();
+        slices.reserve(plan.KeyCount());
+        for (size_t i = 0; i < plan.KeyCount(); ++i) {
+            slices.push_back(objects.at(plan.Key(i)));
+        }
+        window.sizes.assign(slices.size(), 0);
+        auto middle = Clock::now();
+        size_t offset = 0;
+        for (const auto &p : plan.ranges) {
+            const auto &source = slices.at(p.key);
+            if (!p.length || p.offset > source.length || p.length > source.length - p.offset ||
+                p.length > plan.size - offset) {
+                throw std::runtime_error("out of bounds shared read");
+            }
+            memcpy(slot->data + offset, source.data + p.offset, p.length);
+            offset += p.length;
+            window.sizes[p.key] += p.length;
+        }
+        if (offset != plan.size) {
+            throw std::runtime_error("short shared read");
+        }
+        auto end = Clock::now();
+        window.data = slot->data;
+        window.owner = slot;
+        window.base = reinterpret_cast<uintptr_t>(dest);
+        window.length = length;
+        auto ns = [](auto t) { return std::chrono::duration_cast<std::chrono::nanoseconds>(t).count(); };
+        std::lock_guard<std::mutex> lock(gate);
+        stats = {ns(middle - begin), ns(end - middle), static_cast<int64_t>(slices.size()),
+                 static_cast<int64_t>(plan.ranges.size()), static_cast<int64_t>(offset), plan.rowSortStride};
+    }
+    std::mutex gate;
+    const size_t capacity, pitch, length;
+    size_t used = 0;
+    uint8_t *source, *dest;
+    bool frozen = false;
+    std::unordered_map<std::string, Slice> objects;
+    std::vector<std::shared_ptr<Slot>> slots;
+    std::array<int64_t, 6> stats{};
+};
+#endif
 struct ObjectClientImpl {
+#ifdef BW21_SHM
+    std::shared_ptr<SharedArena> shared;
+#endif
     std::map<std::string, std::string> objects;
 
     Status ReadNativeIntervals(const std::string &mode, const std::vector<ReadParam> &params,
@@ -68,6 +193,14 @@ struct ObjectClientImpl {
 
     Status ReadNativePlan(const std::string &mode, const native_rows::Plan &plan, object_cache::native_read::Window &window)
     {
+#ifdef BW21_SHM
+        if (shared) {
+            if (mode != "client") throw std::invalid_argument("expected client route");
+            window.mapping = shared;
+            shared->Read(plan, window);
+            return {};
+        }
+#endif
         return Read(mode, plan.ranges, window, [&](const auto &r) -> const auto & { return Name(plan, r.key, 0); },
                     [](const auto &r) { return r.length; }, Planes(plan, 0));
     }
@@ -127,8 +260,24 @@ PYBIND11_MODULE(rows_memory, mod) {
     // BUFFERS
     py::class_<ObjectClientImpl>(*m, "KVClient")
         .def(py::init([](py::args) { return ObjectClientImpl{}; }))
+#ifdef BW21_SHM
+        .def("ConfigureShm", [](ObjectClientImpl &self, size_t bytes, size_t stride, size_t depth) {
+            if (self.shared || !self.objects.empty()) throw std::runtime_error("configure before loading");
+            self.shared = std::make_shared<SharedArena>(bytes, stride, depth);
+        })
+        .def("ShmStats", [](ObjectClientImpl &self) {
+            if (!self.shared) throw std::runtime_error("no shared arena");
+            std::lock_guard<std::mutex> lock(self.shared->gate);
+            return self.shared->stats;
+        })
+#endif
         .def("Save", [](ObjectClientImpl &self, const std::string &key,
-                        py::bytes bytes) { self.objects[key] = bytes; })
+                        py::bytes bytes) {
+#ifdef BW21_SHM
+            if (self.shared) return self.shared->Save(key, bytes);
+#endif
+            self.objects[key] = bytes;
+        })
         .def("NativeReadStats", [](ObjectClientImpl &) { return 0; })
         .def("ReleaseNativeReads", [](ObjectClientImpl &) { return Status{}; })
         // METHODS

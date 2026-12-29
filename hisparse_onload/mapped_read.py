@@ -11,7 +11,7 @@ from time import perf_counter_ns
 
 import numpy as np
 
-from . import ops
+from . import cpu_plan, ops
 from .layout import compile_spans
 from .packed_reads import _MappedPlan, _submit
 
@@ -37,6 +37,7 @@ class ReadMappings:
         if stride < PAGESIZE or stride % PAGESIZE or stride > 1 << 30:
             raise ValueError("DS mapping stride must be page-aligned and at most 1 GiB")
         self.stride = min(stride, limit) // PAGESIZE * PAGESIZE or PAGESIZE
+        self.cpu_plan = cpu_plan.library()
         self.regions = OrderedDict()
         self.lock = Lock()
         self.used = 0
@@ -161,7 +162,13 @@ class ReadMappings:
                 if base % PAGESIZE:
                     raise _Declined("alignment")
                 if len(leases) == len(items) == 1 and len(spans) >= 32:
-                    yield self._window(spans, base, size, offset, guard, counters, held)
+                    result = None
+                    if self.cpu_plan is not None:
+                        result = cpu_plan.window(self, spans, base, size, offset, guard, counters, held,
+                                                 len(lease.view), bound)
+                    if result is None:
+                        result = self._window(spans, base, size, offset, guard, counters, held)
+                    yield result
                     return
                 for src, dest, length in spans.tolist():
                     pos = offset + src
@@ -247,12 +254,13 @@ def gather_registered(transfer, leases, items, stream, *, pending=None):
                 if transfer.profile:
                     prepared = perf_counter_ns()
                     counters["read_ds_map_prepare_ns"] = prepared - start
-                ticket = _submit(plan, dst, stream, None, None, reuse)
+                detail = counters if transfer.profile else None
+                ticket = _submit(plan, dst, stream, None, detail, reuse)
                 if ticket is None:
                     with cache.lock:
                         freed = cache._evict(counters)
                     if freed:
-                        ticket = _submit(plan, dst, stream, None, None, reuse)
+                        ticket = _submit(plan, dst, stream, None, detail, reuse)
                     if ticket is None:
                         raise _Declined("descriptors")
                 submitted = perf_counter_ns() if transfer.profile else 0

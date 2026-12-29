@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW21 CPU 优化**　[源码对照与分段结果](bw21-software.md) · [版本和复验](bw21-verification.md) · [电站和光站接续任务](bw21-field.md)
+
 **BW20 接续 BW18.1**　[阶段结论与设计](bw20-design.md) · [物理索引](bw20-index.md) · [版本与本地验证](bw20-verification.md) · [电站 SDK 与真实 Runtime](bw20-electric.md) · [光站裸读](bw20-optical.md)
 
 **BW19 接续 BW18.1**　[两站性能和源码分析](bw19-design.md) · [光侧试次](bw19-optical-audit.md) · [CPU 回放](bw19-cpu.csv) · [双端规程](bw19-field.md) · [电站 B089](bw19-electric.md) · [光站裸读](bw19-optical.md)
