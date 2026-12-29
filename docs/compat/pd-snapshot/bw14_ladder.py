@@ -19,6 +19,7 @@ from bw14_scope import distribution, summarize_scope
 HERE = Path(__file__).resolve().parent
 # SQ, submitters, WR/chain, global outstanding WR budget, JFS
 CASES = {"q2": (2, 2, 128, 512, 4096), "q4": (4, 4, 128, 1024, 4096),
+         "q4c64": (4, 4, 64, 1024, 4096), "q4c64w": (4, 4, 64, 512, 4096),
          "q4d384": (4, 4, 128, 1536, 4096), "q8": (8, 4, 128, 2048, 4096),
          "base": (1, 1, 32, 512, 4096), "long": (1, 1, 128, 512, 4096),
          "deep": (1, 1, 128, 2048, 4096), "j4": (4, 1, 128, 2048, 4096),
@@ -39,7 +40,7 @@ def command(a, env):
                     "--jfc-shards", j, "--poll-cpus", a.poll_cpus]
         if t > 1 and issuer:
             cmd.extend(["--issue-cpus", a.issue_cpus])
-        for key in ("fast_rows","row_sort","chain_routes","lazy_wake","wr_template","cqe_runs"):
+        for key in ("row_mask","bound_plan","auto_fused","fused_plan","fast_rows","row_sort","chain_routes","lazy_wake","wr_template","cqe_runs"):
             if getattr(a,key,False):
                 cmd.append("--"+key.replace("_","-"))
         cmd.extend(["--wait-spin-us", getattr(a,"wait_spin_us",0)])
@@ -226,7 +227,7 @@ def main():
             q.add_argument("--issue-cpus", default="")
             q.add_argument("--diag", action="store_true")
             q.add_argument("--wait-spin-us",type=int,default=0)
-            for name in ("fast-rows","row-sort","chain-routes","lazy-wake","wr-template","cqe-runs"):
+            for name in ("row-mask","bound-plan","auto-fused","fused-plan","fast-rows","row-sort","chain-routes","lazy-wake","wr-template","cqe-runs"):
                 q.add_argument("--"+name,action="store_true")
             continue
         q.add_argument("shape", choices=("small","medium","large"))

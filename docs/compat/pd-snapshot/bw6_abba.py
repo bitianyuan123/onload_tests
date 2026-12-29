@@ -12,7 +12,8 @@ from compare_extents import quantiles
 from probe_pd import require
 
 
-VERIFIED = BW16_FACTORS + ("FAST_ROWS",)
+BW19_FACTORS = ("ROW_MASK", "BOUND_PLAN", "FUSED_PLAN")
+VERIFIED = BW16_FACTORS + ("FAST_ROWS",) + BW19_FACTORS
 
 
 def active(result, factor, setting):
@@ -27,6 +28,15 @@ def active(result, factor, setting):
                 and not (settings.get("SCOPE") or cfg.get("adaptive")) and cfg["warmup"] > 0
                 and all(w["native"].get("event_mode_3_batches") == w["native"]["batches"] == 1
                         for w in result["samples"]), "need single-process grouped mode 3 without tracing or adaptation")
+        if factor in BW19_FACTORS:
+            require(not cfg.get("prepared") and cfg["layout"] == "interleaved" and not cfg.get("gap")
+                    and all(settings.get(k) in ((0,1,2) if k=="FUSED_PLAN" else (0,1)) for k in BW19_FACTORS)
+                    and not settings.get("C4_PLANES"), "need exact indexed interleaved C4 rows")
+            if settings["BOUND_PLAN"]:
+                require(cfg["limit"] == 1 and settings["COMPACT_PLAN"] == 1, "need exclusive compact bound lookup")
+            if settings["ROW_MASK"]:
+                require(settings.get("FAST_ROWS") == settings.get("DENSE_PLAN") == 1,
+                        "mask requires dense fast rows")
         if factor == "FAST_ROWS":
             require(not cfg.get("prepared") and setting in (0,1) and cfg["layout"] in C4_STRIDES
                     and settings.get("COMPACT_PLAN") == 1, "need indexed compact C4 reads")
@@ -104,20 +114,54 @@ def timing_issuer(result, lines):
     cfg, settings = result["config"], result["client_settings"]
     shards = settings["JFC_SHARDS"]
     require(1 <= shards <= settings["JETTIES"] <= 8, "invalid issuer completion geometry")
-    configs, sorts, fast = {}, [], []
+    configs, sorts, fast, masks, fused, bound, skips = {}, [], [], [], [], [], []
     for line in lines:
         require(not any(tag in line for tag in ("[URMA_POLL_ERROR]", "[URMA_NATIVE_READ_QUEUE",
                                                  "[URMA_NATIVE_READ_SETTLE]", "[URMA_POLL_TOTAL]")),
                 "use a clean timing run, separate from diagnostics")
         if "[URMA_POLL_CONFIG]" in line:
             add_poller(configs, line, shards)
+        if "[URMA_NATIVE_BOUND_PLAN]" in line:
+            bound.append(fields(line, "[URMA_NATIVE_BOUND_PLAN]"))
+        if "[URMA_NATIVE_ROW_MASK]" in line:
+            masks.append(fields(line, "[URMA_NATIVE_ROW_MASK]"))
+        if "[URMA_NATIVE_READ_FUSED_SKIP]" in line:
+            skips.append(fields(line, "[URMA_NATIVE_READ_FUSED_SKIP]"))
+        if "[URMA_NATIVE_READ_FUSED_PLAN]" in line:
+            fused.append(fields(line, "[URMA_NATIVE_READ_FUSED_PLAN]"))
         if "[URMA_NATIVE_FAST_ROWS]" in line:
             fast.append(fields(line, "[URMA_NATIVE_FAST_ROWS]"))
         if "[URMA_NATIVE_ROW_SORT]" in line:
             sorts.append(fields(line, "[URMA_NATIVE_ROW_SORT]"))
     geometry = poll_geometry(result, configs, shards)
     policy = issuer_policy(result, configs.values(), required=True)
-    require(len(sorts) == settings["ROW_SORT"], "missing or unexpected first joined-row sort on D")
+    n = cfg["requests"] * cfg["rows"]
+    automatic = settings.get("FUSED_PLAN",0)==2
+    if automatic:
+        require(0 < len(skips)+len(fused) and len(skips)<=1 and len(fused)<=1, "missing adaptive plan evidence")
+        if skips:
+            m = skips[0]
+            require(m["pid"]==policy["issuer_pid"] and m["selected"] in (0,1) and m["c4"]==0
+                    and 1<=m["rows"]<=n, "bad fallback evidence")
+    else:
+        require(not skips and len(fused)==settings.get("FUSED_PLAN",0), "wrong fused plan marker")
+    require(len(masks) == settings.get("ROW_MASK",0),
+            "missing or unexpected active BW19 implementation")
+    require(len(bound) == settings.get("BOUND_PLAN",0), "missing or unexpected bound lookup")
+    if bound:
+        m = bound[0]
+        require(m["pid"] == policy["issuer_pid"] and 1 <= m["keys"] <= m["ranges"] <= n,
+                "wrong bound lookup evidence")
+    if masks:
+        m = masks[0]
+        require(m["pid"] == policy["issuer_pid"] and m["stride"] == 584 and m["pieces"] == n
+                and 1 <= m["keys"] <= 64 and 1 <= m["ranges"] <= n, "wrong row mask evidence")
+    if fused:
+        m = fused[0]
+        require(m["pid"] == policy["issuer_pid"] and m["active"] == 1 and 1 <= m["rows"] <= n
+                and m["rails"] == cfg["exact_rails"] and 1 <= m["checks"] <= m["rows"]
+                and 1 <= m["rails"] <= m["pieces"] <= m["rows"], "wrong fused READ evidence")
+    require(len(sorts) == (0 if masks else settings["ROW_SORT"]), "missing or unexpected first joined-row sort on D")
     require(len(fast) == settings.get("FAST_ROWS", 0), "missing or unexpected fast indexed rows on D")
     if fast:
         marker = fast[0]
@@ -129,7 +173,8 @@ def timing_issuer(result, lines):
         require(marker["pid"] == policy["issuer_pid"] and marker["stride"] == C4_STRIDES.get(cfg["layout"])
                 and marker["pieces"] == cfg["requests"] * cfg["rows"] and 1 <= marker["keys"] <= 4096,
                 "wrong D process, row stride, request size or key count")
-    return dict(**geometry, **policy, first_fast_rows=fast[0] if fast else None, first_row_sort=sorts[0] if sorts else None,
+    return dict(**geometry, **policy, first_mask=masks[0] if masks else None, first_bound=bound[0] if bound else None,
+                first_fused=fused[0] if fused else None, first_skip=skips[0] if skips else None, first_fast_rows=fast[0] if fast else None, first_row_sort=sorts[0] if sorts else None,
                 poll_cpus=[configs[k]["cpu"] for k in sorted(configs)])
 
 
@@ -165,6 +210,9 @@ def analyze(results, factor, floor, issuer_logs=None):
             require(reference.setdefault("cpu", observed["poll_cpus"]) == observed["poll_cpus"],
                     "poller placement changed between runs")
             evidence.append(observed)
+        if factor in BW19_FACTORS:
+            require(cfg.get("limit", 1) == 1 and all(w.get("process_cpu_ns",0)>0 for w in r["samples"]),
+                    "need per-window CPU accounting and one READ per batch")
         replay_input(r)
         summary = summarize(r,reference,strict_pair=factor != "LAYOUT")
         signature = (settings, fixed_cfg, route_signature(r), [(None if factor in ("CHAIN", "LAYOUT") else w["native"]["posts"],
@@ -187,6 +235,8 @@ def analyze(results, factor, floor, issuer_logs=None):
                               sdk_p99_ratio=ratio(lambda s:s["call_ns"]["p99"]),
                               window_p99_ratio=ratio(lambda s:s["workload"]["window_ns"]["p99"])))
     require(values["A"] != values["B"], "no treatment difference")
+    if factor in BW19_FACTORS:
+        require(values == {"A":0,"B":1} or (factor=="FUSED_PLAN" and values=={"A":0,"B":2}), "BW19 expects disabled/enabled in ABBA order")
     if factor == "CHAIN":
         for r, _ in groups[max(values, key=values.get)]:
             require(r["totals"]["wrs"] > r["totals"]["posts"] * min(values.values()),
@@ -214,7 +264,16 @@ def analyze(results, factor, floor, issuer_logs=None):
                          wrs_per_post=[s["wrs_per_post"] for _,s in runs],
                          all_process_series_fraction=[s["all_process_series_fraction"] for _,s in runs],
                          issuer_policy=[s["issuer_policy"] for _,s in runs])
-    return dict(factor=factor, settings=values, trace_sha256=results[0]["trace_sha256"], blocks=pairs,
+    extra = {}
+    if factor in BW19_FACTORS:
+        extra["workload"] = {k:cfg[k] for k in ("requests","pages","rows","pattern","windows","cycle_windows",
+                                               "seed","mode","layout","exact_rails","chain","depth")}
+        for arm,runs in groups.items():
+            data[arm]["D_cpu_ns_per_row"] = [sum(w["process_cpu_ns"] for w in r["samples"]) * 584 /
+                                              sum(w["logical_bytes"] for w in r["samples"]) for r,_ in runs]
+            data[arm]["duty"] = [r["elapsed_ns"] / (r["clock"]["end_monotonic_ns"]-r["clock"]["begin_monotonic_ns"])
+                                 for r,_ in runs]
+    return dict(**extra, factor=factor, settings=values, trace_sha256=results[0]["trace_sha256"], blocks=pairs,
                 median_block_ratios={k:median(v[k] for v in pairs) for k in pairs[0]},
                 tail_floor=floor, arms=data, **({"issuers": evidence} if evidence else {}))
 

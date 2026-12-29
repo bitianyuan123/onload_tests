@@ -93,6 +93,12 @@ def trial(a, t):
                   batch_ns=result["batch_ns"])
     for s in "AB":
         record[s] = endpoint(result[s],cfg,s,t.args(s).workers,4096 if a.site=="electric" else 65536)
+    if t.phase == "cross19":
+        record["streams"] = [dict(GBps=x["useful_bytes"]/x["series_ns"], begin_ns=x["begin_ns"],
+                                  end_ns=x["end_ns"], polls_wr=x["polls"]/x["wrs"],
+                                  empty_poll_fraction=x["empty_polls"]/x["polls"],
+                                  CPU_ns_wr=sum(x["issuer_cpu_ns_list"])/x["wrs"])
+                             for x in result["A"]["streams"]]
     if t.phase == "map":
         for d,s in zip(folders,"AB"):
             mapping = json.loads(d.with_suffix(".map.json").read_bytes())

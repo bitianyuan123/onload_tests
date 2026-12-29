@@ -13,7 +13,7 @@ from urma_topology import poll_deltas
 
 
 def fields(line, tag):
-    parts = re.findall(r"\b([a-z_]+)=(-?\d+)\b", line.partition(tag)[2])
+    parts = re.findall(r"\b([a-z_][a-z0-9_]*)=(-?\d+)\b", line.partition(tag)[2])
     values = {k: int(v) for k, v in parts}
     check(len(values) == len(parts), "duplicate fields")
     return values

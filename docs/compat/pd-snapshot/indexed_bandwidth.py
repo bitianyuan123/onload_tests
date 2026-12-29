@@ -83,6 +83,9 @@ class Task:
 
 
 def inputs(args, step):
+    if args.pattern == "first128":
+        require(args.pages >= 128 and args.rows <= 128, "need at least 128 pages and at most 128 rows")
+        return trace(128, args.requests, args.rows, step, "scatter")
     if args.pattern == "random":
         rows = np.empty((args.requests * args.rows, 3), np.int64)
         rows[:, 2] = np.arange(len(rows))
@@ -205,8 +208,9 @@ def compact_scatter(args, step, batch, digest):
         return None
     dst = np.arange(n, dtype=np.int64)
     slot, i = np.divmod(dst, args.rows)
-    page = (step * 17 + i * 67) % args.pages
-    row = (step + slot + i * 13 + (i // args.pages) * 31) % 64
+    pages = 128 if args.pattern == "first128" else args.pages
+    page = (step * 17 + i * 67) % pages
+    row = (step + slot + i * 13 + (i // pages) * 31) % 64
     logical = page * 64 + row
     keys = (slot << 32) | (page >> 6)
     _, first, group, counts = np.unique(keys, return_index=True, return_inverse=True, return_counts=True)
@@ -242,9 +246,11 @@ def compact_scatter(args, step, batch, digest):
 
 
 def plans(args, first, digest, *, vectorized=True):
+    if args.pattern == "first128":
+        require(args.pages >= 128 and args.rows <= 128, "first128 requires 128 pages and at most 128 misses")
     jobs = [[] for _ in range(args.submitters)]
     compact = (vectorized and getattr(args, "verify_compact", False) and args.layout in C4_STRIDES
-               and args.schedule == "batches" and args.pattern == "scatter" and not getattr(args, "gap", 0))
+               and args.schedule == "batches" and args.pattern in ("scatter", "first128") and not getattr(args, "gap", 0))
     for step in range(args.burst):
         if compact:
             task = compact_scatter(args, first + step, step, digest)
@@ -674,7 +680,7 @@ def replay(d, args, sources, ports):
                 "plan_rows", "limit", "warmup", "windows", "chain", "depth", "events", "traced", "adaptive")
     if getattr(args, "transport", "read") == "write" and hasattr(args, "write_depth"):
         run_keys += ("write_depth",)
-    policies = ("FAST_ROWS", "CHAIN_ROUTES", "WAIT_SPIN_US", "ROW_SORT", "SQ_WR_LIMIT", "SERIAL_MAX_PIECES", "SQ_PIPELINE", "SQ_MIN_PIECES", "QUEUE_STATS", "WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
+    policies = ("ROW_MASK", "BOUND_PLAN", "FUSED_PLAN", "FAST_ROWS", "CHAIN_ROUTES", "WAIT_SPIN_US", "ROW_SORT", "SQ_WR_LIMIT", "SERIAL_MAX_PIECES", "SQ_PIPELINE", "SQ_MIN_PIECES", "QUEUE_STATS", "WR_TEMPLATE", "ISSUER_LIMIT", "ISSUER_MIN_PIECES", "LAZY_WAKE", "REAP_BURST", "BATCH_METRICS",
                 "FAIR_SHARE", "EARLY_CREDIT", "JFS_DEPTH", "REFILL", "GROUP_WAIT", "DST_SGE", "C4_PLANES", "STRIPE_BYTES", "COMPACT_PLAN",
                 "PROFILE", "WR_METRICS", "READY_FIRST", "REQUIRE_REGISTERED", "JETTIES",
                 "JETTY_AUTO", "JETTY_RUNS", "JETTY_BYTES", "SUBMITTERS", "RAIL_PARALLEL", "ORDERED", "ORDER_BITS",
@@ -968,7 +974,7 @@ def main():
     parser.add_argument("--plan-only", action="store_true",
                         help="compute the first window and memory floor offline without opening a DS client")
     parser.add_argument("--layout", choices=LAYOUTS, default="interleaved")
-    parser.add_argument("--pattern", choices=(*PATTERNS, "random"), default="scatter")
+    parser.add_argument("--pattern", choices=(*PATTERNS, "random", "first128"), default="scatter")
     parser.add_argument("--seed", type=int, default=2026, help="PCG64 seed for uniform sampling without replacement")
     parser.add_argument("--template-mib", type=int, default=128, help="per-process trace bank expected row payload limit")
     parser.add_argument("--require-issuer-config", action="store_true", help="require WR and parallelism ACK settings")
