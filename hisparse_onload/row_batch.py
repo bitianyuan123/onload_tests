@@ -77,6 +77,15 @@ def _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_re
                                          prepare_local=prepare_local)
 
 
+def _slots(rows):
+    if rows.shape[1] == 3:
+        return np.ascontiguousarray(rows, dtype=np.int64)
+    slots = np.empty((len(rows), 3), dtype=np.int64)
+    slots[:, 0] = 0
+    slots[:, 1:] = rows
+    return slots
+
+
 def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
     clock = perf_counter_ns if tx.profile else None
     start = clock() if clock else 0
@@ -89,15 +98,13 @@ def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
     rows = np.asarray(rows)
     if rows.ndim != 2 or rows.shape[1] not in (2, 3) or rows.dtype.kind != "i":
         raise ValueError("expected signed row addresses")
-    if rows.shape[1] == 2:
-        slots = np.empty((len(rows), 3), dtype=np.int64)
-        slots[:, 0] = 0
-        slots[:, 1:] = rows
-    else:
-        slots = np.ascontiguousarray(rows, dtype=np.int64)
+    attempted = tx.native_index and indexes is not None and len(indexes) == len(targets)
+    pairs = (attempted and rows.shape[1] == 2 and getattr(tx, "indexed_pairs", False) is True
+             and rows.dtype in (np.int32, np.int64) and rows.flags.c_contiguous and rows.flags.aligned
+             and rows.strides == (2 * rows.itemsize, rows.itemsize))
+    slots = rows if pairs else _slots(rows)
     lease = None
     tail_reads = []
-    attempted = tx.native_index and indexes is not None and len(indexes) == len(targets)
     if attempted:
         selected = resolved = clock() if clock else 0
         lease = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_reads)
@@ -109,6 +116,8 @@ def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
     else:
         if attempted:
             _decline(tx, "index")
+        if pairs:
+            slots = _slots(rows)
         selection = tx.store.select_native_rows(slots, layout.page_rows, capacity)
         keys = selection.pages
         selected = clock() if clock else 0

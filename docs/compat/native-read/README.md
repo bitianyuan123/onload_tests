@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW12 单 Worker 多设备 READ**　[架构与结果](bw12-design.md) · [950DT 参数复核](bw12-kvaf.md) · [编译复用](bw12-build.md) · [执行协议](bw12-common.md) · [电侧](bw12-electric.md) · [光侧](bw12-optical.md) · [裸传输](bw12-raw.md) · [单会话验收](bw12-session.md)
+
 **BW11 单边 READ**　[BW9 双环境复核](bw11-results.md) · [设计与验证](bw11-design.md) · [执行协议](bw11-common.md) · [电侧 DS](bw11-electric.md) · [光侧并发](bw11-optical.md) · [UMMU 与逐口计数](bw11-counters.md)
 
 **BW10 预绑定单边 READ**　[KVAF 调度与队列设计](bw10-design.md) · [共同执行协议](bw10-common.md) · [电组网任务](bw10-electric.md) · [光组网任务](bw10-optical.md)

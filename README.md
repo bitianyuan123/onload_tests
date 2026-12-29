@@ -1,5 +1,7 @@
 # HiSparse on DataSystem
 
+**BW12 单 Worker 多设备 READ**　[架构与结果](docs/compat/native-read/bw12-design.md) · [950DT 参数复核](docs/compat/native-read/bw12-kvaf.md) · [编译复用](docs/compat/native-read/bw12-build.md) · [执行协议](docs/compat/native-read/bw12-common.md) · [电侧](docs/compat/native-read/bw12-electric.md) · [光侧](docs/compat/native-read/bw12-optical.md) · [裸传输](docs/compat/native-read/bw12-raw.md) · [单会话验收](docs/compat/native-read/bw12-session.md)
+
 **BW11 单边 READ**　[BW9 双环境复核](docs/compat/native-read/bw11-results.md) · [设计与验证](docs/compat/native-read/bw11-design.md) · [执行协议](docs/compat/native-read/bw11-common.md) · [电侧 DS](docs/compat/native-read/bw11-electric.md) · [光侧并发](docs/compat/native-read/bw11-optical.md) · [UMMU 与逐口计数](docs/compat/native-read/bw11-counters.md)
 
 **BW10 预绑定单边 READ**　[KVAF 调度与队列设计](docs/compat/native-read/bw10-design.md) · [共同执行协议](docs/compat/native-read/bw10-common.md) · [电组网任务](docs/compat/native-read/bw10-electric.md) · [光组网任务](docs/compat/native-read/bw10-optical.md)

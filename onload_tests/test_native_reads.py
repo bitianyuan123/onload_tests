@@ -360,6 +360,25 @@ class NativeRowAdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "per-page lookup"):
             gather()
         self.assertEqual(backend.ReadIndexedRows.call_count, 2)
+        if hasattr(self.store, "supports_indexed_pairs"):
+            self.tx.indexed_pairs = True
+            backend.PlanIndexedPairs.return_value = batch
+            backend.ReadIndexedRows.side_effect = None
+            pairs = np.array([[3, 0], [0, 1]], np.int32)
+            self.assertTrue(self.tx.try_native_rows(pairs, [(self.dst, layout)], lookup,
+                                                    layout=layout, indexes=[{0: index}]))
+            self.assertIs(backend.PlanIndexedPairs.call_args[0][1], pairs)
+            self.assertEqual(self.dst, b"6701")
+            misaligned = np.frombuffer(bytearray(17), dtype=np.int32, count=4, offset=1).reshape(2, 2)
+            misaligned[:] = pairs
+            backend.PlanIndexedRows.return_value = batch
+            self.assertTrue(self.tx.try_native_rows(misaligned, [(self.dst, layout)], lookup,
+                                                    layout=layout, indexes=[{0: index}]))
+            self.assertEqual(backend.PlanIndexedRows.call_args[0][1].tolist(), [[0, 3, 0], [0, 0, 1]])
+            backend.PlanIndexedPairs.return_value = None
+            with self.assertRaisesRegex(AssertionError, "per-page lookup"):
+                gather()
+            self.assertEqual(self.store.window_used, 0)
         index.erase(1)
         self.assertFalse(index.tails)
         index.clear()

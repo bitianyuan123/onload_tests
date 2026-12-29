@@ -405,6 +405,8 @@ class PageTransfer:
             raise ValueError("invalid native index setting")
         self.native_index = (indexing != "0" and self.native_rows
                              and getattr(store, "supports_native_index", lambda: False)() is True)
+        self.indexed_pairs = (self.native_index and os.getenv("HISPARSE_INDEXED_PAIRS", "1") != "0"
+                              and getattr(store, "supports_indexed_pairs", lambda: False)() is True)
         if indexing == "required" and not self.native_index:
             raise ValueError("native index requires native rows and the updated SDK and bindings")
         tail_bytes = int(os.getenv("HISPARSE_PRIVATE_TAIL_BYTES", "0"))

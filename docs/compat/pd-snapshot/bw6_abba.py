@@ -12,6 +12,14 @@ from probe_pd import require
 
 def active(result, factor, setting):
     t = result["totals"]
+    if factor in ("PIPELINE_PINNED", "PIPELINE_SPIN_US"):
+        settings = result["client_settings"]
+        require(result["config"]["mode"] == "client" and settings.get("SQ_PIPELINE") == 1
+                and t.get("parallel_posts", 0) == t["posts"] and t.get("parallel_overlap_groups", 0) > 0
+                and (factor != "PIPELINE_SPIN_US" or settings.get("PIPELINE_PINNED") == 1),
+                "need active Client pipelines and separate proof of affinity")
+    if factor == "ROW_PAIRS":
+        require(result["config"]["requests"] == 1 and setting in (0, 1), "single-slot input required")
     if factor in ("SERIAL_MAX_PIECES", "SQ_WR_LIMIT"):
         cfg = result["config"]
         require(cfg["mode"] == "client" and cfg.get("require_issuer_config") and
@@ -73,6 +81,8 @@ def analyze(results, factor, floor):
         require(cfg.get("exact_rails") and not (cfg["traced"] or cfg["plan_trace"] or settings.get("PROFILE"))
                 and cfg["transport"] == "read", "need uninstrumented READ with verified topology")
         fixed_cfg = dict(cfg)
+        if factor == "ROW_PAIRS":
+            fixed_cfg.pop("memory_floor", None)
         if factor == "LAYOUT":
             value = fixed_cfg.pop("layout")
             fixed_cfg.pop("memory_floor", None)
@@ -136,7 +146,7 @@ def analyze(results, factor, floor):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--factor", required=True, choices=["LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
+    p.add_argument("--factor", required=True, choices=["PIPELINE_PINNED","PIPELINE_SPIN_US","ROW_PAIRS","LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
     p.add_argument("runs", nargs="+", type=Path)
     args = p.parse_args()
     result = analyze([json.loads(path.read_text()) for path in args.runs],args.factor,1000)

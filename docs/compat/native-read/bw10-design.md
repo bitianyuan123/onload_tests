@@ -20,7 +20,7 @@
 
 ## 两个 KVAF 调度对照
 
-对照 [KVAF 历史记录](bw7-kvaf.md) 和本地 `kvaf_boostkit@7209193` 的 `access_operator/algorithms/get/direct/urma_aiv/include/batch_get_schedule.h`、`kernel/execute_batch_get_aiv.asc`、`runtime/src/cpu_pull_urma.cc`。历史 656 B、8192 个 miss、两核各两队列、两个 FE 的 Direct 平均 139.717 µs，即 38.463 GB/s，最短 119.164 µs 对应 45.097 GB/s。相同字节量、均值与最短值要分开。584 B 要达到 40 GB/s 需 68.49 M 行/s，656 B 仅需 60.98 M 行/s。FE 数和物理端口数分别验证。
+对照 [KVAF 历史记录](bw7-kvaf.md) 和本地 `kvaf_boostkit@7209193` 的 `access_operator/algorithms/get/direct/urma_aiv/include/batch_get_schedule.h`、`kernel/execute_batch_get_aiv.asc`、`runtime/src/cpu_pull_urma.cc`。历史 656 B、8192 个 miss、两核各两队列、两个 FE 的 Direct 平均 139.717 µs，即 38.463 GB/s，算子均值 119.164 µs 对应 45.097 GB/s。图均值与算子均值分别报告。584 B 要达到 40 GB/s 需 68.49 M 行/s，656 B 仅需 60.98 M 行/s。FE 数和物理端口数分别验证。
 
 [探针入口](../pd-snapshot/urma_sparse_probe.c) 在计时前准备注册区、索引、SGE、WR、线程与每条 SQ 的发送 JFC。[调度实现](../pd-snapshot/bw10_schedule.h) 在 CPU 上复现平衡分片、组序、轮转和等待规则。以下均按一个设备、8192 行、一行一个 READ 计。
 

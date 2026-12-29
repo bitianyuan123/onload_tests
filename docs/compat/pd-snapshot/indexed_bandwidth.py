@@ -78,6 +78,7 @@ class Task:
     finished: int = 0
     lease: object = None
     expected_spans: object = None
+    pairs: object = None
 
 
 def inputs(args, step):
@@ -274,6 +275,11 @@ def plans(args, first, digest, *, vectorized=True):
                 if getattr(args, "verify_compact", False):
                     prepare_compact_check(task)
                 jobs[lane].append(task)
+    if getattr(args, "row_pairs", False):
+        for lane in jobs:
+            for task in lane:
+                require(not task.rows[:, 0].any(), "row pairs require a single source table")
+                task.pairs = np.ascontiguousarray(task.rows[:, 1:])
     return jobs
 
 
@@ -283,7 +289,8 @@ def issue(store, indexes, source, jobs, barrier):
     for task in jobs:
         n = len(task.rows)
         task.started = now()
-        task.lease = store.acquire_indexed_rows(task.rows, indexes, source, DESTINATION, [ROW * n], n)
+        values = task.rows if task.pairs is None else task.pairs
+        task.lease = store.acquire_indexed_rows(values, indexes, source, DESTINATION, [ROW * n], n)
         task.finished = now()
         require(task.lease is not None, "indexed read declined; check row plan or receive-window size")
 
@@ -515,6 +522,8 @@ class Admission(Lifecycle):
 def run(p, d, args, journal):
     args.stage = "preflight"
     require(d.supports_native_index(), "B089 indexed SDK required")
+    require(not getattr(args, "row_pairs", False) or getattr(d, "supports_indexed_pairs", lambda: False)(),
+            "row pairs require matching DS Python and C++ bindings")
     require(args.burst * args.requests * args.rows * ROW <= d.window_bytes,
             "increase window_bytes or reduce burst (all leases in a window are verified after timing)")
     ports = counters(args)
@@ -644,6 +653,9 @@ def replay(d, args, sources, ports):
                 "COALESCE_GAP", "MAX_EXTRA_PCT", "PLAN_TRACE")
     result["client_settings"] = {key: int(os.environ["DS_NATIVE_READ_" + key]) for key in policies
                                  if os.getenv("DS_NATIVE_READ_" + key)}
+    result["client_settings"]["PIPELINE_PINNED"] = int("DS_NATIVE_READ_PIPELINE_CPUS" in os.environ)
+    result["client_settings"]["PIPELINE_SPIN_US"] = int(os.getenv("DS_NATIVE_READ_PIPELINE_SPIN_US", "32"))
+    result["client_settings"]["ROW_PAIRS"] = int(getattr(args, "row_pairs", False))
     for key in ("POLL_SPIN", "POLL_SPIN_US", "POLL_BATCH", "POLL_STATS", "MIN_ACTIVE_PORTS",
                 "STRICT_DEVICE", "REQUIRE_BALANCE", "BALANCE_LEVEL", "CLIENT_HUGEPAGE_MB", "PORT_EIDS"):
         val = os.getenv("DS_URMA_" + key)
@@ -835,7 +847,8 @@ def stream_worker(args, rank, barrier, path):
 def memory_floor(args, window_bytes):
     kv = args.requests * args.pages * LAYOUTS[args.layout][1]
     rows = args.requests * args.rows * args.burst
-    bank = max(1, args.cycle_windows) * rows * (template_payload(args) + 3 * 8)
+    row_bytes = 24 + (16 if getattr(args, "row_pairs", False) else 0)
+    bank = max(1, args.cycle_windows) * rows * (template_payload(args) + row_bytes)
     total = (kv + window_bytes + bank) * args.processes
     require(window_bytes >= rows * ROW, "receive window too small for a complete logical burst")
     require(args.memory_budget_mib >= 0 and (args.processes <= 8 or args.memory_budget_mib or getattr(args, "plan_only", False)),
@@ -904,6 +917,7 @@ def main():
                         help="expected B Worker per-rail packed WRITE pipeline cap")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--row-pairs", action="store_true", help="vLLM [source,destination] input; requires slot zero")
     parser.add_argument("--verify-compact", action="store_true",
                         help="verify all interleaved wire bytes and both span addresses using precomputed arrays")
     parser.add_argument("--plan-only", action="store_true",
@@ -946,6 +960,7 @@ def main():
         parser.add_argument(f"--{direction}-bytes", action="append", default=[], metavar="PORT=/path/to/counter")
     args = parser.parse_args()
     require((args.mode == "client") == args.trusted_client, "wrong trust setting")
+    require(not args.row_pairs or args.requests == 1, "row pairs assume a single global slot zero")
     require(args.transport == "write" or args.write_depth == 1, "--write-depth requires forced WRITE")
     require(not args.require_issuer_config or args.transport == "read", "issuer setting proof requires READ")
     require(args.transport == "read" or (args.mode == "worker" and not args.require_overlap),
@@ -988,8 +1003,11 @@ def main():
     require(args.parallel_rails in (0, 1), "invalid RAIL_PARALLEL")
     parallel_rails = args.parallel_rails
     require(not parallel_rails or (args.require_rails or 0) >= 2, "parallel rails require --require-rails")
-    require(0 <= args.jetties <= 8 and 1 <= args.posters <= max(1, args.jetties,
-            args.require_rails if parallel_rails else 1), "invalid queue or poster limit")
+    pipeline = int(os.getenv("DS_NATIVE_READ_SQ_PIPELINE", "0"))
+    routes = args.require_rails if parallel_rails else 1
+    limit = routes * args.jetties if parallel_rails and pipeline else max(1, args.jetties, routes)
+    require(pipeline in (0, 1) and 0 <= args.jetties <= 8 and 1 <= args.posters <= min(8, limit)
+            and (not pipeline or args.posters >= max(2, routes)), "invalid queue or poster limit")
     require(not args.require_single_call or args.burst == args.submitters == args.processes == 1,
             "single-call proof requires one caller, one process and one batch")
     require(3 <= args.bins <= 120 and 1 <= args.bin_seconds <= 60 and args.capture_at >= 0,

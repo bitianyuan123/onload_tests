@@ -38,7 +38,26 @@ def check_offsets(store, indexes, planes):
                     layout[v] = base + i * 584, base + i * 584 + 576
             base += len(distinct) * 584
         bound = len(rows) * 584
+        pairs = getattr(store, "supports_indexed_pairs", lambda: False)()
+        if pairs:
+            for dtype in (np.int32, np.int64):
+                narrow = np.ascontiguousarray(rows[:, 1:], dtype=dtype)
+                with store.acquire_indexed_rows(narrow, indexes, source, DESTINATION, [bound], len(rows)) as pair:
+                    current = (bytes(pair.view), bytes(pair.spans))
+                    if dtype == np.int32:
+                        saved = current
+                    require(current == saved, "int32/int64 row pair mismatch")
+            for bad in (rows[:, 1:], narrow.astype(np.uint32), narrow.astype(np.float64)):
+                try:
+                    invalid = store.acquire_indexed_rows(bad, indexes, source, DESTINATION, [bound], len(rows))
+                except ValueError:
+                    continue
+                if invalid is not None:
+                    invalid.release()
+                raise ValueError("accepted invalid native row pair buffer")
         with store.acquire_indexed_rows(rows, indexes, source, DESTINATION, [bound], len(rows)) as lease:
+            if pairs:
+                require((bytes(lease.view), bytes(lease.spans)) == saved, "pair/triple data differ")
             require(len(lease.view) == base, "duplicate row was materialized twice")
             spans = np.frombuffer(lease.spans, np.int64).reshape(-1, 3).tolist()
             require(len(spans) == 2 * len(ids), "missing value or scale span")
