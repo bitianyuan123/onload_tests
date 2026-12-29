@@ -1,5 +1,20 @@
 # BW18　怎样判断小包 READ 的可持续带宽与 DataSystem 的实际收益
 
+## BW18.1 的应用证据
+
+[构建缓存和并发](bw18-build.md) · [应用清单与验收](bw18-app-check.md) · [D/A/B CPU](bw18-cpu.md) · [持续 decode 与故障](bw18-flow.md)。
+
+```text
+bw18_app.plan → 必做组合与独立试次数
+bw18_app.register(kind, paths) → inspect → 源文件摘要与本地路径
+bw18_app.audit → inspect → coverage → missing / rejected / unmatched / comparisons
+bw18_close.close(electric) → review(裸 READ) ∧ audit(应用)
+```
+
+`bw18_sdk` 逐批重放 SDK 输入，检查 RPC 快照和验数。`matched` 读两端原始文件重算 `bw14_ladder.compare`，用原始配置和轨迹对重复试次分组。`diagnose` 对齐每个 SDK 窗的签发批号、SQ、完成、通知和墙钟。`bw18_cpu` 按同时间段核算 D/A/B 的进程 CPU，另计两段空闲底噪。`bw18_flow` 核查索引安装、租约、跨轮封页和适配器。未获覆盖的故障恢复、物理端口和系统剖析仍须人工复核。覆盖检查仅说明证据齐全，候选收益按未插桩对照和留出结果独立判断。
+
+构建和计分隔离。B089 的 DS 二进制接口和代码保持原版本，变更限于测试工具。两端先验证本机缓存与当前 SDK，避免每次换测试目录或切换角色都重建整个 DS。
+
 本轮要交付两张能独立复算的表。第一张给出每种链路拓扑、工作集和 CPU 预算下，584 B 离散 READ 能维持的有效 GB/s 和 MWR/s。第二张说明单个推理 Worker 的一个 batch，经过 P/D 准入后还能保留多少带宽，每千行消耗多少 CPU，批延迟和尾部损失各来自哪里。两张表都要求负结果、对照、未见过的地址种子和不可判定项。
 
 [三份现场归档复核](bw18-audit.md) · [实际页表](bw18-mapping.md) · [DataSystem 池实现](bw18-pool.md) · [双端操作](bw18-field.md) · [光侧任务](bw18-optical.md) · [电侧任务](bw18-electric.md) · [应用测试](bw18-application.md)

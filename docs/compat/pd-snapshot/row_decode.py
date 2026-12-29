@@ -94,7 +94,11 @@ def canonical_digest():
 def check_lifecycle(info):
     if "pattern" not in info and "lifecycle" not in info:
         return
-    data = info["lifecycle"]
+    check_admission(info, info["lifecycle"])
+    require(info["lifecycle"]["input_sha256"] == canonical_digest(), "wrong four-request source payload")
+
+
+def check_admission(info, data):
     n, pages = info["requests"], info["requests"] * info["pages"]
     calls = dict.fromkeys((*WRITE, *HANDOFF), n)
     calls.update(put_extent=pages // 64, assemble=pages // 64, retire=1)
@@ -104,7 +108,7 @@ def check_lifecycle(info):
         del calls["repack"]
     require(data["requests"] == n and data["pages"] == pages and data["source_bytes"] == pages * PAGE
             and data["stored_bytes"] == pages * info["page_bytes"] and calls == data["calls"]
-            and data["input_sha256"] == canonical_digest(), "incomplete write or P/D transfer")
+            and len(bytes.fromhex(data["input_sha256"])) == 32, "incomplete write or P/D transfer")
     for suffix in ("_ns", "_cpu_ns"):
         for stage in (*WRITE, *HANDOFF, "retire"):
             value = data[stage + suffix]
@@ -428,6 +432,7 @@ def check(args, sample):
 def run(p, d, args, journal):
     require(callable(getattr(d, "supports_native_rows", None)) and d.supports_native_rows(),
             "native rows unavailable in this B089 wheel or configuration")
+    opened_ns = now()
     config = policy()
     observer = None
     lifecycle = Lifecycle()
@@ -463,7 +468,7 @@ def run(p, d, args, journal):
                               calls=sdk.get("read_native_calls", 0),
                               cap=end.get("pipeline_cap"), chain=end.get("chain_limit"), peak_chains=end["peak_chains"],
                               peak_rails=end["rails"], sdk={k: v for k, v in sdk.items() if v},
-                              native={k: v for k, v in native.items() if v})
+                              native={k: v for k, v in native.items() if v or k in ("rpc_calls", "binds")})
                 check(args, sample)
                 enough_posts |= native["posts"] > end["rails"]
                 if step >= 0:
@@ -476,6 +481,7 @@ def run(p, d, args, journal):
     if args.depth > 1 and (args.pattern == "scatter" or enough_posts):
         require(end["peak_chains"] > end["rails"], "no evidence for multiple chains per rail")
     return dict(status="pass", arm=args.arm, mode=args.mode, profile=args.profile, pages=args.pages,
+                opened_ns=opened_ns, retired_ns=now(), closed_stats=d.native_read_stats(), window_used=d.window_used,
                 pattern=args.pattern, lifecycle=lifecycle.summary(args), multiple_chains_possible=enough_posts,
                 layout=args.layout, page_bytes=LAYOUTS[args.layout][1], chain=args.chain, depth=args.depth,
                 issuer_trace=args.issuer_trace, planes=args.planes, dst_sge=args.dst_sge,
@@ -547,7 +553,7 @@ def compare(directory, pair="grouped"):
         by_arm = {a: group[index::len(SHAPES)] for a, group in samples.items()}
         entry = {}
         for arm, group in by_arm.items():
-            timings = {k: quantiles([s[k] for s in group]) for k in TIMINGS}
+            timings = {k: dict(quantiles([s[k] for s in group]), total=sum(s[k] for s in group)) for k in TIMINGS}
             entry[arm] = dict(n=len(group), **timings, sdk=counters(group, "sdk"), native=counters(group, "native"))
             if "access" in group[0]:
                 entry[arm]["access"] = access_summary(group, records[arm]["planes"])

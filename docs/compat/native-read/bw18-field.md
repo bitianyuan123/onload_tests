@@ -16,7 +16,7 @@ export SITE SIDE SESSION PORT PRIORITY
 export WORK="${WORK:-$(mktemp -d "$PWD/bw18.XXXXXXXX")}"
 export ONLOAD="$WORK/onload_tests" RUN="$WORK/run" RAW="$WORK/raw"
 mkdir -p "$RUN" "$RAW" "$RUN/checks"
-if [[ ! -d $ONLOAD/.git ]]; then
+if [[ ! -e $ONLOAD/.git ]]; then
   git clone --single-branch --branch codex/bw18-ummu-read https://github.com/bitianyuan123/onload_tests.git "$ONLOAD"
   git -C "$ONLOAD" switch --detach "$ONLOAD_REV"
 fi
@@ -100,10 +100,10 @@ audit18() {
   field18 "$@" --a-root "${RAW_A:?}" --b-root "${RAW_B:?}" "${extra[@]}" --audit >"$RUN/checks/$first.json"
 }
 audit18 "${block[@]}"
-python3 -B "$PD/bw18_close.py" "$SITE" "$RUN"/checks/*.json >"$RUN/coverage.json"
+python3 -B "$PD/bw18_close.py" "$SITE" "$RUN"/checks/*.json --raw-only >"$RUN/raw-coverage.json"
 ```
 
-`--audit` 重新读取双端原始日志，校验计划、数据、CPU、页驻留、进程模型和采样关联。`complete` 仅指该组证据完整。`bw18_close.py` 返回 2 时读缺口列表。重测通过后把被替代的失败报告移到 `rejected` 目录并写替代关系，保留原件。它核对裸测清单、留出和实际 SQ 统计，`matrix_complete` 仅代表裸测矩阵完整。分开的 `local_plateau` 才判断候选对扩容是否收敛。工具不能证明实际端口带宽、硬件上限、GPU 性能和 DS 阶段结果。主实验、端口、应用、故障、归档另逐项验收。
+`--audit` 重新读取双端原始日志，校验计划、数据、CPU、页驻留、进程模型和采样关联。`complete` 仅指该组证据完整。`bw18_close.py` 返回 2 时读缺口列表。重测通过后把被替代的失败报告移到 `rejected` 目录并写替代关系，保留原件。上例 `--raw-only` 是中间检查，只核对裸读、留出和实际 SQ。光站以此范围结算。电站必须继续完成[应用验收](bw18-app-check.md)，收尾使用 `bw18_close.py electric ... --application "$LEDGER18"`。缺少账本就保留所有应用缺口。`local_plateau` 才判断已测资源上的收敛，物理端口、硬件上限、模型性能及完整故障恢复还须单独验证。
 
 ### 从站点清单读取参数
 

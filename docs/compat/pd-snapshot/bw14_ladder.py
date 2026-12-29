@@ -94,6 +94,14 @@ def order_tag(cfg):
     return f"{tag:016x}"
 
 
+def verify_issuer(block, polls):
+    from bw13_completion import issuer_policy
+    expected = block["bw18_issuer"]
+    issuer_policy(block, polls, required=True, chain_routes=expected["chain_routes"],
+                  wait_spin_us=expected["wait_spin_us"])
+    check(all(f["cqe_runs"] == expected["cqe_runs"] for f in polls), "issuer CQE policy mismatch")
+
+
 def check_pair(raw, block, log):
     c, s, r = block["config"], block["client_settings"], raw["config"]
     j, t, chain, budget, jfs = CASES[block["bw14_match"].split("/")[1]]
@@ -123,6 +131,9 @@ def check_pair(raw, block, log):
           "different effective WR, post, SQ or useful byte counts")
     sq = [fields(line, "[URMA_NATIVE_READ_JFS]") for line in log.splitlines() if "[URMA_NATIVE_READ_JFS]" in line]
     polls = [fields(line, "[URMA_POLL_CONFIG]") for line in log.splitlines() if "[URMA_POLL_CONFIG]" in line]
+    expected = block.get("bw18_issuer")
+    if expected is not None:
+        verify_issuer(block, polls)
     record, = raw["A"]["results"]
     check({f["shard"] for f in sq} == {f["shard"] for f in polls} == set(range(j))
           and record["actual_priority"] == r["priority"] and record["jfs_depth"] == jfs
@@ -133,7 +144,7 @@ def check_pair(raw, block, log):
                   and f["bound"] == f["multi_path"] == f["rm"] == 1
                   and f["err_timeout"] == f["ordered"] == f["lock_free"] == 0 for f in sq)
           and all(f["shards"] == j and f["batch_override"] == 64 and f["pin_ok"] == 1
-                  and f["rail"] == 0 and f["spin"] == 2 and f["stats"] == 0 and f["cqe_runs"] == s.get("CQE_RUNS",0) for f in polls),
+                  and f["rail"] == 0 and f["spin"] == 2 and f["stats"] == 0 and f["cqe_runs"] == (expected["cqe_runs"] if expected else s.get("CQE_RUNS",0)) for f in polls),
           "confirm actual JFS/JFC/priority, poll CPU binding and batch in the isolated issuer startup log")
     return order_tag(c)
 
@@ -242,6 +253,9 @@ def main():
     cmd = command(a,os.environ)
     if a.action == "env":
         print(subprocess.check_output(cmd, text=True), end="")
+        policy = dict(cqe_runs=int(a.cqe_runs), chain_routes=int(a.chain_routes), wait_spin_us=a.wait_spin_us,
+                      lazy_wake=int(a.lazy_wake), wr_template=int(a.wr_template))
+        print("export BW18_ISSUER=" + shlex.quote(json.dumps(policy, sort_keys=True)))
         print("export DS_NATIVE_READ_JFS_AUDIT=1 BW14_MATCH=" + shlex.quote(a.path+"/"+a.geometry))
         print("export DS_NATIVE_READ_PROFILE={0} DS_NATIVE_READ_SCOPE={0}".format(int(a.diag)))
     else:

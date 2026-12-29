@@ -1,5 +1,7 @@
 # BW18 电组网 B089 应用测试与阶段总结
 
+先完成[构建与缓存复核](bw18-build.md)，按[应用自动验收](bw18-app-check.md)建立 `LEDGER18`。下文介绍单项负载与计量，执行时以清单覆盖数为准。另用[三进程 CPU](bw18-cpu.md)和[持续 decode、适配器与故障](bw18-flow.md)的命令登记证据。每类完成后复算缺口。
+
 电站在 BW17 补测封存后执行。光站负责裸 READ 与映射验证，不部署 DataSystem。两站只交换脱敏的试验条件和结论。电站内所有对照使用本站的硬件、UMDK、同版 B089 和同一批输入。[上轮复核](bw18-audit.md)中 Client deep 的 1951 µs 是两个 indexed 段 p50 的均值。另一次诊断的 2243.6 µs 是调用均值。两者均未与当时的裸传输逐窗配对。本轮要重测差额，并验证能带回持续 decode 的部分。
 
 ## 1. 隔离部署、身份与基线
@@ -39,7 +41,7 @@ fi
 
 ## 2. 单路同序，分离传输、签发和规划
 
-固定 `large` 为 1×8192 行，每行 584 B，共 4,784,128 B。先用 `indexed`、64 窗验收，再用 `plan-abba`、1024 窗计分。后者在同一会话中运行 prepared、indexed、indexed、prepared，各段独立预热。prepared 预建固定计划，仍含每批提交、完成和窗口操作。indexed 每批根据行表生成计划。二者都不是纯 URMA 时间。诊断时只单独运行 indexed 或 prepared。
+固定 `large` 为 1×8192 行，每行 584 B，共 4,784,128 B。另测 `SHAPE18=small` 的 4×64（149,504 B），建议先用 deep、long 或 q2，避免 256 行无法覆盖所有 SQ。固定输入设 `ROTATE18=0`。变化输入两端设 `ROTATE18=1 STAGE18=indexed N18=64`。先用 `indexed`、64 窗验收，再用 `plan-abba`、1024 窗计分。后者在同一会话中运行 prepared、indexed、indexed、prepared，各段独立预热。prepared 预建固定计划，仍含每批提交、完成和窗口操作。indexed 每批根据行表生成计划。二者都不是纯 URMA 时间。诊断时只单独运行 indexed 或 prepared。
 
 ```bash
 # D 端
@@ -47,7 +49,9 @@ stage=${STAGE18:-indexed}
 N=${N18:-64}
 dst=$(mktemp -d "$RUN/sdk18.XXXXXXXX")
 RESULT="$dst/d.json"
-spec=("$LINK" "$GEOM" large --windows "$N" --stage "$stage")
+SHAPE18=${SHAPE18:-large}
+spec=("$LINK" "$GEOM" "$SHAPE18" --windows "$N" --stage "$stage")
+if [[ ${ROTATE18:-0} == 1 ]]; then spec+=(--rotating); fi
 ladder18 plan "${spec[@]}" >"$dst/plan.json"
 ladder18 run "${spec[@]}" --out "$RESULT" >"$dst/out.private" 2>"$dst/err.private"
 if [[ ${DIAG18:-0} == 0 ]]; then ladder18 compare "$RESULT" >"$dst/stages.json"; fi
@@ -58,7 +62,8 @@ if [[ ${DIAG18:-0} == 0 ]]; then ladder18 compare "$RESULT" >"$dst/stages.json";
 ```bash
 # A、B 各自执行，使用与 D 相同的 LINK、GEOM
 id=${TRIAL18:?}
-raw=("$LINK" "$GEOM" large "$id" --jfc "${JFC18:?}" --windows "${N18:-64}")
+raw=("$LINK" "$GEOM" "${SHAPE18:-large}" "$id" --jfc "${JFC18:?}" --windows "${N18:-64}")
+if [[ ${ROTATE18:-0} == 1 ]]; then raw+=(--rotating); fi
 ladder18 raw "${raw[@]}" >"$RUN/$id.$SIDE.plan"
 python3 -B "$PD/bw10_caps.py" "$RUN/$id.$SIDE.plan" "$CFG_RAW"
 ladder18 raw "${raw[@]}" --run >"$RUN/$id.$SIDE.out"
@@ -113,7 +118,7 @@ for shape in small medium batch capacity80; do
 done
 ```
 
-另测 1024 窗、`random/mixed/hot`。64 个模板循环要标注复用，统计真正触及的行、页和 B 端源跨度。对 64×64 或 80×64 用 [多路会话配置](bw13-session.md) 的 `bw12_ds.py env` 替换单路环境生成，使用本版进程和池，清除 `BW14_MATCH`。比较 R1、同设备双 EID 和跨设备 R2，再按可用拓扑扩展。做固定总核数与总信用、固定每路资源两组。固定总行数，报告每路 WR、字节、实际重叠区间和每核吞吐。仅在多线程大批诊断中加 `--prove` 验激活，保留自然未激活的小批。
+另测 1024 窗、`random/mixed/hot`。64 个模板循环要标注复用，统计真正触及的行、页和 B 端源跨度。对 64×64 或 80×64 用 [多路会话配置](bw13-session.md) 的 `bw12_ds.py env` 替换单路环境生成，使用本版进程和池，清除 `BW14_MATCH BW18_ISSUER`。比较 R1、同设备双 EID 和跨设备 R2，再按可用拓扑扩展。做固定总核数与总信用、固定每路资源两组。固定总行数，报告每路 WR、字节、实际重叠区间和每核吞吐。仅在多线程大批诊断中加 `--prove` 验激活，保留自然未激活的小批。
 
 **P/D 与持续写回。** 下例 P 和 D 在 A 机、KV 在 B，两个并发请求各自拥有 D 进程。它验证 SDK 快照、预绑、读、封页、回收和多进程竞争。每进程各跑一批，不能代替上面的单 Worker 多请求。多进程分别检查核绑定与共享核争用。
 
@@ -134,7 +139,7 @@ export HISPARSE_NATIVE_ROWS=required HISPARSE_NATIVE_INDEX=required HISPARSE_NAT
 out18=$(mktemp -d "$RUN/adapters18.XXXXXXXX")
 for phase in probe smoke paired rollover; do
   python3 -B "$PD/../native-read/run_matrix.py" "$phase" --lab "$LAB" --config "$CFG5" \
-    --framework "${FRAMEWORK:?}" --native-only --requests 4 --writeback append \
+    --framework "${FRAMEWORK:?}" --native-only --requests 4 --capture-steps --writeback append \
     --output "$out18/$phase" "${trusted[@]}"
 done
 ```
@@ -162,7 +167,7 @@ python3 -B "$PD/bw13_completion.py" "$RESULT" "$ISSUER_LOG" --shards "${J18:?}" 
 | 末批等待、通知或回收高 | `--chain-routes`、`--wait-spin-us 8`、`--lazy-wake`、`--cqe-runs` 逐项测试 | CQE/WR、poll 批量、空轮询、事件索引、notify 到线程恢复、回收时间、额外占用核数 |
 | 转换、访存或 CPU 抖动 | B 源池、A 目标池、签发线程分开移动，固定行序和 WR | 两端实际页型、NUMA、域映射、PMCG、CPU refill、迁移和队列空闲的同窗变化 |
 
-按 [DS 双端采集](bw14-memory.md) 的 `capture --kind ds` 先启动 B 采样，再在 A 运行相同 `bw12_ds.py run large --stage indexed --cycle 1 --windows 1024`。使用本轮新编号和私有 inventory，追加 `--vm-ms 200`。按 [观测规程](bw17-observe.md) 轮换 UMMU 命中、走查和请求事件，双端采样文件仅在现场合验。使用 `bw17_diagnose.py A.cap B.cap`，实测时钟偏差有上界才加 `--skew-ms`。跨机时钟未知或有效采样窗不足就分别报告。同配置再做无采样 A/A，量化探针扰动。
+按 [DS 双端采集](bw14-memory.md) 的 `capture --kind ds` 先启动 B 采样，再在 A 运行相同 `bw12_ds.py run large --stage indexed --cycle 1 --windows 1024`。使用本轮新编号和私有 inventory，两端显式追加 `--vm-ms 200 --ummu-events tbu_tlb_cache_hit_rate,tbu_ptw_latency`。按 [观测规程](bw17-observe.md) 轮换 UMMU 命中、走查和请求事件，双端采样文件仅在现场合验。使用 `bw17_diagnose.py A.cap B.cap`，实测时钟偏差有上界才加 `--skew-ms`。跨机时钟未知或有效采样窗不足就分别报告。同配置再做无采样 A/A，量化探针扰动。
 
 ```bash
 # 在签发端独立复放。以下命令分轮运行，CPUS18 包含固定的调用、签发和 poll 核

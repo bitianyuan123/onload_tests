@@ -176,6 +176,7 @@ def decode(store, ticket, rank, args, barrier):
         row = (j * 17) % 64
         spans = ((row * 576, 576), (36864 + row * 8, 8))
         prior = store.native_read_stats()
+        cpu_start = cpu()
         t = now()
         plan = [(reader, claim.shards[role(i)], spans) for i in positions]
         if seal:
@@ -190,6 +191,7 @@ def decode(store, ticket, rank, args, barrier):
             for lease in leases:
                 lease.release()
             released = now()
+        read_cpu_ns = cpu() - cpu_start
         diff = delta(prior, store.native_read_stats())
         expected = [page((rank << 40) + i) for i in positions]
         if seal:
@@ -220,12 +222,14 @@ def decode(store, ticket, rank, args, barrier):
                 "step": j + 1,
                 "lookup_ns": lookup - t,
                 "read_wall_ns": ready - lookup,
+                "payload_copy_ns": releasing - ready,
+                "lookup_to_release_cpu_ns": read_cpu_ns,
                 "release_ns": released - releasing,
                 "seal_ns": write_ns,
                 "seal_cpu_ns": write_cpu_ns,
                 "publication": {k: v for k, v in publication.items() if v},
                 "keys": stats["native_keys"],
-                "native": {k: v for k, v in diff.items() if v},
+                "native": {k: v for k, v in diff.items() if v or k in ("rpc_calls", "binds")},
             }
         )
     t = now()
@@ -262,6 +266,8 @@ def decode(store, ticket, rank, args, barrier):
         "rss_peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "digest": digest.hexdigest(),
         "profile": store.profile_snapshot(),
+        "before_release": final,
+        "window_used": store.window_used,
         "native": store.native_read_stats(),
         "samples": samples,
     }

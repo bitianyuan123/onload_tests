@@ -599,6 +599,11 @@ def replay(d, args, sources, ports):
     cycle = templates(args, digest)
     clock = {"template_build_ns": now() - start, "client_pid": os.getpid()}
     capture = getattr(args, "capture_at", 0)
+    sample_idle = bool(os.getenv("BW18_CPU_IDLE_MS"))
+    if sample_idle:
+        from bw18_cpu import idle
+        require(not capture and not getattr(args, "plan_abba", False) and args.processes == 1,
+                "CPU idle measurement needs one independent series")
     args.stage = "index"
     inline = getattr(args, "inline", False)
     executor = nullcontext(None) if inline else ThreadPoolExecutor(args.submitters)
@@ -610,6 +615,8 @@ def replay(d, args, sources, ports):
             if window == 0:
                 if capture:
                     wait_for_capture(capture + 0.1, args.bin_seconds + 0.25, 300)
+                if sample_idle:
+                    idle(clock, "before")
                 clock["begin_wall_ns"] = time.time_ns()
                 clock["begin_monotonic_ns"] = now()
                 cpu_start = cpu()
@@ -645,6 +652,8 @@ def replay(d, args, sources, ports):
         clock["timed_series_cpu_ns"] = cpu() - cpu_start
         clock["end_monotonic_ns"] = now()
         clock["end_wall_ns"] = time.time_ns()
+        if sample_idle:
+            idle(clock, "after")
         if capture:
             deadline = capture + args.bins * args.bin_seconds
             require(clock["end_wall_ns"] <= (deadline - 0.1) * 1e9, "series exceeds physical counter window")
@@ -691,6 +700,12 @@ def replay(d, args, sources, ports):
         match = os.environ["BW14_MATCH"]
         require(re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,19}/[a-z0-9]{1,12}", match), "bad match key")
         result["bw14_match"] = match
+        if os.getenv("BW18_ISSUER"):
+            policy = json.loads(os.environ["BW18_ISSUER"])
+            require(policy.keys() == {"cqe_runs","chain_routes","wait_spin_us","lazy_wake","wr_template"}
+                    and all(type(v) is int and 0 <= v <= (1000 if k == "wait_spin_us" else 1)
+                            for k,v in policy.items()), "bad issuer policy")
+            result["bw18_issuer"] = policy
     if os.getenv("DS_NATIVE_READ_SCOPE"):
         result["client_settings"]["SCOPE"] = int(os.environ["DS_NATIVE_READ_SCOPE"])
     result["config"].update(cycle_windows=len(cycle), seed=args.seed, gap=args.gap, extra_pct=args.extra_pct,

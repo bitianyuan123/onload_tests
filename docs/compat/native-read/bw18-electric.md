@@ -1,18 +1,22 @@
 # 电组网现场任务　BW18 B089 应用开销与单边 READ
 
+**已在执行 BW18 时直接接续。** 先让正在编译或计分的任务完成，不切换运行中的工作树，保留原始结果和两端 build 目录。仅更新测试工具。按[构建复用](bw18-build.md)先认领可核实的同 SHA 产物。按[验收清单](bw18-app-check.md)初始化 `LEDGER18`，先登记已完成试次，补缺口，不重复有效组。
+
 保持本站会话直至 BW17 补测封存。之后以新目录独立完成下面的开发验证、实测、分析、补丁、反证和复验。禁止上传、推送、外发文件和重启物理机。只在本站保留脱敏材料，最多 50 个纯文本文件，每份不超过 5000 行。授权的资源调整、进程处理和恢复按[双端规程](bw18-field.md)。本站只测 B089。光侧并行承担完整的顺序位和四流扫描，不等待其结果，不移用光侧参数。
 
 先读[设计和结论标准](bw18-design.md)、[历史复核](bw18-audit.md)、[实际映射](bw18-mapping.md)、[池配置](bw18-pool.md)、[B089 应用步骤](bw18-application.md)。按双端规程初始化，优先级以本站实测为准。以下示例把 u2 用作与 u0 不同的设备，若本站别名不同请替换。抢先准备编译缓存，正式计时时暂停所有编译。
 
 ```bash
 export SITE=electric ONE=u0 CROSS=u0,u2 FIRST18=210100
-export DS_B089="$WORK/ds-b089" VLLM="$WORK/vllm" SGLANG="$WORK/sglang" LAB="$WORK/hisparse-lab"
-bash "$PD/bw18-checkout.sh" "$WORK"
+# 已有同版干净检出可保留绝对路径。若旧树有补丁或不匹配，设置 SOURCE18=$WORK
+export SOURCE18="${SOURCE18:-${PREV18:-$WORK}}"
+export DS_B089="$SOURCE18/ds-b089" VLLM="$SOURCE18/vllm" SGLANG="$SOURCE18/sglang" LAB="$SOURCE18/hisparse-lab"
+bash "$PD/bw18-checkout.sh" "$SOURCE18"
 test "$(git -C "$DS_B089" rev-parse HEAD)" = 17f4ea301a31e47f6d98fb9b531a55edeecb865a
 python3 -B "$PD/bw18_plan.py" "$SITE" >"$RUN/schedule.jsonl"
 ```
 
-按[构建手册](bw12-build.md)第 3 节复用同机同 ABI 的 RocksDB、gRPC、protobuf、brpc、ccache 和已验证的离线依赖。使用远离测试设备的两个 NUMA 节点，按可用内存和编译峰值定并发。核验 Release、USE_URMA、wheel、D 实际导入路径、Worker 与加载的动态库。两端版本相同。若次要框架仓库或插件不可用，先完成 SDK 与裸测，另列原因。不得以旧 wheel 代替。
+按[本轮构建手册](bw18-build.md)先验证本机 wheel，缺失时复用同机同 ABI 的 RocksDB、gRPC、protobuf、brpc、ccache 和已验证的离线依赖。使用远离测试设备的两个 NUMA 节点，按可用内存和编译峰值定并发。核验 Release、USE_URMA、wheel、D 实际导入路径、Worker 与加载的动态库。两端版本相同。若次要框架仓库或插件不可用，先完成 SDK 与裸测，另列原因。不得以旧 wheel 代替。两端分别执行 `--require-hit`，记录耗时、命中原因、实际并发数和配置/编译/安装/打包时长。不要继承历史 `--jobs 64`。
 
 ## 一、最小可比的裸测组
 
@@ -29,14 +33,14 @@ python3 -B "$PD/bw18_plan.py" "$SITE" >"$RUN/schedule.jsonl"
 ```bash
 python3 -B "$PD/bw18_plan.py" "$SITE" --pick-584 "${P584:?}" >"$RUN/frozen.jsonl"
 field18 confirm "$CROSS" 211100 --size 584 --pick "$P584" --seed 9721
-python3 -B "$PD/bw18_close.py" "$SITE" "$RUN"/checks/*.json >"$RUN/coverage.json"
+python3 -B "$PD/bw18_close.py" "$SITE" "$RUN"/checks/*.json --raw-only >"$RUN/raw-coverage.json"
 ```
 
 以上命令只展示留出计划和校验。每行计划须按双端规程先预览、逐个 `--trial N --run`，再 `audit18`。若大页有收益或 PMCG 对工作集敏感，追加 `reach`，普通页与大页分别看 256–1024 页的 1024 唯一行和 1024–4096 页的 4096 唯一行，不能跨两个集合拟合拐点。不能从光侧外推电侧翻译缓存容量。
 
 ## 二、应用必须独立验收
 
-按[应用步骤](bw18-application.md)完成下表。先做两条路径各一遍完整小规模正确性，再将资源花在具有最大绝对影响的组合。确认 `--native_read_trusted_client` 关闭时未授权直读被拒绝。只在专用信任域测直读。
+按[应用步骤](bw18-application.md)完成下表。每类试次完成后立即登记并执行 `gap18`。按[三进程 CPU](bw18-cpu.md)采集同窗核秒，按[持续 decode 和故障](bw18-flow.md)执行真实路径。先做两条路径各一遍完整小规模正确性，再将资源花在具有最大绝对影响的组合。确认 `--native_read_trusted_client` 关闭时未授权直读被拒绝。只在专用信任域测直读。
 
 | 阶段 | 最低覆盖和计分 | 决策 |
 |---|---|---|
@@ -53,3 +57,14 @@ python3 -B "$PD/bw18_close.py" "$SITE" "$RUN"/checks/*.json >"$RUN/coverage.json
 3. 实测指导第三轮，单因素优化可开发补丁。每轮经正确性、无插桩配对、撤回与复验。用新的进程和未知种子在干净基线重放最终组合。报告全任务的核秒、CPU ns/行、有效带宽、SDK 有限批效率、p50/p95/p99 以及释放成本。以 `4×64` 看低延迟、`8192` 看传输效率、容量组看真实可用性。明确区分裸测、SDK、真实适配器和完整模型。
 
 对照[交付标准](bw18-design.md)与现场文件限制归档。至少提供一组可重算的原始窗口、独立慢窗和正常窗、各阶段 CPU 与墙钟、两端 perf/SPE/BPF/ftrace 证据和试验补丁。未达标或不可观测的内容附编号、实际错误和下一步，不能靠删除失败组取得通过。
+
+## 四、最终检查
+
+按[应用清单第 4 节](bw18-app-check.md)保留逐试次明细，再执行联合检查。缺口逐项补测，不能仅凭 `raw-coverage.json` 报告任务完成。
+
+```bash
+python3 -B "$PD/bw18_close.py" electric "$RUN"/checks/*.json \
+  --application "${LEDGER18:?}" >"$RUN/combined.json"
+```
+
+同时回报 `raw.matrix_complete`、`application.matrix_complete`、`application.missing/rejected/unmatched` 和 `manual_review` 的证据编号。保留实际失败原因与新增补丁，物理端口、性能收益和硬件上限单独判断。

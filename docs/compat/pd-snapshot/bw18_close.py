@@ -86,11 +86,26 @@ def review(site, reports):
                 matrix_complete=not gaps and not issues, holdouts=axes)
 
 
+def close(site, reports, application=None, raw_only=False):
+    raw = review(site, reports)
+    if site == "optical" or raw_only:
+        check(application is None, "unexpected application ledger in a raw-only check")
+        return raw
+    import bw18_app
+    app = bw18_app.audit(application) if application else bw18_app.coverage({}, [])
+    app.pop("records")
+    return dict(site=site, scope="raw_READ_and_B089_application", raw=raw, application=app,
+                matrix_complete=raw["matrix_complete"] and app["matrix_complete"])
+
+
 if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("site", choices=("optical","electric"))
     p.add_argument("reports", type=Path,nargs="+")
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument("--application", type=Path, help="electric site's local application ledger directory")
+    mode.add_argument("--raw-only", action="store_true", help="interim raw checkpoint only")
     a=p.parse_args()
-    result=review(a.site,[json.loads(path.read_bytes()) for path in a.reports])
+    result=close(a.site,[json.loads(path.read_bytes()) for path in a.reports],a.application,a.raw_only)
     print(json.dumps(result,indent=2))
     raise SystemExit(0 if result["matrix_complete"] else 2)
