@@ -12,7 +12,9 @@ import subprocess
 from threading import Event, Thread
 
 import bw11_counters as hw
+import bw17_vm as vm
 from bw8_ports import digest
+from bw5_native import thp_coverage
 from urma_topology import check
 
 NS = 10**9
@@ -84,14 +86,14 @@ def counters(tool, scope, seconds):
 def observations(args):
     result = {}
     if not args.no_ummu:
-        expected = hw.events(args.pmus, HIT)
-        check(not args.run or all(x == hw.EVENTS[HIT] for x in expected.values()),
+        expected = hw.events(args.pmus, getattr(args,"ummu_events",HIT))
+        check(not args.run or all(code == hw.EVENTS[k.split("/")[1]] for k,code in expected.items()),
               "missing or wrong PMCG hit event ID, try --no-ummu with --cpus")
         result["ummu"] = dict(events=expected, samples=[])
     scope = cpu_scope(args)
     if scope:
         result["cpu"] = dict(scope=scope, events=dict.fromkeys(scope["events"]), samples=[])
-    check(result, "select at least one PMU or CPU scope")
+    check(result or getattr(args,"vm_ms",0), "select at least one PMU, CPU or VM sample series")
     return result
 
 
@@ -105,6 +107,15 @@ def monitor(stop, name, data, args):
                 data["samples"].append(counters(args.perf, data["scope"], args.sample_ms/1000))
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         data["error"] = str(exc)
+
+
+def vm_monitor(stop, samples, period_ms):
+    try:
+        while not stop.wait(period_ms/1000):
+            check(len(samples) < 4000, "too many VM samples, increase --vm-ms")
+            samples.append(vm.snapshot())
+    except (ValueError, OSError) as e:
+        samples.append(dict(error=str(e)))
 
 
 def within(doc, row):
@@ -218,6 +229,8 @@ def capture(args):
           "positive trial and shared session alias required")
     check(50 <= args.sample_ms <= 10000 and .1 <= args.idle <= 30, "invalid sample window")
     check(args.work[:1] == ["--"] and len(args.work) > 1, "provide -- followed by the command")
+    vm_ms = getattr(args, "vm_ms", 0)
+    check(vm_ms == 0 or 100 <= vm_ms <= 10000, "invalid VM sampling period")
     passive = args.kind == "ds" and args.side == "B"
     check(passive == (args.result is None), "supply --result except on a passive DS source")
     check(passive or not args.result.exists(), "use a new result path")
@@ -228,7 +241,7 @@ def capture(args):
     if not args.run:
         pmu = doc["counters"].get("ummu")
         if pmu:
-            doc["pmcg_ids_verified"] = all(v == hw.EVENTS[HIT] for v in pmu["events"].values())
+            doc["pmcg_ids_verified"] = all(v == hw.EVENTS[k.split("/")[1]] for k,v in pmu["events"].items())
         print(json.dumps(doc))
         return
     check(args.out != args.result, "write collector and workload evidence separately")
@@ -245,6 +258,10 @@ def capture(args):
             baseline("idle_before")
             stop = Event()
             threads = [Thread(target=monitor, args=(stop,k,d,args)) for k,d in series.items()]
+            if vm_ms:
+                doc["vm_ms"] = vm_ms
+                doc["vm"] = [vm.snapshot()]
+                threads.append(Thread(target=vm_monitor, args=(stop,doc["vm"],vm_ms)))
             for t in threads:
                 t.start()
             try:
@@ -255,6 +272,9 @@ def capture(args):
                 stop.set()
                 for t in threads:
                     t.join()
+            if vm_ms:
+                doc["vm"].append(vm.snapshot())
+                check(all("error" not in row for row in doc["vm"]), "VM sample failed")
             check(doc["returncode"] == 0, "workload failed")
             baseline("idle_after")
             if args.pid:
@@ -302,9 +322,11 @@ def metrics(doc, name, run, skew_ms):
             check(type(raw) is int and raw >= 0 and value["running_pct"] == 100 and value["run_ns"] > 0,
                   "missing, scaled or multiplexed event")
             if name == "ummu":
-                check(event.endswith("/"+HIT+"/") and stream["events"][event] == hw.EVENTS[HIT]
-                      and value["run_ns"] <= m1-m0+10**6 and raw <= 100 and value["hit_pct"] == (raw or None),
-                      "invalid UMMU hit rate")
+                match = re.fullmatch(r"ummu_pmcg_[0-9]+/(\w+)/", event)
+                check(match and match[1] in hw.EVENTS and stream["events"][event] == hw.EVENTS[match[1]]
+                      and value["run_ns"] <= m1-m0+10**6, "invalid UMMU event or duration")
+                if match[1].endswith("_hit_rate"):
+                    check(raw <= 100 and value.get("hit_pct") == (raw or None), "invalid UMMU hit rate")
         previous = m1
     result = dict(status="clock_bound_required", total=len(rows), eligible=[],
                   idle_raw=[{k:v["raw"] for k,v in stream[x]["values"].items()}
@@ -329,7 +351,9 @@ def metrics(doc, name, run, skew_ms):
     if not remote and "calls" in run:
         result.update(sdk_duty_in_sample=[active_fraction(run["calls"], rows[i]) for i in selected])
     if name == "ummu":
-        rates = {e:[rows[i]["values"][e]["hit_pct"] for i in selected] for e in stream["events"]}
+        rates = {e:[rows[i]["values"][e]["hit_pct"] for i in selected] for e in stream["events"]
+                 if e.endswith("_hit_rate/")}
+        result["eligible_raw"] = {e:[rows[i]["values"][e]["raw"] for i in selected] for e in stream["events"]}
         result.update(hit_pct=rates, zero_ambiguous={e:v.count(None) for e,v in rates.items()},
                       median_pct={e:median(v) if len(v) >= 3 and None not in v else None for e,v in rates.items()})
     elif selected:
@@ -367,7 +391,8 @@ def pair(a, b, skew_ms=None, block=None):
     elapsed = max(w["end"][0] for w in windows) - min(w["begin"][0] for w in windows)
     overlap = min(w["end"][0] for w in windows) - max(w["begin"][0] for w in windows)
     check(0 < overlap <= elapsed and run["useful_B"] > 0, "missing common flow activity")
-    shape = dict(config=run["config"], settings=run.get("settings"), sample_ms=a["sample_ms"])
+    shape = dict(config=run["config"], settings=run.get("settings"), sample_ms=a["sample_ms"],
+                 vm_ms=[d.get("vm_ms",0) for d in (a,b)])
     result = dict(schema="memory-14-pair", trial=a["trial"], session=a["session"], kind=a["kind"],
                   skew_ms=skew_ms, block=block, wall_ns=elapsed, intersection_fraction=overlap/elapsed,
                   useful_B=run["useful_B"], series_GBps=run["useful_B"]/elapsed,
@@ -396,7 +421,9 @@ def pair(a, b, skew_ms=None, block=None):
     return result
 
 
-AXES = {"src_numa":("B","nodes"), "dst_numa":("A","nodes"), "stride":("config","source_stride"),
+AXES = {"page_count":("config","page_count"), "page_order":("config","page_order"),
+        "source_thp":("config","source_thp"), "dest_thp":("config","dest_thp"),
+        "ds_rows":("settings","FAST_ROWS"), "src_numa":("B","nodes"), "dst_numa":("A","nodes"), "stride":("config","source_stride"),
         "rotate":("config","repeat_bank"), "source_huge":("config","source_huge_mib"),
         "dest_huge":("config","dest_huge_mib"), "shared_jfc":("config","shared_jfc"),
         "processes":(None,"process_model"), "ds_jfc":("settings","JFC_SHARDS"),
@@ -420,7 +447,13 @@ def compare(x, y, axis):
         for side in ("A","B"):
             check(c[side]["inventory"], "provide an endpoint calibration inventory for controlled comparison")
             if row["kind"] == "raw":
+                if axis in ("source_thp","dest_thp","source_huge","dest_huge","page_count","page_order"):
+                    for m in row["endpoints"][side]["memory"]:
+                        if "thp_coverage" in m:
+                            check(m["thp_coverage"] == thp_coverage(m) and
+                                  m["thp_coverage"] in ("full","none","hugetlb"), "unknown or partial THP")
                 check(min(c[side]["nodes"]) >= 0, "unobserved or mixed NUMA residency")
+            check(row["endpoints"][side]["counters"], "VM-only capture, no PMU evidence for comparison")
             for data in row["endpoints"][side]["counters"].values():
                 check(data["status"] == "ok", "need at least three contained windows per enabled counter group")
         field, key = AXES[axis]
@@ -429,6 +462,16 @@ def compare(x, y, axis):
             check(set(value) <= {"single","split"}, "use bw14_multi with confirmed process identities")
         else:
             value = c[field].pop(key, False)
+        if axis in ("source_thp","dest_thp"):
+            side = "B" if axis == "source_thp" else "A"
+            fields = c[side]["mapping"]
+            memory = row["endpoints"][side]["memory"]
+            check(value in ("on","off") and len(memory) == len(fields) > 0
+                  and all(m.get("thp_policy") == (2 if value == "on" else 1)
+                          and m.get("thp_coverage") == thp_coverage(m) == ("full" if value=="on" else "none")
+                          for m in memory), "THP treatment not observed across whole VMA")
+            for m in fields:
+                m[3] = None
         if axis in ("source_huge","dest_huge"):
             fields = c["B" if axis == "source_huge" else "A"]["mapping"]
             check(all((not ht if not value else ht and kib == value*1024) for kib,mmu,ht,anon,size in fields),
@@ -471,7 +514,9 @@ def main(argv=None):
     p.add_argument("--perf", default="perf")
     p.add_argument("--sample-ms", type=int, default=200)
     p.add_argument("--idle", type=float, default=1)
+    p.add_argument("--vm-ms", type=int, default=0, help="record per-node VM and page pool snapshots at >=100 ms")
     p.add_argument("--pmus", default="0,1")
+    p.add_argument("--ummu-events", default=HIT, help="comma-separated, checked against UMMU sysfs event IDs")
     p.add_argument("--no-ummu", action="store_true")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--cpus")

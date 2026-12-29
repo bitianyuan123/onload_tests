@@ -137,7 +137,9 @@ class NativeContexts(unittest.TestCase):
             cpus = sorted(os.sched_getaffinity(0))
             streams = []
             args = SimpleNamespace(out=root,tool="sparse",op="read")
-            env = dict(HS_JETTYS="2",HS_ISSUERS="1",HS_STEPS="16",HS_BURST="2",HS_REPLAY="1",
+            # Keep short RAM replays longer than a VM scheduling slice.
+            steps = 256
+            env = dict(HS_JETTYS="2",HS_ISSUERS="1",HS_STEPS=str(steps),HS_BURST="2",HS_REPLAY="1",
                        HS_STREAM="1",HS_REUSE="1",HS_ROWS="1024",HS_DEPTH="512",HS_CHAIN="128",
                        HS_WINDOWS="1",HS_MEMORY="1",HS_SLOTS="4096",HS_STRIDE="584",HS_SOURCE_SEED="2027",
                        HS_POLL="64",HS_BW8_EXCLUSIVE="1",HS_CQE_GROUP="2",HS_QUEUE_STATS="1")
@@ -176,15 +178,15 @@ class NativeContexts(unittest.TestCase):
                 self.assertEqual(len(rows),1)
                 r, = rows
                 self.assertEqual(r["backend"],"cpu_mock")
-                self.assertEqual(r["wrs"],32768)
+                self.assertEqual(r["wrs"],steps*2048)
                 self.assertTrue(r["final_verified"])
-                self.assertEqual(r["cqes"],128)
+                self.assertEqual(r["cqes"],steps*8)
                 self.assertEqual(r["shared_jfc"],shared)
                 self.assertEqual(r["wqe_replay"],template)
-            timed = aligned_windows(root,dict(stream=True,rows=1024,steps=16,burst=2,bytes=584),2,True)
+            timed = aligned_windows(root,dict(stream=True,rows=1024,steps=steps,burst=2,bytes=584),2,True)
             if len(cpus)>1:
                 self.assertGreater(timed["overlap"],0)
-            self.assertEqual(timed["useful_bytes"],38273024)
+            self.assertEqual(timed["useful_bytes"],steps*2048*584*2)
 
     def test_native(self):
         self.execute("single")

@@ -58,10 +58,11 @@ static void report_footprint(const shape *s, uintptr_t base, size_t os_page, siz
     const unsigned rows = s->rows * s->burst;
     unsigned total = rows * (s->repeat_bank ? 1 : s->plan_banks);
     if (total > s->slots) total = s->slots;
+    if (s->page_kib) total = s->unique_rows;
     unsigned char *seen = calloc(s->slots, 1);
     if (!seen) fail("footprint_bitmap", 0, 0);
     for (unsigned i = 0; i < total; ++i) {
-        unsigned pos = permute_slot(i, s->slots, s->seed);
+        unsigned pos = s->page_kib ? page_slot(s, i) : permute_slot(i, s->slots, s->seed);
         if (seen[pos]) fail("footprint_duplicate", 0, i);
         seen[pos] = 1;
     }

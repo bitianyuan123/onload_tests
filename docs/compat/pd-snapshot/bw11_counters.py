@@ -16,7 +16,10 @@ from bw8_ports import active, digest, parse_ubctl
 from urma_topology import check
 
 EVENTS = dict(tbu_tlb_cache_hit_rate=0x20, tbu_plb_cache_hit_rate=0x21, tcu_tptw_cache_hit_rate=0x22,
-              ummu_req_rate=0x4b, tbu_ptw_latency=0x6c, tcu_cntx_cache_miss_num=0x01, tcu_pptw_req_num=0x00)
+              ummu_req_rate=0x4b, tbu_ptw_latency=0x6c, tcu_cntx_cache_miss_num=0x01, tcu_pptw_req_num=0x00,
+              tcu_pptw_cache_hit_rate=0x23, tbu_ptw_pack_rate=0x4c, tbu_pptw_pack_rate=0x4d,
+              ummu_req_average_latency=0x6b, tbu_pptw_latency=0x6d, tbu_rab_buf_use_rate=0x8e,
+              tcu_tptw_req_latency=0x68, tcu_pptw_req_latency=0x69, ummu_rsp_rate=0x4e)
 FIELDS = {"nl": ("rx_ctph", "tx_ctph", "rx_ntph", "tx_ntph"), "dl": ("rx_pkt", "tx_pkt", "rx_flit", "tx_flit")}
 PHASES = ("idle_before", "workload", "idle_after")
 NS = 10**9

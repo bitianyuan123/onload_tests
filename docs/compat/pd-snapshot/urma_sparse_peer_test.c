@@ -33,19 +33,20 @@ int main(int argc, char **argv)
     s.sq_reuse = option("HS_SQ_REUSE", 0, 0, BW8_STATIC_ID);
     if (s.sq_reuse) s.burst = 2;
     const int banks = option("HS_PLAN_BANKS", 1, 1, 64) > 1;
-    if (banks) {
+    const int pages = option("HS_PAGE_KIB", 0, 0, 64) > 0;
+    if (banks || pages) {
         s.depth = 1024;
         s.seed = 1337;
         s.requests = 1;
         s.pattern = s.pages = 0;
-        s.stride = 640;
+        s.stride = pages ? 1024 : 640;
         s.burst = 2;
     }
     perftest_context_t ctx = {0};
     fake_setup(argc, argv, &ctx, &s);
     s.group = s.write ? 13 : 1;
     s.nwr = (s.rows + s.group - 1) / s.group;
-    s.split = !banks && !s.write && !option("HS_BW8_EXCLUSIVE", 0, 0, 1);
+    s.split = !pages && !banks && !s.write && !option("HS_BW8_EXCLUSIVE", 0, 0, 1);
     s.windows = option("HS_WINDOWS", 0, 0, 1);
     s.trace = option("HS_TRACE", 0, 0, 1);
     s.reuse = option("HS_REUSE", 0, 0, 1);
@@ -58,6 +59,7 @@ int main(int argc, char **argv)
     if (s.replay && (!s.reuse || s.steps < 2)) fail("replay", 0, 0);
     experiment(&s);
     check_banks(&s, s.slots);
+    check_pages(&s, s.slots);
     check_group(&s);
     s.trial = option("HS_TRIAL", 0, 0, UINT32_MAX);
     uint64_t start = tick(CLOCK_REALTIME) + 1000000000;
@@ -85,9 +87,10 @@ int main(int argc, char **argv)
     if (!child && !strcmp(fault, "db_mismatch")) ++s.db_group;
     if (!child && !strcmp(fault, "reuse_mismatch")) s.sq_reuse = 3 - s.sq_reuse;
     if (!child && !strcmp(fault, "wqe_mismatch")) s.wqe_replay ^= 1;
+    if (!child && !strcmp(fault, "page_mismatch")) ++s.page_count;
     if (!child && !strcmp(fault, "bank_mismatch")) ++s.plan_banks;
     negotiate(fds[child == 0], s);
-    if (banks) report_memory(&s, &ctx, !child, 0, 0);
+    if (banks || pages) report_memory(&s, &ctx, !child, 0, 0);
     run(&ctx, &s, fds[child == 0], child != 0);
     close(fds[child == 0]);
     if (child && (waitpid(child, &status, 0) != child || status != 0)) return 1;

@@ -1,5 +1,6 @@
 """Run one endpoint of a B089 sparse or perftest experiment. Credentials and addresses stay local."""
 import argparse
+import bw17_layout as pages17
 from collections import Counter
 import hashlib
 import json
@@ -55,12 +56,16 @@ def arguments(argv=None):
     p.add_argument("--db-group", choices=(1,2,4,8), type=int, default=1, help="template chains per doorbell")
     p.add_argument("--memory", action="store_true", help="record backing and first-plan host page footprint")
     p.add_argument("--dispatch", choices=("api","provider"), default="api")
+    p.add_argument("--dest-reg-mib", type=int)
+    p.add_argument("--source-thp", choices=("off","on"))
+    p.add_argument("--dest-thp", choices=("off","on"))
     for name in ("source-huge-mib", "dest-huge-mib"):
         p.add_argument("--"+name, type=int, choices=(0,2,512,1024), default=0)
     p.add_argument("--placement", choices=("legacy","cpu","first-touch","bind"), default="legacy",
                    help="use per-alias path_cpus; first-touch before registration; bind also enforces path_nodes")
     p.add_argument("--source-order", choices=("input","sorted","mapped"), default="input",
                    help="reorder seeded READs once; sorted packs destinations, mapped preserves output order")
+    pages17.add_options(p)
     p.add_argument("--source-stride", type=int, default=0)
     p.add_argument("--source-seed", type=int, default=0, help="nonzero selects a reproducible slot permutation")
     p.add_argument("--source-reg-mib", type=int, default=0, help="explicit B registration, up to 16384 MiB")
@@ -92,6 +97,12 @@ def arguments(argv=None):
     args.private_provider |= args.wqe_replay
     args.replay |= args.stream
     args.reuse |= args.replay
+    if args.dest_reg_mib is not None or args.source_thp or args.dest_thp:
+        check(args.tool == "sparse" and args.op == "read" and args.placement in ("first-touch","bind")
+              and args.reuse and args.source_slots, "page policies require fixed READs with observed placement")
+        check(not (args.source_thp and args.source_huge_mib or args.dest_thp and args.dest_huge_mib),
+              "conflicting THP and HugeTLB settings")
+        check(args.dest_reg_mib is None or 1 <= args.dest_reg_mib <= 16384, "bad destination pool")
     args.memory |= bool(args.schedule != "base" or args.source_stride or args.source_slots or args.source_reg_mib or args.source_seed or args.source_huge_mib or
                         args.dest_huge_mib or args.stream or args.dispatch == "provider" or
                         args.placement in ("first-touch","bind") or args.source_order != "input" or args.issuers != args.jettys)
@@ -105,7 +116,8 @@ def thread_count(args):
 def registration(args, source):
     huge = args.source_huge_mib if source else args.dest_huge_mib
     minimum = 2 * max(args.pool, 0 if huge == 512 else huge * 2**20)
-    size = args.source_reg_mib * 2**20 if source and args.source_reg_mib else minimum
+    reg = args.source_reg_mib if source else getattr(args, "dest_reg_mib", None)
+    size = reg * 2**20 if reg else minimum
     check(minimum <= size <= 16*2**30, "registration outside permitted probe bounds")
     check(not huge or size % (huge * 2**20) == 0, "align the registration to the requested HugeTLB page")
     return size
@@ -284,6 +296,13 @@ def prepare(args, cfg):
               and not (args.split or args.lock_free or args.exclusive or args.stream or args.gap)
               and len(aliases) == 1, "B089 DS JFS requires a single stock indexed CTP READ")
     check_banks(args)
+    if pages17.enabled(args):
+        pages17.validate(args, args.rows, args.source_slots, args.bytes)
+        check(args.op == "read" and args.tool == "sparse" and args.memory and args.replay
+              and args.source_stride == 1024 and args.plan_banks == 1 and args.source_seed
+              and args.source_order == "input" and args.pattern == "strided" and args.group == 1
+              and not (args.split or args.gap or args.source_offset or args.pack_rows),
+              "page control requires a fixed seeded single-SGE READ plan")
     huge = args.source_huge_mib if args.side == "B" else args.dest_huge_mib
     if args.memory:
         check(not args.source_reg_mib or (args.source_slots and args.reuse), "explicit registration needs fixed slots")
@@ -369,6 +388,9 @@ def prepare(args, cfg):
             if args.memory:
                 env.update(MEMORY=1, SOURCE_SEED=args.source_seed, ISSUERS=args.issuers, STRIDE=args.source_stride, SLOTS=args.source_slots, HUGE_MIB=huge,
                            DISPATCH=int(args.dispatch == "provider"), STREAM=int(args.stream))
+            if pages17.enabled(args):
+                env.update(PAGE_KIB=args.page_kib, PAGE_COUNT=args.page_count, UNIQUE_ROWS=args.unique_rows,
+                           PAGE_ORDER=pages17.ORDERS.index(args.page_order))
             if args.source_order != "input":
                 env["SOURCE_ORDER"] = {"sorted":1, "mapped":2}[args.source_order]
             if args.placement in ("first-touch","bind"):
@@ -387,6 +409,11 @@ def prepare(args, cfg):
                            SQ_REUSE=SQ_REUSE.get(getattr(args,"sq_reuse",None),0))
             if args.source_reg_mib and args.side == "B":
                 env["REG_MIB"] = args.source_reg_mib
+            if args.dest_reg_mib and args.side == "A":
+                env["DEST_REG_MIB"] = args.dest_reg_mib
+            thp = args.source_thp if args.side == "B" else args.dest_thp
+            if thp:
+                env["THP_POLICY"] = 2 if thp == "on" else 1
             if issuer and args.issuers > 1:
                 env["CPUS"] = affinity
             if not pattern:
@@ -427,6 +454,9 @@ def signature(args):
         keys.append("iterations")
     if getattr(args, "memory", False):
         keys += ["memory","stream","issuers","source_seed","source_reg_mib","source_stride","source_slots","source_huge_mib","dest_huge_mib","dispatch"]
+    if pages17.enabled(args):
+        keys.extend(pages17.FIELDS)
+    keys += [k for k in ("source_thp","dest_thp","dest_reg_mib") if getattr(args,k,None) is not None]
     if getattr(args,"bw9_sync",False):
         keys.append("bw9_sync")
     if getattr(args,"placement","legacy") != "legacy":
@@ -659,6 +689,15 @@ def validate_lanes(w, args, issued):
 def verify_footprint(info, args, source, size):
     opts = bank_options(args)
     banks = opts["plan_banks"]
+    if pages17.enabled(args):
+        pages17.validate(args, args.rows, info["slots"], args.bytes)
+        expected = pages17.expected(info["slots"], args.page_kib, args.page_count, args.unique_rows,
+                                    args.page_order, args.source_seed)
+        check(info.get("page_plan") == expected and info["stride"] == 1024 and banks == 1,
+              "different page address sequence or working set")
+        check("os_page_bytes" in info, "page mode without memory report")
+    else:
+        check("page_plan" not in info, "unexpected page plan")
     if "os_page_bytes" not in info and banks == 1 and not opts["source_offset"]:
         return
     page = info["os_page_bytes"]
@@ -670,6 +709,11 @@ def verify_footprint(info, args, source, size):
     fp = info["footprint"]
     rows = args.rows * args.burst
     unique = min(info["slots"], rows if opts["repeat_bank"] else rows * banks)
+    if pages17.enabled(args):
+        unique = args.unique_rows
+        check(info["plan_pages"] == fp["kernel_pages"], "unconfirmed page footprint")
+        if page == args.page_kib * 1024:
+            check(fp["os_pages"] == args.page_count, "changed source OS page count")
     payload = unique * args.bytes
     check(fp["plan_rows"] == rows * banks and fp["unique_rows"] == unique
           and fp["unique_bytes"] == payload and payload <= fp["span_bytes"] <= size
@@ -678,6 +722,24 @@ def verify_footprint(info, args, source, size):
     for field, width in (("os_pages",page), ("kernel_pages",info["kernel_kib"]*1024), ("line64_count",64)):
         check(math.ceil(payload/width) <= fp[field] <= math.ceil(fp["span_bytes"]/width)+1,
               "invalid unique " + field)
+
+
+def thp_coverage(info):
+    check(all(type(info.get(k)) is int for k in ("buffer_bytes","vma_kib","vma_anon_huge_kib","has_anon_huge")),
+          "missing VMA observations")
+    vma, anon = info["vma_kib"], info["vma_anon_huge_kib"]
+    check(vma*1024 >= info["buffer_bytes"] > 0 and 0 <= anon <= vma
+          and info["has_anon_huge"] in (0,1) and (info["has_anon_huge"] or not anon),
+          "invalid VMA size or THP observation")
+    if info["hugetlb"]:
+        return "hugetlb"
+    if not info["has_anon_huge"]:
+        return "unknown"
+    if not anon:
+        return "none"
+    if anon == vma:
+        return "full"
+    return "partial" if vma*1024 == info["buffer_bytes"] else "unknown"
 
 
 def verify_memory(lines, args, issuer):
@@ -696,6 +758,13 @@ def verify_memory(lines, args, issuer):
     check(info["kernel_kib"] > 0 and info["mmu_kib"] > 0 and info["vma_anon_huge_kib"] >= 0
           and info["hugetlb"] in (0,1) and info["page_crossings"] >= 0
           and 1 <= info["plan_pages"] <= math.ceil(size/(info["kernel_kib"]*1024))+1, "bad mapping counters")
+    policy = getattr(args, "source_thp" if source else "dest_thp", None)
+    check(info.get("thp_policy",0) == {None:0,"off":1,"on":2}[policy], "THP policy mismatch")
+    if policy or "thp_coverage" in info or "vma_kib" in info:
+        check(info.get("thp_coverage") == thp_coverage(info), "VMA coverage mismatch")
+    if policy:
+        check(not info["hugetlb"] and (policy == "on" or not info["vma_anon_huge_kib"]),
+              "unexpected huge backing with explicit THP policy")
     check(not huge or (info["hugetlb"] and info["kernel_kib"] == huge * 1024), "hugetlb not observed")
     check(info.get("source_order","input") == getattr(args,"source_order","input"), "wrong source order")
     mode = getattr(args, "placement", "legacy")

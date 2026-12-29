@@ -86,6 +86,8 @@ for item in partial:bad_wr_index error:status missing:data_or_guard guard:data_o
 done
 echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
 (
+    unset HS_THP_POLICY HS_DEST_REG_MIB
+    unset HS_PAGE_KIB HS_PAGE_COUNT HS_PAGE_ORDER HS_UNIQUE_ROWS
     unset HS_SQ_REUSE HS_FAKE_JFS HS_PROGRESS HS_LINEAR_CQ
     unset HS_SHARED_JFC HS_PLAN_BANKS HS_REPEAT_BANK HS_SOURCE_OFFSET HS_REFILL_POSTS
     unset HS_SCHEDULE HS_QUEUE_STATS HS_PACK_ROWS HS_SCHEDULE_AUDIT
@@ -204,6 +206,7 @@ echo 'Synthetic completion checks passed (3 policies, 5 negative cases)'
     HS_BW13_TEST_BIN="$out/sparse_test" HS_BW13_PEER_BIN="$out/sparse_peer_test" python3 -B "$here/test_bw13_jfc.py" Mock
     HS_BW10_TEST_BIN="$out/sparse_test" HS_BW13_PEER_BIN="$out/sparse_peer_test" python3 -B "$here/test_bw15_sq.py"
     HS_BW10_TEST_BIN="$out/sparse_test" HS_BW13_PEER_BIN="$out/sparse_peer_test" python3 -B "$here/test_bw16_raw.py"
+    HS_BW13_TEST_BIN="$out/sparse_test" HS_BW13_PEER_BIN="$out/sparse_peer_test" python3 -B "$here/test_bw17_pages.py"
     (
         export HS_PLAN_BANKS=3 HS_REPLAY=1 HS_REUSE=1 HS_STREAM=1 HS_JETTYS=2 HS_ISSUERS=1
         export HS_STEPS=8 HS_QUEUE_STATS=1 HS_SOURCE_OFFSET=60 HS_CHAIN=32
@@ -426,6 +429,11 @@ from pathlib import Path
 import sys
 path = Path(sys.argv[1])
 source = path.read_text()
+alloc = "ctx->local_buf[i] = memalign(ctx->page_size, ctx->buf_len);"
+if source.count(alloc) != 1:
+    raise SystemExit("unrecognized data allocation")
+source = source.replace(alloc, "extern size_t sparse_buffer_alignment(size_t);\n"
+                        "                ctx->local_buf[i] = memalign(sparse_buffer_alignment(ctx->page_size), ctx->buf_len);")
 bind = "jetty_cfg.jfs_cfg.jfc = ctx->jfc_s[i];"
 if source.count(bind) != 1:
     raise SystemExit("unrecognized Jetty send JFC assignment")

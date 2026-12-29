@@ -1,8 +1,10 @@
 # NR 基线的版本、证据与复现方法
 
+**BW17 接续 BW15**　[带宽、页表与 SDK 设计](bw17-design.md) · [CPU 计划实测](bw17-rows.md) · [双端规程](bw17-field.md) · [TLB 与大页采集](bw17-observe.md) · [电侧 B089](bw17-electric.md) · [光侧多设备](bw17-optical.md)
+
 **BW16 复核 BW12 与分阶段复测**　[数据、源码和本地实验](bw16-design.md) · [逐项复算](bw16-audit.csv) · [行排序](bw16-host-rows.csv) · [双端操作](bw16-field.md) · [电侧 B089 单批诊断](bw16-electric.md) · [光侧单进程长测](bw16-optical.md)
 
-光侧 BW15 的 `stage=arguments` 先用 [82501c0](bw15-field.md) 双端重建，从 166001 开始。电侧已经过 checked 且实参正确的旧版继续执行。本站完成 BW15 后再开 BW16。
+光侧 BW15 的 `stage=arguments` 先用 [82501c0](bw15-field.md) 双端重建，从 166001 开始。电侧已经过 checked 且实参正确的旧版继续执行。本轮完成 BW15 后直接使用 BW17，BW16 作为复核资料。
 
 **BW15 先确认小包持续带宽**　[结论与实验设计](bw15-design.md) · [独占 SQ 全环预填和 WRID 复用](bw15-sq.md) · [KVAF 源码与实测](bw15-kvaf.md) · [队列、CTP、SGE 和完成顺序](bw15-umdk.md) · [双端执行](bw15-field.md) · [电组网](bw15-electric.md) · [光组网](bw15-optical.md)
 

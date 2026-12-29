@@ -74,7 +74,8 @@ source "$DIR/settings"
 python3 -B bw12_ds.py plan "$3" --prove --windows 16 --memory-mib 20000
 """
             for paths, t, shape in (("a",2,"large"),("a,c",4,"kvaf"),("a,b,c,d",8,"batch"),
-                                    ("a,b,c,d",4,"wide"),("a,b,c,d",8,"capacity")):
+                                    ("a,b,c,d",4,"wide"),("a,b,c,d",8,"capacity"),
+                                    ("a",2,"one200"),("a,c",4,"batch200"),("a,c",4,"capacity80")):
                 env = os.environ | dict(DIR=tmp, CFG5=str(p/"cfg"), BW5_TRUSTED="1")
                 data = subprocess.check_output(["bash","-c", code,"run",paths,str(t),shape],
                                                cwd=Path(__file__).parent, env=env)

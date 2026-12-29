@@ -41,6 +41,7 @@ typedef struct {
     unsigned exclusive, cqe_group, order_group, wqe_replay, sq_reuse, db_group;
     unsigned schedule, queue_stats, pack_rows, shared_jfc;
     unsigned plan_banks, repeat_bank, source_offset, refill_posts;
+    unsigned page_kib, page_count, unique_rows, page_order;
     unsigned burst, pattern, gap, requests, pages, poll, trace, windows, reuse, replay, backoff;
     unsigned jfs, jfc, lock_free, enabled, active, nwr, wire_rows, trial, bond, jettys;
     const char *level;
@@ -103,6 +104,10 @@ unsigned sparse_send_jfc(unsigned sq)
 
 static void experiment(shape *s)
 {
+    s->page_kib = option("HS_PAGE_KIB", 0, 0, 64);
+    s->page_count = option("HS_PAGE_COUNT", 0, 0, MAX_ROWS);
+    s->unique_rows = option("HS_UNIQUE_ROWS", 0, 0, MAX_ROWS);
+    s->page_order = option("HS_PAGE_ORDER", 0, 0, 2);
     s->refill_posts = option("HS_REFILL_POSTS", 0, 0, 64);
     s->plan_banks = option("HS_PLAN_BANKS", 1, 1, 64);
     s->repeat_bank = option("HS_REPEAT_BANK", 0, 0, 1);
@@ -177,6 +182,10 @@ static void check_group(const shape *s)
 uint64_t sparse_registered_bytes(uint64_t minimum)
 {
     uint64_t requested = number("HS_REG_MIB", 0, 0, 16384) << 20;
+    if (getenv("HS_DEST_REG_MIB")) {
+        if (requested) fail("registration_role", 0, 0);
+        requested = number("HS_DEST_REG_MIB", 0, 1, 16384) << 20;
+    }
     if (requested && requested < minimum) fail("registration_size", 0, 0);
     return requested ? requested : minimum;
 }
@@ -1072,9 +1081,15 @@ static unsigned permute_slot(unsigned index, unsigned slots, unsigned seed)
     return x ^ (x >> shift);
 }
 
+#include "bw17_source.h"
+
 // indexed_bandwidth.py orders selected parents by first occurrence, then rows by source address.
 static void positions(const shape *s, unsigned step, unsigned *pos)
 {
+    if (s->page_kib) {
+        page_positions(s, pos);
+        return;
+    }
     if (!s->pattern) {
         for (unsigned i = 0; i < s->rows; ++i)
             pos[i] = s->seed ? permute_slot(i + step * s->rows, s->slots, s->seed) :
@@ -1526,6 +1541,8 @@ static void negotiate(int fd, shape s)
     snprintf(marker, sizeof(marker), "banks-%02u-%u-%02u-%02u-%u-%u-%u", s.plan_banks, s.repeat_bank, s.source_offset,
              s.refill_posts, s.shared_jfc, s.progress, s.linear_cq);
     gate(fd, marker);
+    snprintf(marker, sizeof(marker), "pages-%02u-%05u-%05u-%u", s.page_kib, s.page_count, s.unique_rows, s.page_order);
+    gate(fd, marker);
 }
 
 static void report_peer(const shape *s, uint64_t checked, checks verified)
@@ -1807,6 +1824,8 @@ int main(int argc, char **argv)
         fail("ds_jfs_version", 0, 0);
 #endif
     }
+    if (getenv("HS_DEST_REG_MIB") && (!memory || !s.reuse || !slots ||
+        !HS_TARGET(cfg) || cfg.cmd != PERFTEST_READ_BW)) fail("destination_registration", 0, 0);
     if (getenv("HS_REG_MIB") && (!memory || !s.reuse || !slots ||
         ((HS_TARGET(cfg) != NULL) != (cfg.cmd == PERFTEST_WRITE_BW)))) fail("source_registration", 0, 0);
     if (dispatch && bond) fail("provider_bond", 0, 0);
@@ -1934,6 +1953,7 @@ int main(int argc, char **argv)
     if (slots) s.slots = slots;
     if (s.pattern) s.slots = s.requests * s.pages * 64;
     check_banks(&s, slots);
+    check_pages(&s, slots);
     if (s.slots < s.rows || (size_t)s.slots * s.stride + s.source_offset > source_limit)
         fail("working_set", 0, 0);
     if (s.pack_rows && pack_offset(&s) + (size_t)s.rows * s.bytes > pool)

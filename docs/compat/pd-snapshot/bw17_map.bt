@@ -1,0 +1,61 @@
+// Linux arm64 only. Check the running kernel prototypes against the BW17 guide first.
+// bpftrace bw17_map.bt TGID     (0 scopes all registrations on a dedicated idle host)
+BEGIN
+{
+    printf(":BW17_MAP_READY:\n");
+}
+
+kprobe:udma_register_seg
+/$1 == 0 || pid == $1/
+{
+    if (@registering[tid]) { @invalid = count(); }
+    @registering[tid] = 1;
+    @registrations = count();
+}
+
+kprobe:ummu_map_pages
+/@registering[tid]/
+{
+    if (@size[tid]) { @invalid = count(); }
+    @size[tid] = arg3;
+    @requested[tid] = arg4;
+    @out[tid] = arg7;
+    @calls[arg3] = count();
+}
+
+kretprobe:ummu_map_pages
+/@registering[tid]/
+{
+    $size = @size[tid];
+    if (retval != 0 || !$size || !@out[tid]) {
+        @invalid = count();
+    } else {
+        $bytes = *(uint64 *)kptr(@out[tid]);
+        if (!$bytes || $bytes % $size || $bytes / $size > @requested[tid]) {
+            @invalid = count();
+        } else {
+            @mapped_bytes[$size] = sum($bytes);
+            @successful[$size] = count();
+        }
+    }
+    delete(@out[tid]);
+    delete(@requested[tid]);
+    delete(@size[tid]);
+}
+
+kretprobe:udma_register_seg
+/@registering[tid]/
+{
+    if (!retval || ((int64)retval >= -4095 && (int64)retval < 0) || @size[tid]) { @invalid = count(); }
+    @finished = count();
+    delete(@registering[tid]);
+}
+
+END
+{
+    clear(@out);
+    clear(@registering);
+    clear(@size);
+    clear(@requested);
+    printf(":BW17_MAP_END:\n");
+}

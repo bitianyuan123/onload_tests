@@ -39,7 +39,7 @@ def command(a, env):
                     "--jfc-shards", j, "--poll-cpus", a.poll_cpus]
         if t > 1 and issuer:
             cmd.extend(["--issue-cpus", a.issue_cpus])
-        for key in ("row_sort","chain_routes","lazy_wake","wr_template","cqe_runs"):
+        for key in ("fast_rows","row_sort","chain_routes","lazy_wake","wr_template","cqe_runs"):
             if getattr(a,key,False):
                 cmd.append("--"+key.replace("_","-"))
         cmd.extend(["--wait-spin-us", getattr(a,"wait_spin_us",0)])
@@ -207,7 +207,7 @@ def main():
             q.add_argument("--issue-cpus", default="")
             q.add_argument("--diag", action="store_true")
             q.add_argument("--wait-spin-us",type=int,default=0)
-            for name in ("row-sort","chain-routes","lazy-wake","wr-template","cqe-runs"):
+            for name in ("fast-rows","row-sort","chain-routes","lazy-wake","wr-template","cqe-runs"):
                 q.add_argument("--"+name,action="store_true")
             continue
         q.add_argument("shape", choices=("small","medium","large"))

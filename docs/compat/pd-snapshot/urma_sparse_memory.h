@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Report the first timed plan in units of host VM pages. Never log buffer addresses.
 #include <sys/syscall.h>
+#include <sys/mman.h>
+
+size_t sparse_buffer_alignment(size_t alignment)
+{
+    if (!getenv("HS_THP_POLICY")) return alignment;
+    FILE *fp = fopen("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "r");
+    size_t pmd = 0;
+    if (!fp || fscanf(fp, "%zu", &pmd) != 1 || pmd < alignment || (pmd & (pmd - 1)))
+        fail("thp_alignment", 0, 0);
+    fclose(fp);
+    return pmd;
+}
 #include <linux/mempolicy.h>
 
 static struct {
@@ -21,6 +33,10 @@ void sparse_place_buffer(void *base, uint64_t length)
         fail("placement_range", 0, 0);
     placement.cpu = (int)option("HS_PLACE_CPU", 0, 0, CPU_SETSIZE - 1);
     placement.target = getenv("HS_NUMA_NODE") ? (int)option("HS_NUMA_NODE", 0, 0, 1023) : -1;
+    const unsigned thp = option("HS_THP_POLICY", 0, 0, 2);
+    if (thp && (option("HS_HUGE_MIB", 0, 0, 1024) || length % page ||
+                madvise(base, length, thp == 2 ? MADV_HUGEPAGE : MADV_NOHUGEPAGE)))
+        fail("thp_advice", 0, errno);
     placement.page = page;
     placement.pages = (length + page - 1) / page;
     cpu_set_t previous, first;
@@ -92,7 +108,8 @@ static void report_placement(uintptr_t base)
 
 typedef struct {
     unsigned kernel_kib, mmu_kib, hugetlb;
-    uint64_t anon_huge_kib;
+    uint64_t anon_huge_kib, vma_kib;
+    int has_anon_huge;
 } page_info;
 
 static page_info inspect_mapping(uintptr_t base, size_t length)
@@ -107,10 +124,12 @@ static page_info inspect_mapping(uintptr_t base, size_t length)
         if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR, &start, &end) == 2) {
             if (found) break;
             found = start <= base && base < end && end - base >= length;
+            if (found) info.vma_kib = (end-start)/1024;
         } else if (found) {
             if (sscanf(line, "KernelPageSize: %u", &info.kernel_kib) == 1 ||
-                sscanf(line, "MMUPageSize: %u", &info.mmu_kib) == 1 ||
-                sscanf(line, "AnonHugePages: %" SCNu64, &info.anon_huge_kib) == 1) continue;
+                sscanf(line, "MMUPageSize: %u", &info.mmu_kib) == 1) continue;
+            if (sscanf(line, "AnonHugePages: %" SCNu64, &info.anon_huge_kib) == 1)
+                info.has_anon_huge = 1;
             if (!strncmp(line, "VmFlags:", 8)) {
                 info.hugetlb = !!strstr(line, " ht ") || !!strstr(line, " ht\n");
                 break;
@@ -122,12 +141,21 @@ static page_info inspect_mapping(uintptr_t base, size_t length)
     return info;
 }
 
+static const char *thp_coverage(const page_info *info, uint64_t bytes)
+{
+    if (info->hugetlb) return "hugetlb";
+    if (!info->has_anon_huge) return "unknown";
+    if (!info->anon_huge_kib) return "none";
+    if (info->anon_huge_kib == info->vma_kib) return "full";
+    return info->vma_kib * 1024 == bytes ? "partial" : "unknown";
+}
+
 static void report_memory(const shape *s, perftest_context_t *ctx, int source, unsigned huge, unsigned dispatch)
 {
     size_t span = (size_t)s->wire_rows * s->bytes + 2 * GUARD;
     size_t region = source ? (size_t)s->slots * s->stride + s->source_offset : s->burst * span;
     uintptr_t base = (uintptr_t)ctx->local_buf[0];
-    page_info info = inspect_mapping(base, region);
+    page_info info = inspect_mapping(base, ctx->buf_len);
     if (huge && (!info.hugetlb || info.kernel_kib != huge * 1024)) fail("hugetlb", 0, info.kernel_kib);
     size_t page = (size_t)info.kernel_kib * 1024, shift = base % page;
     unsigned *pos = malloc(sizeof(*pos) * s->rows);
@@ -157,6 +185,9 @@ static void report_memory(const shape *s, perftest_context_t *ctx, int source, u
            "\"hugetlb\":%u,\"vma_anon_huge_kib\":%" PRIu64 ",\"plan_pages\":%zu,\"page_crossings\":%zu",
            source ? "source" : "destination", dispatch, s->slots, s->stride, s->seed, region, (uint64_t)ctx->buf_len,
            info.kernel_kib, info.mmu_kib, info.hugetlb, info.anon_huge_kib, count, crossings);
+    printf(",\"thp_policy\":%u", option("HS_THP_POLICY", 0, 0, 2));
+    printf(",\"vma_kib\":%" PRIu64 ",\"has_anon_huge\":%d,\"thp_coverage\":\"%s\"",
+           info.vma_kib, info.has_anon_huge, thp_coverage(&info, ctx->buf_len));
     const char *orders[] = {"input", "sorted", "mapped"};
     printf(",\"source_order\":\"%s\"", orders[s->source_order]);
     long os_page = sysconf(_SC_PAGESIZE);
@@ -165,6 +196,7 @@ static void report_memory(const shape *s, perftest_context_t *ctx, int source, u
            os_page, s->plan_banks, s->repeat_bank, s->source_offset);
     if (source && s->replay && s->seed && !s->write)
         report_footprint(s, base, (size_t)os_page, page);
+    report_page_plan(s, pos);
     report_placement(base);
     puts("}");
     free(bitmap);

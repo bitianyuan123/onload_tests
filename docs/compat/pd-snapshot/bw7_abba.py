@@ -5,11 +5,11 @@ import os
 from pathlib import Path
 from statistics import median
 
-from bw5_native import check
+from bw5_native import check, thp_coverage
 from bw6_evidence import collect
 
-FACTORS = ("exclusive_read","linear_cq","ordered_each","sq_reuse","private_provider","jfr","jfs_sge","issuer_processes","shared_jfc","plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
-           "dest_huge_mib","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
+FACTORS = ("page_count","page_order","exclusive_read","linear_cq","ordered_each","sq_reuse","private_provider","jfr","jfs_sge","issuer_processes","shared_jfc","plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
+           "dest_huge_mib","source_thp","dest_thp","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
 
 
 def analyze(rows, factor):
@@ -57,6 +57,10 @@ def analyze(rows, factor):
         elif node_side:
             check(cfg.get("placement") == "bind", "NUMA controls require verified binding on both hosts")
             value = [r["memory"]["placement"]["observed_node"] for r in row[node_side]["results"]]
+        elif factor in ("page_count","page_order"):
+            check(cfg["op"] == "read" and cfg["pattern"] == "strided" and cfg["group"] == 1
+                  and cfg["source_stride"] == 1024 and cfg.get("page_count"), "require fixed-width page plan")
+            value = cfg.pop(factor)
         elif factor == "source_order":
             check(cfg["op"] == "read" and cfg["pattern"] == "strided" and cfg["source_seed"],
                   "compare the same seeded READ set")
@@ -96,7 +100,18 @@ def analyze(rows, factor):
             for result in peer["results"]:
                 mem = result["memory"]
                 backing = (mem["kernel_kib"],mem["mmu_kib"],mem["hugetlb"],mem["vma_anon_huge_kib"] > 0)
-                if factor == ("source_huge_mib" if side == "B" else "dest_huge_mib"):
+                if "thp_coverage" in mem or factor in ("source_thp","dest_thp"):
+                    actual_cover = thp_coverage(mem)
+                    check(mem.get("thp_coverage") == actual_cover, "VMA coverage changed")
+                    if factor in ("source_thp","dest_thp","source_huge_mib","dest_huge_mib","page_count","page_order"):
+                        check(actual_cover in ("none","full","hugetlb"), "partial or unknown THP backing is diagnostic only")
+                if factor in (("source_huge_mib", "source_thp") if side == "B" else ("dest_huge_mib", "dest_thp")):
+                    check(fixed.setdefault(("registered",side),mem.get("buffer_bytes")) == mem.get("buffer_bytes"),
+                          "registered bytes changed with page backing")
+                    if factor.endswith("_thp"):
+                        check(value in ("on","off") and mem["thp_policy"] == (2 if value=="on" else 1)
+                              and mem["thp_coverage"] == ("full" if value=="on" else "none"),
+                              "THP change not observed")
                     check(fixed.setdefault((arm,side),backing) == backing, "backing changed within arm")
                     backing = None
                 queues = (result.get("jfs_depth"),result.get("jfc_depth"))
@@ -149,8 +164,8 @@ def analyze(rows, factor):
                       for key in ("GBps","cpu_ns_wr","wr_mps")}
             pairs.append(dict(samples=samples,ratios=ratios))
     check(settings["A"] != settings["B"], "unchanged treatment")
-    if factor in ("source_huge_mib","dest_huge_mib"):
-        side = "B" if factor == "source_huge_mib" else "A"
+    if factor in ("source_huge_mib","dest_huge_mib","source_thp","dest_thp"):
+        side = "B" if factor.startswith("source_") else "A"
         check(fixed[("A",side)] != fixed[("B",side)], "unchanged page backing")
     return dict(factor=factor,settings=settings,blocks=pairs,
                 median_B_over_A={k:median(item["ratios"][k] for item in pairs) for k in ratios})

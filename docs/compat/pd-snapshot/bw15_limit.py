@@ -4,6 +4,7 @@ import json
 import os
 
 import bw14_multi
+import bw17_layout as pages17
 from bw5_native import check, sq_period
 
 
@@ -35,10 +36,14 @@ def parser():
         p.add_argument("--"+key, type=int, default=default)
     for flag in ("source-reg-mib", "plan-banks", "refill-posts"):
         p.add_argument("--"+flag, type=int)
+    p.add_argument("--dest-reg-mib", type=int)
+    p.add_argument("--source-thp", choices=("off","on"))
+    p.add_argument("--dest-thp", choices=("off","on"))
     for flag in ("source-huge-mib", "dest-huge-mib"):
         p.add_argument("--"+flag, type=int, choices=(2,512,1024))
     for flag in ("stats", "shared-jfc", "lock-free", "repeat-bank"):
         p.add_argument("--"+flag, action="store_true")
+    pages17.add_options(p)
     action = p.add_mutually_exclusive_group()
     action.add_argument("--run", action="store_true")
     action.add_argument("--describe", action="store_true", help="offline geometry only, no config or hardware required")
@@ -46,6 +51,10 @@ def parser():
 
 
 def geometry(a):
+    check(not (a.source_thp and a.source_huge_mib or a.dest_thp and a.dest_huge_mib),
+          "choose THP or HugeTLB per endpoint")
+    if a.dest_reg_mib is not None:
+        check(512 <= a.dest_reg_mib <= 16384, "invalid destination registration")
     aliases = a.paths.split(",")
     n, j = len(aliases), a.queues
     check(n in (1,2,4) and all(aliases) and len(set(aliases)) == n, "use 1, 2 or 4 distinct aliases")
@@ -99,7 +108,14 @@ def geometry(a):
     if a.engine in RESIDENT:
         check(a.notify=="tail", "resident SQ requires --notify tail")
         sq_period(a.rows//n, j, burst, group)
-    return dict(contexts=n, sqs=n*j, plan_period_per_sq=span*burst, issuers=n*t,
+    plan = {}
+    if pages17.enabled(a):
+        check(a.mode != "checked" and not a.repeat_bank and a.plan_banks in (None,1), "page test needs fixed replay")
+        pages17.validate(a, a.rows//n, a.slots, a.size)
+        check(a.slots <= (a.source_reg_mib or (2048 if a.source_huge_mib == 1024 else 512))*1024,
+              "source registration too small")
+        plan["page_plan"] = pages17.expected(a.slots, a.page_kib, a.page_count, a.unique_rows, a.page_order, a.seed)
+    return dict(**plan, contexts=n, sqs=n*j, plan_period_per_sq=span*burst, issuers=n*t,
                 chain=chain, group_wr=group, requested_budget_per_context=budget,
                 budget_per_sq=depth, total_budget=n*j*depth, rows=a.rows, payload_bytes=a.rows*a.size,
                 logical_posts=a.rows//chain, submits=a.rows//(chain*a.db_group),
@@ -118,11 +134,15 @@ def options(a, env):
             "--seed",a.seed,"--source-slots",a.slots,"--jfs",a.jfs,"--jfc",a.jfc,
             "--jfr",a.jfr,"--jfs-sge",a.jfs_sge,"--placement",a.placement]
     opts.extend(["--burst",g["burst"]])
+    if pages17.enabled(a):
+        opts.extend(["--source-stride",1024])
+        for key in pages17.FIELDS:
+            opts.extend(["--"+key.replace("_","-"),getattr(a,key)])
     if a.progress:
         opts.append("--progress")
     if a.linear_cq:
         opts.append("--linear-cq")
-    for key in ("source_reg_mib","source_huge_mib","dest_huge_mib","plan_banks","refill_posts"):
+    for key in ("source_reg_mib","dest_reg_mib","source_thp","dest_thp","source_huge_mib","dest_huge_mib","plan_banks","refill_posts"):
         if getattr(a,key) is not None:
             opts.extend(["--"+key.replace("_","-"),getattr(a,key)])
     if a.repeat_bank:

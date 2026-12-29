@@ -12,9 +12,12 @@ from compare_extents import quantiles
 from probe_pd import require
 
 
+VERIFIED = BW16_FACTORS + ("FAST_ROWS",)
+
+
 def active(result, factor, setting):
     t = result["totals"]
-    if factor in BW16_FACTORS:
+    if factor in VERIFIED:
         cfg, settings = result["config"], result["client_settings"]
         require(all(k in settings for k in BW16_FACTORS) and settings["CHAIN_ROUTES"] in (0, 1)
                 and settings["ROW_SORT"] in (0, 1) and 0 <= settings["WAIT_SPIN_US"] <= 1000
@@ -24,6 +27,9 @@ def active(result, factor, setting):
                 and not (settings.get("SCOPE") or cfg.get("adaptive")) and cfg["warmup"] > 0
                 and all(w["native"].get("event_mode_3_batches") == w["native"]["batches"] == 1
                         for w in result["samples"]), "need single-process grouped mode 3 without tracing or adaptation")
+        if factor == "FAST_ROWS":
+            require(not cfg.get("prepared") and setting in (0,1) and cfg["layout"] in C4_STRIDES
+                    and settings.get("COMPACT_PLAN") == 1, "need indexed compact C4 reads")
         if factor == "CHAIN_ROUTES":
             require(cfg["chain"] > 32 and t["wrs"] > t["posts"] * 32, "need chains crossing 32-WR route slots")
         if factor == "ROW_SORT":
@@ -31,7 +37,7 @@ def active(result, factor, setting):
             require(not cfg.get("prepared") and cfg["layout"] in C4_STRIDES and 1024 <= n <= min(8192, cfg["plan_rows"])
                     and settings.get("RADIX_SORT") == settings.get("COMPACT_PLAN") == 1,
                     "need indexed compact C4 plans and active radix sort")
-    if factor in BW16_FACTORS + ("JFC_SHARDS", "CQE_RUNS", "URMA_POLL_BATCH", "URMA_POLL_SPIN"):
+    if factor in VERIFIED + ("JFC_SHARDS", "CQE_RUNS", "URMA_POLL_BATCH", "URMA_POLL_SPIN"):
         settings = result["client_settings"]
         require(result["config"]["mode"] == "client" and result["config"]["require_issuer_config"]
                 and not int(settings.get("URMA_POLL_STATS", 0)) and not settings.get("QUEUE_STATS")
@@ -98,30 +104,38 @@ def timing_issuer(result, lines):
     cfg, settings = result["config"], result["client_settings"]
     shards = settings["JFC_SHARDS"]
     require(1 <= shards <= settings["JETTIES"] <= 8, "invalid issuer completion geometry")
-    configs, sorts = {}, []
+    configs, sorts, fast = {}, [], []
     for line in lines:
         require(not any(tag in line for tag in ("[URMA_POLL_ERROR]", "[URMA_NATIVE_READ_QUEUE",
                                                  "[URMA_NATIVE_READ_SETTLE]", "[URMA_POLL_TOTAL]")),
                 "use a clean timing run, separate from diagnostics")
         if "[URMA_POLL_CONFIG]" in line:
             add_poller(configs, line, shards)
+        if "[URMA_NATIVE_FAST_ROWS]" in line:
+            fast.append(fields(line, "[URMA_NATIVE_FAST_ROWS]"))
         if "[URMA_NATIVE_ROW_SORT]" in line:
             sorts.append(fields(line, "[URMA_NATIVE_ROW_SORT]"))
     geometry = poll_geometry(result, configs, shards)
     policy = issuer_policy(result, configs.values(), required=True)
     require(len(sorts) == settings["ROW_SORT"], "missing or unexpected first joined-row sort on D")
+    require(len(fast) == settings.get("FAST_ROWS", 0), "missing or unexpected fast indexed rows on D")
+    if fast:
+        marker = fast[0]
+        require(marker["pid"] == policy["issuer_pid"] and marker["indexed"] == 1 and marker["joined"] in (0,1)
+                and 1 <= marker["keys"] <= marker["ranges"] <= 10000,
+                "fast indexed rows were not active on D")
     if sorts:
         marker = sorts[0]
         require(marker["pid"] == policy["issuer_pid"] and marker["stride"] == C4_STRIDES.get(cfg["layout"])
                 and marker["pieces"] == cfg["requests"] * cfg["rows"] and 1 <= marker["keys"] <= 4096,
                 "wrong D process, row stride, request size or key count")
-    return dict(**geometry, **policy, first_row_sort=sorts[0] if sorts else None,
+    return dict(**geometry, **policy, first_fast_rows=fast[0] if fast else None, first_row_sort=sorts[0] if sorts else None,
                 poll_cpus=[configs[k]["cpu"] for k in sorted(configs)])
 
 
 def analyze(results, factor, floor, issuer_logs=None):
-    require((factor in BW16_FACTORS and issuer_logs is not None and len(issuer_logs) == len(results))
-            or (factor not in BW16_FACTORS and issuer_logs is None),
+    require((factor in VERIFIED and issuer_logs is not None and len(issuer_logs) == len(results))
+            or (factor not in VERIFIED and issuer_logs is None),
             "for BW16 factors supply one D startup log per trial in the same order")
     evidence = []
     require(len(results) >= 8 and len(results)%4 == 0, "need at least two complete ABBA blocks")
@@ -135,7 +149,7 @@ def analyze(results, factor, floor, issuer_logs=None):
         require(cfg.get("exact_rails") and not (cfg["traced"] or cfg["plan_trace"] or settings.get("PROFILE"))
                 and cfg["transport"] == "read", "need uninstrumented READ with verified topology")
         fixed_cfg = dict(cfg)
-        if factor in BW16_FACTORS:
+        if factor in VERIFIED:
             require(factor in settings, "old capture lacks the BW16 treatment")
         if factor == "ROW_PAIRS":
             fixed_cfg.pop("memory_floor", None)
@@ -214,7 +228,7 @@ def hashed_lines(path, digest):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--factor", required=True, choices=[*BW16_FACTORS,"JFC_SHARDS","CQE_RUNS","URMA_POLL_BATCH","URMA_POLL_SPIN","PIPELINE_PINNED","PIPELINE_SPIN_US","ROW_PAIRS","LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
+    p.add_argument("--factor", required=True, choices=[*VERIFIED,"JFC_SHARDS","CQE_RUNS","URMA_POLL_BATCH","URMA_POLL_SPIN","PIPELINE_PINNED","PIPELINE_SPIN_US","ROW_PAIRS","LAYOUT","SERIAL_MAX_PIECES","SQ_WR_LIMIT","SQ_PIPELINE","JETTIES","SUBMITTERS","CHAIN","WR_TEMPLATE","ISSUER_LIMIT","BATCH_METRICS","LAZY_WAKE","REAP_BURST","WR_BUDGET"])
     p.add_argument("runs", nargs="+", type=Path)
     p.add_argument("--issuer-logs", nargs="+", type=Path, help="after RUNs, same order, one isolated D log per RUN")
     args = p.parse_args()

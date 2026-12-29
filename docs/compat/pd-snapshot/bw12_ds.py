@@ -12,7 +12,9 @@ from bw5_native import check
 HERE = Path(__file__).resolve().parent
 SHAPES = {"tiny": (1, 64, 128), "small": (4, 64, 128), "medium": (16, 64, 128),
           "half": (32, 64, 128), "kvaf": (1, 4096, 2048), "batch": (64, 64, 128),
-          "large": (1, 8192, 2048), "large_random": (1, 8192, 4096), "wide": (64, 128, 256), "capacity": (64, 128, 4096)}
+          "large": (1, 8192, 2048), "large_random": (1, 8192, 4096), "wide": (64, 128, 256),
+          "one200": (1, 200, 2048), "batch200": (16, 200, 2048),
+          "capacity": (64, 128, 4096), "capacity80": (80, 64, 4096)}
 
 
 def masks(value, n):
@@ -65,6 +67,7 @@ def config(args, devices):
                   DS_NATIVE_READ_WAIT_SPIN_US=wait if issuer else 0,
                   DS_NATIVE_READ_LAZY_WAKE=int(issuer and getattr(args,"lazy_wake",False)),
                   DS_NATIVE_READ_WR_TEMPLATE=int(issuer and getattr(args,"wr_template",False)),
+                  DS_NATIVE_READ_FAST_ROWS=int(args.role=="D" and getattr(args,"fast_rows",False)),
                   DS_NATIVE_READ_ROW_SORT=int(args.role=="D" and getattr(args,"row_sort",False)))
     shards = getattr(args, "jfc_shards", 1)
     batch, spin = getattr(args, "poll_batch", 0), getattr(args, "poll_spin", 0)
@@ -104,7 +107,7 @@ def command(args, env):
     check(mode in ("client","worker") and 1 <= int(env["BW12_ROUTES"]) <= 4, "source a verified profile")
     check(mode != "client" or env.get("BW5_TRUSTED") == "1", "direct read requires explicit trusted mode")
     check(1 <= args.windows <= 1024 and 1 <= args.cycle <= 64, "choose 1..1024 windows and 1..64 templates")
-    check(args.shape != "capacity" or args.memory_mib > 0, "capacity requires explicit --memory-mib")
+    check(not args.shape.startswith("capacity") or args.memory_mib > 0, "capacity requires explicit --memory-mib")
     check(not args.pairs or requests == 1, "implicit slot 0 requires one request")
     cmd = [sys.executable, "-B", str(HERE/"indexed_bandwidth.py"), "--config", env["CFG5"], "--mode", mode,
            "--transport", "read", "--layout", args.layout, "--pattern", args.pattern, "--schedule", "batches",
@@ -146,7 +149,7 @@ def main():
     a.add_argument("--poll-spin", type=int, choices=[0, 1, 2], default=0)
     a.add_argument("--poll-stats", action="store_true")
     a.add_argument("--wait-spin-us", type=int, default=0)
-    for flag in ("chain-routes","row-sort","lazy-wake","wr-template"):
+    for flag in ("fast-rows","chain-routes","row-sort","lazy-wake","wr-template"):
         a.add_argument("--"+flag, action="store_true")
     a.add_argument("--cqe-runs", action="store_true")
     a.add_argument("--poll-cpus")
