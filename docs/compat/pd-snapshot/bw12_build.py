@@ -43,6 +43,25 @@ def cgroup_limits(root=Path("/sys/fs/cgroup"), proc=Path("/proc/self/cgroup")):
     limits = {}
     for entry in proc.read_text().splitlines():
         if not entry.startswith("0::"):
+            _, controllers, path = entry.split(":", 2)
+            for key in {"cpu", "memory"} & set(controllers.split(",")):
+                for mount in {controllers, key, ",".join(reversed(controllers.split(",")))}:
+                    base = (root / mount).resolve()
+                    leaf = (base / path.lstrip("/")).resolve()
+                    for folder in (leaf, *leaf.parents):
+                        if folder != base and base not in folder.parents:
+                            continue
+                        file = folder / ("cpu.cfs_quota_us" if key == "cpu" else "memory.limit_in_bytes")
+                        if not file.is_file():
+                            continue
+                        quota = int(file.read_text())
+                        if quota < 0 or quota >= 1 << 60:
+                            continue
+                        if key == "cpu":
+                            limit = max(1, quota // int((folder / "cpu.cfs_period_us").read_text()))
+                        else:
+                            limit = max(0, quota - int((folder / "memory.usage_in_bytes").read_text())) >> 20
+                        limits[key] = min(limits.get(key, limit), limit)
             continue
         leaf = (root / entry[3:].lstrip("/")).resolve()
         for d in (leaf, *leaf.parents):
@@ -89,10 +108,15 @@ def placement(args, nodes, limits, available_mib):
     cpus = set().union(*(nodes[i][0] for i in selected))
     free = min(sum(nodes[i][1] for i in selected), available_mib, limits.get("memory", available_mib))
     check(args.mib_per_job > 0 and (args.jobs is None or args.jobs > 0), "invalid job or memory budget")
-    jobs = min(len(cpus), limits.get("cpu", len(cpus)), args.jobs or len(cpus),
-               (free * 85 // 100) // args.mib_per_job)
+    ceilings = dict(affinity=len(cpus), memory=(free * 85 // 100) // args.mib_per_job)
+    if "cpu" in limits:
+        ceilings["cpu_quota"] = limits["cpu"]
+    if args.jobs:
+        ceilings["requested"] = args.jobs
+    jobs = min(ceilings.values())
     return dict(nodes=cpuset(selected), cpus=cpuset(cpus), cpu_count=len(cpus),
-                memory_mib=free, cgroup=limits, jobs=jobs, mib_per_job=args.mib_per_job)
+                memory_mib=free, cgroup=limits, jobs=jobs, mib_per_job=args.mib_per_job,
+                ceilings=ceilings, limiting=[name for name, n in ceilings.items() if n == jobs])
 
 
 def text(*cmd):
@@ -196,8 +220,8 @@ def reserve(ds, p):
         marker.write_text(json.dumps(record))
 
 
-def verify_release(ds, wheel):
-    cache = (ds / "build/CMakeCache.txt").read_bytes()
+def verify_release(ds, wheel, *, flags=None):
+    cache = (flags or ds / "build/CMakeCache.txt").read_bytes()
     for name in ("BUILD_WITH_URMA", "BUILD_PIPLN_H2D", "BUILD_PYTHON_API"):
         values = re.findall(rb"^" + name.encode("ascii") + rb":BOOL=([^\n]*)$", cache, re.M)
         check(len(values) == 1 and values[0].rstrip(b"\r").lower() in (b"1", b"on", b"true"),
@@ -214,7 +238,7 @@ def verify_release(ds, wheel):
     return sha.hexdigest()
 
 
-def build(p):
+def build(p, *, driver_factory=None):
     ds, cache, deps = (Path(p[k]) for k in ("ds", "cache", "deps"))
     check(p["jobs"] > 0, "insufficient free memory for one job")
     check(shutil.which("numactl"), "numactl required to isolate CPU and memory")
@@ -238,15 +262,18 @@ def build(p):
             env["DS_LOCAL_LIBS_DIR"] = p["local"]
         bind = ["numactl", "--physcpubind=" + p["cpus"], "--membind=" + p["nodes"]]
         cmd = bind + ["bash"]
-        if p["bounded_prebuild"]:
+        if driver_factory or p["bounded_prebuild"]:
             tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=cache)))
-            driver, helper = bounded_driver(ds)
+            driver, helper = (driver_factory or bounded_driver)(ds)
             (tmp / "build.sh").write_text(driver)
             (tmp / "cmake.sh").write_text(helper)
             env.update(BW12_BUILD_DRIVER=str(tmp / "build.sh"), BW12_CMAKE_DRIVER=str(tmp / "cmake.sh"))
             cmd += ["-c", 'source "$BW12_BUILD_DRIVER"']
         cmd += [str(ds / "build.sh"), "-r", "-M", "on", "-T", "on", "-X", "off", "-P", sys.prefix,
-                "-j", str(p["jobs"]), "-i", "on", "-o", str(output)]
+                "-j", str(p["jobs"]), "-i", "on"]
+        if p.get("ninja"):
+            cmd += ["-n", "on"]
+        cmd += ["-o", str(output)]
         log = cache / f"build-{stamp}.log"
         print(json.dumps(dict(command=cmd, log=str(log), output=str(output))), flush=True)
         start = time.monotonic()
@@ -261,11 +288,13 @@ def build(p):
                        wheel_sha256=verify_release(ds, wheels[0]),
                        cache_hits=sorted(set(re.findall(r"-- ([\w.-]+) found in " + re.escape(str(deps)) + "/", info))),
                        compiled=sorted(set(re.findall(r"-- Compiling ([\w.-]+) in ", info))))
+        if driver_factory:
+            return dict(summary, log=str(log))
         print(json.dumps(summary), flush=True)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+def parser(description=__doc__):
+    ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--ds", required=True, type=Path)
     ap.add_argument("--cache", type=Path, required=True)
     ap.add_argument("--exclude-nodes", required=True, help="benchmark NUMA ids, or explicitly 'none'")
@@ -280,7 +309,11 @@ def main():
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="show plan only (default)")
     mode.add_argument("--run", action="store_true", help="run the reviewed plan and build")
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = parser().parse_args()
     os.umask(0o077)
     if args.prior_build:
         directory = args.prior_build.resolve()
