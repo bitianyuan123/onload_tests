@@ -4,15 +4,88 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import bw14_multi as multi
 from bw9_sync import aligned_windows, configure
 
 
 class Plans(unittest.TestCase):
+    def test_private_gate(self):
+        args = SimpleNamespace(side="A",op="read",exclusive=True,private_provider=True)
+        opts = dict(HS_BW8_EXCLUSIVE="1",HS_BW8_PROVIDER_SO="/lib/urma/liburma-udma.so",LD_LIBRARY_PATH="/lib")
+        pair = [(None,opts)]*2
+        for key in opts:
+            for value in ("wrong",None):
+                bad = opts.copy()
+                if value:
+                    bad[key] = value
+                else:
+                    del bad[key]
+                with self.subTest(key=key,value=value), self.assertRaises(ValueError):
+                    multi.child_env(args, [(None,opts),(None,bad)])
+        for override in (dict(side="B"),dict(op="write"),dict(private_provider=False),dict(exclusive=False)):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                multi.child_env(SimpleNamespace(**(vars(args)|override)),pair)
+        for bad in ({}, opts|dict(LD_LIBRARY_PATH="/other")):
+            with self.assertRaises(ValueError):
+                multi.child_env(args, [(None,bad)]*2)
+
+    @unittest.skipUnless(shutil.which("cc"),"needs a host C compiler")
+    def test_native_provider_getenv(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root/"lib"
+            provider = lib/"urma/liburma-udma.so"
+            provider.parent.mkdir(parents=True)
+            probe = root/"bw14_multi.so"
+            def build(path, source):
+                subprocess.run(["cc","-shared","-fPIC","-x","c","-","-o",str(path)],input=source,text=True,check=True)
+            build(provider, """
+                #include <stdlib.h>
+                #include <string.h>
+                int provider_gate(void) {
+                    const char *s = getenv("HS_BW8_EXCLUSIVE");
+                    if (getenv("HS_BW8_PROVIDER_SO")) return -1;
+                    return !s ? 0 : strcmp(s,"1") ? -1 : 1;
+                }
+            """)
+            (lib/"liburma.so.0").symlink_to(provider)
+            build(probe, """
+                #include <stdio.h>
+                #include <unistd.h>
+                extern int provider_gate(void);
+                int bw14_lifecycle(unsigned open) { return 0; }
+                int bw14_run(int argc, char **argv, char **env, int fd) {
+                    dprintf(fd, "%d", provider_gate());
+                    return close(fd);
+                }
+            """)
+            cmd = ["taskset","-c",str(min(os.sched_getaffinity(0))),str(probe)]
+            for workers,side,private in (("single","A",True),("split","A",True),("single","B",True),("single","A",False)):
+                out = root/f"{workers}-{side}-{private}"
+                out.mkdir()
+                args = SimpleNamespace(out=out,side=side,op="read",exclusive=True,private_provider=private)
+                options = dict(HS_BW8_EXCLUSIVE="1")
+                enabled = side=="A" and private
+                if enabled:
+                    options.update(HS_BW8_PROVIDER_SO=str(provider),LD_LIBRARY_PATH=str(lib))
+                paths = [out/f"local-{i}.log" for i in range(2)]
+                runner = multi.Launcher(workers)
+                runner.devices = [0,1]
+                procs = []
+                search = str(root/"empty" if enabled else lib)
+                with patch.dict(os.environ,LD_LIBRARY_PATH=search,HS_BW8_EXCLUSIVE="leak",HS_BW8_PROVIDER_SO="leak"):
+                    runner.launch(args,[(cmd,options.copy()) for _ in paths],paths,procs)
+                for i,p in enumerate(procs):
+                    self.assertEqual(p.wait(timeout=20),0,(out/f"native-{i}.log").read_text())
+                self.assertEqual([p.read_text() for p in paths],[str(int(enabled))]*2)
+
     def test_preview(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

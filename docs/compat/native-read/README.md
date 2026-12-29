@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW15 先确认小包持续带宽**　[结论与实验设计](bw15-design.md) · [KVAF 源码与实测](bw15-kvaf.md) · [队列、CTP、SGE 和完成顺序](bw15-umdk.md) · [双端执行](bw15-field.md) · [电组网](bw15-electric.md) · [光组网](bw15-optical.md)
+
 **BW14 裸 URMA 与 SDK 逐层对照**　[设计与计时](bw14-design.md) · [执行与验收](bw14-common.md) · [电组网 DS 定位](bw14-electric.md) · [光组网单进程多设备](bw14-optical.md) · [双端 NUMA 与 UMMU](bw14-memory.md)
 
 **BW13 发送完成队列与通知**　[双环境复核](bw13-results.md) · [设计与验证](bw13-design.md) · [保序与故障](bw13-ordering.md) · [执行协议](bw13-common.md) · [电组网](bw13-electric.md) · [光组网](bw13-optical.md) · [裸传输](bw13-raw.md) · [单会话](bw13-session.md)

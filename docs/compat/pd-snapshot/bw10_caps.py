@@ -6,7 +6,7 @@ import re
 
 from bw5_native import check
 
-CAPS = ("max_jfs_sge","max_jfs_rsge","max_jfc_depth","max_jfs_depth","max_jfr_sge",
+CAPS = ("max_jfr_depth","max_jfs_sge","max_jfs_rsge","max_jfc_depth","max_jfs_depth","max_jfr_sge",
         "max_jetty","max_jfs","max_jfc","max_read_size","max_msg_size")
 
 
@@ -34,9 +34,11 @@ def check_plan(plan, cfg, sys_class=Path("/sys/class")):
     for alias in aliases:
         device,_=cfg["paths"][alias]
         caps=live_caps(device,sys_class)
-        local_sge=13 if c.get("ds_jfs") else max(c["group"], 1+int(c["split"]))
+        local_sge=13 if c.get("ds_jfs") else c.get("jfs_sge") or max(c["group"], 1+int(c["split"]))
         requested_sq=devices.count(device)*c["jettys"]
         required=dict(max_jetty=requested_sq,max_jfc=2*requested_sq,max_jfs_sge=local_sge,max_jfs_rsge=1,max_jfs_depth=c["jfs"],max_jfc_depth=c["jfc"])
+        if "jfr" in c:
+            required["max_jfr_depth"] = c["jfr"]
         if c["op"]=="read":
             required["max_read_size"]=c["bytes"]*(3 if c["gap"] else 1)
         else:

@@ -69,6 +69,8 @@ def arguments(argv=None):
     p.add_argument("--backoff", type=int, default=0, help="max relax instructions on repeated empty polls")
     p.add_argument("--priority", type=int, choices=range(16))
     p.add_argument("--perf", choices=("off", "stat", "record", "cache", "spe"), default="off")
+    p.add_argument("--jfs-sge", type=int, choices=range(1,14), help="single-destination READ, vary JFS allocation only")
+    p.add_argument("--jfr", type=int, help="shared receive depth for a CTP READ control")
     p.add_argument("--ds-jfs", action="store_true", help="B089 only, match the DataSystem RM send queue request")
     p.add_argument("--reuse", action="store_true")
     p.add_argument("--pattern", choices=("sorted", "input", "strided", "packed"), default="sorted")
@@ -163,6 +165,8 @@ def experiment(args):
         group = args.order_group or args.cqe_group
         chain, waves = (128, 2) if schedule == "aiv" else (32, 1)
         check(schedule != "aiv" or args.depth < args.jfs * args.jettys, "AIV reserves one free SQ entry")
+        if schedule == "aiv" and not args.stream and args.burst == 1 and args.rows == args.depth == args.jettys*chain*group:
+            waves = 1
         check(group and args.chain == chain and args.db_group == 1 and args.replay
               and args.rows % (args.jettys*chain) == 0 and args.depth == args.jettys*chain*waves*group,
               "invalid KVAF schedule, group length or total depth")
@@ -242,6 +246,11 @@ def prepare(args, cfg):
     check(args.dispatch == "api" or (not bond and not args.provider_perf and args.replay),
           "provider experiment requires raw replay and no provider instrumentation")
     experiment(args)
+    if args.jfs_sge is not None or args.jfr is not None:
+        check(args.tool == "sparse" and args.op == "read" and args.route == "ctp" and not args.ds_jfs
+              and args.group == 1 and not (args.split or args.gap) and args.jfs_sge is not None
+              and args.jfr is not None and 1 <= args.jfr <= 32768 and not args.jfr & (args.jfr-1),
+              "use --jfs-sge and --jfr together for explicit CTP READ resources")
     if getattr(args, "ds_jfs", False):
         check(args.tool == "sparse" and args.op == "read" and args.route == "ctp"
               and args.pattern == "sorted" and args.group == 1 and args.priority is not None
@@ -324,6 +333,8 @@ def prepare(args, cfg):
                        BURST=args.burst, REUSE=int(args.reuse), REPLAY=int(args.replay), BACKOFF=args.backoff, WINDOWS=1)
             if getattr(args, "ds_jfs", False):
                 env["DS_JFS"] = 1
+            if args.jfs_sge is not None:
+                env.update(JFS_CAP=args.jfs_sge, JFR_DEPTH=args.jfr)
             env["JETTYS"] = args.jettys
             env.update({k.upper(): int(v) for k,v in bank_options(args).items()})
             if args.pack_rows:
@@ -360,6 +371,8 @@ def prepare(args, cfg):
         cmd = ["taskset", "-c", affinity, str(args.binary.resolve()), args.op + "_bw", "-d", dev,
                "--eid_idx", eid, "-s", size, "-n", iterations, "-p", 0, "-l", args.chain, "-Q", args.cq_mod,
                "-J", args.jettys, "-T", args.jfs, "-C", args.jfc, "--sge_num", sge, "-P", args.port + index, *route]
+        if args.jfr is not None:
+            cmd.extend(["-R", args.jfr])
         if args.tool == "perftest":
             cmd.append("-N")
         if huge:
@@ -399,6 +412,8 @@ def signature(args):
         keys += ["shared_jfc"]
     if getattr(args,"pack_rows",0):
         keys.append("pack_rows")
+    if getattr(args, "jfs_sge", None) is not None:
+        keys += ["jfs_sge", "jfr"]
     if getattr(args, "ds_jfs", False):
         keys.append("ds_jfs")
     plan = {k: getattr(args, k) for k in keys}
@@ -670,6 +685,14 @@ def validate(args, text, issuer):
     check(int(config["jfs"]) >= args.jfs and int(config["jfc"]) >= args.jfc
           and int(config["max_sge"]) >= max(args.group, 1+args.split) and int(config["max_rsge"]) >= 1
           and int(config["lock_free"]) == args.lock_free, "unexpected queue capabilities")
+    resources = {}
+    if getattr(args, "jfs_sge", None) is not None:
+        check(int(config["max_sge"]) == args.jfs_sge and int(config["max_rsge"]) == 1
+              and int(config["jfr"]) == args.jfr and int(config["share_jfr"]) == 1
+              and int(config["jfs"]) == args.jfs and int(config["jfc"]) == args.jfc,
+              "requested and actual queue resources differ")
+        resources = {k:int(config[k]) for k in ("jfs","jfc","max_sge","max_rsge","jfr","share_jfr",
+                     "priority","multi_path","lock_free","inline_bytes","order_type","outorder_comp","err_timeout","rnr_retry")}
     if matched:
         tags = [l for l in lines if l.startswith("SPARSE_DS_ORDER ")]
         check(len(tags) == 1 and re.fullmatch(r"SPARSE_DS_ORDER [0-9a-f]{16}", tags[0]), "missing DS ordinal tag")
@@ -692,6 +715,8 @@ def validate(args, text, issuer):
         peer = receivers[0] | memory
         verification(peer, args)
         peer["actual_priority"] = priority
+        if resources:
+            peer["resources"] = resources
         check(peer["jettys"] == args.jettys and peer["level"] == bond_level(args), "peer level mismatch")
         if peer["level"] != "none":
             check(args.min_active <= peer["active_ports"] <= peer["enabled_ports"], "insufficient peer membership")
@@ -719,6 +744,8 @@ def validate(args, text, issuer):
               and 0 <= r["slot_stalls"] == w["slot_stalls"] <= w["polls"], "invalid stream ring")
     verification(r, args)
     r["actual_priority"] = priority
+    if resources:
+        r["resources"] = resources
     check(r["backend"] == "urma" and r["perf_control"] == (args.perf != "off"), "mock or wrong profile")
     check(r.get("trial", 0) == args.trial, "wrong trial")
     for field in ("op", "group", "rows", "chain", "depth", "steps", "burst", "split", "gap", "requests",

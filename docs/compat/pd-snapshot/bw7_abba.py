@@ -8,7 +8,7 @@ from statistics import median
 from bw5_native import check
 from bw6_evidence import collect
 
-FACTORS = ("issuer_processes","shared_jfc","plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
+FACTORS = ("private_provider","jfr","jfs_sge","issuer_processes","shared_jfc","plan_banks","source_offset","repeat_bank","refill_posts","pack_rows","post_width","schedule","jettys","jfs","jfc","source_order","source_node","dest_node","stream","issuers","dispatch","source_stride","source_slots","source_huge_mib",
            "dest_huge_mib","depth","chain","poll","lock_free","backoff","group","wqe_replay","order_group","cqe_group","notification","db_group")
 
 
@@ -27,6 +27,10 @@ def analyze(rows, factor):
         if factor == "issuer_processes":
             check(cfg["op"] == "read" and len(cfg["paths"].split(",")) > 1, "need several issuer contexts")
             value = row["A"]["execution"]["process_model"]
+        elif factor == "private_provider":
+            check(cfg["op"] == "read" and cfg.get("exclusive") and not cfg.get("wqe_replay"),
+                  "use non-template exclusive READ for the provider comparison")
+            value = cfg.pop(factor)
         elif node_side:
             check(cfg.get("placement") == "bind", "NUMA controls require verified binding on both hosts")
             value = [r["memory"]["placement"]["observed_node"] for r in row[node_side]["results"]]
@@ -89,12 +93,23 @@ def analyze(rows, factor):
                         check(fixed.setdefault((arm,side,len(caps)),cpus) == cpus, "issuer CPUs changed within arm")
                         cpus = cpus[:1]
                     locality = (cpus, None if node_side == side else place["observed_node"], place["query_errno"])
-                caps.append((result["actual_priority"],result["active_ports"],result["enabled_ports"],backing,queues,locality))
+                resources = dict(result.get("resources", {}))
+                if "jfs_sge" in cfg or factor == "jfs_sge":
+                    check(resources, "missing queue resource readback")
+                if resources and factor in ("jfr","jfs_sge","jfs","jfc","lock_free"):
+                    actual_key = "max_sge" if factor == "jfs_sge" else factor
+                    check(resources.pop(actual_key) == value, "unconfirmed resource change")
+                caps.append((resources,result["actual_priority"],result["active_ports"],result["enabled_ports"],backing,queues,locality))
             check(not cfg.get("private_provider") or side != "A" or peer.get("private_build"),
                   "private provider not identified")
             execution = peer.get("execution", {})
             model = None if side == "A" and factor == "issuer_processes" else execution.get("process_model")
-            actual[side] = (peer["binary_sha256"], caps, peer.get("private_build"), model,
+            build = peer.get("private_build")
+            if factor == "private_provider" and side == "A":
+                check(bool(build) == value and fixed.setdefault(("provider",arm),build) == build,
+                      "missing, changed or unexpected provider build")
+                build = None
+            actual[side] = (peer["binary_sha256"], caps, build, model,
                             execution.get("device_groups"), execution.get("local_contexts"))
         check(fixed.setdefault("capture",(cfg,actual)) == (cfg,actual), "different build, workload, or endpoint")
         agg = row["aggregate"]

@@ -140,6 +140,8 @@ static void check_group(const shape *s)
     unsigned k = s->cqe_group | s->order_group;
     if (s->schedule) {
         unsigned slots = s->schedule == 1 ? 2 : 1;
+        if (!s->stream && s->burst == 1 && s->nwr == s->depth && s->nwr == k * s->jettys * s->chain)
+            slots = 1;
         if (!k || s->db_group != 1 || s->chain != (s->schedule == 1 ? 128U : 32U) ||
             s->nwr % (s->jettys * s->chain) || s->depth / s->jettys != slots * k * s->chain)
             fail("schedule_shape", 0, s->schedule);
@@ -1691,6 +1693,15 @@ int main(int argc, char **argv)
          !HS_MODE_SET(cfg) || !cfg.use_ctp || HS_RAW(cfg)))) fail("arguments", 0, 0);
     int bond = !strncmp(cfg.dev_name, "bonding_dev_", 12);
     const unsigned ds_jfs = option("HS_DS_JFS", 0, 0, 1);
+    const unsigned send_cap = option("HS_JFS_CAP", 0, 0, 13);
+    const unsigned receive = option("HS_JFR_DEPTH", 0, 0, 32768);
+    if (send_cap || receive) {
+        if (!send_cap || !receive || cfg.jfr_depth != receive || ds_jfs || bond || !cfg.use_ctp ||
+            !HS_RAW(cfg) || cfg.cmd != PERFTEST_READ_BW || cfg.sge_num != 1 || s.group != 1 || s.split)
+            fail("resource_mode", 0, 0);
+        cfg.sge_num = send_cap;
+        cfg.inline_size = 0;
+    }
     if (ds_jfs) {
 #if HS_PT_VERSION == 89
         if (bond || cfg.use_bonding || !cfg.use_ctp || cfg.single_path || cfg.lock_free ||
@@ -1743,6 +1754,15 @@ int main(int argc, char **argv)
         if (!ctx.jetty[i] || !ctx.jfc_s[i] || !ctx.import_tjetty[i]) fail("resources", 0, i);
         const urma_jfs_cfg_t *sq = &ctx.jetty[i]->jetty_cfg.jfs_cfg;
         if (s.schedule == 1 && sq->depth <= s.depth / s.jettys) fail("aiv_sq_credit", 0, i);
+        if (send_cap) {
+            const urma_jetty_cfg_t *jetty = &ctx.jetty[i]->jetty_cfg;
+            if (!jetty->flag.bs.share_jfr || !jetty->shared.jfr ||
+                jetty->shared.jfr->jfr_cfg.depth != receive || sq->max_sge != send_cap || sq->max_rsge != 1 ||
+                sq->flag.bs.outorder_comp != j->flag.bs.outorder_comp || sq->flag.bs.order_type != j->flag.bs.order_type ||
+                sq->rnr_retry != j->rnr_retry || sq->err_timeout != j->err_timeout ||
+                sq->max_inline_data != j->max_inline_data || jetty->shared.jfr->jfr_cfg.max_sge != 1)
+                fail("resource_readback", 0, i);
+        }
         if (ds_jfs && (sq->max_sge != 13 || !sq->flag.bs.multi_path || sq->err_timeout ||
                        sq->flag.bs.order_type || sq->flag.bs.lock_free || sq->trans_mode != URMA_TM_RM))
             fail("ds_jfs_readback", 0, i);
@@ -1768,9 +1788,14 @@ int main(int argc, char **argv)
     s.jfc = j->jfc->jfc_cfg.depth;
     s.lock_free = j->flag.bs.lock_free;
     printf("SPARSE_CONFIG pt_version=%u ctp=%u priority=%u multi_path=%u jfs=%u jfc=%u max_sge=%u max_rsge=%u "
-           "bond_mode=%s level=%s enabled_ports=%u active_ports=%u lock_free=%u ds_jfs=%u\n",
+           "bond_mode=%s level=%s enabled_ports=%u active_ports=%u lock_free=%u ds_jfs=%u "
+           "jfr=%u share_jfr=%u inline_bytes=%u order_type=%u outorder_comp=%u err_timeout=%u rnr_retry=%u\n",
            HS_PT_VERSION, cfg.use_ctp, j->priority, j->flag.bs.multi_path, s.jfs, s.jfc, j->max_sge, j->max_rsge,
-           bond_name(&s), s.level, s.enabled, s.active, s.lock_free, ds_jfs);
+           bond_name(&s), s.level, s.enabled, s.active, s.lock_free, ds_jfs,
+           ctx.jetty[0]->jetty_cfg.flag.bs.share_jfr && ctx.jetty[0]->jetty_cfg.shared.jfr ?
+               ctx.jetty[0]->jetty_cfg.shared.jfr->jfr_cfg.depth : 0,
+           (unsigned)ctx.jetty[0]->jetty_cfg.flag.bs.share_jfr, j->max_inline_data, (unsigned)j->flag.bs.order_type,
+           (unsigned)j->flag.bs.outorder_comp, (unsigned)j->err_timeout, (unsigned)j->rnr_retry);
     size_t pool = cfg.size;
 #else
     schedule_audit = option("HS_SCHEDULE_AUDIT", 0, 0, 1);
@@ -1825,6 +1850,12 @@ int main(int argc, char **argv)
     char layout[64];
     snprintf(layout, sizeof(layout), "SP9-%07u-%u-%u-%010u-%u", s.stride, dispatch, memory, s.seed, s.source_order);
     if (option("HS_DS_JFS", 0, 0, 1)) strcat(layout, "-DS");
+#ifndef SPARSE_FAKE
+    if (send_cap) {
+        size_t used = strlen(layout);
+        snprintf(layout + used, sizeof(layout) - used, "-%u-%u", send_cap, receive);
+    }
+#endif
     gate(fd, layout);
     if (memory) report_memory(&s, &ctx, source, huge, dispatch && issuer);
     run(&ctx, &s, fd, issuer);

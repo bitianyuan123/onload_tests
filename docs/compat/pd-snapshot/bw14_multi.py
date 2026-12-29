@@ -97,6 +97,23 @@ def confirm(folder, report):
     return info
 
 
+def child_env(args, streams):
+    env = {k:v for k,v in os.environ.items() if not k.startswith("HS_")}
+    libraries = {(opts.get("HS_BW8_PROVIDER_SO"), opts.get("LD_LIBRARY_PATH")) for _,opts in streams}
+    if not getattr(args, "private_provider", False) or args.side != "A":
+        check(libraries == {(None, None)}, "unexpected private provider on stock endpoint")
+        return env
+    check(args.op == "read" and args.exclusive and
+          all(opts.get("HS_BW8_EXCLUSIVE") == "1" for _,opts in streams), "exclusive READ required")
+    check(len(libraries) == 1, "mixed private provider environments")
+    (provider, search), = libraries
+    check(provider and search and Path(provider).is_absolute() and
+          Path(provider) == Path(search.split(":",1)[0])/"urma"/"liburma-udma.so", "missing or mismatched private provider")
+    # native.run checks the private build. Its provider reads libc getenv, outside flow_getenv.
+    env.update(LD_LIBRARY_PATH=search, HS_BW8_EXCLUSIVE="1")
+    return env
+
+
 class Launcher:
     def __init__(self, workers):
         self.workers = workers
@@ -115,10 +132,8 @@ class Launcher:
 
     def launch(self, args, streams, paths, procs):
         tasks = []
-        env = {k:v for k,v in os.environ.items() if not k.startswith("HS_")}
+        env = child_env(args, streams)
         for i, (cmd, options) in enumerate(streams):
-            if "LD_LIBRARY_PATH" in options:
-                env["LD_LIBRARY_PATH"] = options["LD_LIBRARY_PATH"]
             options["HS_BW14_DEVICE"] = str(self.devices[i])
             tasks.append((cmd,options,str(paths[i])))
         for i, batch in enumerate([tasks] if self.workers == "single" else [[t] for t in tasks]):

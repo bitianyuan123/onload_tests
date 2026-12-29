@@ -89,7 +89,7 @@ def summarize(raw, folder):
         ep = raw[key]
         items = []
         for result, source in zip(ep["results"],ep["streams"],strict=True):
-            item = {k:result[k] for k in ("actual_priority","memory","peak","lane_posts","lane_wrs","active_ports",
+            item = {k:result[k] for k in ("actual_priority","resources","memory","peak","lane_posts","lane_wrs","active_ports",
                     "enabled_ports","jfs_depth","jfc_depth","crossings","slot_stalls","cqes","submit_calls",
                     "shared_jfc","send_jfc_owner","lane_turns","polls","empty_polls","issuer_cpu_ns_list",
                     "completed","wrs","posts","useful_bytes","series_ns","all_lanes_ns","process_cpu_ns",
