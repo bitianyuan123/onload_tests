@@ -29,36 +29,55 @@ def mark(start=None):
     return start
 
 
-def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, workers, verify):
+def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, workers, verify, *, native=False, timeline=None):
     parts = range(0, len(pairs), chunk)
     results = []
     timing = []
 
     def read(offset):
         rows = pairs[offset : offset + chunk]
-        begin = perf_counter_ns()
+        begin = monotonic_ns()
         cpu = thread_time_ns()
         lease = store.acquire_indexed_rows(rows, tables, layout, layout, bounds, capacity)
         if lease is None:
             raise RuntimeError("concurrent linear READ declined")
-        return lease, rows, begin, perf_counter_ns(), thread_time_ns() - cpu
+        return lease, rows, begin, monotonic_ns(), thread_time_ns() - cpu
 
     for i in range(0, len(parts), workers):
         batch = []
         cpu = process_time_ns()
-        begin = perf_counter_ns()
+        begin = monotonic_ns()
         with ExitStack() as held:
 
             def retire(f):
                 if not f.cancel():
                     f.result()[0].release()
 
+            if native:
+                held.callback(store.drain_indexed_rows)
             for offset in parts[i : i + workers]:
-                work = pool.submit(read, offset)
-                held.callback(retire, work)
+                if native:
+                    rows = pairs[offset : offset + chunk]
+                    work = store.submit_indexed_rows(rows, tables, layout, layout, bounds, capacity)
+                    if work is None:
+                        raise RuntimeError("asynchronous READ submission declined")
+                    held.callback(work.close)
+                else:
+                    work = pool.submit(read, offset)
+                    held.callback(retire, work)
                 batch.append((offset, work))
-            done = [(offset, *future.result()) for offset, future in batch]
-            end = perf_counter_ns()
+            done = []
+            for offset, work in batch:
+                if not native:
+                    done.append((offset, *work.result()))
+                    continue
+                lease = work.result()
+                if lease is None:
+                    raise RuntimeError("asynchronous READ declined")
+                held.callback(lease.release)
+                done.append((offset, lease, pairs[offset : offset + chunk], *lease.async_times_ns,
+                             lease.async_cpu_ns))
+            end = monotonic_ns()
             spent = process_time_ns() - cpu
             boundaries = sorted((t, diff) for _, _, _, a, b, _ in done for t, diff in ((a, 1), (b, -1)))
             peak = active = 0
@@ -72,20 +91,25 @@ def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, wor
                     dict(
                         rows=len(part),
                         ns=b - a,
-                        cpu_ns=max(1, used),
+                        cpu_ns=used,
                         verify_ns=perf_counter_ns() - check,
                         release_ns=0,
                     )
                 )
+            release_cpu = process_time_ns()
             releasing = perf_counter_ns()
         timing.append(
             dict(
                 ns=end - begin,
                 cpu_ns=spent,
                 release_ns=perf_counter_ns() - releasing,
+                release_cpu_ns=process_time_ns() - release_cpu,
+                executor="native" if native else "python",
                 count=len(batch),
                 peak=peak,
                 jobs=[[a - begin, b - begin] for _, _, _, a, b, _ in done],
             )
         )
+        if timeline is not None:
+            timeline.append((begin, end, releasing, releasing + timing[-1]["release_ns"]))
     return results, timing

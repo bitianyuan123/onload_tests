@@ -151,7 +151,7 @@ def check_pair(raw, block, log):
           and all(f["jfs"] == record["jfs_depth"] and f["jfc"] == record["jfc_depth"]
                   and f["priority"] == record["actual_priority"] and f["max_sge"] == 13
                   and f["bound"] == f["multi_path"] == f["rm"] == 1
-                  and f["err_timeout"] == f["ordered"] == f["lock_free"] == 0 for f in sq)
+                  and f["err_timeout"] == f["lock_free"] == 0 and f["ordered"] == record.get("resources", {}).get("order_type", 0) for f in sq)
           and all(f["shards"] == j and f["batch_override"] == 64 and f["pin_ok"] == 1
                   and f["rail"] == 0 and f["spin"] == 2 and f["stats"] == 0 and f["cqe_runs"] == (expected["cqe_runs"] if expected else s.get("CQE_RUNS",0)) for f in polls),
           "confirm actual JFS/JFC/priority, poll CPU binding and batch in the isolated issuer startup log")

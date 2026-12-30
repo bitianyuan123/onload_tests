@@ -85,7 +85,7 @@ def bpf_counts(text):
             scalars.setdefault(m[1], {})[m[2]] = int(m[3])
             active = None
             continue
-        m = re.fullmatch(r"@(off_us|wakeup_to_run_us|runnable_us|futex_us\[-?\d+\]):", line.strip())
+        m = re.fullmatch(r"@(off_us|wakeup_to_run_us|runnable_us|futex_us\[(?:\d+,\s*)?-?\d+\]):", line.strip())
         if m:
             active = m[1]
             hist[active] = {}
@@ -137,6 +137,7 @@ def samples(path, clock, end):
 
 
 def invoke(private, name, cmd, timeout, allowed=(0,)):
+    (private/(name+".cmd")).write_text(json.dumps(cmd))
     with (private/name).open("xb") as out, (private/(name+".err")).open("xb") as err:
         with subprocess.Popen(cmd, stdout=out, stderr=err, start_new_session=True,
                               env=dict(os.environ, LC_ALL="C", PERF_PAGER="cat")) as proc:
@@ -146,6 +147,7 @@ def invoke(private, name, cmd, timeout, allowed=(0,)):
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
+    (private/(name+".rc")).write_text(str(status))
     check(status in allowed, name + "_failed")
     return private/name
 
@@ -158,7 +160,8 @@ def collect(a, private, focus):
         time.sleep(a.seconds)
         return {}
     if kind == "ftrace":
-        return bw17_trace.capture([focus[0]], a.seconds, True)
+        check(a.seconds <= 5, "ftrace_max_five_seconds")
+        return bw17_trace.capture([focus[0]], a.seconds, True, int(os.getenv("BW24_TRACE_KIB", "4096")))
     if kind == "sched":
         events = []
         for event, expr in bw17_trace.filters([focus[0]], False).items():
@@ -169,7 +172,7 @@ def collect(a, private, focus):
     if kind == "bpf":
         check(a.seconds >= 2, "bpf_needs_longer_window")
         cmd = ["timeout", "--signal=INT", "--kill-after=4s", str(a.seconds), "bpftrace",
-               str(HERE/"rows_wait.bt"), str(a.pid), str(a.tid or 0)]
+               str(HERE/"bw24_wait.bt"), str(a.pid), str(a.tid or 0)]
         path = invoke(private, kind, cmd, a.seconds+7, (0, 124))
         check(not re.search(r"lost \d+ events|error:", (private/"bpf.err").read_text(), re.I), "bpf_loss")
         return bpf_counts(path.read_text())
@@ -236,31 +239,87 @@ def disassemble(private, trace, symbol):
     return sorted(matches, key=lambda x: -x["samples"])[:16]
 
 
+def schedule(private, tid, data):
+    try:
+        invoke(private, "timehist", ["perf", "sched", "timehist", "-t", str(tid), "-i", data], 60)
+        timehist = True
+    except ValueError:
+        timehist = False
+    base = ["perf", "script", "--ns", "-i", data]
+    try:
+        trace = invoke(private, "script", [*base, "-F", "trace:cpu,time,event,trace"], 60)
+    except ValueError:
+        trace = invoke(private, "script_default", base, 60)
+    with trace.open(errors="replace") as src:
+        result = bw9_sched.analyze((line.replace("sched:sched_", "sched_", 1) for line in src), tid)
+    check(result["complete"], "incomplete_schedule")
+    return dict(result, timehist=timehist, source=trace.name)
+
+
+def spe_counts(path, start, stop):
+    # PERF_SAMPLE_DATA_SRC uses the perf_event.h uapi masks, independent of perf's text labels.
+    counts = Counter()
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            m = re.match(r"^\s*(\d+)\.(\d{9}):\s+([0-9a-fA-F]{1,16})\b", line)
+            check(m, "malformed_spe_data_source")
+            if not start <= int(m[1]) * 10**9 + int(m[2]) <= stop:
+                continue
+            value = int(m[3], 16)
+            if value & 6:
+                counts["loads" if value & 2 else "stores"] += 1
+                for field, shift in (("level", 5), ("tlb", 26)):
+                    state = (value >> shift) & 6
+                    counts[field + {0: "_unknown", 2: "_hit", 4: "_miss", 6: "_ambiguous"}[state]] += 1
+                counts["remote"] += (value >> 37) & 1
+    check(counts and any(counts[k] for k in ("level_hit", "level_miss", "tlb_hit", "tlb_miss")),
+          "missing_spe_memory_source")
+    return dict(counts)
+
+
+def memory_report(private, data, clock, end):
+    mode = ["perf", "report", "--mem-mode", "--stdio", "--sort", "mem,tlb,symbol", "-i", data]
+    try:
+        report = invoke(private, "memory", mode, 60)
+        with report.open(errors="replace") as src:
+            check(any(re.search(r"\b\d+\.\d+%", line) and
+                      re.search(r"\b(?:L[1-4]|RAM|DRAM|hit|miss)\b", line, re.I) for line in src),
+                  "empty_spe_report")
+        return dict(source="perf_mem_mode", sha256=hashlib.sha256(report.read_bytes()).hexdigest())
+    except ValueError:
+        cmd = ["perf", "script", "--ns", "-i", data, "-F", "time,data_src"]
+        path = invoke(private, "data_src", cmd, 60)
+        return dict(source="perf_script", counters=spe_counts(path, clock, end))
+
+
 def analyze_record(a, private, detail):
     data = str(private/"perf.data")
     kind = a.kind
-    report = invoke(private, "report", ["perf", "report", "--stdio", "--no-children", "--sort", "dso,symbol",
-                                        "--percent-limit", "0.3", "-i", data], 60)
+    try:
+        report = invoke(private, "report", ["perf", "report", "--stdio", "--no-children", "--sort", "dso,symbol",
+                                            "--percent-limit", "0.3", "-i", data], 60)
+    except ValueError:
+        report = invoke(private, "report_basic", ["perf", "report", "--stdio", "-i", data], 60)
     with report.open(errors="replace") as f:
         loss = re.search(r"Total Lost Samples:\s*(\d+)", f.read(4096))
     check(loss is not None and int(loss[1]) == 0, "lost_or_unconfirmed_samples")
     if kind == "sched":
-        tid = a.tid or a.pid
-        invoke(private, "timehist", ["perf", "sched", "timehist", "-t", str(tid), "-i", data], 60)
-        trace = invoke(private, "script", ["perf", "script", "--ns", "-i", data, "-F",
-                                           "trace:cpu,time,event,trace"], 60)
-        with trace.open(errors="replace") as src:
-            result = bw9_sched.analyze((line.replace("sched:sched_", "sched_", 1) for line in src), tid)
-        check(result["complete"], "incomplete_schedule")
-        return result
+        return schedule(private, a.tid or a.pid, data)
     sample_file = invoke(private, "script", ["perf", "script", "-G", "--ns", "-i", data, "-F",
                                              "time,event,ip,sym,symoff,dso"], 60)
     clock, end = detail["begin_ns"], detail["end_ns"]
     out, best = samples(sample_file, clock, end)
     out.update(begin_ns=clock, end_ns=end, lost_samples=0)
     if kind == "spe":
-        mode = ["perf", "report", "--mem-mode", "--stdio", "--sort", "mem,tlb,symbol", "-i", data]
-        invoke(private, "memory", mode, 60)
+        out["memory"] = memory_report(private, data, clock, end)
+        try:
+            file = invoke(private, "addresses", ["perf", "script", "--ns", "-i", data, "-F", "time,addr"], 60)
+            file.rename(private/"addresses.private")
+            out["address_decode"] = "available"
+        except (ValueError, subprocess.TimeoutExpired):
+            out["address_decode"] = "gap"
     else:
         symbol = a.symbol or best
         try:
@@ -304,6 +363,42 @@ def wait_window(folder, pid, phase, timeout):
     raise ValueError("window_timeout")
 
 
+def verify_detail(kind, detail):
+    if kind == "threads":
+        return
+    check(isinstance(detail, dict) and detail, "empty_collector_result")
+    if kind in ("stat", "syscalls"):
+        counters = detail["counters"]
+        check(set(counters) == set(STAT if kind == "stat" else SYSCALLS), "missing_perf_counter")
+        check(all(95 <= v["running_pct"] <= 100 and v["run_ns"] > 0 for v in counters.values()),
+              "pmu_multiplexed")
+        if kind == "stat":
+            check(all(counters[k]["value"] > 0 for k in ("cycles", "instructions")), "idle_counter")
+    elif kind == "ummu":
+        counters = detail["counters"]
+        check(counters and detail["system_wide"] and counters.keys() == detail["events"].keys(),
+              "missing_ummu_counter")
+        check(all(v["running_pct"] == 100 and v["run_ns"] > 0 and not v.get("zero_ambiguous")
+                  for v in counters.values()), "incomplete_or_ambiguous_pmcg")
+    elif kind == "ftrace":
+        check(detail["entries"] > 0 and detail["threads"], "no_scheduler_events")
+    elif kind == "sched":
+        check(detail["complete"] and detail["event_count"] and not detail["lost"], "incomplete_schedule")
+    elif kind == "bpf":
+        check(any(sum(counts.values()) > 0 for group in ("counts", "hist_us")
+                  for counts in detail[group].values()), "empty_bpf_counts")
+    elif kind in ("cpu", "cache", "spe"):
+        check(detail["functions"] and detail["instructions"] and not detail["lost_samples"]
+              and not detail["malformed"] and detail["samples_per_100ms"], "incomplete_samples")
+        if kind == "spe":
+            memory = detail["memory"]
+            check((memory["source"] == "perf_script" and memory["counters"]) or
+                  (memory["source"] == "perf_mem_mode" and re.fullmatch(r"[a-f0-9]{64}", memory["sha256"])),
+                  "missing_spe_memory_source")
+        else:
+            check(detail.get("annotation") == "perf" or detail.get("opcodes"), "missing_instruction_evidence")
+
+
 def capture(a):
     pinned = getattr(a, "pinned_cpu", None)
     check(0.05 <= a.seconds <= 30 and 0 < a.wait <= 3600 and (a.tid is None or a.tid > 0)
@@ -318,6 +413,7 @@ def capture(a):
                    scope="system" if a.kind == "ummu" else "thread" if thread else "process",
                    seconds=a.seconds, status="gap")
     try:
+        stage = "locate"
         if a.window_dir:
             trigger = wait_window(a.window_dir, a.pid if a.role == "D" else None, "ready", a.wait)["pid"]
             if a.role == "D":
@@ -332,11 +428,14 @@ def capture(a):
         (private/"focus").write_text(f"{a.pid} {focus[0]} {focus[1]}\n")
         if a.window_dir:
             start = wait_window(a.window_dir, trigger, "start", a.wait)["start_ns"]
+        stage = "attach"
         before = profile_threads.snapshot(proc)
         check(focus in before, "target_restarted_or_exited")
         summary["begin_ns"] = time.monotonic_ns()
+        stage = "collect"
         detail = summary["detail"] = collect(a, private, focus)
         summary["end_ns"] = time.monotonic_ns()
+        stage = "verify_target"
         after = profile_threads.snapshot(proc)
         summary["threads"] = thread_stats(before, after, summary["end_ns"]-summary["begin_ns"], focus)
         if pinned is not None:
@@ -347,19 +446,22 @@ def capture(a):
             check(stop["start_ns"] == start, "application_window_changed")
             summary["window"] = dict(start_ns=start, end_ns=stop["end_ns"])
             check(start <= summary["begin_ns"] < summary["end_ns"] <= stop["end_ns"], "outside_application_window")
+        stage = "decode"
         if a.kind in ("cpu", "cache", "spe", "sched"):
             summary["detail"] = analyze_record(a, private, detail)
-        if a.kind == "ftrace":
-            check(detail["entries"] > 0, "no_scheduler_events")
-        if a.kind == "stat":
-            counters = detail["counters"]
-            check(min(v["running_pct"] for v in counters.values()) >= 95, "pmu_multiplexed")
-            check(all(counters[k]["value"] > 0 for k in ("cycles", "instructions")), "idle_counter")
+        verify_detail(a.kind, summary["detail"])
         summary["status"] = "pass"
     except (ValueError, KeyError, OSError, StopIteration, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         error = str(exc)
-        summary["error"] = error if re.fullmatch(r"[a-z_]{1,80}", error) else type(exc).__name__
+        summary["stage"] = stage
+        if isinstance(exc, ValueError) and re.fullmatch(r"[a-zA-Z _-]{1,100}", error):
+            summary["error"] = error.lower().replace(" ", "_")
+        else:
+            summary["error"] = type(exc).__name__
+            if isinstance(exc, OSError):
+                summary["errno"] = exc.errno
         (private/"error").write_text(repr(exc))
+    summary["commands"] = {p.stem: int(p.read_text()) for p in private.glob("*.rc")}
     summary["end_ns"] = summary.get("end_ns", time.monotonic_ns())
     (a.out/"summary.json").write_text(json.dumps(summary, separators=(",", ":"))+"\n")
     return summary
@@ -379,11 +481,12 @@ def audit(paths, role, case, kinds, require_window=False, require_exit=False):
         status_path = path.parent.parent/"app.exit"
         completed = not require_exit or (status_path.is_file() and status_path.read_text().strip() == "0")
         if row["status"] != "pass" or not completed:
-            gaps.append(dict(kind=k, trial=trial,
+            gaps.append(dict(kind=k, trial=trial, error=row.get("error"), stage=row.get("stage"),
                              cause="application" if not completed else "collector"))
             continue
         check(row["end_ns"] > row["begin_ns"] and row["threads"]["matched"] > 0 and
               (k == "threads" or row["detail"]), "missing_evidence")
+        verify_detail(k, row["detail"])
         if require_window:
             window = row.get("window")
             check(window and window["start_ns"] <= row["begin_ns"] < row["end_ns"] <= window["end_ns"],

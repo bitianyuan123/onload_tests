@@ -109,6 +109,12 @@ class System(unittest.TestCase):
             text = text.replace("multi_path=0", "multi_path=1").replace("max_sge=1 ", "max_sge=13 ")
             actual = bw5_native.validate(args, text, True)[0]["resources"]
             self.assertEqual(actual["pt_version"], version)
+            oi = text.replace("order_type=0", "order_type=2")
+            if version == 131:
+                self.assertEqual(bw5_native.validate(args, oi, True)[0]["resources"]["order_type"], 2)
+            else:
+                with self.assertRaises(ValueError):
+                    bw5_native.validate(args, oi, True)
             legacy = text.replace("ds_contract=23 ", "")
             if version == 89:
                 self.assertNotIn("resources", bw5_native.validate(args, legacy, True)[0])

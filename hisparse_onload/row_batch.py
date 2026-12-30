@@ -109,7 +109,7 @@ def _stripe(rows, chunk, width):
 
 
 def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, pending):
-    # Only the SDK runs on the readers. CUDA submission and all retirement stay on the worker.
+    # CUDA stays on the caller. A native lease returns to its reader after the CUDA fence.
     bounds = [t.numel() * t.element_size() if ops._tensor(t) and t.is_contiguous() else len(ops._bytes(t, True))
               for t, _ in targets]
     dst = targets[0][1]
@@ -126,8 +126,21 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
         held = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tails)
         return held, slots, tails, begin - stamp, (clock() - begin if clock else 0)
 
-    def discard(future):
-        if not future.cancel():
+    native = getattr(tx.store, "submit_indexed_rows", None)
+    if (not callable(native) or getattr(tx.store, "async_indexed_rows", False) is not True
+            or len(indexes) != 1 or not getattr(tx, "indexed_pairs", False)
+            or rows.shape[1] != 2 or rows.dtype != np.int32 or len(layout.segments) != 1
+            or any(not isinstance(t, RowIndex) or t._layout != layout or t._lock is not tx._lock
+                   for t in indexes[0].values())):
+        native = None
+    if native:
+        tables = [{slot: t.sdk for slot, t in indexes[0].items()}]
+        source, target = _layout(layout), _layout(dst)
+
+    def discard(future, direct):
+        if direct:
+            future.close()
+        elif not future.cancel():
             lease = future.result()[0]
             if lease is not None:
                 tx._release_read(lease)
@@ -137,15 +150,25 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
             part = next(parts, None)
             if part is None:
                 break
-            ready.append((part, tx.index_readers.submit(read, part, clock() if clock else 0)))
+            stamp = clock() if clock else 0
+            ticket = native(part, tables, source, target, bounds, capacity) if native else None
+            if ticket is not None:
+                ready.append((part, ticket, True, stamp))
+            else:
+                ready.append((part, tx.index_readers.submit(read, part, stamp), False, stamp))
 
     try:
         fill()
         while ready:
-            part, future = ready[0]
+            part, future, direct, stamp = ready[0]
             start = clock() if clock else 0
             result = future.result()
-            lease, slots, tails, delay, active = result
+            if direct:
+                lease, slots, tails = result, part, []
+                begin, end = lease.async_times_ns if lease is not None else (stamp, stamp)
+                delay, active = begin - stamp, end - begin
+            else:
+                lease, slots, tails, delay, active = result
             wait = clock() - start if clock else 0
             if clock:
                 with tx._lock:
@@ -154,15 +177,14 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
                                       read_row_prefetch_declines=int(lease is None))
             ready.pop(0)
             if lease is None:
-                # No bytes have been issued for this part. Return unused credits before retry.
-                with ExitStack() as drain:
-                    for _, extra in ready:
-                        drain.callback(discard, extra)
-                    retry, ready = ready, []
+                # Only this window declined before transport. Keep the other successful READs.
                 while pending:
                     finish(pending.pop(0))
-                return (submit(part) and all(submit(p) for p, _ in retry) and all(submit(p) for p in parts))
-            if not submit(part, (lease, slots, tails, bounds, wait)):
+                if direct:
+                    tx.store.drain_indexed_rows()
+                if not submit(part):
+                    return False
+            elif not submit(part, (lease, slots, tails, bounds, wait)):
                 raise RuntimeError("indexed read declined after acquisition")
             if len(ready) + len(pending) >= depth:
                 finish(pending.pop(0))
@@ -170,8 +192,8 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
         return True
     finally:
         with ExitStack() as drain:
-            for _, future in ready:
-                drain.callback(discard, future)
+            for _, future, direct, _ in ready:
+                drain.callback(discard, future, direct)
 
 
 def _plan_slots(tx, rows, attempted):
@@ -235,6 +257,9 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
         return all(submit(rows[i:i + chunk]) for i in range(0, len(rows), chunk))
     finally:
         with ExitStack() as drain:
+            reap = getattr(tx.store, "drain_indexed_rows", None)
+            if callable(reap):
+                drain.callback(reap)
             for job in reversed(pending):
                 drain.callback(finish, job)
 

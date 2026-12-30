@@ -7,6 +7,7 @@ import csv
 import json
 import os
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from hashlib import sha256
 from math import ceil
 from pathlib import Path
@@ -59,6 +60,25 @@ POLICY = (
     "PROFILE",
     "TRACE",
     "PLAN_TRACE",
+    "SQ_RING",
+    "CREDIT_SHARDS",
+    "SQ_MIN_PIECES",
+    "SQ_WR_LIMIT",
+    "SERIAL_MAX_PIECES",
+    "PIPELINE_SPIN_US",
+    "WAIT_SPIN_US",
+    "LAZY_WAKE",
+    "WR_TEMPLATE",
+    "ALIGN_ROWS",
+    "WR_METRICS",
+    "ROW_SORT",
+    "CQE_RUNS",
+    "POST_BURST",
+    "SPAN_VIEW",
+    "ASYNC_THREADS",
+    "COMPACT_CHUNKS",
+    "BATCH_SCOPE",
+    "SHARED_SNAPSHOT",
 )
 
 
@@ -155,15 +175,23 @@ def verify(lease, pairs, tags, *, expected_pages=None):
     require(verified, "wrong linear row bytes")
 
 
-def sample(d, index, shape, pairs, tags, pool=None, workers=1):
+def executor(shape, settings):
+    if settings.get("WAVE", 1) == 1 or (len(shape.slices) == 1 and settings.get("SINGLE_DIRECT")):
+        return "direct"
+    return "native" if len(shape.slices) > 1 and settings.get("ASYNC_THREADS", 0) else "python"
+
+
+def sample(d, index, shape, pairs, tags, pool=None, workers=1, asynchronous=False, *, diag_io_only=False, timeline=None):
     native, profile = d.native_read_stats(), d.profile_snapshot()
     calls = []
+    check_bytes = (lambda *_: None) if diag_io_only else verify
     capacity = shape.rows + 64
     tables = [{0: index}]
     waves = []
-    if pool is not None:
+    if pool is not None or asynchronous:
         calls, waves = bw23_windows.waves(
-            d, tables, LAYOUT, [capacity * WIDTH], capacity, pairs, tags, shape.chunk, pool, workers, verify
+            d, tables, LAYOUT, [capacity * WIDTH], capacity, pairs, tags, shape.chunk, pool, workers, check_bytes,
+            native=asynchronous, timeline=timeline,
         )
     for start in range(0, 0 if waves else shape.rows, shape.chunk):
         part = pairs[start : start + shape.chunk]
@@ -174,9 +202,10 @@ def sample(d, index, shape, pairs, tags, pool=None, workers=1):
         spent = cpu() - c
         require(lease is not None, "linear READ declined")
         try:
-            verify(lease, part, tags[start : start + len(part)])
+            check_bytes(lease, part, tags[start : start + len(part)])
         finally:
             checked = now()
+            release_cpu = cpu()
             lease.release()
         calls.append(
             {
@@ -185,8 +214,11 @@ def sample(d, index, shape, pairs, tags, pool=None, workers=1):
                 "cpu_ns": spent,
                 "verify_ns": checked - end,
                 "release_ns": now() - checked,
+                "release_cpu_ns": cpu() - release_cpu,
             }
         )
+        if timeline is not None:
+            timeline.append((begin, end, checked, checked + calls[-1]["release_ns"]))
     final = d.native_read_stats()
     require(
         not d.window_used and not final.get("inflight") and final["held_keys"] == shape.keys,
@@ -207,12 +239,22 @@ def check_sample(s, shape, settings):
     k = len(shape.slices)
     waves = s.get("waves", [])
     workers = settings.get("WAVE", 1)
-    if workers > 1:
+    mode = executor(shape, settings)
+    asynchronous = mode == "native"
+    require(sdk.get("read_index_async_calls", 0) == sdk.get("read_index_async_retired", 0)
+            == (k if asynchronous else 0), "unmatched async submission or retirement")
+    if asynchronous:
+        require(sdk.get("read_index_fused_calls") == k
+                and sdk.get("read_index_async_owner", 0) == settings.get("OWNER_RETIRE", 1) * k
+                and sdk.get("read_index_async_cpu_ns") == sum(c["cpu_ns"] for c in s["calls"])
+                and sdk.get("read_index_async_submit_ns", 0) > 0 and sdk.get("read_index_async_wait_ns", 0) > 0,
+                "incomplete native asynchronous timings or wrong release mode")
+    if mode != "direct":
         require(len(waves) == ceil(k / workers), "incomplete concurrent window ledger")
         index = 0
         for w in waves:
             jobs = w["jobs"]
-            require(0 < w["ns"] and w["cpu_ns"] >= 0 and w["release_ns"] > 0
+            require(w.get("executor", "python") == mode and 0 < w["ns"] and w["cpu_ns"] >= 0 and w["release_ns"] > 0
                     and len(jobs) == w["count"] == min(workers, k - index)
                     and all(0 <= a < b <= w["ns"] and b-a == s["calls"][index+j]["ns"]
                             for j, (a, b) in enumerate(jobs))
@@ -224,8 +266,10 @@ def check_sample(s, shape, settings):
     require(
         [v["rows"] for v in s["calls"]] == shape.slices
         and all(
-            set(v) == {"ns", "cpu_ns", "verify_ns", "release_ns", "rows"}
-            and all(type(t) is int and (t > 0 or (waves and key == "release_ns" and t == 0)) for key, t in v.items())
+            set(v) - {"release_cpu_ns"} == {"ns", "cpu_ns", "verify_ns", "release_ns", "rows"}
+            and all(type(t) is int and (t > 0 or (t == 0 and (key == "release_cpu_ns" or
+                    (waves and key == "release_ns")))) for key, t in v.items())
+            and (not waves or not v["release_ns"])
             for v in s["calls"]
         ),
         "invalid READ sample",
@@ -254,12 +298,12 @@ def check_sample(s, shape, settings):
         and n.get("linear_plan_batches", 0) == settings["LINEAR_PLAN"] * k,
         "wrong row plan or physical lookup",
     )
-    if settings.get("FUSED_ACQUIRE"):
+    if settings.get("FUSED_ACQUIRE") and not asynchronous:
         require(sdk.get("read_index_fused_calls") == k, "fused acquire declined")
     shards = [min(settings["PLAN_THREADS"], count // 1024) for count in shape.slices]
     active = [s for s in shards if s >= 2]
     planned, shards = n.get("parallel_plan_batches", 0), n.get("parallel_plan_shards", 0)
-    if workers == 1:
+    if mode == "direct":
         require(planned == len(active) and shards == sum(active), "unexpected parallel planning")
     else:
         require(0 <= planned <= len(active) and 2 * planned <= shards <= sum(sorted(active, reverse=True)[:planned]),
@@ -272,6 +316,7 @@ def check_sample(s, shape, settings):
 
 def run_stores(p, d, shape, journal, settings):
     started = now()
+    started_cpu = cpu()
     sources = []
     for rank in range(shape.batch):
         sources.append(
@@ -282,21 +327,34 @@ def run_stores(p, d, shape, journal, settings):
         "incomplete admission",
     )
     admit = now()
+    admit_cpu = cpu()
     index = d.new_row_index(64)
     trace = sha256()
     samples = []
     workers = settings.get("WAVE", 1)
-    pool = ThreadPoolExecutor(workers, thread_name_prefix="hs-read") if workers > 1 else None
+    mode = executor(shape, settings)
+    pool = ThreadPoolExecutor(workers, thread_name_prefix="hs-read") if mode == "python" else None
+    read_stats = getattr(index._table, "storage_stats", None)
     try:
         for rank, (reader, refs, _) in enumerate(sources):
             base = 1 + rank * (shape.context // 64 + 2)
             require(len(refs) == shape.context // 64, "incomplete history")
             for i, ref in enumerate(refs):
                 require(index.set(base + i, reader, ref, (1 << 64) - 1), "unindexed history page")
-        built, size = now(), index.storage_bytes
+        built, built_cpu = now(), cpu()
+        table_before = dict(read_stats()) if read_stats else {}
+        size = table_before["storage_bytes"] if table_before else index.storage_bytes
         diagnostic = float(os.getenv("BW23_DIAG_SECONDS", "0"))
         require(0 <= diagnostic <= 120 and (not diagnostic or os.getenv("BW23_WINDOW_DIR")),
                 "diagnostic loop requires a separate window directory")
+        io_only = int(os.getenv("BW24_DIAG_IO_ONLY", "0"))
+        require(io_only in (0, 1) and (not io_only or diagnostic), "IO diagnostic needs a private diagnostic window")
+        timeline = [] if diagnostic else None
+        if timeline is not None:
+            from time import get_clock_info
+            require(get_clock_info("perf_counter").implementation == get_clock_info("monotonic").implementation,
+                    "trace requires a shared monotonic clock")
+        replay = [window(shape, i) for i in range(min(shape.windows, 128))] if io_only else []
         for step in range(-WARMUP, shape.windows):
             if not step:
                 start_marker = bw23_windows.mark()
@@ -304,19 +362,29 @@ def run_stores(p, d, shape, journal, settings):
                     deadline = now() + diagnostic * 1e9
                     turn = 0
                     while now() < deadline:
-                        x, y = window(shape, turn)
-                        check_sample(sample(d, index, shape, x, y, pool, workers), shape, settings)
+                        x, y = replay[turn % len(replay)] if io_only else window(shape, turn)
+                        probe = sample(d, index, shape, x, y, pool, workers, mode == "native", diag_io_only=io_only, timeline=timeline)
+                        check_sample(probe, shape, settings)
                         turn += 1
-                timed = now()
+                    if io_only:
+                        bw23_windows.mark(start_marker)
+                timed, timed_cpu = now(), cpu()
             pairs, tags = window(shape, step)
-            result = sample(d, index, shape, pairs, tags, pool, workers)
+            result = sample(d, index, shape, pairs, tags, pool, workers, mode == "native")
             check_sample(result, shape, settings)
             if step >= 0:
                 trace.update(pairs)
                 samples.append(result)
-        end = now()
-        bw23_windows.mark(start_marker)
+        end, end_cpu = now(), cpu()
+        if not io_only:
+            bw23_windows.mark(start_marker)
+        if timeline is not None:
+            timeline_path = Path(os.environ["BW23_WINDOW_DIR"]) / "phases.private"
+            with timeline_path.open("x") as f:
+                json.dump(dict(pid=os.getpid(), shape=asdict(shape), io_only=io_only, turns=turn,
+                               clock="CLOCK_MONOTONIC", spans=timeline), f, separators=(",", ":"))
         state = d.native_read_stats()
+        table_after = dict(read_stats()) if read_stats else {}
         check_issuer(state, settings["WR_BUDGET"], settings["SUBMITTERS"], settings["RAIL_PARALLEL"], True)
         require(
             state["rails"] == settings["rails"]
@@ -325,14 +393,17 @@ def run_stores(p, d, shape, journal, settings):
             "wrong issuer geometry",
         )
     finally:
+        retiring, retiring_cpu = now(), cpu()
         if pool is not None:
             pool.shutdown()
         index.clear()
         retire(p, d, sources)
+        retired, retired_cpu = now(), cpu()
     return {
         "schema": "bw20-linear-656",
         "session_peaks": {k:v for k,v in state.items() if k.startswith("peak_")},
         "diag_seconds": diagnostic,
+        "diag_io_only": io_only,
         "observed": bool(os.getenv("BW23_WINDOW_DIR")),
         "shape": asdict(shape),
         "settings": settings,
@@ -341,8 +412,17 @@ def run_stores(p, d, shape, journal, settings):
         "admit_ns": admit - started,
         "build_ns": built - admit,
         "index_bytes": size,
+        "index_before": table_before,
+        "index_after": table_after,
+        "executor": mode,
+        "profile_label": os.getenv("BW24_LABEL"),
         "series_ns": end - timed,
-        "retire_ns": now() - end,
+        "series_cpu_ns": end_cpu - timed_cpu,
+        "admit_cpu_ns": admit_cpu - started_cpu,
+        "build_cpu_ns": built_cpu - admit_cpu,
+        "post_stats_ns": retiring - end,
+        "retire_ns": retired - retiring,
+        "retire_cpu_ns": retired_cpu - retiring_cpu,
         "pid": os.getpid(),
     }
 
@@ -359,16 +439,30 @@ def audit(data, shape):
         "bad linear ledger",
     )
     trace = sha256()
-    durations = []
+    durations, full, release_cpu = [], [], []
     for step, s in enumerate(samples):
         trace.update(window(shape, step)[0])
         check_sample(s, shape, settings)
-        durations.append(sum(c["ns"] for c in (s.get("waves") or s["calls"])))
+        units = s.get("waves") or s["calls"]
+        durations.append(sum(c["ns"] for c in units))
+        full.append(durations[-1] + sum(c["release_ns"] for c in units))
+        for unit in units:
+            if "release_cpu_ns" in unit:
+                value = unit["release_cpu_ns"]
+                require(type(value) is int and value >= 0, "invalid release CPU time")
+                release_cpu.append(value)
     require(
-        trace.hexdigest() == data["trace"] and data["series_ns"] >= sum(durations),
+        trace.hexdigest() == data["trace"] and data["series_ns"] >=
+        sum(full) + sum(c["verify_ns"] for s in samples for c in s["calls"]),
         "invalid replay trace or clock",
     )
+    units = [c for s in samples for c in (s.get("waves") or s["calls"])]
+    require(len(release_cpu) in (0, len(units)), "incomplete release CPU timing")
     elapsed = sum(durations)
+    cpu_ns = sum(c["cpu_ns"] for c in units)
+    cpu_total = cpu_ns + sum(release_cpu) if release_cpu else None
+    if "series_cpu_ns" in data:
+        require(data["series_cpu_ns"] >= (cpu_total or cpu_ns), "CPU total shorter than timed sections")
     durations.sort()
     total = WIDTH * shape.rows * shape.windows
 
@@ -387,9 +481,26 @@ def audit(data, shape):
         p99_us=durations[ceil(shape.windows * 0.99) - 1] / 1000,
         call_GBps=total / elapsed,
         series_GBps=total / data["series_ns"],
+        series_cpu_us=data["series_cpu_ns"] / shape.windows / 1000 if "series_cpu_ns" in data else None,
+        outside_read_cpu_us=(data["series_cpu_ns"] - cpu_total) / shape.windows / 1000
+        if "series_cpu_ns" in data and cpu_total is not None else None,
         plan_us=us("plan"),
         native_us=us("native"),
-        cpu_us=sum(c["cpu_ns"] for s in samples for c in (s.get("waves") or s["calls"])) / shape.windows / 1000,
+        cpu_us=cpu_ns / shape.windows / 1000,
+        release_cpu_us=sum(release_cpu) / shape.windows / 1000 if release_cpu else None,
+        read_release_cpu_us=cpu_total / shape.windows / 1000 if release_cpu else None,
+        cpu_ns_per_row=cpu_total / (shape.windows * shape.rows) if release_cpu else None,
+        read_release_us=sum(full) / shape.windows / 1000,
+        read_release_p99_us=sorted(full)[ceil(.99 * shape.windows) - 1] / 1000,
+        read_release_GBps=total / sum(full),
+        executor=executor(shape, settings),
+        index_bytes=data["index_bytes"],
+        admit_ns=data["admit_ns"],
+        build_ns=data["build_ns"],
+        retire_ns=data["retire_ns"],
+        admit_cpu_ns=data.get("admit_cpu_ns"),
+        build_cpu_ns=data.get("build_cpu_ns"),
+        retire_cpu_ns=data.get("retire_cpu_ns"),
         wr=native("wrs"),
         posts=native("posts"),
         wave=settings.get("WAVE", 1),
@@ -406,6 +517,21 @@ def audit(data, shape):
         parallel_shards=native("parallel_plan_shards"),
         trace=data["trace"],
     )
+
+
+@lru_cache(maxsize=1)
+def sdk_images():
+    from yr.datasystem import hisparse
+    from yr.datasystem.lib import libds_client_py
+
+    def fingerprint(module):
+        digest = sha256()
+        with Path(module.__file__).open("rb") as stream:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    return dict(python_sdk_sha256=fingerprint(hisparse), pybind_sha256=fingerprint(libds_client_py))
 
 
 def measure(cfg, path, shape, settings):
@@ -435,7 +561,7 @@ def measure(cfg, path, shape, settings):
         from bw20_runtime import builds
         start = time_ns()
         data = run_stores(p, d, shape, journal, settings)
-        data.update(builds=builds(("DS_B089","ONLOAD")),start=start,stop=time_ns())
+        data.update(builds={**builds(("DS_B089", "ONLOAD")), **sdk_images()}, start=start, stop=time_ns())
     secret.unlink()
     with path.open("x") as fp:
         json.dump(data, fp, allow_nan=False, default=scalar_json)
@@ -479,15 +605,35 @@ def main():
         }
         for key in ("QUEUE_STATS", "SCOPE", "ISSUER_LIMIT"):
             settings[key] = int(os.getenv("DS_NATIVE_READ_"+key, "0"))
+        settings["WIDE_DIRECTORY"] = int(os.getenv("DS_NATIVE_READ_WIDE_DIRECTORY",
+                                                    str(settings["COMPACT_CHUNKS"])))
+        settings["OVERLAP_PUBLISH"] = int(os.getenv("DS_NATIVE_READ_OVERLAP_PUBLISH", "0"))
         settings["POLL_STATS"] = int(os.getenv("DS_URMA_POLL_STATS","0"))
         settings["PIPELINE_TEAMS"] = int(os.getenv("DS_NATIVE_READ_PIPELINE_TEAMS","1"))
         settings["PAIR_SNAPSHOT"] = int(os.getenv("DS_NATIVE_READ_PAIR_SNAPSHOT","0"))
         settings["FUSED_ACQUIRE"] = int(os.getenv("DS_NATIVE_READ_FUSED_ACQUIRE","0"))
         settings["WAVE"] = int(os.getenv("BW23_WAVE", "1"))
+        settings["SINGLE_DIRECT"] = int(os.getenv("BW24_SINGLE_DIRECT", "1"))
+        settings["OWNER_RETIRE"] = int(os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1"))
+        settings["ASYNC_CPUS"] = os.getenv("DS_NATIVE_READ_ASYNC_CPUS", "")
+        settings["affinity"] = sorted(os.sched_getaffinity(0))
+        settings["PIPELINE_CPUS"] = os.getenv("DS_NATIVE_READ_PIPELINE_CPUS", "")
+        settings["POLL_CPUS"] = os.getenv("DS_URMA_POLL_CPUS", "")
+        for key in ("PORT_EIDS", "POLL_BATCH", "POLL_SPIN", "STRICT_DEVICE"):
+            settings[key] = int(os.getenv("DS_URMA_" + key, "0"))
+        routes = os.getenv("DS_HISPARSE_CLIENT_UDMA_RAILS") or os.getenv("DS_HISPARSE_UDMA_RAILS", "")
+        settings["route_sha256"] = sha256(routes.encode()).hexdigest()
+        settings["window_bytes"] = cfg["window_bytes"]
         settings["PARENT_SLOTS"] = int(os.getenv("DS_NATIVE_READ_PARENT_SLOTS", "0"))
         settings["rails"] = int(os.environ["BW12_ROUTES"])
         require(
             all(settings[k] == 1 for k in ("COMPACT_PLAN", "FAST_ROWS", "DENSE_PLAN"))
+            and 0 <= settings["ASYNC_THREADS"] <= 8
+            and all(settings[k] in (0, 1) for k in ("SINGLE_DIRECT", "OWNER_RETIRE", "SQ_RING",
+                                                   "COMPACT_CHUNKS", "BATCH_SCOPE", "SHARED_SNAPSHOT",
+                                                   "WIDE_DIRECTORY", "CREDIT_SHARDS"))
+            and (not settings["SQ_RING"] or settings["SQ_PIPELINE"] == 1)
+            and (not settings["CREDIT_SHARDS"] or settings["JFC_SHARDS"] > 1)
             and 1 <= settings["WAVE"] <= settings["CONCURRENCY"] <= 8
             and cfg["window_bytes"] >= WIDTH * max(min(s.rows, s.chunk * settings["WAVE"]) for s in shapes)
             and 1 <= settings["rails"] <= 4

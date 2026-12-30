@@ -97,6 +97,11 @@ def matrix(group, arm, windows):
                 yield Run(shape, pattern, a, windows, 3037 if holdout else 2026, holdout)
 
 
+def expected_paths(root, group, arm, windows):
+    return [(test, root / f"{i:03}-{test.shape}-{test.pattern}-{test.arm}.json")
+            for i, test in enumerate(matrix(group, arm, windows))]
+
+
 def score(test, data):
     bw18_sdk.lifecycle(data)
     evidence = bw18_sdk.pressure(data)
@@ -205,8 +210,7 @@ def main():
     check(128 <= a.windows <= 1024 and a.memory_mib > 0, "invalid windows or host budget")
     root = a.out
     root.mkdir(parents=True, exist_ok=True)
-    tests = list(matrix(a.group, a.arm, a.windows))
-    paths = [root / f"{i:03}-{r.shape}-{r.pattern}-{r.arm}.json" for i, r in enumerate(tests)]
+    tests, paths = zip(*expected_paths(root, a.group, a.arm, a.windows))
     if a.action != "audit":
         check(os.getenv("BW12_MODE") == "client" and os.getenv("BW5_TRUSTED") == "1", "need trusted D shell")
         for key in (

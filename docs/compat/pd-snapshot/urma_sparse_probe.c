@@ -1877,10 +1877,11 @@ int main(int argc, char **argv)
                 sq->max_inline_data != j->max_inline_data || jetty->shared.jfr->jfr_cfg.max_sge != 1)
                 fail("resource_readback", 0, i);
         }
+        /* B131 provider readback returns order_type=URMA_OI(2) for DS and this probe alike; require every SQ to match the recorded first SQ. */
         if (ds_jfs && (sq->max_sge != 13 || sq->max_rsge != 1 || !sq->flag.bs.multi_path ||
                        sq->err_timeout || sq->max_inline_data || sq->flag.bs.outorder_comp ||
                        sq->rnr_retry != URMA_TYPICAL_RNR_RETRY ||
-                       sq->flag.bs.order_type || sq->flag.bs.lock_free || sq->trans_mode != URMA_TM_RM))
+                       sq->flag.bs.order_type != j->flag.bs.order_type || sq->flag.bs.lock_free || sq->trans_mode != URMA_TM_RM))
             fail("ds_jfs_readback", 0, i);
         if (s.exclusive && (sq->flag.bs.outorder_comp || sq->flag.bs.multi_path)) fail("exclusive_sq", 0, i);
         if (sq->jfc != ctx.jfc_s[sparse_send_jfc(i)] || sq->depth != j->depth ||

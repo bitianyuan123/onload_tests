@@ -52,7 +52,8 @@ def replay(stores, shape, runs, readers, steps):
         cap = shape.rows + 64
         if readers:
             calls, ledger = waves(
-                store, [{0: table}], LAYOUT, [cap * WIDTH], cap, pairs, tags, shape.chunk, pool, 2, verify
+                store, [{0: table}], LAYOUT, [cap * WIDTH], cap, pairs, tags, shape.chunk, pool, 2, verify,
+                native=bool(int(os.getenv("DS_NATIVE_READ_ASYNC_THREADS", "0")))
             )
             require(
                 len(calls) == len(range(0, len(pairs), shape.chunk)) and not store.window_used, "wave leak"
@@ -92,9 +93,14 @@ def replay(stores, shape, runs, readers, steps):
     fused = after.get("read_index_fused_calls", 0) - before.get("read_index_fused_calls", 0)
     if os.environ.get("DS_NATIVE_READ_FUSED_ACQUIRE") == "1":
         require(fused == steps * len(range(0, shape.rows, shape.chunk)), "fused acquire declined")
+    async_calls = after.get("read_index_async_calls", 0) - before.get("read_index_async_calls", 0)
+    retired = after.get("read_index_async_retired", 0) - before.get("read_index_async_retired", 0)
+    if int(os.getenv("DS_NATIVE_READ_ASYNC_THREADS", "0")) and readers:
+        require(async_calls == retired == steps * len(range(0, shape.rows, shape.chunk)), "native pipeline bypass")
     runs.append(
         dict(
-            fused=fused,
+            native_calls=async_calls, retired=retired, fused=fused,
+            sdk={k: v - before.get(k, 0) for k, v in after.items() if k.startswith("read_index_")},
             readers=readers,
             steps=steps,
             rows=shape.rows,

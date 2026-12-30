@@ -1,0 +1,56 @@
+// $1 is a single authorized process ID. $2 selects one TID, or zero for all threads.
+tracepoint:raw_syscalls:sys_enter
+/pid == $1 && ($2 == 0 || tid == $2)/
+{
+    @syscalls[args->id] = count();
+}
+tracepoint:syscalls:sys_enter_futex
+/pid == $1 && ($2 == 0 || tid == $2)/
+{
+    @futex[tid] = nsecs;
+    @fop[tid] = args->op;
+    @ops[args->op] = count();
+}
+tracepoint:syscalls:sys_exit_futex
+/@futex[tid]/
+{
+    @futex_us[@fop[tid], args->ret] = hist((nsecs - @futex[tid]) / 1000);
+    delete(@fop[tid]);
+    delete(@futex[tid]);
+}
+tracepoint:sched:sched_switch
+/pid == $1 && ($2 == 0 || tid == $2)/
+{
+    @off[tid] = nsecs;
+    if (args->prev_state == 0) {
+        @preempt[tid] = nsecs;
+    }
+}
+tracepoint:sched:sched_wakeup
+/@off[args->pid]/
+{
+    @ready[args->pid] = nsecs;
+}
+tracepoint:sched:sched_switch
+/@off[args->next_pid]/
+{
+    $t = args->next_pid;
+    @off_us = hist((nsecs - @off[$t]) / 1000);
+    if (@ready[$t]) {
+        @wakeup_to_run_us = hist((nsecs - @ready[$t]) / 1000);
+        delete(@ready[$t]);
+    }
+    if (@preempt[$t]) {
+        @runnable_us = hist((nsecs - @preempt[$t]) / 1000);
+        delete(@preempt[$t]);
+    }
+    delete(@off[$t]);
+}
+END
+{
+    clear(@fop);
+    clear(@off);
+    clear(@ready);
+    clear(@preempt);
+    clear(@futex);
+}

@@ -4,6 +4,9 @@
 #if __has_include("datasystem/common/object_cache/native_row_index.h")
 #include "datasystem/common/object_cache/native_row_index.h"
 #endif
+#if __has_include("datasystem/common/object_cache/native_row_pipeline.h")
+#include "datasystem/common/object_cache/native_row_pipeline.h"
+#endif
 using namespace datasystem;
 
 #include <limits>
@@ -45,6 +48,7 @@ struct Status {
 };
 #ifdef BW21_SHM
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <sys/mman.h>
 #include <unordered_map>
@@ -134,6 +138,14 @@ struct SharedArena {
         sample = {};
         auto begin = Clock::now();
         auto slot = Acquire();
+        if (pause.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(gate);
+            entered = true;
+            changed.notify_all();
+            if (!changed.wait_for(lock, std::chrono::seconds(5), [this] { return !pause.load(); })) {
+                throw std::runtime_error("SHM test gate timed out");
+            }
+        }
         auto &slices = slot->slices;
         slices.clear();
         slices.reserve(plan.KeyCount());
@@ -182,6 +194,9 @@ struct SharedArena {
         sample.stats = {ns(middle - begin), ns(end - middle), static_cast<int64_t>(slices.size()),
                         static_cast<int64_t>(plan.ranges.size()), static_cast<int64_t>(offset), plan.rowSortStride};
     }
+    std::atomic<bool> pause{false};
+    std::condition_variable changed;
+    bool entered = false;
     std::mutex gate;
     const size_t capacity, pitch, length;
     size_t used = 0;
@@ -288,13 +303,23 @@ PYBIND11_MODULE(rows_memory, mod) {
     const auto *m = &mod;
     py::class_<Status>(*m, "Status").def("is_error", [](Status &) { return false; });
     // BUFFERS
-    py::class_<ObjectClientImpl>(*m, "KVClient")
+    py::class_<ObjectClientImpl, std::shared_ptr<ObjectClientImpl>>(*m, "KVClient")
         .def(py::init([](py::args) { return ObjectClientImpl{}; }))
 #ifdef BW21_SHM
         .def("ConfigureShm", [](ObjectClientImpl &self, size_t bytes, size_t stride, size_t depth) {
             if (self.shared || !self.objects.empty()) throw std::runtime_error("configure before loading");
             self.shared = std::make_shared<SharedArena>(bytes, stride, depth);
         })
+        .def("PauseReads", [](ObjectClientImpl &self, bool pause) {
+            std::lock_guard<std::mutex> lock(self.shared->gate);
+            self.shared->entered = false;
+            self.shared->pause.store(pause);
+            self.shared->changed.notify_all();
+        })
+        .def("WaitForRead", [](ObjectClientImpl &self) {
+            std::unique_lock<std::mutex> lock(self.shared->gate);
+            return self.shared->changed.wait_for(lock, std::chrono::seconds(3), [&] { return self.shared->entered; });
+        }, py::call_guard<py::gil_scoped_release>())
         .def("ShmStats", [](ObjectClientImpl &self) {
             if (!self.shared) throw std::runtime_error("no shared arena");
             return SharedArena::Last().stats;

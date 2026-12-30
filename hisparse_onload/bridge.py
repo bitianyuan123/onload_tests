@@ -496,6 +496,14 @@ class PageTransfer:
                           tail_peak_bytes=self.tail_pool.peak)
         return result
 
+    def close_index_readers(self):
+        if self.index_readers is not None:
+            self.index_readers.shutdown(wait=True)
+            self.index_readers = None
+        drain = getattr(self.store, "drain_indexed_rows", None)
+        if callable(drain):
+            drain()
+
     def new_row_index(self, layout):
         if not self.native_index or not self.scoped_reads or not 1 <= layout.page_rows <= 64:
             return None

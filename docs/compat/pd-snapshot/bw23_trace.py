@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter_ns as now
@@ -117,29 +118,52 @@ def replay(store, index, work):
     b, n, capacity, pairs, offsets, ends, tags = work
     start_profile = store.profile_snapshot()
     result = []
+    workers = int(os.getenv("DS_NATIVE_READ_ASYNC_THREADS", "0"))
+    tables, bounds = [{0: index}], [capacity * WIDTH]
     for first, last in zip(ends, ends[1:]):
-        elapsed = spent = 0
-        for window in range(first, last):
-            l, r = offsets[window : window + 2]
-            part = pairs[l:r]
-            tick = cpu()
-            t = now()
-            lease = store.acquire_indexed_rows(
-                part, [{0: index}], LAYOUT, LAYOUT, [capacity * WIDTH], capacity
-            )
-            elapsed += now() - t
-            spent += cpu() - tick
-            require(lease is not None, "recorded window declined")
-            with lease:
-                verify(lease, part, tags[l:r], expected_pages=len(np.unique(part[:, 0] // 64)))
-        result.append(
-            dict(rows=int(offsets[last] - offsets[first]), calls=int(last - first), ns=elapsed, cpu_ns=spent)
-        )
+        elapsed = spent = release = release_cpu = asynchronous = 0
+        width = workers if workers > 1 and last - first > 1 else 1
+        for start in range(first, last, width):
+            records = []
+            t, tick = now(), cpu()
+            with ExitStack() as held:
+                if width > 1:
+                    held.callback(store.drain_indexed_rows)
+                for window in range(start, min(start + width, last)):
+                    left, right = offsets[window : window + 2]
+                    part = pairs[left:right]
+                    if width > 1:
+                        ticket = store.submit_indexed_rows(part, tables, LAYOUT, LAYOUT, bounds, capacity)
+                        require(ticket is not None, "recorded async window declined")
+                        held.callback(ticket.close)
+                        asynchronous += 1
+                    else:
+                        ticket = None
+                    records.append((part, tags[left:right], ticket))
+                leases = []
+                for part, truth, ticket in records:
+                    lease = (ticket.result() if ticket is not None else
+                             store.acquire_indexed_rows(part, tables, LAYOUT, LAYOUT, bounds, capacity))
+                    require(lease is not None, "recorded window declined")
+                    held.callback(lease.release)
+                    leases.append((part, truth, lease))
+                elapsed += now() - t
+                spent += cpu() - tick
+                for part, truth, lease in leases:
+                    verify(lease, part, truth, expected_pages=len(np.unique(part[:, 0] // 64)))
+                t, tick = now(), cpu()
+            release += now() - t
+            release_cpu += cpu() - tick
+        result.append(dict(rows=int(offsets[last] - offsets[first]), calls=int(last - first),
+                           ns=elapsed, cpu_ns=spent, release_ns=release, release_cpu_ns=release_cpu,
+                           async_calls=asynchronous))
     counters = delta(start_profile, store.profile_snapshot())
     require(
         not store.window_used
         and counters["read_index_bytes"] == len(pairs) * WIDTH
-        and counters["read_index_batches"] == len(offsets) - 1,
+        and counters["read_index_batches"] == len(offsets) - 1
+        and counters.get("read_index_async_calls", 0) == counters.get("read_index_async_retired", 0)
+        == sum(row["async_calls"] for row in result),
         "missing or amplified read",
     )
     return result, {k: v for k, v in counters.items() if k.startswith("read_index_")}

@@ -125,7 +125,12 @@ def identity(tids):
             for tid in tids]
 
 
-def capture(tids,seconds,vm):
+def buffer_kib(cpus, requested):
+    require(cpus > 0 and 64 <= requested <= 8192, "invalid trace buffer")
+    return min(requested, max(64, (512 * 1024 // cpus // 64) * 64))
+
+
+def capture(tids,seconds,vm,buffer=64):
     validate(tids, seconds)
     initial = identity(tids)
     site = ROOT/("bw17-"+uuid.uuid4().hex)
@@ -137,7 +142,8 @@ def capture(tids,seconds,vm):
         (site/"trace").write_text("")
         (site/"trace_clock").write_text("mono")
         require("[mono]" in (site/"trace_clock").read_text(), "mono trace clock unavailable")
-        (site/"buffer_size_kb").write_text("64")
+        budget = buffer_kib(len(list((site/"per_cpu").glob("cpu*/stats"))), buffer)
+        (site/"buffer_size_kb").write_text(str(budget))
         enabled,missing = [],[]
         for name,expr in filters(tids,vm).items():
             event = site/"events"/name
@@ -162,7 +168,7 @@ def capture(tids,seconds,vm):
             check_stats(path.read_text())
         with (site/"trace").open(errors="replace") as trace:
             result = summarize(trace,tids,enabled)
-        return dict(clock="mono",begin_ns=begin,end_ns=end,enabled=enabled,unavailable=missing,**result)
+        return dict(clock="mono",begin_ns=begin,end_ns=end,buffer_kib=budget,enabled=enabled,unavailable=missing,**result)
     finally:
         site.rmdir()
 

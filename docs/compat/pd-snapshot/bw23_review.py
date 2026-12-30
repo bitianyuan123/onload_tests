@@ -50,6 +50,7 @@ def unobserved(doc):
     require(
         not any(int(cfg.get(k, 0)) for k in keys)
         and not doc.get("diag_seconds")
+        and not doc.get("diag_io_only")
         and not doc.get("observed")
         and "pairs_digest" not in info
         and "post_drain" not in info,
@@ -174,22 +175,43 @@ def inspect_sdk(doc, score=False):
     row = audit(doc, shape)
     # Per-job timers can overlap. Only consecutive waves contribute to end-to-end elapsed time.
     elapsed = sum(t["ns"] for s in doc["samples"] for t in (s.get("waves") or s["calls"]))
-    peak = doc.get("session_peaks", {}).get("peak_active_reads", 0)
+    peaks = doc.get("session_peaks", {})
+    peak = peaks.get("peak_inflight", peaks.get("peak_active_reads", 0))
+    windows = []
+    for i, sample in enumerate(doc["samples"]):
+        units = sample.get("waves") or sample["calls"]
+        windows.append(dict(
+            step=i, calls=sample["calls"], waves=sample.get("waves", []),
+            read_ns=sum(c["ns"] for c in units), release_ns=sum(c["release_ns"] for c in units),
+            process_cpu_ns=sum(c["cpu_ns"] for c in units),
+            release_cpu_ns=sum(c["release_cpu_ns"] for c in units)
+            if all("release_cpu_ns" in c for c in units) else None,
+            verify_ns=sum(c["verify_ns"] for c in sample["calls"]),
+            sdk=sample["sdk"], native=sample["native"],
+        ))
     stalled = min(row["wave"], row["calls_per_batch"]) > 1 and (peak < 2 or row["max_overlap"] < 2)
     if stalled:
         warnings.warn(
             f"b{shape.batch} chunk={shape.chunk} parallel READs requested but concurrent session "
-            f"activity is unproven (peak_active_reads={peak}, max_overlap={row['max_overlap']})",
+            f"activity is unproven (session peak={peak}, max_overlap={row['max_overlap']})",
             RuntimeWarning,
         )
     row.update(
         wall_ns=elapsed,
         mean_us=elapsed / shape.windows / 1000,
         summed_call_ns=sum(c["ns"] for s in doc["samples"] for c in s["calls"]),
-        peak_active_reads=peak,
+        peak_inflight=peaks.get("peak_inflight"),
+        peak_active_reads=peaks.get("peak_active_reads"),
+        async_calls=sum(s["sdk"].get("read_index_async_calls", 0) for s in doc["samples"]),
+        async_retired=sum(s["sdk"].get("read_index_async_retired", 0) for s in doc["samples"]),
         overlap_unproven=int(stalled),
+        sq_ring_batches=sum(s["native"].get("sq_ring_batches", 0) for s in doc["samples"]),
+        sq_ring_posts=sum(s["native"].get("sq_ring_posts", 0) for s in doc["samples"]),
+        sq_ring_refills=sum(s["native"].get("sq_ring_refills", 0) for s in doc["samples"]),
     )
-    return row, {}
+    return row, dict(windows=windows, index_before=doc.get("index_before"), index_after=doc.get("index_after"),
+                     settings=doc["settings"], pid=doc["pid"], executor=doc.get("executor"),
+                     builds=doc.get("builds", {}), profile_label=doc.get("profile_label"))
 
 
 def provenance(doc):
@@ -253,6 +275,14 @@ def collect(paths, score):
                 signature = provenance(doc)
                 require(arms.setdefault(arm, signature) == signature, "same-arm build or configuration drift")
                 row["arm_sha256"] = signature
+                if not runtime:
+                    cfg = dict(doc["shape"])
+                    del cfg["seed"]
+                    row.update(
+                        policy_sha256=digest((doc["builds"], doc["settings"], cfg)),
+                        started_ns=doc["start"], stopped_ns=doc["stop"],
+                        evidence_sha256=digest(doc),
+                    )
                 require(
                     stops.get(key, 0) < doc.get("start", 0) < doc.get("stop", 0),
                     "missing, overlapping or unordered ABBA legs",
@@ -263,6 +293,10 @@ def collect(paths, score):
             cases and (not variants or cases.keys() == variants[0].keys()), "incomplete or unmatched inputs"
         )
         variants.append(cases)
+    if score:
+        for key in variants[0]:
+            if key[0].startswith("sdk-"):
+                require(arms["A", key] != arms["B", key], "identical SDK configurations in both arms")
     return variants
 
 
@@ -283,7 +317,10 @@ def main():
         for i, cases in enumerate(variants):
             for key, (row, detail) in cases.items():
                 writer.writerow(dict(leg=i, case=key[0], **row))
-                if detail:
+                if "windows" in detail:
+                    for window in detail["windows"]:
+                        print(json.dumps(dict(leg=i, case=key[0], **window)), file=phases)
+                elif detail:
                     print(json.dumps(dict(leg=i, case=key[0], phases=detail)), file=phases)
     if a.score:
         with (a.out / "abba.csv").open("w") as f:
@@ -304,6 +341,11 @@ def main():
             for key in variants[0]:
                 rows = [v[key][0] for v in variants]
                 for field in (
+                    "read_release_us",
+                    "read_release_p99_us",
+                    "read_release_cpu_us",
+                    "read_release_GBps",
+                    "release_cpu_us",
                     "mean_us",
                     "wall_p99_us",
                     "process_cpu_ns",
@@ -316,7 +358,7 @@ def main():
                     "series_GBps",
                     "throughput",
                 ):
-                    if field not in rows[0]:
+                    if any(r.get(field) is None for r in rows):
                         continue
                     x, y, z, w = [r[field] for r in rows]
                     if min(x, w) > 0:

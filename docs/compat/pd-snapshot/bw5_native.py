@@ -275,7 +275,7 @@ def prepare(args, cfg):
     cpus = cpu_schedule(args, cfg)
     check(0 <= args.trial < 2**32, "invalid trial ID")
     check(1024 <= args.port <= 65536 - len(aliases) and 1 <= args.timeout <= 3600, "control port or timeout")
-    check(1 <= args.chain <= 256 and args.chain <= args.jfs <= 15000 and args.jfs <= args.jfc <= 65536,
+    check(1 <= args.chain <= 256 and args.chain <= args.jfs <= 15000 and args.jfs <= args.jfc <= 1048576,
           "chain or queue depth")
     check(args.jfs % args.chain == 0, "JFS must be a chain multiple to avoid perftest rounding")
     check(64 <= args.bytes <= 2**21 and 1 <= args.min_active <= 20, "unsupported payload or active count")
@@ -821,8 +821,10 @@ def validate(args, text, issuer):
     if matched:
         check(config.get("ds_contract") == "23" or (pt_version == 89 and "ds_contract" not in config),
               "unknown or missing DS readback contract")
+        order = int(config.get("order_type", "-1"))
+        check(order == 0 or (pt_version == 131 and order == 2), "unsupported DS SQ ordering")
         expected = dict(ds_jfs=1, max_sge=13, max_rsge=1, inline_bytes=0, err_timeout=0,
-                        order_type=0, outorder_comp=0, lock_free=0, multi_path=1, rnr_retry=7,
+                        order_type=order, outorder_comp=0, lock_free=0, multi_path=1, rnr_retry=7,
                         jfs=args.jfs, jfc=args.jfc, ctp=1)
         check(all(config.get(k) == str(v) for k, v in expected.items()),
               "DS send queue request was not honored")
