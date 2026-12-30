@@ -54,6 +54,8 @@ def _native():
         lib.hisparse_copy_device.argtypes = [ptr, ptr, ptr, size, ptr]
     if hasattr(lib, "hisparse_copy_registered"):
         lib.hisparse_copy_registered.argtypes = [ptr, ptr, size, ptr]
+    if hasattr(lib, "hisparse_write_pinned"):
+        lib.hisparse_write_pinned.argtypes = [ptr, ptr, ptr, size, ptr]
     if hasattr(lib, "hisparse_copy_pinned"):
         lib.hisparse_copy_pinned.argtypes = [ptr, ptr, ptr, size, ptr]
     if hasattr(lib, "hisparse_map_host") and hasattr(lib, "hisparse_unmap_host"):

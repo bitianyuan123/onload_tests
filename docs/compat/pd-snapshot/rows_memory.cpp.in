@@ -113,18 +113,49 @@ struct SharedArena {
         throw std::runtime_error("all shared windows in use");
     }
 
+    struct Sample {
+        std::array<int64_t, 6> stats{};
+        std::array<uint64_t, 3> index{};
+    };
+
+    static Sample &Last()
+    {
+        static thread_local Sample result;
+        return result;
+    }
+
     void Read(const native_rows::Plan &plan, object_cache::native_read::Window &window)
     {
-        if (PyGILState_Check() || !plan.size || plan.size > pitch || plan.c4Planes) {
+        if (PyGILState_Check() || !plan.size || plan.size > pitch || plan.c4Planes ||
+            !native_rows::ValidReadPlan(plan, UINT8_MAX)) {
             throw std::invalid_argument("expected an unlocked linear batch fitting a shared window");
         }
+        auto &sample = Last();
+        sample = {};
         auto begin = Clock::now();
         auto slot = Acquire();
         auto &slices = slot->slices;
         slices.clear();
         slices.reserve(plan.KeyCount());
-        for (size_t i = 0; i < plan.KeyCount(); ++i) {
-            slices.push_back(objects.at(plan.Key(i)));
+        if (plan.parents.empty()) {
+            for (size_t i = 0; i < plan.KeyCount(); ++i) {
+                slices.push_back(objects.at(plan.Key(i)));
+            }
+        } else {
+            size_t hits = 0, identities = 0;
+            std::lock_guard<std::mutex> lock(gate);
+#ifdef BW23_PARENT_SLOTS
+            auto grants = binding.Resolve(objects, plan.parents, hits, &identities);
+#else
+            auto grants = binding.Resolve(objects, plan.parents, hits);
+#endif
+            if (grants.size() != plan.KeyCount()) {
+                throw std::runtime_error("missing shared binding");
+            }
+            for (auto *grant : grants) {
+                slices.push_back(*grant);
+            }
+            sample.index = { grants.size(), hits, identities };
         }
         window.sizes.assign(slices.size(), 0);
         auto middle = Clock::now();
@@ -148,9 +179,8 @@ struct SharedArena {
         window.base = reinterpret_cast<uintptr_t>(dest);
         window.length = length;
         auto ns = [](auto t) { return std::chrono::duration_cast<std::chrono::nanoseconds>(t).count(); };
-        std::lock_guard<std::mutex> lock(gate);
-        stats = {ns(middle - begin), ns(end - middle), static_cast<int64_t>(slices.size()),
-                 static_cast<int64_t>(plan.ranges.size()), static_cast<int64_t>(offset), plan.rowSortStride};
+        sample.stats = {ns(middle - begin), ns(end - middle), static_cast<int64_t>(slices.size()),
+                        static_cast<int64_t>(plan.ranges.size()), static_cast<int64_t>(offset), plan.rowSortStride};
     }
     std::mutex gate;
     const size_t capacity, pitch, length;
@@ -158,8 +188,8 @@ struct SharedArena {
     uint8_t *source, *dest;
     bool frozen = false;
     std::unordered_map<std::string, Slice> objects;
+    native_rows::BindingIndex<decltype(objects)> binding;
     std::vector<std::shared_ptr<Slot>> slots;
-    std::array<int64_t, 6> stats{};
 };
 #endif
 struct ObjectClientImpl {
@@ -267,8 +297,11 @@ PYBIND11_MODULE(rows_memory, mod) {
         })
         .def("ShmStats", [](ObjectClientImpl &self) {
             if (!self.shared) throw std::runtime_error("no shared arena");
-            std::lock_guard<std::mutex> lock(self.shared->gate);
-            return self.shared->stats;
+            return SharedArena::Last().stats;
+        })
+        .def("ShmIndexStats", [](ObjectClientImpl &self) {
+            if (!self.shared) throw std::runtime_error("no shared arena");
+            return SharedArena::Last().index;
         })
 #endif
         .def("Save", [](ObjectClientImpl &self, const std::string &key,

@@ -81,6 +81,19 @@ def fixture():
 
 
 class Cost(unittest.TestCase):
+    def test_pinned_team_env(self):
+        args = SimpleNamespace(action="env", path="u0", mode="client", role="D", geometry="q2",
+                               poll_cpus="0,1", issue_cpus="2,3,4,5", pipeline_teams=2, diag=False)
+        cmd = command(args, {"CFG_RAW": "test.json"})
+        self.assertEqual(cmd[cmd.index("--pipeline-teams") + 1], "2")
+        self.assertEqual(cmd[cmd.index("--issue-cpus") + 1], args.issue_cpus)
+        args.role = "A"
+        with self.assertRaisesRegex(ValueError, "pinned issuer"):
+            command(args, {"CFG_RAW": "test.json"})
+        args.role, args.geometry = "D", "base"
+        with self.assertRaisesRegex(ValueError, "pinned issuer"):
+            command(args, {"CFG_RAW": "test.json"})
+
     def test_client_and_proxy_same_clock(self):
         for mode in ("client", "worker"):
             x, log = diagnostic(mode)

@@ -164,3 +164,92 @@ class SealTests(TestCase):
         self.assertEqual(refs[0].op_id, "tiny")
         self.assertEqual(self.tx.stats()["seal_inline"], 1)
         self.assertFalse(self.store.window_used)
+
+    def test_batch_window_and_depth_are_charged_per_page(self):
+        refs = []
+        self.queue.batch = 16
+        updates = [(self.tail(name), name, refs.append) for name in ("one", "two", "three")]
+        self.queue.submit_many(updates)
+        self.queue.close()
+        self.assertCountEqual([r.op_id for r in refs], ["one", "two", "three"])
+        stats = self.tx.stats()
+        self.assertEqual((stats["seal_peak"], stats["seal_groups"], stats["seal_submitted"]), (2, 2, 3))
+        self.assertEqual((self.queue.pending, self.queue.held, self.store.window_used), (0, 0, 0))
+
+    def test_partial_batch_replays_the_original_leases_only(self):
+        self.queue.batch = 2
+        refs, issued, retried = [], [], []
+        commit = self.writer.commit
+
+        def uncertain(leases):
+            issued.extend(leases)
+            raise TimeoutError("lost group response")
+
+        def retry(lease):
+            retried.append(lease)
+            return commit(lease)
+
+        with (patch.object(self.writer, "commit_decode_batch", uncertain, create=True),
+              patch.object(self.writer, "commit", retry)):
+            self.queue.submit_many([(self.tail(name), name, refs.append) for name in ("a", "b")])
+            self.queue.close()
+        self.assertEqual(issued, retried)
+        self.assertEqual([r.op_id for r in refs], ["a", "b"])
+        self.assertEqual(self.tx.stats()["seal_batch_recoveries"], 1)
+        self.assertFalse(self.store.window_used)
+
+    def test_invalid_receipt_order_poison_before_any_install(self):
+        self.queue.batch = 2
+        refs = []
+
+        def reversed_group(leases):
+            return [self.writer.commit(w) for w in reversed(leases)]
+
+        with patch.object(self.writer, "commit_decode_batch", reversed_group, create=True):
+            self.queue.submit_many([(self.tail(name), name, refs.append) for name in ("a", "b")])
+            with self.assertRaisesRegex(RuntimeError, "seal failed"):
+                self.queue.close()
+        self.assertFalse(refs)
+        self.assertFalse(self.store.window_used)
+
+    def test_partial_reservation_failure_releases_all_pages(self):
+        self.queue.batch = 2
+        self.queue.borrow = False
+        begin = self.writer.begin_write
+
+        def reserve(op, size):
+            if op == "b":
+                raise BufferError
+            return begin(op, size)
+
+        with (patch.object(self.writer, "begin_write", reserve), self.assertRaises(BufferError)):
+            self.queue.submit_many([(self.tail(name), name, self.fail) for name in ("a", "b")])
+        self.assertFalse(self.store.window_used)
+        self.assertFalse(self.queue.pending)
+
+    def test_cross_scope_group_commit_with_real_sdk(self):
+        from hisparse_onload.testing import ConfirmedKVFixture, load_test_sdk
+
+        if not hasattr(self.writer, "commit_decode_batch"):
+            self.skipTest("requires grouped sealed writes")
+        store = load_test_sdk().HiSparseStore(ConfirmedKVFixture(), 512, profile=True, integrity_mode="standard")
+        owners = [store.private_request() for _ in range(2)]
+        for owner in owners:
+            self.addCleanup(owner.close)
+        with patch.dict(os.environ, HISPARSE_PRIVATE_TAIL_BYTES="32"):
+            tx = PageTransfer(store, profile=True)
+        updates, refs = [], []
+        for i, owner in enumerate(owners):
+            with patch.object(self, "tx", tx.for_store(owner.store)):
+                updates.append((self.tail(str(i)), str(i), refs.append))
+        self.queue.batch = 2
+        self.queue.submit_many(updates)
+        self.queue.drain_store(owners[1].store)
+        self.queue.close()
+        self.assertEqual(tx.stats()["seal_batch_pages"], 2)
+        self.assertEqual(store.profile_snapshot()["write_decode_batch_calls"], 1)
+        self.assertEqual([r.op_id for r in refs], ["0", "1"])
+        for ref, owner in zip(refs, owners):
+            with owner.store.acquire_read(ref) as lease:
+                self.assertEqual(bytes(lease.view), b"abcd")
+        self.assertFalse(store.window_used)

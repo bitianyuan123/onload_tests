@@ -28,7 +28,12 @@ def build(ds, directory, includes, *, shm=False):
                                             "        (void)py::class_<ReadOnlyMemoryViewBuffer"))
     cpp = cpp.replace("// METHODS", section('        .def("ReadNativeIntervals"', '        .def("PrepareNativeReads"'))
     path = Path(directory) / "rows_memory.cpp"
-    path.write_text(("#define BW21_SHM 1\n" if shm else "") + cpp)
+    if shm:
+        header = (ds / "src/datasystem/common/object_cache/native_row_plan.h").read_text()
+        if "ParentSlotsEnabled()" in header:
+            cpp = "#define BW23_PARENT_SLOTS 1\n" + cpp
+        cpp = "#define BW21_SHM 1\n" + cpp
+    path.write_text(cpp)
     run([os.getenv("CXX", "g++"), "-std=c++17", "-O1", "-g0", "-fPIC", "-shared",
          "-I" + sysconfig.get_paths()["include"], "-I" + str(includes), "-I" + str(ds / "src"),
          str(path), "-o", str(path.with_suffix(".so"))], check=True)

@@ -74,6 +74,18 @@ extern "C" int hisparse_copy_pinned(const void *source, void *destination,
     return hisparse_copy_device(src_device, destination, static_cast<const ByteSpan *>(plan_device), count, stream);
 }
 
+extern "C" int hisparse_write_pinned(void *destination, const void *source,
+                                     const ByteSpan *plan, std::size_t count, cudaStream_t stream)
+{
+    if (!count) return cudaSuccess;
+    void *target = nullptr, *spans = nullptr;
+    int status = pinned_alias(destination, &target);
+    if (status) return status;
+    status = pinned_alias(plan, &spans);
+    if (status) return status;
+    return hisparse_copy_device(source, target, static_cast<const ByteSpan *>(spans), count, stream);
+}
+
 extern "C" int hisparse_copy_registered(void *destination, const ByteSpan *plan,
                                         std::size_t count, cudaStream_t stream)
 {

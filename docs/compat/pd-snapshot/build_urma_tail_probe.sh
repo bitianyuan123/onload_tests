@@ -455,6 +455,10 @@ path.write_text(source.replace(marker, "    extern void sparse_place_buffer(void
                                "    sparse_place_buffer(ctx->local_buf[0], ctx->buf_len);\n" + marker))
 PYHOOK
 sha256sum "$resources"
+"${HOSTCC:-cc}" "${opts[@]}" "${inc[@]}" -I"$out" -pthread -ffunction-sections -fdata-sections \
+    "$here/test_bw23_system_jfs.c" "$pt/perftest_parameters.c" "$u/common/ub_util.c" "${log_src[@]}" \
+    -Wl,--gc-sections,--wrap=perftest_parse_args -lm -o "$out/bw23_jfs_test"
+"$out/bw23_jfs_test"
 for probe in urma_tail_probe urma_sparse_probe; do
     source_file="$pt/perftest_resources.c"
     if [[ "$probe" == urma_sparse_probe ]]; then

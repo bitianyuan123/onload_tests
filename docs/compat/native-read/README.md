@@ -1,8 +1,10 @@
 # NR 基线的版本、证据与复现方法
 
-**BW22 当前任务**　[停止 BW18.1 与 SDK 验收](bw22-field.md) · [迭代与归档](bw22-iteration.md) · [电站 Runtime 和最终对比](bw22-electric.md) · [光站多设备和大工作集](bw22-optical.md)
+**BW23 当前任务**　[设计、BW22 证据与本机结果](bw23-design.md) · [共同准备与迭代](bw23-field.md) · [电站](bw23-electric.md) · [光站](bw23-optical.md) · [裸读与系统观测](bw23-system.md)
 
-以下版本保留用于追溯。现场按 BW22 给出的章节复用工具，无需顺序重跑旧任务。
+**BW22 历史基线**　[停止 BW18.1 与 SDK 验收](bw22-field.md) · [迭代与归档](bw22-iteration.md) · [电站 Runtime 和最终对比](bw22-electric.md) · [光站多设备和大工作集](bw22-optical.md)
+
+以下版本保留用于追溯。现场按 BW23 给出的章节复用工具，无需顺序重跑旧任务。
 
 **BW21 CPU 优化**　[源码对照与分段结果](bw21-software.md) · [版本和复验](bw21-verification.md) · [电站和光站接续任务](bw21-field.md)
 

@@ -46,6 +46,22 @@ class SingleBatch(unittest.TestCase):
             values = config(parameters(role=role, mode=mode, issue_cpus=None), DEV)
             self.assertNotIn("DS_NATIVE_READ_PIPELINE_CPUS", values)
 
+    @patch("os.sched_getaffinity", return_value=set(range(64)))
+    def test_pinned_concurrent_readers(self, _):
+        cores = ",".join(map(str, range(4, 20)))
+        opts = dict(pipeline_teams=2, issue_cpus=cores)
+        self.assertEqual(config(parameters(), DEV)["DS_NATIVE_READ_PIPELINE_TEAMS"], 1)
+        for mode, role in (("client", "D"), ("worker", "A")):
+            result = config(parameters(**opts, mode=mode, role=role), DEV)
+            self.assertEqual(result["DS_NATIVE_READ_PIPELINE_TEAMS"], 2)
+            self.assertEqual(result["DS_NATIVE_READ_PIPELINE_CPUS"], cores)
+        for bad in (dict(pipeline_teams=0), dict(pipeline_teams=5), dict(pipeline_teams=9),
+                    dict(role="A"), dict(policy="independent"), dict(issue_cpus="4,5,6,7,8,9,10,11"),
+                    dict(issue_cpus=cores.replace(",19", ",4")), dict(issue_cpus=cores.replace(",19", ",2")),
+                    dict(issue_cpus=cores.replace(",19", ",64"))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config(parameters(**(opts | bad)), DEV)
+
     def test_replay_pairs(self):
         args = settings(requests=1, rows=4096, pages=2048, schedule="batches", seed=2026,
                         plan_rows=8192, layout="interleaved", submitters=1, burst=1, verify_compact=True)

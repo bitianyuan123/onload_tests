@@ -1,6 +1,8 @@
 """Single D process, one 64x656 native row index, real P/D claims, no GPU or H2D."""
 
+from concurrent.futures import ThreadPoolExecutor
 import argparse
+import bw23_windows
 import csv
 import json
 import os
@@ -8,7 +10,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from math import ceil
 from pathlib import Path
-from time import perf_counter_ns as now
+from time import perf_counter_ns as now, time_ns
 from time import process_time_ns as cpu
 from uuid import uuid4
 
@@ -132,11 +134,11 @@ def window_signatures(shape):
     return digest.hexdigest(), signatures
 
 
-def verify(lease, pairs, tags):
+def verify(lease, pairs, tags, *, expected_pages=None):
     n = len(tags)
     spans = np.frombuffer(lease.spans, dtype=np.int64).reshape(-1, 3)
     require(
-        lease.indexed_pages == lease.indexed_count == n
+        lease.indexed_pages == (n if expected_pages is None else expected_pages) and lease.indexed_count == n
         and lease.copied == len(lease.view) == n * WIDTH
         and len(spans) == n
         and np.all(spans[:, 2] == WIDTH)
@@ -153,12 +155,17 @@ def verify(lease, pairs, tags):
     require(verified, "wrong linear row bytes")
 
 
-def sample(d, index, shape, pairs, tags):
+def sample(d, index, shape, pairs, tags, pool=None, workers=1):
     native, profile = d.native_read_stats(), d.profile_snapshot()
     calls = []
     capacity = shape.rows + 64
     tables = [{0: index}]
-    for start in range(0, shape.rows, shape.chunk):
+    waves = []
+    if pool is not None:
+        calls, waves = bw23_windows.waves(
+            d, tables, LAYOUT, [capacity * WIDTH], capacity, pairs, tags, shape.chunk, pool, workers, verify
+        )
+    for start in range(0, 0 if waves else shape.rows, shape.chunk):
         part = pairs[start : start + shape.chunk]
         c = cpu()
         begin = now()
@@ -189,6 +196,7 @@ def sample(d, index, shape, pairs, tags):
     stats = delta(native, final)
     return {
         "calls": calls,
+        "waves": waves,
         "native": {k: v for k, v in stats.items() if v},
         "sdk": {k: v for k, v in sdk.items() if k.startswith("read_index_")},
     }
@@ -197,11 +205,27 @@ def sample(d, index, shape, pairs, tags):
 def check_sample(s, shape, settings):
     n, sdk = s["native"], s["sdk"]
     k = len(shape.slices)
+    waves = s.get("waves", [])
+    workers = settings.get("WAVE", 1)
+    if workers > 1:
+        require(len(waves) == ceil(k / workers), "incomplete concurrent window ledger")
+        index = 0
+        for w in waves:
+            jobs = w["jobs"]
+            require(0 < w["ns"] and w["cpu_ns"] >= 0 and w["release_ns"] > 0
+                    and len(jobs) == w["count"] == min(workers, k - index)
+                    and all(0 <= a < b <= w["ns"] and b-a == s["calls"][index+j]["ns"]
+                            for j, (a, b) in enumerate(jobs))
+                    and w["peak"] == max(sum(c <= a < d for c, d in jobs) for a, _ in jobs),
+                    "invalid concurrent timings")
+            index += w["count"]
+    else:
+        require(not waves, "unexpected concurrent timings")
     require(
         [v["rows"] for v in s["calls"]] == shape.slices
         and all(
             set(v) == {"ns", "cpu_ns", "verify_ns", "release_ns", "rows"}
-            and all(type(t) is int and t > 0 for t in v.values())
+            and all(type(t) is int and (t > 0 or (waves and key == "release_ns" and t == 0)) for key, t in v.items())
             for v in s["calls"]
         ),
         "invalid READ sample",
@@ -230,12 +254,16 @@ def check_sample(s, shape, settings):
         and n.get("linear_plan_batches", 0) == settings["LINEAR_PLAN"] * k,
         "wrong row plan or physical lookup",
     )
+    if settings.get("FUSED_ACQUIRE"):
+        require(sdk.get("read_index_fused_calls") == k, "fused acquire declined")
     shards = [min(settings["PLAN_THREADS"], count // 1024) for count in shape.slices]
     active = [s for s in shards if s >= 2]
-    require(
-        n.get("parallel_plan_batches", 0) == len(active) and n.get("parallel_plan_shards", 0) == sum(active),
-        "unexpected parallel planning",
-    )
+    planned, shards = n.get("parallel_plan_batches", 0), n.get("parallel_plan_shards", 0)
+    if workers == 1:
+        require(planned == len(active) and shards == sum(active), "unexpected parallel planning")
+    else:
+        require(0 <= planned <= len(active) and 2 * planned <= shards <= sum(sorted(active, reverse=True)[:planned]),
+                "invalid concurrent planner counters")
     require(
         0 < sdk["read_index_plan_ns"] + sdk["read_index_native_ns"] <= sum(c["ns"] for c in s["calls"]),
         "bad SDK timing",
@@ -257,6 +285,8 @@ def run_stores(p, d, shape, journal, settings):
     index = d.new_row_index(64)
     trace = sha256()
     samples = []
+    workers = settings.get("WAVE", 1)
+    pool = ThreadPoolExecutor(workers, thread_name_prefix="hs-read") if workers > 1 else None
     try:
         for rank, (reader, refs, _) in enumerate(sources):
             base = 1 + rank * (shape.context // 64 + 2)
@@ -264,16 +294,28 @@ def run_stores(p, d, shape, journal, settings):
             for i, ref in enumerate(refs):
                 require(index.set(base + i, reader, ref, (1 << 64) - 1), "unindexed history page")
         built, size = now(), index.storage_bytes
+        diagnostic = float(os.getenv("BW23_DIAG_SECONDS", "0"))
+        require(0 <= diagnostic <= 120 and (not diagnostic or os.getenv("BW23_WINDOW_DIR")),
+                "diagnostic loop requires a separate window directory")
         for step in range(-WARMUP, shape.windows):
             if not step:
+                start_marker = bw23_windows.mark()
+                if diagnostic:
+                    deadline = now() + diagnostic * 1e9
+                    turn = 0
+                    while now() < deadline:
+                        x, y = window(shape, turn)
+                        check_sample(sample(d, index, shape, x, y, pool, workers), shape, settings)
+                        turn += 1
                 timed = now()
             pairs, tags = window(shape, step)
-            result = sample(d, index, shape, pairs, tags)
+            result = sample(d, index, shape, pairs, tags, pool, workers)
             check_sample(result, shape, settings)
             if step >= 0:
                 trace.update(pairs)
                 samples.append(result)
         end = now()
+        bw23_windows.mark(start_marker)
         state = d.native_read_stats()
         check_issuer(state, settings["WR_BUDGET"], settings["SUBMITTERS"], settings["RAIL_PARALLEL"], True)
         require(
@@ -283,10 +325,15 @@ def run_stores(p, d, shape, journal, settings):
             "wrong issuer geometry",
         )
     finally:
+        if pool is not None:
+            pool.shutdown()
         index.clear()
         retire(p, d, sources)
     return {
         "schema": "bw20-linear-656",
+        "session_peaks": {k:v for k,v in state.items() if k.startswith("peak_")},
+        "diag_seconds": diagnostic,
+        "observed": bool(os.getenv("BW23_WINDOW_DIR")),
         "shape": asdict(shape),
         "settings": settings,
         "samples": samples,
@@ -316,7 +363,7 @@ def audit(data, shape):
     for step, s in enumerate(samples):
         trace.update(window(shape, step)[0])
         check_sample(s, shape, settings)
-        durations.append(sum(c["ns"] for c in s["calls"]))
+        durations.append(sum(c["ns"] for c in (s.get("waves") or s["calls"])))
     require(
         trace.hexdigest() == data["trace"] and data["series_ns"] >= sum(durations),
         "invalid replay trace or clock",
@@ -342,16 +389,20 @@ def audit(data, shape):
         series_GBps=total / data["series_ns"],
         plan_us=us("plan"),
         native_us=us("native"),
-        cpu_us=sum(c["cpu_ns"] for s in samples for c in s["calls"]) / shape.windows / 1000,
+        cpu_us=sum(c["cpu_ns"] for s in samples for c in (s.get("waves") or s["calls"])) / shape.windows / 1000,
         wr=native("wrs"),
         posts=native("posts"),
+        wave=settings.get("WAVE", 1),
+        max_overlap=max((w["peak"] for s in samples for w in s.get("waves", [])), default=1),
+        concurrent_physical=native("physical_index_concurrent_batches"),
+        identity_hits=native("physical_index_identity_hits"),
         physical_keys=native("physical_index_keys"),
         physical_hits=native("physical_index_hits"),
         linear_plans=native("linear_plan_batches"),
         parallel_batches=native("parallel_plan_batches"),
         rail_B=[native(f"rail_{r}_bytes") for r in range(settings["rails"])],
         verify_us=sum(c["verify_ns"] for s in samples for c in s["calls"]) / shape.windows / 1000,
-        release_us=sum(c["release_ns"] for s in samples for c in s["calls"]) / shape.windows / 1000,
+        release_us=sum(c["release_ns"] for s in samples for c in (s.get("waves") or s["calls"])) / shape.windows / 1000,
         parallel_shards=native("parallel_plan_shards"),
         trace=data["trace"],
     )
@@ -381,7 +432,10 @@ def measure(cfg, path, shape, settings):
         journal("namespace", cfg["namespace"])
         p = open_store(dict(cfg, native_read_prebind="lazy"))
         d = open_store(cfg)
+        from bw20_runtime import builds
+        start = time_ns()
         data = run_stores(p, d, shape, journal, settings)
+        data.update(builds=builds(("DS_B089","ONLOAD")),start=start,stop=time_ns())
     secret.unlink()
     with path.open("x") as fp:
         json.dump(data, fp, allow_nan=False, default=scalar_json)
@@ -423,9 +477,19 @@ def main():
         settings = {
             k: int(os.getenv("DS_NATIVE_READ_" + k, "1" if k == "PLAN_THREADS" else "0")) for k in POLICY
         }
+        for key in ("QUEUE_STATS", "SCOPE", "ISSUER_LIMIT"):
+            settings[key] = int(os.getenv("DS_NATIVE_READ_"+key, "0"))
+        settings["POLL_STATS"] = int(os.getenv("DS_URMA_POLL_STATS","0"))
+        settings["PIPELINE_TEAMS"] = int(os.getenv("DS_NATIVE_READ_PIPELINE_TEAMS","1"))
+        settings["PAIR_SNAPSHOT"] = int(os.getenv("DS_NATIVE_READ_PAIR_SNAPSHOT","0"))
+        settings["FUSED_ACQUIRE"] = int(os.getenv("DS_NATIVE_READ_FUSED_ACQUIRE","0"))
+        settings["WAVE"] = int(os.getenv("BW23_WAVE", "1"))
+        settings["PARENT_SLOTS"] = int(os.getenv("DS_NATIVE_READ_PARENT_SLOTS", "0"))
         settings["rails"] = int(os.environ["BW12_ROUTES"])
         require(
-            all(settings[k] == 1 for k in ("COMPACT_PLAN", "FAST_ROWS", "DENSE_PLAN", "CONCURRENCY"))
+            all(settings[k] == 1 for k in ("COMPACT_PLAN", "FAST_ROWS", "DENSE_PLAN"))
+            and 1 <= settings["WAVE"] <= settings["CONCURRENCY"] <= 8
+            and cfg["window_bytes"] >= WIDTH * max(min(s.rows, s.chunk * settings["WAVE"]) for s in shapes)
             and 1 <= settings["rails"] <= 4
             and 1 <= settings["PLAN_THREADS"] <= 8,
             "source BW20 D policy first",

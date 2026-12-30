@@ -37,6 +37,9 @@ def load_pair(a, b):
     if args.tool == "sparse":
         check(all(x["actual_priority"] == y["actual_priority"] for x, y in zip(left["results"], right["results"])),
               "priority mismatch across endpoints")
+        if getattr(args, "ds_jfs", False):
+            check(all(x.get("resources") == y.get("resources") for x, y in zip(left["results"], right["results"])),
+                  "different perftest frontends or DS queue readbacks")
         check((left if left["issuer"] else right)["aggregate"]["all_active_fraction"] > 0, "no overlap")
     return left if left["issuer"] else right
 

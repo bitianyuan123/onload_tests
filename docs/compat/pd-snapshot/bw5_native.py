@@ -84,7 +84,7 @@ def arguments(argv=None):
     p.add_argument("--perf", choices=("off", "stat", "record", "cache", "spe"), default="off")
     p.add_argument("--jfs-sge", type=int, choices=range(1,14), help="single-destination READ, vary JFS allocation only")
     p.add_argument("--jfr", type=int, help="shared receive depth for a CTP READ control")
-    p.add_argument("--ds-jfs", action="store_true", help="B089 only, match the DataSystem RM send queue request")
+    p.add_argument("--ds-jfs", action="store_true", help="match the DataSystem RM send queue request (B089 or B131 perftest)")
     p.add_argument("--reuse", action="store_true")
     p.add_argument("--pattern", choices=("sorted", "input", "strided", "packed"), default="sorted")
     for key, default in (("rows", 8192), ("bytes", 584), ("requests", 1), ("pages", 2048),
@@ -298,7 +298,7 @@ def prepare(args, cfg):
         check(args.tool == "sparse" and args.op == "read" and args.route == "ctp"
               and args.pattern == "sorted" and args.group == 1 and args.priority is not None
               and not (args.split or args.lock_free or args.exclusive or args.stream or args.gap)
-              and len(aliases) == 1, "B089 DS JFS requires a single stock indexed CTP READ")
+              and len(aliases) == 1, "DS JFS requires a single indexed CTP READ path")
     check_banks(args)
     if pages17.enabled(args):
         pages17.validate(args, args.rows, args.source_slots, args.bytes)
@@ -818,11 +818,17 @@ def validate(args, text, issuer):
     pt_version = int(config.get("pt_version", 89))
     check(pt_version in (89,131), "unrecognized resource front-end")
     matched = getattr(args, "ds_jfs", False)
-    check(not matched or (pt_version == 89 and config.get("ds_jfs") == "1"
-          and int(config["max_sge"]) == 13), "DS send queue request was not honored")
+    if matched:
+        check(config.get("ds_contract") == "23" or (pt_version == 89 and "ds_contract" not in config),
+              "unknown or missing DS readback contract")
+        expected = dict(ds_jfs=1, max_sge=13, max_rsge=1, inline_bytes=0, err_timeout=0,
+                        order_type=0, outorder_comp=0, lock_free=0, multi_path=1, rnr_retry=7,
+                        jfs=args.jfs, jfc=args.jfc, ctp=1)
+        check(all(config.get(k) == str(v) for k, v in expected.items()),
+              "DS send queue request was not honored")
     check(int(config.get("ds_jfs",0)) == int(matched), "unexpected DS send mode")
     check(int(config["ctp"]) == (args.route != "rtp")
-          and int(config["multi_path"]) == (pt_version == 89 and (matched or bond_mode(args) != "none"))
+          and int(config["multi_path"]) == (matched or (pt_version == 89 and bond_mode(args) != "none"))
           and config["level"] == bond_level(args) and config["bond_mode"] == bond_mode(args),
           "actual transport differs from requested route")
     check(int(config["jfs"]) >= args.jfs and int(config["jfc"]) >= args.jfc
@@ -837,6 +843,9 @@ def validate(args, text, issuer):
         resources = {k:int(config[k]) for k in ("jfs","jfc","max_sge","max_rsge","jfr","share_jfr",
                      "priority","multi_path","lock_free","inline_bytes","order_type","outorder_comp","err_timeout","rnr_retry")}
     if matched:
+        if "ds_contract" in config:
+            resources = {k: int(config[k]) for k in (*expected, "priority", "ds_contract")}
+            resources["pt_version"] = pt_version
         tags = [l for l in lines if l.startswith("SPARSE_DS_ORDER ")]
         check(len(tags) == 1 and re.fullmatch(r"SPARSE_DS_ORDER [0-9a-f]{16}", tags[0]), "missing DS ordinal tag")
     results = [json.loads(l.partition(" ")[2]) for l in lines if l.startswith("SPARSE_RESULT ")]

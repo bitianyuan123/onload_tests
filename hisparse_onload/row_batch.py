@@ -108,6 +108,80 @@ def _stripe(rows, chunk, width):
     return ordered, ((blocks + windows - 1)//windows) * width
 
 
+def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, pending):
+    # Only the SDK runs on the readers. CUDA submission and all retirement stay on the worker.
+    bounds = [t.numel() * t.element_size() if ops._tensor(t) and t.is_contiguous() else len(ops._bytes(t, True))
+              for t, _ in targets]
+    dst = targets[0][1]
+    capacity = ((min(bounds) + dst.page_bytes - 1) // dst.page_bytes) * dst.page_rows
+    ready = []
+    parts = iter(rows[i:i + chunk] for i in range(0, len(rows), chunk))
+    reserve = min(depth, getattr(tx, "index_workers", depth))
+    clock = perf_counter_ns if tx.profile else None
+
+    def read(part, stamp):
+        begin = clock() if clock else 0
+        slots = _plan_slots(tx, part, True)
+        tails = []
+        held = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tails)
+        return held, slots, tails, begin - stamp, (clock() - begin if clock else 0)
+
+    def discard(future):
+        if not future.cancel():
+            lease = future.result()[0]
+            if lease is not None:
+                tx._release_read(lease)
+
+    def fill():
+        while len(ready) < reserve and len(ready) + len(pending) < depth:
+            part = next(parts, None)
+            if part is None:
+                break
+            ready.append((part, tx.index_readers.submit(read, part, clock() if clock else 0)))
+
+    try:
+        fill()
+        while ready:
+            part, future = ready[0]
+            start = clock() if clock else 0
+            result = future.result()
+            lease, slots, tails, delay, active = result
+            wait = clock() - start if clock else 0
+            if clock:
+                with tx._lock:
+                    tx._counts.update(read_row_prefetch_calls=1, read_row_prefetch_queue_ns=delay,
+                                      read_row_prefetch_active_ns=active, read_row_prefetch_wait_ns=wait,
+                                      read_row_prefetch_declines=int(lease is None))
+            ready.pop(0)
+            if lease is None:
+                # No bytes have been issued for this part. Return unused credits before retry.
+                with ExitStack() as drain:
+                    for _, extra in ready:
+                        drain.callback(discard, extra)
+                    retry, ready = ready, []
+                while pending:
+                    finish(pending.pop(0))
+                return (submit(part) and all(submit(p) for p, _ in retry) and all(submit(p) for p in parts))
+            if not submit(part, (lease, slots, tails, bounds, wait)):
+                raise RuntimeError("indexed read declined after acquisition")
+            if len(ready) + len(pending) >= depth:
+                finish(pending.pop(0))
+            fill()
+        return True
+    finally:
+        with ExitStack() as drain:
+            for _, future in ready:
+                drain.callback(discard, future)
+
+
+def _plan_slots(tx, rows, attempted):
+    if (attempted and rows.shape[1] == 2 and getattr(tx, "indexed_pairs", False) is True
+            and rows.dtype in (np.int32, np.int64) and rows.flags.c_contiguous and rows.flags.aligned
+            and rows.strides == (2 * rows.itemsize, rows.itemsize)):
+        return rows
+    return _slots(rows)
+
+
 def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
     capacity = min(t.numel() * t.element_size() if ops._tensor(t) else len(ops._bytes(t, True))
                    for t, _ in targets)
@@ -133,13 +207,16 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
             with tx._lock:
                 tx._counts["read_row_window_wait_release_ns"] += elapsed
 
-    def submit(part):
+    def submit(part, prepared=None):
         nonlocal issued
         if len(pending) == depth:
             finish(pending.pop(0))
         job = ExitStack()
         pending.append(job)
-        if _gather(tx, part, targets, lookup, stream, layout, indexes, pending=job):
+        if prepared is not None:
+            from functools import partial
+            job.push(partial(_release, tx, prepared[0]))
+        if _gather(tx, part, targets, lookup, stream, layout, indexes, pending=job, prepared=prepared):
             issued += 1
             return True
         pending.pop().close()
@@ -151,6 +228,10 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
         return False
 
     try:
+        if (getattr(tx, "index_readers", None) is not None and depth > 1
+                and len(rows) > chunk * (tx.index_min_windows - 1) and tx.native_index
+                and len(indexes) == len(targets) and all(t == dst for _, t in targets)):
+            return _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, pending)
         return all(submit(rows[i:i + chunk]) for i in range(0, len(rows), chunk))
     finally:
         with ExitStack() as drain:
@@ -198,28 +279,31 @@ def _release(tx, lease, kind, error, trace):
         tx._release_read(lease)
 
 
-def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None):
+def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None, prepared=None):
     clock = perf_counter_ns if tx.profile else None
     start = clock() if clock else 0
     if not targets or len(rows) > 10000 or any(t != targets[0][1] for _, t in targets):
         return _decline(tx, "shape")
     dst = targets[0][1]
-    bounds = [t.numel() * t.element_size() if ops._tensor(t) and t.is_contiguous() else len(ops._bytes(t, True))
-              for t, _ in targets]
-    capacity = ((min(bounds) + dst.page_bytes - 1) // dst.page_bytes) * dst.page_rows
-    rows = np.asarray(rows)
-    if rows.ndim != 2 or rows.shape[1] not in (2, 3) or rows.dtype.kind != "i":
-        raise ValueError("expected signed row addresses")
-    attempted = tx.native_index and indexes is not None and len(indexes) == len(targets)
-    pairs = (attempted and rows.shape[1] == 2 and getattr(tx, "indexed_pairs", False) is True
-             and rows.dtype in (np.int32, np.int64) and rows.flags.c_contiguous and rows.flags.aligned
-             and rows.strides == (2 * rows.itemsize, rows.itemsize))
-    slots = rows if pairs else _slots(rows)
-    lease = None
-    tail_reads = []
-    if attempted:
-        selected = resolved = clock() if clock else 0
-        lease = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_reads)
+    if prepared is not None:
+        lease, slots, tail_reads, bounds, waited = prepared
+        start -= waited
+        selected = resolved = start
+    else:
+        bounds = [t.numel() * t.element_size() if ops._tensor(t) and t.is_contiguous() else len(ops._bytes(t, True))
+                  for t, _ in targets]
+        capacity = ((min(bounds) + dst.page_bytes - 1) // dst.page_bytes) * dst.page_rows
+        rows = np.asarray(rows)
+        if rows.ndim != 2 or rows.shape[1] not in (2, 3) or rows.dtype.kind != "i":
+            raise ValueError("expected signed row addresses")
+        attempted = tx.native_index and indexes is not None and len(indexes) == len(targets)
+        slots = _plan_slots(tx, rows, attempted)
+        pairs = slots.shape[1] == 2
+        lease = None
+        tail_reads = []
+        if attempted:
+            selected = resolved = clock() if clock else 0
+            lease = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_reads)
     indexed = lease is not None
     if not indexed and pending is not None:
         if attempted and all(isinstance(t, RowIndex) and t._layout == layout and t.tails
@@ -274,7 +358,7 @@ def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None):
             return _decline(tx, "sdk")
         count = selection.count
         page_count = len(pages)
-    if pending is not None:
+    if pending is not None and prepared is None:
         from functools import partial
         pending.push(partial(_release, tx, lease))
     received = clock() if clock else 0
@@ -314,7 +398,7 @@ def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None):
         times = dict(read_row_batches=1, read_index_batches=int(indexed), read_row_misses=len(slots), read_row_unique=unique,
                      read_row_tails=len(tail_reads),
                      read_row_layers=len(targets), read_row_mapped_layers=mapped, read_row_select_ns=selected - start,
-                     read_row_lookup_ns=resolved - selected, acquire_ns=received - resolved,
+                     read_row_lookup_ns=resolved - selected, acquire_ns=waited if prepared is not None else received - resolved,
                      read_row_gather_ns=drained - received, read_row_release_ns=clock() - drained)
         tx._record("read", start, layout.page_bytes * page_count, copied, "native_rows", times, pages=page_count)
     for item in tail_reads:

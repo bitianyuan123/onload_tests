@@ -1822,17 +1822,10 @@ int main(int argc, char **argv)
         cfg.inline_size = 0;
     }
     if (ds_jfs) {
-#if HS_PT_VERSION == 89
-        if (bond || cfg.use_bonding || !cfg.use_ctp || cfg.single_path || cfg.lock_free ||
+        if (bond || cfg.use_bonding || !cfg.use_ctp || HS_RAW(cfg) || cfg.lock_free ||
             s.exclusive || cfg.cmd != PERFTEST_READ_BW || s.pattern != 2 || s.group != 1 || s.split)
             fail("ds_jfs_mode", 0, 0);
-        cfg.sge_num = 13;
-        cfg.err_timeout = 0;
-        cfg.order_type = 0;
-        cfg.inline_size = 0;
-#else
-        fail("ds_jfs_version", 0, 0);
-#endif
+        hs_set_ds_send_cfg(&cfg);
     }
     if (getenv("HS_DEST_REG_MIB") && (!memory || !s.reuse || !slots ||
         !HS_TARGET(cfg) || cfg.cmd != PERFTEST_READ_BW)) fail("destination_registration", 0, 0);
@@ -1884,7 +1877,9 @@ int main(int argc, char **argv)
                 sq->max_inline_data != j->max_inline_data || jetty->shared.jfr->jfr_cfg.max_sge != 1)
                 fail("resource_readback", 0, i);
         }
-        if (ds_jfs && (sq->max_sge != 13 || !sq->flag.bs.multi_path || sq->err_timeout ||
+        if (ds_jfs && (sq->max_sge != 13 || sq->max_rsge != 1 || !sq->flag.bs.multi_path ||
+                       sq->err_timeout || sq->max_inline_data || sq->flag.bs.outorder_comp ||
+                       sq->rnr_retry != URMA_TYPICAL_RNR_RETRY ||
                        sq->flag.bs.order_type || sq->flag.bs.lock_free || sq->trans_mode != URMA_TM_RM))
             fail("ds_jfs_readback", 0, i);
         if (s.exclusive && (sq->flag.bs.outorder_comp || sq->flag.bs.multi_path)) fail("exclusive_sq", 0, i);
@@ -1909,7 +1904,7 @@ int main(int argc, char **argv)
     s.jfc = j->jfc->jfc_cfg.depth;
     s.lock_free = j->flag.bs.lock_free;
     printf("SPARSE_CONFIG pt_version=%u ctp=%u priority=%u multi_path=%u jfs=%u jfc=%u max_sge=%u max_rsge=%u "
-           "bond_mode=%s level=%s enabled_ports=%u active_ports=%u lock_free=%u ds_jfs=%u "
+           "bond_mode=%s level=%s enabled_ports=%u active_ports=%u lock_free=%u ds_jfs=%u ds_contract=23 "
            "jfr=%u share_jfr=%u inline_bytes=%u order_type=%u outorder_comp=%u err_timeout=%u rnr_retry=%u\n",
            HS_PT_VERSION, cfg.use_ctp, j->priority, j->flag.bs.multi_path, s.jfs, s.jfc, j->max_sge, j->max_rsge,
            bond_name(&s), s.level, s.enabled, s.active, s.lock_free, ds_jfs,

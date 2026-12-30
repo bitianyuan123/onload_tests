@@ -19,7 +19,7 @@ from bw20_sources import placement
 
 
 class IndexedPipeline(unittest.TestCase):
-    def issue(self, fail=None, dup=False):
+    def issue(self, fail=None, dup=False, workers=0):
         record = []
         layout = RowLayout.linear(64, 1)
         releases = []
@@ -63,6 +63,12 @@ class IndexedPipeline(unittest.TestCase):
             index_stages=2,
             _release_read=lambda lease: releases.append(lease.n),
         )
+        if workers:
+            from concurrent.futures import ThreadPoolExecutor
+
+            tx.index_readers = ThreadPoolExecutor(workers)
+            self.addCleanup(tx.index_readers.shutdown)
+            tx.index_min_windows = 2
         rows = np.repeat(np.arange(700, dtype=np.int32)[:, None], 2, axis=1)
         if dup:
             rows[-1, 1] = rows[0, 1]
@@ -99,6 +105,25 @@ class IndexedPipeline(unittest.TestCase):
                 self.issue("drain")
             self.assertEqual(self.releases, [300])
             self.assertEqual([v.n for v in ops._quarantined], [0])
+
+    def test_concurrent_order_release_and_faults(self):
+        self.issue(workers=2)
+        self.assertEqual([v for stage, v in self.record if stage == "wait"], [0, 300, 600])
+        self.assertCountEqual(self.releases, [0, 300, 600])
+        self.issue("limit", workers=2)
+        self.assertCountEqual(self.releases, [0, 150, 300, 450, 600])
+        with self.assertRaises(TimeoutError):
+            self.issue("read", workers=2)
+        self.assertIn(0, self.releases)
+        self.assertCountEqual(self.releases, [n for task, n in self.record if task == "read" and n != 300])
+        with patch.object(ops, "_quarantined", []):
+            with self.assertRaises(ops.DrainError):
+                self.issue("drain", workers=2)
+            self.assertCountEqual(self.releases, [n for task, n in self.record if task == "read" and n != 0])
+            self.assertEqual([v.n for v in ops._quarantined], [0])
+        with self.assertRaises(ValueError):
+            self.issue(dup=True, workers=2)
+        self.assertFalse(self.record)
 
     def test_stripe_covers_tail(self):
         for count in (257, 511, 513, 777, 10002, 20000):

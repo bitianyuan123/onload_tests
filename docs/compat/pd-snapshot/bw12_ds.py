@@ -94,8 +94,12 @@ def config(args, devices):
     values.update(DS_NATIVE_READ_JFC_SHARDS=actual, DS_NATIVE_READ_CQE_RUNS=int(issuer and runs),
                   DS_URMA_POLL_BATCH=batch if issuer else 0, DS_URMA_POLL_SPIN=spin if issuer else 0,
                   DS_URMA_POLL_STATS=int(issuer and stats))
+    teams = getattr(args, "pipeline_teams", 1)
+    check(1 <= teams <= 8 and t * teams <= 32, "invalid issuer team or total thread count")
+    check(teams == 1 or (issuer and args.policy == "pinned"), "multiple teams require a pinned issuer")
+    values["DS_NATIVE_READ_PIPELINE_TEAMS"] = teams
     if issuer and args.policy == "pinned":
-        cores = masks(args.issue_cpus, t)
+        cores = masks(args.issue_cpus, t * teams)
         check(poll and not cores & poll and (cores | poll) < os.sched_getaffinity(0),
               "separate issuance, poll and caller CPUs")
         values["DS_NATIVE_READ_PIPELINE_CPUS"] = args.issue_cpus
@@ -167,7 +171,8 @@ def main():
         a.add_argument("--"+flag, action="store_true")
     a.add_argument("--cqe-runs", action="store_true")
     a.add_argument("--poll-cpus")
-    a.add_argument("--issue-cpus")
+    a.add_argument("--issue-cpus", help="flat CPU list in team,rank order, distinct from poll and caller CPUs")
+    a.add_argument("--pipeline-teams", type=int, default=1, help="1..8 pinned issuer teams, <=32 threads total")
     a.add_argument("--trace", action="store_true")
     a.add_argument("--align-rows", action="store_true")
     a.add_argument("--no-wr-metrics", action="store_true")
@@ -183,7 +188,7 @@ def main():
         a.add_argument("--template-mib", type=int, default=384)
         a.add_argument("--pairs", action="store_true")
         a.add_argument("--layout", choices=("interleaved", "stride640", "stride1024"), default="interleaved")
-        a.add_argument("--pattern", choices=("scatter", "first128", "random", "mixed", "hot", "contiguous"), default="scatter")
+        a.add_argument("--pattern", choices=("scatter", "first128", "first512", "first2048", "random", "mixed", "hot", "contiguous"), default="scatter")
         a.add_argument("--prove", action="store_true")
         if action == "run":
             a.add_argument("--out", type=Path, required=True)

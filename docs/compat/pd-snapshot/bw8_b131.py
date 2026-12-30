@@ -17,6 +17,9 @@ def adapt(text):
         ("uint32_t max_rsge = cfg->sge_num + (cfg->enable_notify ? 1 : 0);",
          "uint32_t max_rsge = 1u + (cfg->enable_notify ? 1 : 0);"),
         ("jfs_cfg->max_rsge = cfg->sge_num;", "jfs_cfg->max_rsge = 1;"),
+        ("jfs_cfg->flag.bs.order_type = cfg->order_type;",
+         'jfs_cfg->flag.bs.multi_path = getenv("HS_DS_JFS") && !strcmp(getenv("HS_DS_JFS"), "1");\n'
+         "    jfs_cfg->flag.bs.order_type = cfg->order_type;"),
         ("jfr_cfg->max_sge = cfg->sge_num;", "jfr_cfg->max_sge = 1;"),
         ("cfg->sge_num > ctx->dev_attr.dev_cap.max_jfr_sge", "1u > ctx->dev_attr.dev_cap.max_jfr_sge"),
         (".bonding_level = cfg->bond_level,", '.bonding_level = getenv("HS_LEVEL") && '

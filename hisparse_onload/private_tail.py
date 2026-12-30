@@ -1,5 +1,6 @@
 """Unpublished, append-only decode pages, scoped to a single eager worker."""
 
+import os
 from operator import index
 from threading import Lock
 from time import perf_counter_ns
@@ -16,18 +17,41 @@ class TailPool:
     def __init__(self, capacity):
         if capacity < 0:
             raise ValueError("private tail budget cannot be negative")
+        self.reuse = int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0"))
+        self.pinned = os.getenv("HISPARSE_TAIL_PINNED") == "1"
+        self.batch_boundaries = os.getenv("HISPARSE_TAIL_BOUNDARIES") == "1"
+        self.slab_pages = int(os.getenv("HISPARSE_TAIL_SLAB_PAGES", "0"))
+        if not 0 <= self.slab_pages <= 4096:
+            raise ValueError("expected 0 to 4096 pages per private tail slab")
         self.capacity = capacity
         self.used = self.peak = 0
         self._lock = Lock()
 
-    def reserve(self, size):
+    def reserve(self, size, *, pinned=False):
         with self._lock:
             if size > self.capacity - self.used:
                 return None
             self.used += size
             self.peak = max(self.peak, self.used)
         try:
-            data = _Storage(size)
+            if pinned:
+                import torch
+                from .ops import _pinned_quota
+
+                try:
+                    charge, _ = _pinned_quota.reserve(size, 0)
+                except BufferError:
+                    data = _Storage(size)
+                else:
+                    try:
+                        with torch.inference_mode(False):
+                            data = torch.empty(size, dtype=torch.uint8, pin_memory=True).numpy()
+                        finalize(data, _pinned_quota.release, charge)
+                    except BaseException:
+                        _pinned_quota.release(charge)
+                        raise
+            else:
+                data = _Storage(size)
             finalize(data, self._release, size)
             return data
         except BaseException:
@@ -44,11 +68,12 @@ class PrivateTail:
 
     group_lookahead = False
 
-    def __init__(self, transfer, data, mask):
+    def __init__(self, transfer, data, mask, *, slab_page=None):
         self.transfer = transfer
         self.data = data
         self.size = len(data)
         self.mask = mask
+        self.slab_page = slab_page
         self.complete = False
 
     def gather_batch(self, items, *, stream=None, request_id=None):
@@ -130,7 +155,7 @@ def append_tail(tx, src, source, target, pairs, size, mask, exclusive, base, rea
         base_bytes = size
         if tx.profile:
             base_ns = perf_counter_ns() - start
-    tail = PrivateTail(tx, data, mask)
+    tail = PrivateTail(tx, data, mask, slab_page=base.slab_page if reuse else None)
     tail.complete = defer_seal
     try:
         done = write_blocks(src, data, source, target, pairs, stream=stream)

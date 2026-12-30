@@ -38,8 +38,10 @@ def command(a, env):
                     "--threads", t, "--chain", chain, "--budget", budget, "--depth", budget//chain,
                     "--limit", budget//j, "--jfs", jfs, "--poll-batch", 64, "--poll-spin", 2,
                     "--jfc-shards", j, "--poll-cpus", a.poll_cpus]
+        teams = getattr(a, "pipeline_teams", 1)
+        check(teams == 1 or (t > 1 and issuer), "multiple teams require a pinned issuer")
         if t > 1 and issuer:
-            cmd.extend(["--issue-cpus", a.issue_cpus])
+            cmd.extend(["--issue-cpus", a.issue_cpus, "--pipeline-teams", teams])
         for key in ("row_mask","bound_plan","auto_fused","fused_plan","fast_rows","row_sort","chain_routes","lazy_wake","wr_template","cqe_runs"):
             if getattr(a,key,False):
                 cmd.append("--"+key.replace("_","-"))
@@ -231,6 +233,7 @@ def main():
             q.add_argument("role", choices=("A","B","D"))
             q.add_argument("--poll-cpus", required=True)
             q.add_argument("--issue-cpus", default="")
+            q.add_argument("--pipeline-teams", type=int, default=1, help="issuer only, CPU order is team then rank")
             q.add_argument("--diag", action="store_true")
             q.add_argument("--wait-spin-us",type=int,default=0)
             for name in ("row-mask","bound-plan","auto-fused","fused-plan","fast-rows","row-sort","chain-routes","lazy-wake","wr-template","cqe-runs"):

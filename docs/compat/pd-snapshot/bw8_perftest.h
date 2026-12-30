@@ -27,3 +27,11 @@ int mock_sync(int fd, char *tag);
 #undef HS_SYNC
 #define HS_SYNC mock_sync
 #endif
+
+static inline void hs_set_ds_send_cfg(perftest_config_t *cfg)
+{
+    cfg->sge_num = 13;
+    cfg->err_timeout = 0;
+    cfg->order_type = 0;
+    cfg->inline_size = 0;
+}

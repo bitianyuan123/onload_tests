@@ -39,3 +39,7 @@ extern "C" int hisparse_window_alias(ByteSpan *runs, std::size_t count, const st
 
 extern "C" int hisparse_disjoint_slots(const void *rows, std::size_t count, std::size_t item_bytes,
                                        std::size_t columns, std::size_t slots, std::uint64_t *seen);
+
+extern "C" int hisparse_pack_misses(const std::int32_t *source, const std::int32_t *destination,
+                                    const std::int32_t *counts, std::size_t batch, std::size_t pitch,
+                                    std::int32_t *pairs, std::size_t limit);

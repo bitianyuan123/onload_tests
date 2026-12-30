@@ -1,6 +1,7 @@
 """One real vLLM sparse MLA index group. The workload supplies logical top-k only."""
 
 from dataclasses import dataclass
+import os
 from time import perf_counter_ns, process_time_ns, thread_time_ns
 
 import numpy as np
@@ -105,6 +106,8 @@ class Runtime:
             ResolvedHiSparseConfig,
         )
 
+        self.detail = os.getenv("HISPARSE_BW23_PROFILE") == "1"
+        self.diagnostic = int(os.getenv("HISPARSE_BW23_DIAGNOSTIC", "0"))
         self.mode, self.source = mode, source
         self.batch, self.context, self.topk, self.page_rows = batch, context, topk, page_rows
         self.steps, self.step_index, self.verify_rows = steps, 0, verify_rows
@@ -267,7 +270,7 @@ class Runtime:
         ok &= (actual.index_select(0, self.slots) == self.new_rows[step]).all()
         if not bool(ok):
             raise ValueError("attention KV byte mismatch")
-        if self.mode == "pinned":
+        if self.mode == "pinned" and self.diagnostic != 2:
             idx = torch.from_numpy(self.host_base + self.context + step)
             if not torch.equal(self.host.index_select(0, idx), self.new_rows[step].cpu()):
                 raise ValueError("pinned mirror byte mismatch")
@@ -278,15 +281,32 @@ class Runtime:
             return {}
         plan = self.source.guard.exporter.counters or {}
         values = {key: plan.get(key, 0) for key in ("plan_ns", "plan_wait_ns")}
+        if self.detail:
+            values.update({k: v for k, v in plan.items() if k.startswith(("mirror_", "native_miss_"))})
         route = getattr(self.source, "counters", {})
         for name in ("route_ns", "native_route_batches", "local_submit_ns", "read_pack_allocate_ns",
                      "read_pack_reuse_hits", "read_pack_reuse_misses", "read_pack_cpu_ns"):
             values[name] = route.get(name, 0)
+        if self.detail:
+            values.update({k: v for k, v in route.items() if k.startswith(("local_", "shm_", "cache_", "remote_"))})
         local = getattr(self.source, "local", None)
         other = local if local is not None and self.source.public is not local.public else None
         for layer in (self.source, other):
             if layer is not None:
                 counters = layer.public.stats()
+                if self.detail:
+                    for k, v in counters.items():
+                        if k != "write_tail_batch_rows" and k.startswith(("seal_", "write_tail_", "read_row_prefetch_")):
+                            values[k] = values.get(k, 0) + v
+                    store = layer.public.store
+                    scope = "far_" if store.native_read_mode != "off" else "here_"
+                    for k, v in store.profile_snapshot().items():
+                        if k.startswith(("write_", "read_index_")):
+                            values[scope + k] = v
+                    for k, v in store.native_read_stats().items():
+                        if k.endswith("_ns") or k in ("bytes", "wrs", "posts", "completed", "binds",
+                                                      "physical_index_identity_hits", "physical_index_keys"):
+                            values["transport_" + k] = v
                 for key in (
                     "acquire_ns",
                     "read_row_gather_ns",
@@ -328,8 +348,14 @@ class Runtime:
             return_valid_counts=False,
         )
         e2.record(stream)
+        fence = 0
+        if self.diagnostic == 1:
+            started = perf_counter_ns()
+            e2.synchronize()
+            fence = perf_counter_ns() - started
         staged = perf_counter_ns()
-        self._mirror(step, stream)
+        if self.diagnostic != 2:
+            self._mirror(step, stream)
         e3.record(stream)
         submitted = perf_counter_ns()
         e3.synchronize()
@@ -347,7 +373,8 @@ class Runtime:
             raise ValueError("invalid resolver miss count")
         self.step_index += 1
         return {
-            **{key: after[key] - value for key, value in before.items()},
+            **{key: value - before.get(key, 0) for key, value in after.items()},
+            "pre_mirror_wait_ns": fence,
             "step": step,
             "wall_ns": done - start,
             "cpu_ns": cpu,
@@ -376,6 +403,8 @@ class Runtime:
         if self.source is not None:
             self.source.guard.check()
             self.source.guard.poll_seals(drain=True)
+            if hasattr(self.source, "drain_resident"):
+                self.source.drain_resident()
         self.handle.unbind_cache()
         self.closed = True
         return perf_counter_ns() - start

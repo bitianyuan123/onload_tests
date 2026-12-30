@@ -7,7 +7,7 @@ action=${1:?plan, run or audit}
 phase=${2:?probe, sdk, smoke, runtime, compare, tune, final, pool, long256 or all}
 out=${3:?dedicated campaign directory}
 case "$action" in plan|run|audit) ;; *) exit 2;; esac
-case "$phase" in probe|sdk|smoke|runtime|compare|tune|final|pool|long256|all) ;; *) exit 2;; esac
+case "$phase" in probe|sdk|smoke|runtime|compare|tune|final|pool|long256|focus|pressure|boundary|batch|knee|mixed|mixed128|all) ;; *) exit 2;; esac
 : "${CFG5:?}" "${BW20_MEMORY_MIB:?}"
 mkdir -p "$out"
 winner=${BW20_ARM:-full}
@@ -70,13 +70,16 @@ if [[ $phase != probe && $phase != sdk ]]; then
     export HISPARSE_INDEX_CHUNK=${BW20_CHUNK:-8192} HISPARSE_INDEX_STAGES=${BW20_STAGES:-2}
     export HISPARSE_INDEX_STRIPE=${BW20_STRIPE:-32} HISPARSE_TAIL_BATCH=${BW20_TAIL_BATCH:-1}
     export HISPARSE_PRIVATE_TAIL_BYTES=134217728 HISPARSE_MAX_PINNED_BYTES=536870912
-    export HISPARSE_ASYNC_SEAL_DEPTH=${BW20_SEAL:-32} HISPARSE_ASYNC_SEAL_WORKERS=2
+    export HISPARSE_ASYNC_SEAL_DEPTH=${BW20_SEAL:-32} HISPARSE_ASYNC_SEAL_WORKERS=${BW23_SEAL_WORKERS:-2}
     export HISPARSE_DS_MAP_BYTES=268435456 HISPARSE_DS_MAP_REQUIRED=0
     export HISPARSE_PACK_REUSE_BYTES=33554432 HISPARSE_REUSE_EVENTS=1
     export HISPARSE_CPU_PLANS=${HISPARSE_CPU_PLANS:-1} HISPARSE_PACK_SLOTS=${HISPARSE_PACK_SLOTS:-1}
     export HISPARSE_DS_MAP_STRIDE_BYTES=${HISPARSE_DS_MAP_STRIDE_BYTES:-65536}
     case "$phase" in
         tune) rt20 tune tune; exit 0 ;;
+        focus|pressure|boundary|batch|knee|mixed|mixed128)
+            export HISPARSE_VERIFY_MAPPED=1
+            rt20 "$phase" "$phase" --seed "${BW23_SEED:-2027}"; exit 0 ;;
         pool|long256) export HISPARSE_VERIFY_MAPPED=1; rt20 "$phase" "$phase"; exit 0 ;;
         final)
             export HISPARSE_VERIFY_MAPPED=1

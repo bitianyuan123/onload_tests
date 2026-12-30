@@ -10,6 +10,8 @@ import platform
 import sys
 from collections import Counter
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from dataclasses import asdict, dataclass
 from math import ceil
 from mmap import PAGESIZE
@@ -212,6 +214,27 @@ def check_depth(d, index, shape):
     require(not d.window_used, "window leak")
 
 
+def check_overlap(d, index, raw, shape):
+    """Keep two independently issued windows live and verify slot ownership and per-thread statistics."""
+    gate = Barrier(2, timeout=10)
+
+    def read(lane):
+        rows, tags = shape.trace(19 + lane)
+        count = max(1, min(shape.chunk, shape.rows) - lane)
+        capacity = shape.rows + 64
+        gate.wait()
+        with d.acquire_indexed_rows(rows[:count], [{0: index}], LAYOUT, LAYOUT, [capacity * WIDTH], capacity) as lease:
+            gate.wait()
+            address = lease.shm_region()[2]
+            require(raw.ShmStats()[4] == count * WIDTH, "wrong thread's SHM counters")
+            verify(lease, rows[:count], tags[:count])
+            return address
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        live = list(pool.map(read, (0, 1)))
+    require(live[0] != live[1] and not d.window_used, "concurrent slot alias or leaked window")
+
+
 def replay(stores, shape, cache, target, pairs, tags):
     d, index, raw = stores
     before = d.profile_snapshot()
@@ -258,12 +281,17 @@ def replay(stores, shape, cache, target, pairs, tags):
             descriptors=len(runs),
         )
         lookup, copy, keys, intervals, nbytes, stride = raw.ShmStats()
+        indexed, hits, identities = raw.ShmIndexStats()
+        require(0 <= identities <= hits <= indexed <= keys, "invalid physical index counters")
         require(
             size == nbytes == len(part) * WIDTH and intervals >= keys > 0 and not d.window_used,
             "partial CPU transfer",
         )
         times.update(
             shm_lookup_ns=lookup,
+            shm_physical_keys=indexed,
+            shm_physical_hits=hits,
+            shm_identity_hits=identities,
             row_sort_batches=int(stride == WIDTH),
             shm_copy_ns=copy,
             keys=keys,
@@ -310,6 +338,7 @@ def measure(ds, module, shape, steps, warmup):
     ):
         admit = now() - start
         check_depth(*stores[:2], shape)
+        check_overlap(*stores, shape)
         target = np.empty((shape.rows + 64) * WIDTH, np.uint8)
         for step in range(steps + warmup):
             pairs, tags = shape.trace(step)
@@ -478,7 +507,7 @@ def main():
         "PHYSICAL_INDEX",
     ):
         os.environ.setdefault("DS_NATIVE_READ_" + k, "1")
-    for k in ("ROW_SORT", "ROW_MASK", "RADIX_SORT"):
+    for k in ("ROW_SORT", "ROW_MASK", "RADIX_SORT", "PARENT_SLOTS"):
         os.environ.setdefault("DS_NATIVE_READ_" + k, "0")
     with TemporaryDirectory() as tmp:
         if a.binding:
@@ -500,6 +529,7 @@ def main():
                 "CONCURRENCY",
                 "LINEAR_PLAN",
                 "PHYSICAL_INDEX",
+                "PARENT_SLOTS",
                 "PLAN_THREADS",
                 "ROW_SORT",
                 "ROW_MASK",

@@ -1,9 +1,9 @@
 """Seal append-only decode pages off the caller thread, install receipts on the caller."""
 
+import os
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from hashlib import sha256
-import os
 from time import perf_counter_ns
 
 from .private_tail import PrivateTail
@@ -27,13 +27,41 @@ def commit_confirmed(store, lease, op_id, size):
             return ref
 
 
-def _commit(store, lease, op_id, size):
+def _abort(items):
+    from contextlib import ExitStack
+
+    with ExitStack() as cleanup:
+        for tail, _, _, lease in items:
+            cleanup.callback(tail.transfer.store.abort, lease)
+
+
+def _commit_group(items, enqueued):
     start = perf_counter_ns()
+    tx = items[0][0].transfer
     try:
-        ref = commit_confirmed(store, lease, op_id, size)
-        return ref, perf_counter_ns() - start
+        commit_batch = getattr(tx.store, "commit_decode_batch", None)
+        refs = NotImplemented
+        if len(items) > 1 and callable(commit_batch):
+            try:
+                refs = commit_batch([item[3] for item in items])
+            except (OSError, RuntimeError):
+                # Partial or ambiguous publication. Replay each original identity, never create a new one.
+                if tx.profile:
+                    with tx._lock:
+                        tx._counts["seal_batch_recoveries"] += 1
+            if refs is not NotImplemented and tx.profile:
+                with tx._lock:
+                    tx._counts["seal_batch_calls"] += 1
+                    tx._counts["seal_batch_pages"] += len(items)
+        if refs is NotImplemented:
+            refs = [commit_confirmed(tail.transfer.store, lease, op_id, tail.size)
+                    for tail, op_id, _, lease in items]
+        for ref, (tail, op_id, _, _) in zip(refs, items, strict=True):
+            if ref.size != tail.size or ref.op_id != op_id:
+                raise ValueError("decode seal receipt mismatch")
+        return refs, perf_counter_ns() - start, start - enqueued
     except BaseException:
-        store.abort(lease)
+        _abort(items)
         raise
 
 
@@ -46,12 +74,15 @@ class DeferredSeals:
         self.borrow = None if borrow is None else borrow == "1"
         self.allow_direct = os.getenv("HISPARSE_DIRECT_ASYNC_SEAL") == "1"
         self.workers = int(os.getenv("HISPARSE_ASYNC_SEAL_WORKERS", "1"))
-        if self.depth not in (0, 1, 2, 4, 8, 16, 32, 64) or self.workers not in (1, 2, 4):
+        self.batch = int(os.getenv("HISPARSE_SEAL_BATCH", "1"))
+        if self.depth not in (0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512) or self.workers not in (1, 2, 4):
             raise ValueError("invalid async seal depth or worker count")
+        if not 1 <= self.batch <= 256:
+            raise ValueError("expected 1 to 256 pages per seal batch")
         self.jobs = deque()
         self.executor = None
         self.failure = None
-        self.held = 0
+        self.held = self.pending = 0
 
     def accepts(self, base):
         if not self.depth or not isinstance(base, PrivateTail) or getattr(base.transfer.store, "durable", True):
@@ -60,30 +91,33 @@ class DeferredSeals:
         return mode == "staged" or (mode == "required" and self.allow_direct)
 
     def _complete(self, job):
-        future, tail, install = job
-        tx = tail.transfer
+        future, items, size = job
+        tx = items[0][0].transfer
         start = perf_counter_ns() if tx.profile else 0
         try:
             while True:
                 try:
-                    ref, cost = future.result()
+                    refs, cost, delay = future.result()
                     break
                 except BaseException as exc:
                     if future.done():
                         raise
                     self.failure = self.failure or type(exc).__name__
-            if ref.size != tail.size:
-                raise ValueError("decode seal size changed")
-            install(ref)
+            ready = perf_counter_ns() if tx.profile else 0
+            for ref, (_, _, install, _) in zip(refs, items, strict=True):
+                install(ref)
             if tx.profile:
                 with tx._lock:
                     tx._counts["seal_commit_ns"] += cost
-                    tx._counts["seal_confirmed"] += 1
+                    tx._counts["seal_queue_ns"] += delay
+                    tx._counts["seal_install_ns"] += perf_counter_ns() - ready
+                    tx._counts["seal_confirmed"] += len(items)
         except BaseException as exc:
             if self.failure is None:
                 self.failure = type(exc).__name__
         finally:
-            self.held -= tail.size
+            self.held -= size
+            self.pending -= len(items)
             if tx.profile:
                 with tx._lock:
                     tx._counts["seal_wait_ns"] += perf_counter_ns() - start
@@ -91,7 +125,8 @@ class DeferredSeals:
     def poll(self, *, drain=False, store=None):
         for _ in range(len(self.jobs)):
             job = self.jobs.popleft()
-            if drain or (store is not None and job[1].transfer.store is store) or job[0].done():
+            if (drain or job[0].done()
+                    or (store is not None and any(item[0].transfer.store is store for item in job[1]))):
                 self._complete(job)
             else:
                 self.jobs.append(job)
@@ -101,22 +136,30 @@ class DeferredSeals:
             raise RuntimeError(f"private decode seal failed ({self.failure})")
 
     def submit(self, tail, op_id, install):
+        self.submit_many([(tail, op_id, install)])
+
+    def submit_many(self, updates):
         try:
-            self._submit(tail, op_id, install)
+            self.poll()
+            updates = list(updates)
+            if any(not self.accepts(tail) or not tail.complete for tail, _, _ in updates):
+                raise ValueError("asynchronous seal requires an eligible complete private tail")
+            index = 0
+            while index < len(updates):
+                index += self._submit(updates, index)
         except BaseException as exc:
             self.failure = self.failure or type(exc).__name__
             while self.jobs:
                 self._complete(self.jobs.popleft())
             raise
 
-    def _submit(self, tail, op_id, install):
-        if not self.accepts(tail) or not tail.complete:
-            raise ValueError("asynchronous seal requires an eligible complete private tail")
+    def _submit(self, updates, index):
+        tail = updates[index][0]
         tx = tail.transfer
         store = tx.store
-        self.poll()
         start = perf_counter_ns() if tx.profile else 0
-        while self.jobs and (len(self.jobs) >= self.depth or self.held + tail.size > store.window_bytes // 4
+        limit = store.window_bytes // 4
+        while self.jobs and (self.pending >= self.depth or self.held + tail.size > limit
                              or store.window_bytes - store.window_used < tail.size):
             waiting = perf_counter_ns() if tx.profile else 0
             if self.workers > 1 and len(self.jobs) > 1:
@@ -130,43 +173,65 @@ class DeferredSeals:
                 with tx._lock:
                     tx._counts["seal_backpressure_waits"] += 1
                     tx._counts["seal_backpressure_ns"] += perf_counter_ns() - waiting
-        borrow = getattr(store, "confirm_created", False) if self.borrow is None else self.borrow
-        borrow = borrow and callable(getattr(store, "begin_sealed_write", None))
-        if borrow:
-            tail.data = memoryview(tail.data).toreadonly()
-            begin = getattr(store, "begin_decode_write", store.begin_sealed_write)
-            lease = begin(op_id, tail.data)
-        else:
-            lease = store.begin_write(op_id, tail.size)
-        inline = tail.size > store.window_bytes // 4
+        inline = tail.size > limit
+        budget = min(limit - self.held, store.window_bytes - store.window_used)
+        count = min(self.batch, self.depth - self.pending, len(updates) - index)
+        allocating = perf_counter_ns() if tx.profile else 0
+        items = []
+        size = borrowed = 0
         try:
-            if not borrow:
-                lease.view[:] = tail.data
+            for i in range(index, index + count):
+                page, op_id, install = updates[i]
+                if items and (size + page.size > budget or page.transfer._lock is not tx._lock):
+                    break
+                writer = page.transfer.store
+                borrow = getattr(writer, "confirm_created", False) if self.borrow is None else self.borrow
+                borrow = borrow and callable(getattr(writer, "begin_sealed_write", None))
+                if borrow:
+                    page.data = memoryview(page.data).toreadonly()
+                    begin = getattr(writer, "begin_decode_write", writer.begin_sealed_write)
+                    lease = begin(op_id, page.data)
+                    borrowed += page.size
+                else:
+                    lease = writer.begin_write(op_id, page.size)
+                items.append((page, op_id, install, lease))
+                size += page.size
+                if not borrow:
+                    lease.view[:] = page.data
+            allocated = perf_counter_ns() if tx.profile else 0
             if not inline:
                 if self.executor is None:
                     self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal")
-                future = self.executor.submit(_commit, store, lease, op_id, tail.size)
+                future = self.executor.submit(_commit_group, items, perf_counter_ns())
         except BaseException:
-            store.abort(lease)
+            _abort(items)
             raise
         if inline:
-            ref, cost = _commit(store, lease, op_id, tail.size)
-            install(ref)
+            refs, cost, _ = _commit_group(items, perf_counter_ns())
+            items[0][2](refs[0])
         else:
-            self.jobs.append((future, tail, install))
-            self.held += tail.size
+            self.jobs.append((future, items, size))
+            self.held += size
+            self.pending += len(items)
         if tx.profile:
             with tx._lock:
                 counts = tx._counts
                 counts["seal_enqueue_ns"] += perf_counter_ns() - start
-                counts["seal_inline" if inline else "seal_submitted"] += 1
-                counts["seal_borrowed_bytes" if borrow else "seal_copy_bytes"] += tail.size
-                counts["seal_peak"] = max(counts["seal_peak"], len(self.jobs))
+                counts["seal_inline" if inline else "seal_submitted"] += len(items)
+                counts["seal_groups"] += 1
+                counts["seal_prepare_ns"] += allocated - allocating
+                counts["seal_group_peak"] = max(counts["seal_group_peak"], len(items))
+                if borrowed:
+                    counts["seal_borrowed_bytes"] += borrowed
+                if size > borrowed:
+                    counts["seal_copy_bytes"] += size - borrowed
+                counts["seal_peak"] = max(counts["seal_peak"], self.pending)
                 if inline:
                     counts["seal_commit_ns"] += cost
+        return len(items)
 
     def drain_store(self, store):
-        """Wait for this private store. An observed commit failure still drains every store."""
+        """Wait for this store's batches. A commit failure still drains every store."""
         self.poll(store=store)
 
     def drain(self):

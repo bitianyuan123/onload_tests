@@ -421,8 +421,18 @@ class PageTransfer:
         self.index_stripe = int(os.getenv("HISPARSE_INDEX_STRIPE", "0")) if self.native_index else 0
         if not 0 <= self.index_stripe <= self.index_chunk:
             raise ValueError("invalid indexed stripe width")
-        if not 0 <= self.index_chunk <= 10000 or self.index_stages not in (1, 2):
+        if not 0 <= self.index_chunk <= 10000 or self.index_stages not in (1, 2, 3, 4, 8):
             raise ValueError("invalid indexed window or pipeline depth")
+        self.index_readers = None
+        workers = int(os.getenv("HISPARSE_INDEX_READERS", "0")) if self.native_index else 0
+        self.index_workers = workers
+        self.index_min_windows = int(os.getenv("HISPARSE_INDEX_MIN_WINDOWS", "2")) if workers else 2
+        if workers:
+            if not self.index_chunk or not 1 <= workers <= min(8, self.index_stages) or self.index_min_windows < 2:
+                raise ValueError("invalid indexed read concurrency or missing chunk")
+            from concurrent.futures import ThreadPoolExecutor
+
+            self.index_readers = ThreadPoolExecutor(workers, thread_name_prefix="hs-read")
         self.merge_tails = bool(tail_bytes and self.scoped_reads and os.getenv("HISPARSE_MERGE_TAILS", "1") == "1")
         self.write_base = write_base if self.tail_pool is None and self.rh2d_mode == "staged" else None
         self.direct_pipeline = None

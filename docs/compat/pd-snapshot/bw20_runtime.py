@@ -18,7 +18,7 @@ from shared_decode import scalar_json
 
 MODES = ("hbm", "pinned", "local", "remote")
 GROUPS = ("smoke", "batch", "context", "locality", "mixed", "mixed128", "cache", "tune", "holdout",
-          "fixedhot", "long", "long256", "pool", "observer", "working")
+          "fixedhot", "long", "long256", "pool", "observer", "working", "focus", "pressure", "boundary", "knee")
 MIB = 1 << 20
 
 
@@ -87,6 +87,20 @@ def cases(group, seed=2027, high=256, export="packed", width=656, sample=0, loca
 
     if group == "smoke":
         add(4, k=512, pattern="seal", modes=(*MODES, 50))
+    elif group == "focus":
+        for b in dict.fromkeys((16, 64, high)):
+            for pat in ("fixed", "reuse90"):
+                add(b, pattern=pat)
+    elif group == "knee":
+        for b in (32, 64, 96, 128, 192, 256):
+            add(b)
+    elif group == "boundary":
+        for b in dict.fromkeys((4, 64, high)):
+            add(b, pattern="seal", modes=("pinned", "local", "remote", 50))
+    elif group == "pressure":
+        for b in dict.fromkeys((64, high)):
+            for pat in ("reuse50", "scatter"):
+                add(b, pattern=pat, modes=("pinned", "local", "remote"))
     elif group in ("batch", "holdout"):
         for b in (1, 4, 16, 64, 256):
             add(b)
@@ -198,9 +212,9 @@ def settings():
     }
 
 
-def builds():
+def builds(names=("VLLM", "ONLOAD", "DS_B089")):
     result = {}
-    for name in ("VLLM", "ONLOAD", "DS_B089"):
+    for name in names:
         root = os.environ[name]
         result[name] = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
         result[name + "_diff"] = sha256(
@@ -213,6 +227,9 @@ def builds():
 
 
 def execute(case, args, output):
+    diag = int(os.getenv("HISPARSE_BW23_DIAGNOSTIC", "0"))
+    if diag not in (0, 1, 2) or (diag and args.group not in ("focus", "pressure")):
+        raise ValueError("diagnostic fences and no-mirror require a history-only diagnostic group")
     preflight(case, args)
     import inspect
 
@@ -251,17 +268,34 @@ def execute(case, args, output):
             )
             torch.cuda.synchronize()
             init = now() - tick
+            import bw23_windows
+            from contextlib import nullcontext
+            from bw23_trace import Capture
+
+            record = os.getenv("BW23_RECORD_PAIRS")
+            capture = Capture(case, src.public.store) if record else None
+            marker = bw23_windows.mark()
             replay_begin = now()
             try:
-                for selected in trace(case):
-                    digest.update(selected)
-                    samples.append(runtime.step(selected))
+                with capture if capture is not None else nullcontext():
+                    for selected in trace(case):
+                        digest.update(selected)
+                        samples.append(runtime.step(selected))
+                        if capture:
+                            capture.step(samples[-1]["misses"])
             finally:
                 drain = runtime.close()
             elapsed = now() - replay_begin
+            bw23_windows.mark(marker)
+            if capture:
+                capture.save(record)
+                info["pairs_digest"] = sha256(Path(record).read_bytes()).hexdigest()
+            if runtime.detail:
+                info["post_drain"] = runtime._profile()
         peak = torch.cuda.max_memory_allocated()
     report = {
         "schema": 20,
+        "observed": bool(os.getenv("BW23_WINDOW_DIR") or record),
         "builds": builds(),
         "group": args.group,
         "case": asdict(case),

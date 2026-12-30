@@ -163,3 +163,24 @@ extern "C" int hisparse_disjoint_slots(const void *rows, std::size_t count, std:
     }
     return 0;
 }
+
+extern "C" int hisparse_pack_misses(const std::int32_t *source, const std::int32_t *destination,
+                                    const std::int32_t *counts, std::size_t batch, std::size_t pitch,
+                                    std::int32_t *pairs, std::size_t limit)
+{
+    if (!source || !destination || !counts || !pairs || !pitch || batch > INT32_MAX / pitch ||
+        limit > INT32_MAX / 2) return -1;
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < batch; ++i) {
+        auto count = static_cast<std::size_t>(counts[i]);
+        if (count > pitch || count > limit - n) return -1;
+        const auto base = i * pitch;
+        for (std::size_t j = base; j < base + count; ++j) {
+            if (source[j] < 0 || destination[j] < 0) continue;
+            pairs[n * 2] = source[j];
+            pairs[n * 2 + 1] = destination[j];
+            ++n;
+        }
+    }
+    return static_cast<int>(n);
+}

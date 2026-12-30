@@ -34,6 +34,8 @@ def _configure(lib):
     lib.hisparse_route_rows.argtypes = [p, s, s, s, s, s, s, p, p, p, p, ct.POINTER(_Routes)]
     lib.hisparse_uniform_window.argtypes = [p, s, s, s, s, s, s, p, p, p]
     lib.hisparse_window_alias.argtypes = [p, s, p, s, s]
+    if hasattr(lib, "hisparse_pack_misses"):
+        lib.hisparse_pack_misses.argtypes = [p, p, p, s, s, p, s]
     if hasattr(lib, "hisparse_disjoint_slots"):
         lib.hisparse_disjoint_slots.argtypes = [p, s, s, s, s, p]
     return lib
@@ -59,7 +61,7 @@ def disjoint(rows, slots):
     return True
 
 
-def route(source, rows, slots):
+def route(source, rows, slots, *, scratch=None):
     n = len(rows)
     if (
         n < 128
@@ -72,9 +74,17 @@ def route(source, rows, slots):
         return None
     if n > slots:
         raise ValueError("duplicate hot slot")
-    direct, cached = np.empty((2, n, 3), dtype=np.int64)
-    local, remote = np.empty((2, n, 2), dtype=rows.dtype)
-    seen = np.zeros((slots + 63) // 64, dtype=np.uint64)
+    words = (slots + 63) // 64
+    buffers = scratch.get("buffers") if scratch is not None else None
+    if (buffers is None or buffers[0].shape[1] < n or len(buffers[2]) < words or buffers[1].dtype != rows.dtype):
+        buffers = (np.empty((2, n, 3), np.int64), np.empty((2, n, 2), rows.dtype), np.empty(words, np.uint64))
+        if scratch is not None:
+            scratch["buffers"] = buffers
+            source.counters["route_allocations"] += 1
+    elif scratch is not None:
+        source.counters["route_reuses"] += 1
+    (direct, cached), (local, remote), seen = buffers
+    seen[:words].fill(0)
     out = _Routes(direct.ctypes.data, cached.ctypes.data, local.ctypes.data, remote.ctypes.data)
     status = source.cpu_plan.hisparse_route_rows(
         rows.ctypes.data,
@@ -152,3 +162,20 @@ def window(cache, spans, base, size, offset, guard, counters, held, payload, bou
     counters["read_ds_map_linear_blocks"] += len(indices)
     counters["read_ds_map_split_rows"] += n - len(spans)
     return runs[:n], width * len(spans)
+
+
+def pack_misses(source, destination, counts, size):
+    if not 0 < size <= 1 << 22 or any(
+        a.dtype != np.int32 or not a.flags.c_contiguous or not a.flags.aligned for a in (source, destination, counts)
+    ):
+        return None
+    if source.ndim != 2 or source.shape != destination.shape or counts.shape != (len(source),):
+        raise ValueError("invalid miss plan")
+    pack = getattr(library(), "hisparse_pack_misses", None)
+    if pack is None:
+        return None
+    out = np.empty((size, 2), dtype=np.int32)
+    n = pack(source.ctypes.data, destination.ctypes.data, counts.ctypes.data, *source.shape, out.ctypes.data, size)
+    if n < 0:
+        raise ValueError("invalid miss count or output capacity")
+    return out[:n]

@@ -35,6 +35,11 @@ class ResidentSource:
         self.reuse = int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0"))
         self._closed = False
         self._bindings = []
+        self._defer = int(os.getenv("HISPARSE_RESIDENT_DEFER", "0"))
+        if self._defer not in (0, 1, 2, 4):
+            raise ValueError("invalid resident completion depth")
+        self._pending = []
+        self._scratch = {} if os.getenv("HISPARSE_ROUTE_REUSE") == "1" else None
         self.cpu_plan = cpu_plan.library()
 
     def __getattr__(self, name):
@@ -87,10 +92,10 @@ class ResidentSource:
     def gather_layers(self, destination, pairs, followers):
         return False
 
-    def split(self, rows, slots):
+    def split(self, rows, slots, *, scratch=None):
         a = np.asarray(rows)
         if self.cpu_plan is not None and a.ndim == 2 and a.shape[1] == 2:
-            result = cpu_plan.route(self, a, slots)
+            result = cpu_plan.route(self, a, slots, scratch=scratch)
             if result is not None:
                 return result
         if (
@@ -127,6 +132,15 @@ class ResidentSource:
 
         return runs(direct, addresses), runs(copied, caches), a[local & ~direct], a[~local & ~copied]
 
+    def _retire(self, limit):
+        while len(self._pending) > limit:
+            ticket = self._pending[0]
+            start = now()
+            with self.guard:
+                ticket.wait()
+            self._pending.pop(0)
+            self.counters["local_retire_ns"] += now() - start
+
     def gather(self, destination, pairs, stream=None):
         import torch
 
@@ -144,7 +158,7 @@ class ResidentSource:
             raise ValueError("expected contiguous CUDA hot cache")
         start = now()
         raw = self.primary._raw(destination)
-        mapped, cached, local, remote = self.split(pairs, destination.shape[0] * destination.shape[1])
+        mapped, cached, local, remote = self.split(pairs, destination.shape[0] * destination.shape[1], scratch=self._scratch)
         self.counters.update(
             route_ns=now() - start,
             routed_rows=len(pairs),
@@ -154,6 +168,12 @@ class ResidentSource:
         stream = torch.cuda.current_stream(raw.device) if stream is None else stream
         if stream.device != raw.device or torch.cuda.is_current_stream_capturing():
             raise RuntimeError("eager gather requires the destination stream")
+        defer = self._defer and self.overlap and mapped is not None and cached is None and not len(local) and not len(remote)
+        # Only immutable mapped history can outlive this call. A stream change requires a fence.
+        key = (raw.device, stream.cuda_stream)
+        if self._pending or defer:
+            self._retire(self._defer - 1 if defer and getattr(self, "_stream", None) == key else 0)
+            self._stream = key
         with self.guard, torch.cuda.device(raw.device), ExitStack() as done:
             for spans, absolute in ((mapped, True), (cached, False)):
                 if spans is None:
@@ -174,9 +194,15 @@ class ResidentSource:
                 ticket = _submit(plan, raw, stream, None, detail, self.reuse)
                 if detail is not None:
                     self.counters.update(detail)
+                if ticket is None and self._pending:
+                    self._retire(0)
+                    ticket = _submit(plan, raw, stream, None, detail, self.reuse)
                 if ticket is None:
                     raise BufferError("insufficient pinned descriptor budget")
-                if self.overlap:
+                if defer:
+                    self._pending.append(ticket)
+                    self.counters["local_deferred_batches"] += 1
+                elif self.overlap:
                     done.callback(ticket.wait)
                 else:
                     ticket.wait()
@@ -205,10 +231,15 @@ class ResidentSource:
             if writes:
                 target.mirror(source, writes, stream)
 
+    def drain_resident(self):
+        self._retire(0)
+
     def close(self):
         self.guard.check()
+        self._retire(0)
         self._closed = True
         self.shm.fill(0)
         self.cached.fill(-1)
         self.cache = None
         self._bindings.clear()
+        self._scratch = None

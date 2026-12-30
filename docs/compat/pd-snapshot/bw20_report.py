@@ -297,7 +297,7 @@ def audit(matrix, out, group):
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    if group in ("batch", "mixed", "mixed128", "holdout", "working", "long", "fixedhot"):
+    if group in ("batch", "mixed", "mixed128", "holdout", "working", "long", "fixedhot", "knee"):
         axis = "local_pct" if group.startswith("mixed") else {"working": "context", "fixedhot": "topk"}.get(group, "batch")
         body = "".join(
             chart(rows, k, axis)
