@@ -16,9 +16,10 @@ import bw17_trace
 import bw23_system as sysdiag
 import bw25_collect as sensors
 import profile_threads
+import bw27_wait
 from bw23_system import check
 
-KINDS = (*sysdiag.KINDS, "stall", "tlb")
+KINDS = (*sysdiag.KINDS, "stall", "tlb", "waitstack")
 DEFAULT = "threads,stat,syscalls,cpu,cache,sched,ftrace,bpf,spe,ummu"
 
 
@@ -167,14 +168,20 @@ def measure(a, private):
         a.tid = matches[0]
     focus = next(key for key in snapshot if key[0] == (a.tid or pid))
     begin = time.monotonic_ns()
-    detail = sensors.capture(a, private, focus)
+    detail = (bw27_wait.capture if a.kind == "waitstack" else sensors.capture)(a, private, focus)
     end = time.monotonic_ns()
-    after = profile_threads.snapshot(proc)
+    (private / "focus").write_text(f"{pid} {focus[0]} {focus[1]}\n")
+    try:
+        after = profile_threads.snapshot(proc)
+    except FileNotFoundError:
+        after = {}
+    if focus not in after and getattr(a, "crop_tail", False):
+        return dict(begin_ns=begin, end_ns=end, seconds=a.seconds, detail=detail,
+                    target="thread" if a.tid or a.kind == "waitstack" else "process")
     check(focus in after, "target_exited")
     if a.tid:
         check(after[focus]["affinity"] == str(a.pinned_cpu), "focus_cpu_changed")
     report = sysdiag.thread_stats(snapshot, after, end - begin, focus)
-    (private / "focus").write_text(f"{pid} {focus[0]} {focus[1]}\n")
     return {
         "begin_ns": begin,
         "end_ns": end,
@@ -182,7 +189,7 @@ def measure(a, private):
         "target": "system"
         if a.kind == "ummu"
         else "thread"
-        if a.tid or a.kind in ("sched", "ftrace")
+        if a.tid or a.kind in ("sched", "ftrace", "waitstack")
         else "process",
         "threads": report,
         "detail": detail,
@@ -192,11 +199,11 @@ def measure(a, private):
 def clip_tail(row, mark):
     if row["end_ns"] <= mark["end_ns"]:
         return
-    check(row["kind"] in ("cpu", "cache", "spe"), "unclippable_evidence")
+    check(row["kind"] in ("cpu", "cache", "spe", "waitstack"), "unclippable_evidence")
     row["record_end_ns"] = row["end_ns"]
     row["end_ns"] = mark["end_ns"]
     row["detail"]["end_ns"] = min(mark["end_ns"], row["detail"]["end_ns"])
-    row.pop("threads")
+    row.pop("threads", None)
 
 
 def verify(row, mark, phases):
@@ -204,7 +211,7 @@ def verify(row, mark, phases):
     check(mark["start_ns"] <= a < b <= mark["end_ns"], "outside_replay")
     if "record_end_ns" in row:
         check(
-            kind in ("cpu", "cache", "spe")
+            kind in ("cpu", "cache", "spe", "waitstack")
             and b == mark["end_ns"] < row["record_end_ns"]
             and b - a >= 50_000_000
             and "threads" not in row,
@@ -227,7 +234,10 @@ def verify(row, mark, phases):
         phases.duration(start, stop) == row["phase_ns"] and row["phase_ns"]["outside"] < stop - start,
         "no_active_interval",
     )
-    sensors.verify(kind, detail, row["seconds"])
+    if kind == "waitstack":
+        bw27_wait.verify(detail)
+    else:
+        sensors.verify(kind, detail, row["seconds"])
     if kind == "ummu":
         for side in ("idle_before", "idle_after"):
             idle = detail[side]
@@ -303,6 +313,17 @@ def background(out, options, name):
         return {"cause": sensors.failure(exc)}
 
 
+def wait_for_step(folder, child, trigger, timeout):
+    ready = folder / "trigger"
+    deadline = time.monotonic() + timeout
+    while not ready.is_file():
+        check(child.poll() is None and time.monotonic() < deadline, "step_trigger_timeout")
+        time.sleep(.001)
+    index, stamp = map(int, ready.read_text().split())
+    check(index == trigger and 0 < stamp <= time.monotonic_ns(), "wrong_step_trigger")
+    return stamp
+
+
 def run(a):
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
     check(cmd and (a.scope == "shm" or cmd.count("@OUT@") == 1), "need_one_output_placeholder")
@@ -316,13 +337,14 @@ def run(a):
     for kind in a.kinds:
         seconds = (
             a.bpf_seconds
-            if kind == "bpf"
+            if kind in ("bpf", "waitstack")
             else min(a.seconds, 0.25)
             if kind in ("sched", "ftrace")
             else a.seconds
         )
         opts[kind] = SimpleNamespace(
             kind=kind,
+            crop_tail=a.crop_tail,
             seconds=seconds,
             tid=None,
             pinned_cpu=a.pinned_cpu,
@@ -334,6 +356,10 @@ def run(a):
     duration = sum(v.seconds for v in opts.values()) + max(3, len(opts) * 0.65)
     check(duration <= 120 or a.scope == "runtime", "split_long_capture")
     env = dict(os.environ, BW23_WINDOW_DIR=str(folder), BW23_PAUSE_SECONDS="0.3")
+    env.pop("BW27_START_STEP", None)
+    trigger = getattr(a, "start_step", 0)
+    if trigger:
+        env["BW27_START_STEP"] = str(trigger)
     if a.scope == "sdk":
         env["BW23_DIAG_SECONDS"] = str(duration)
     argv = [str(out / "app") if s == "@OUT@" else str(duration) if s == "@SECONDS@" else s for s in cmd]
@@ -352,6 +378,8 @@ def run(a):
         if stamp.is_file():
             try:
                 sysdiag.wait_window(folder, child.pid, "start", 3)
+                if trigger:
+                    wait_for_step(folder, child, trigger, a.wait)
                 if a.offset:
                     time.sleep(a.offset)
                 for k, options in opts.items():
@@ -389,12 +417,20 @@ def run(a):
                     if ids:
                         row["step_range"] = [ids[0], ids[-1]]
                         row["seal_steps"] = [i for i in ids if i % 64 == 63]
+                if k == "waitstack":
+                    writers = set()
+                    if a.scope == "runtime":
+                        timeline = read(next((out / "app").glob("*.json")))["info"].get("seal_timeline")
+                        writers = {g["worker_tid"] for g in (timeline or {}).get("groups", [])}
+                    row["detail"].update(bw27_wait.attribute(private / k, phases, x, y, writers))
                 if k == "ummu":
                     row["detail"].update(idle_before=idle_before, idle_after=idle_after)
                 if k == "sched" and row["detail"].get("source") == "perf_sched":
-                    row["detail"] = sensors.decode_schedule(opts[k], private, row["detail"])
+                    with sysdiag.deadline(a.decode_timeout):
+                        row["detail"] = sensors.decode_schedule(opts[k], private, row["detail"])
                 if k in ("cpu", "cache", "spe"):
-                    row["detail"] = sensors.decode(opts[k], private, row["detail"], phases)
+                    with sysdiag.deadline(a.decode_timeout):
+                        row["detail"] = sensors.decode(opts[k], private, row["detail"], phases)
                 if k in ("sched", "ftrace") and "threads" in row["detail"]:
                     for gap in row["detail"]["threads"][0]["slowest_runqueue"]:
                         gap["from_phase"] = phases.at(gap["begin_ns"])
@@ -415,6 +451,8 @@ def run(a):
         pinned_cpu=a.pinned_cpu,
         schedstats=doctor["schedstats"],
         records=rows,
+        trigger_step=trigger,
+        decode_timeout=a.decode_timeout,
         **meta,
     )
     write(out / "evidence.private", manifest)
@@ -436,6 +474,12 @@ def audit(paths, scope, case, required):
         )
         phases, mark, meta = workload(root, scope)
         check(all(doc[k] == v for k, v in meta.items()), "changed_ledger")
+        if doc.get("trigger_step"):
+            index, stamp = map(int, (root / "window" / "trigger").read_text().split())
+            check(scope == "runtime" and 1 <= index == doc["trigger_step"] <= 128
+                  and (mark["start_ns"] if index == 1 else phases.steps[index - 2]["end_ns"]) <= stamp
+                  <= phases.steps[index - 1]["start_ns"]
+                  and all(r.get("begin_ns", stamp) >= stamp for r in doc["records"]), "invalid_trigger_clock")
         identity = {k: doc[k] for k in ("identity", "shape", "pinned_cpu", "pmus", "pmu_events", "spe")}
         if baseline is None:
             baseline = identity
@@ -503,6 +547,8 @@ def main():
         help="keep timestamped Runtime perf samples through drain, discard later CPU accounting",
     )
     launcher.add_argument("--seconds", type=float, default=2.0)
+    launcher.add_argument("--start-step", type=int, default=0, help="begin collecting at this 1-based Runtime step")
+    launcher.add_argument("--decode-timeout", type=float, default=120, help="total decode budget per perf file")
     launcher.add_argument("--bpf-seconds", type=float, default=4.0)
     launcher.add_argument("--wait", type=float, default=600.0)
     launcher.add_argument(
@@ -536,9 +582,11 @@ def main():
                 or (
                     args.scope == "runtime"
                     and len(args.kinds) == 1
-                    and args.kinds[0] in ("cpu", "cache", "spe")
+                    and args.kinds[0] in ("cpu", "cache", "spe", "waitstack")
                 )
             )
+            and 1 <= args.decode_timeout <= 3600
+            and (not args.start_step or (args.scope == "runtime" and 1 <= args.start_step <= 128))
             and 0 <= args.offset <= 600
             and (not args.offset or args.scope == "runtime")
             and 0.05 <= args.seconds <= 10

@@ -4,7 +4,7 @@ import os
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from hashlib import sha256
-from threading import local
+from threading import get_native_id, local
 from time import perf_counter_ns, thread_time_ns
 
 from .private_tail import PrivateTail
@@ -39,10 +39,12 @@ def _abort(items):
 _worker = local()
 
 
-def _commit_group(items, enqueued, affinity=None):
+def _commit_group(items, enqueued, affinity=None, trace=None):
     start = perf_counter_ns()
     tx = items[0][0].transfer
     cpu = thread_time_ns() if tx.profile else 0
+    if trace is not None:
+        trace.update(worker_start_ns=start, worker_tid=get_native_id())
     try:
         if affinity and getattr(_worker, "affinity", None) != affinity:
             os.sched_setaffinity(0, affinity)
@@ -69,10 +71,43 @@ def _commit_group(items, enqueued, affinity=None):
             if ref.size != tail.size or ref.op_id != op_id or (expected is not None and ref != expected):
                 raise ValueError(f"decode seal receipt mismatch at page {i} of {len(items)}")
         finished = perf_counter_ns()
-        return refs, finished - start, start - enqueued, finished, thread_time_ns() - cpu if tx.profile else 0
+        used = thread_time_ns() - cpu if tx.profile else 0
+        if trace is not None:
+            trace.update(worker_end_ns=finished, worker_cpu_ns=used)
+        return refs, finished - start, start - enqueued, finished, used
     except BaseException:
         _abort(items)
         raise
+
+
+class _SealTimeline:
+    """Caller-owned, bounded diagnostics. Store no keys, page objects or memory addresses."""
+
+    limit = 4096
+
+    def __init__(self):
+        self.groups = []
+        self.waits = []
+        self.count = self.dropped = 0
+
+    def submit(self, pages, size, pending, preparing, prepared):
+        self.count += 1
+        return dict(group=self.count, pages=pages, bytes=size, pending_before=pending,
+                    prepare_start_ns=preparing, prepare_end_ns=prepared, submitted_ns=perf_counter_ns())
+
+    def append(self, rows, record):
+        if len(rows) < self.limit:
+            rows.append(record)
+        else:
+            self.dropped += 1
+
+    def wait(self, reason, start, end, cpu, pages):
+        self.append(self.waits, dict(reason=reason, start_ns=start, end_ns=end, cpu_ns=cpu, pending_pages=pages))
+
+    def installed(self, trace, reason, start, ready, finished, result_cpu, install_cpu):
+        trace.update(reason=reason, result_start_ns=start, result_end_ns=ready, installed_ns=finished,
+                     result_cpu_ns=result_cpu, install_cpu_ns=install_cpu)
+        self.append(self.groups, trace)
 
 
 class DeferredSeals:
@@ -102,6 +137,13 @@ class DeferredSeals:
         self.executor = None
         self.failure = self._cause = None
         self.held = self.pending = 0
+        self._timeline = _SealTimeline() if os.getenv("HISPARSE_SEAL_TIMING") == "1" else None
+
+    def timeline_snapshot(self):
+        t = self._timeline
+        if t is not None:
+            return dict(groups=[dict(g) for g in t.groups], waits=[dict(w) for w in t.waits],
+                        dropped=t.dropped, pending_pages=self.pending)
 
     def accepts(self, base):
         if not self.depth or not isinstance(base, PrivateTail) or getattr(base.transfer.store, "durable", True):
@@ -119,9 +161,10 @@ class DeferredSeals:
             self._cause = exc.with_traceback(None)
 
     def _complete(self, job, reason="poll"):
-        future, items, size = job
+        future, items, size, trace = job
         tx = items[0][0].transfer
         start = perf_counter_ns() if tx.profile else 0
+        cpu_start = thread_time_ns() if trace is not None else 0
         stage = "commit"
         try:
             while True:
@@ -133,10 +176,15 @@ class DeferredSeals:
                         raise
                     self._fail(exc, "wait")
             ready = perf_counter_ns() if tx.profile else 0
+            cpu_ready = thread_time_ns() if trace is not None else 0
             stage = "install"
             for ref, (_, _, install, _) in zip(refs, items, strict=True):
                 install(ref)
             if tx.profile:
+                installed = perf_counter_ns()
+                if trace is not None:
+                    self._timeline.installed(trace, reason, start, ready, installed,
+                                             cpu_ready - cpu_start, thread_time_ns() - cpu_ready)
                 with tx._lock:
                     c = tx._counts
                     c["seal_commit_ns"] += cost
@@ -145,7 +193,11 @@ class DeferredSeals:
                     c["seal_queue_max_ns"] = max(c["seal_queue_max_ns"], delay)
                     c["seal_worker_cpu_ns"] += cpu
                     c["seal_ready_lag_ns"] += max(0, start - finished)
-                    c["seal_install_ns"] += perf_counter_ns() - ready
+                    c["seal_install_ns"] += installed - ready
+                    if trace is not None:
+                        c["seal_result_ns"] += ready - start
+                        c["seal_result_cpu_ns"] += trace["result_cpu_ns"]
+                        c["seal_install_cpu_ns"] += trace["install_cpu_ns"]
                     c["seal_confirmed"] += len(items)
                     c["seal_" + reason + "_pages"] += len(items)
                     c["seal_" + reason + "_wait_ns"] += ready - start
@@ -169,14 +221,22 @@ class DeferredSeals:
         self.jobs.clear()
         try:
             completed = as_completed(pending)
+            timing = self._timeline is not None and any(job[3] is not None for _, job in pending.values())
             for index in range(len(pending)):
                 start = perf_counter_ns()
+                cpu = thread_time_ns() if timing else 0
                 future = next(completed)
                 position, job = pending[future]
                 tx = job[1][0][0].transfer
                 if tx.profile:
-                    elapsed = perf_counter_ns() - start
+                    end = perf_counter_ns()
+                    elapsed = end - start
+                    if timing:
+                        cpu = thread_time_ns() - cpu
+                        self._timeline.wait("next_ready", start, end, cpu, self.pending)
                     with tx._lock:
+                        if timing:
+                            tx._counts["seal_ready_wait_cpu_ns"] += cpu
                         tx._counts["seal_ready_drain_groups"] += position > index
                         tx._counts["seal_ready_wait_ns"] += elapsed
                         tx._counts["seal_wait_ns"] += elapsed
@@ -230,20 +290,44 @@ class DeferredSeals:
         limit = store.window_bytes // 4
         if self.max_bytes:
             limit = min(limit, self.max_bytes)
+        timing = tx.profile and self._timeline is not None
         while self.jobs and (self.pending >= self.depth or self.held + tail.size > limit
                              or store.window_bytes - store.window_used < tail.size):
             waiting = perf_counter_ns() if tx.profile else 0
+            if timing:
+                if self.pending >= self.depth:
+                    cause = "depth"
+                elif self.held + tail.size > limit:
+                    cause = "bytes"
+                else:
+                    cause = "window"
+                cpu_waiting = thread_time_ns()
+                first_ns = first_cpu = 0
             if self.workers > 1 and len(self.jobs) > 1:
                 wait([job[0] for job in self.jobs], return_when=FIRST_COMPLETED)
+                if timing:
+                    end = perf_counter_ns()
+                    first_ns, first_cpu = end - waiting, thread_time_ns() - cpu_waiting
+                    self._timeline.wait(cause, waiting, end, first_cpu, self.pending)
                 self.poll()
             else:
-                self._complete(self.jobs.popleft(), "pressure")
+                job = self.jobs.popleft()
+                if timing and job[3] is not None:
+                    job[3]["constraint"] = cause
+                self._complete(job, "pressure")
                 if self.failure:
                     self.poll()
             if tx.profile:
                 with tx._lock:
                     tx._counts["seal_backpressure_waits"] += 1
-                    tx._counts["seal_backpressure_ns"] += perf_counter_ns() - waiting
+                    elapsed = perf_counter_ns() - waiting
+                    tx._counts["seal_backpressure_ns"] += elapsed
+                    if timing:
+                        tx._counts[f"seal_backpressure_{cause}_waits"] += 1
+                        tx._counts[f"seal_backpressure_{cause}_ns"] += elapsed
+                        tx._counts["seal_backpressure_cpu_ns"] += thread_time_ns() - cpu_waiting
+                        tx._counts["seal_first_completed_ns"] += first_ns
+                        tx._counts["seal_first_completed_cpu_ns"] += first_cpu
         inline = tail.size > limit
         budget = min(limit - self.held, store.window_bytes - store.window_used)
         available = min(self.depth - self.pending, len(updates) - index)
@@ -254,6 +338,7 @@ class DeferredSeals:
             if lanes > 1:
                 count = min(count, (available + lanes - 1) // lanes)
         allocating = perf_counter_ns() if tx.profile else 0
+        cpu_allocating = thread_time_ns() if timing else 0
         items = []
         size = borrowed = 0
         try:
@@ -276,18 +361,26 @@ class DeferredSeals:
                 if not borrow:
                     lease.view[:] = page.data
             allocated = perf_counter_ns() if tx.profile else 0
+            cpu_prepared = thread_time_ns() - cpu_allocating if timing else 0
+            if not inline and self.executor is None:
+                self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal")
+            trace = self._timeline.submit(len(items), size, self.pending, allocating, allocated) if timing else None
+            enqueued = trace["submitted_ns"] if timing else perf_counter_ns()
             if not inline:
-                if self.executor is None:
-                    self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal")
-                future = self.executor.submit(_commit_group, items, perf_counter_ns(), self.affinity)
+                future = self.executor.submit(_commit_group, items, enqueued, self.affinity, trace)
         except BaseException:
             _abort(items)
             raise
         if inline:
-            refs, cost, _, _, _ = _commit_group(items, perf_counter_ns())
+            refs, cost, _, _, _ = _commit_group(items, enqueued, trace=trace)
+            if timing:
+                ready, cpu_ready = perf_counter_ns(), thread_time_ns()
             items[0][2](refs[0])
+            if timing:
+                self._timeline.installed(trace, "inline", ready, ready, perf_counter_ns(),
+                                         0, thread_time_ns() - cpu_ready)
         else:
-            self.jobs.append((future, items, size))
+            self.jobs.append((future, items, size, trace))
             self.held += size
             self.pending += len(items)
         if tx.profile:
@@ -297,6 +390,12 @@ class DeferredSeals:
                 counts["seal_inline" if inline else "seal_submitted"] += len(items)
                 counts["seal_groups"] += 1
                 counts["seal_prepare_ns"] += allocated - allocating
+                if timing:
+                    counts["seal_prepare_cpu_ns"] += cpu_prepared
+                    if inline:
+                        counts["seal_inline_install_ns"] += trace["installed_ns"] - ready
+                        counts["seal_inline_install_cpu_ns"] += trace["install_cpu_ns"]
+                        counts["seal_inline_commit_cpu_ns"] += trace["worker_cpu_ns"]
                 counts["seal_group_peak"] = max(counts["seal_group_peak"], len(items))
                 if borrowed:
                     counts["seal_borrowed_bytes"] += borrowed

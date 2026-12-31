@@ -164,7 +164,7 @@ def _allocate(torch, size, device, scatter):
         return _Scratch(size, host, target, torch.cuda.Event(blocking=True))
 
 
-def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0):
+def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0, *, stages=None, stage="map"):
     import torch
 
     begin = perf_counter_ns() if counters is not None else 0
@@ -199,7 +199,10 @@ def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0):
             keep.append(slot)
             pinned = slot.host if size == slot.capacity else slot.host.narrow(0, 0, size)
             begin = perf_counter_ns() if counters is not None else 0
-            plan.pack(pinned.numpy())
+            if stages:
+                stages.call(stage + "_pack", plan.pack, pinned.numpy())
+            else:
+                plan.pack(pinned.numpy())
             if counters is not None:
                 counters["read_pack_cpu_ns"] = perf_counter_ns() - begin
             enqueue = perf_counter_ns() if counters is not None else 0
@@ -207,11 +210,15 @@ def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0):
                 if plan.owners is not None:
                     keep.append(plan.owners)
                 started = True
+                if stages:
+                    launch = stages.start()
                 if plan.absolute:
                     status = plan.kernel(dst.data_ptr(), pinned.data_ptr(), len(plan.runs), stream.cuda_stream)
                 else:
                     status = plan.kernel(plan.source or pinned.data_ptr(), dst.data_ptr(),
                                          pinned.data_ptr() + plan.plan_offset, len(plan.runs), stream.cuda_stream)
+                if stages:
+                    stages.finish(stage + "_launch", launch)
                 if status == -1:
                     started = False
                     raise _Unmapped

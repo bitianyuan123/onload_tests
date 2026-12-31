@@ -97,6 +97,9 @@ def sensor(record, probe):
         return perf_summary(k, e)
     if k == "threads":
         return {}
+    if k == "waitstack":
+        capture.bw27_wait.verify(e)
+        return e
     capture.sensors.verify(k, e, record["seconds"])
     if k == "ummu":
         names = {f"ummu_pmcg_{p}/{v}/" for p in probe["pmus"].split(",")
@@ -122,7 +125,8 @@ def sensor(record, probe):
         return dict(plain_wake_calls=calls, wake_zero_fraction=zero / calls if calls else None,
                     completed=e["completed"], censored=e["censored"], totals=e["totals"], span_ns=e["span_ns"])
     if k in ("sched", "ftrace") and e.get("threads"):
-        return {"focus": {key: val for key, val in e["threads"][0].items() if key != "slowest_runqueue"},
+        return {"source": e.get("source", "tracefs" if k == "ftrace" else "unknown"),
+                "focus": {key: val for key, val in e["threads"][0].items() if key != "slowest_runqueue"},
                 "slowest": [{key: x.get(key) for key in ("cause", "ns", "from_phase", "to_phase")}
                             for x in e["threads"][0]["slowest_runqueue"]]}
     return e

@@ -106,6 +106,17 @@ def capacity_host_pool(size, allocator, info, checkpoint=None):
                 raise RuntimeError("registered host pool not released")
 
 
+class _StageCPU:
+    def __init__(self, cpu, process):
+        self.cpu, self.process, self.values = cpu, process, {}
+
+    def account(self, stage):
+        cpu, process = thread_time_ns(), process_time_ns()
+        self.values[stage + "_thread_cpu_ns"] = cpu - self.cpu
+        self.values[stage + "_process_cpu_ns"] = process - self.process
+        self.cpu, self.process = cpu, process
+
+
 class Runtime:
     """Inject an admitted SourceLayer or use the unmodified pinned/HBM path."""
 
@@ -152,6 +163,7 @@ class Runtime:
             ResolvedHiSparseConfig,
         )
 
+        self.index_clock = None
         self.detail = os.getenv("HISPARSE_BW23_PROFILE") == "1"
         self.diagnostic = int(os.getenv("HISPARSE_BW23_DIAGNOSTIC", "0"))
         self.mode, self.source = mode, source
@@ -333,6 +345,8 @@ class Runtime:
             return {}
         plan = self.source.guard.exporter.counters or {}
         values = {key: plan.get(key, 0) for key in ("plan_ns", "plan_wait_ns")}
+        if self.index_clock is not None:
+            values.update(self.index_clock.snapshot())
         if self.detail:
             values.update({k: v for k, v in plan.items() if k.startswith(("mirror_", "native_miss_"))})
         route = getattr(self.source, "counters", {})
@@ -349,7 +363,7 @@ class Runtime:
                 if self.detail:
                     for k, v in counters.items():
                         if k != "write_tail_batch_rows" and k.startswith(("seal_", "write_tail_", "read_row_prefetch_",
-                                "read_row_small_", "read_row_single_", "read_row_early_", "read_ds_map_direct_",
+                                "read_stage_", "read_row_small_", "read_row_single_", "read_row_early_", "read_ds_map_direct_",
                                 "read_ds_map_fallback_", "read_row_decline_")):
                             values[k] = values.get(k, 0) + v
                     store = layer.public.store
@@ -390,11 +404,15 @@ class Runtime:
         e0, e1, e2, e3 = self.events
         before = self._profile()
         cpu, process = thread_time_ns(), process_time_ns()
+        if self.detail:
+            costs = _StageCPU(cpu, process)
         start = perf_counter_ns()
         e0.record(stream)
         self._prepare(step)
         e1.record(stream)
         prepared = perf_counter_ns()
+        if self.detail:
+            costs.account("prepare")
         physical = self.group.convert_logical_to_physical_topk(
             0,
             self.logical,
@@ -409,13 +427,23 @@ class Runtime:
             e2.synchronize()
             fence = perf_counter_ns() - started
         staged = perf_counter_ns()
+        if self.detail:
+            costs.account("onload")
         if self.diagnostic != 2:
             self._mirror(step, stream)
         e3.record(stream)
         submitted = perf_counter_ns()
+        if self.detail:
+            costs.account("write")
         e3.synchronize()
         done = perf_counter_ns()
-        cpu, process = thread_time_ns() - cpu, process_time_ns() - process
+        if self.detail:
+            costs.account("finish")
+            cpu, process = costs.cpu - cpu, costs.process - process
+        else:
+            cpu, process = thread_time_ns() - cpu, process_time_ns() - process
+        if self.detail:
+            costs.values["step_start_mono"] = start
         if self.step_trace is not None:
             self.step_trace.append(dict(pid=os.getpid(), step=step, start_ns=start, end_ns=done))
         after = self._profile()
@@ -431,6 +459,7 @@ class Runtime:
         self.step_index += 1
         return {
             **{key: value - before.get(key, 0) for key, value in after.items()},
+            **(costs.values if self.detail else {}),
             "pre_mirror_wait_ns": fence,
             "step": step,
             "wall_ns": done - start,

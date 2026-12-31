@@ -153,19 +153,22 @@ class ReadMappings:
         return runs, int(spans[:, 2].sum())
 
     @contextmanager
-    def plan(self, leases, items, bound, counters, *, direct=False):
+    def plan(self, leases, items, bound, counters, *, direct=False, stages=None):
         rows, held = [], {}
         payload = 0
         try:
             for lease, (_, _, source, target, pairs) in zip(leases, items, strict=True):
-                spans = compile_spans(source, target, pairs, len(lease.view), bound)
+                if stages:
+                    spans = stages.call("map_spans", compile_spans, source, target, pairs, len(lease.view), bound)
+                else:
+                    spans = compile_spans(source, target, pairs, len(lease.view), bound)
                 if not len(spans):
                     continue
                 region = getattr(lease, "shm_region", None)
                 if not callable(region):
                     raise _Declined("unmapped")
                 try:
-                    base, size, offset, guard = region()
+                    base, size, offset, guard = stages.call("map_region", region) if stages else region()
                 except (ValueError, NotImplementedError) as exc:
                     raise _Declined("unmapped") from exc
                 if (base <= 0 or offset < 0 or len(lease.view) > size - offset or base + size > 1 << 64
@@ -186,11 +189,16 @@ class ReadMappings:
                             and delta + window_size <= self.stride):
                         payload = window_size
                         address = base + block * self.stride
+                        mapping = stages.start() if stages else None
                         with self.lock:
+                            if stages:
+                                stages.finish("map_lock", mapping)
                             if self.faulted:
                                 raise ops.DrainError("DS registration cache quarantined")
                             entry = held[address] = self._acquire(
                                 address, min(self.stride, size - block * self.stride), guard, counters)
+                        if stages:
+                            stages.finish("map_blocks", mapping)
                         if entry.alias + delta + payload > (1 << 64) - 1:
                             raise ValueError("invalid DS device alias")
                         plan = _DirectPlan(spans, payload, self.library.hisparse_copy_registered,
@@ -206,9 +214,12 @@ class ReadMappings:
                     result = None
                     if self.cpu_plan is not None:
                         result = cpu_plan.window(self, spans, base, size, offset, guard, counters, held,
-                                                 len(lease.view), bound)
+                                                 len(lease.view), bound, stages=stages)
                     if result is None:
-                        result = self._window(spans, base, size, offset, guard, counters, held)
+                        if stages:
+                            result = stages.call("map_vector", self._window, spans, base, size, offset, guard, counters, held)
+                        else:
+                            result = self._window(spans, base, size, offset, guard, counters, held)
                     yield result
                     return
                 for src, dest, length in spans.tolist():
@@ -245,9 +256,12 @@ class ReadMappings:
             raise
         finally:
             if held:
+                release = stages.start() if stages else None
                 with self.lock:
                     for region in held.values():
                         region.users -= 1
+                if stages:
+                    stages.finish("map_unhold", release)
 
     def close(self):
         with self.lock:
@@ -266,6 +280,8 @@ def gather_registered(transfer, leases, items, stream, *, pending=None):
 
     target = items[0][1]
     counters = Counter()
+    stages = getattr(transfer, "read_stages", None)
+    preparing = stages.start() if stages else None
     start = perf_counter_ns() if transfer.profile else 0
     try:
         lib = ops._native()
@@ -285,7 +301,7 @@ def gather_registered(transfer, leases, items, stream, *, pending=None):
                 lambda: ReadMappings(transfer.ds_map_bytes, dst.device, lib, ops._pinned_quota))
             if dst.device != cache.device or transfer.ds_map_bytes != cache.limit:
                 raise _Declined("device")
-            guard = cache.plan(leases, items, len(dst), counters, direct=True)
+            guard = cache.plan(leases, items, len(dst), counters, direct=True, stages=stages)
             if pending is not None:
                 from contextlib import nullcontext
                 guard = nullcontext(pending.enter_context(guard))
@@ -297,17 +313,27 @@ def gather_registered(transfer, leases, items, stream, *, pending=None):
                     prepared = perf_counter_ns()
                     counters["read_ds_map_prepare_ns"] = prepared - start
                 detail = counters if transfer.profile else None
-                ticket = _submit(plan, dst, stream, None, detail, reuse)
+                if stages:
+                    stages.finish("map_prepare", preparing)
+                    posting = stages.start()
+                ticket = _submit(plan, dst, stream, None, detail, reuse, stages=stages)
                 if ticket is None:
                     with cache.lock:
                         freed = cache._evict(counters)
                     if freed:
-                        ticket = _submit(plan, dst, stream, None, detail, reuse)
+                        ticket = _submit(plan, dst, stream, None, detail, reuse, stages=stages)
                     if ticket is None:
                         raise _Declined("descriptors")
                 submitted = perf_counter_ns() if transfer.profile else 0
+                if stages:
+                    stages.finish("map_submit", posting)
                 if pending is None:
-                    ticket.wait()
+                    if stages:
+                        stages.wait(ticket)
+                    else:
+                        ticket.wait()
+                elif stages:
+                    pending.callback(stages.wait, ticket, window=getattr(pending, "_read_window", None))
                 else:
                     pending.callback(ticket.wait)
                 if transfer.profile:

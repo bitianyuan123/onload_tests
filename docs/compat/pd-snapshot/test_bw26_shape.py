@@ -113,6 +113,11 @@ class RuntimeShape(unittest.TestCase):
             }
             (self.root / f"{i}.json").write_text(json.dumps(doc))
         self.assertEqual(shape.audit(self.root)["ratios"]["mean_us"], 1.0)
+        doc["sdk"]["executor"]["workers"] = 2
+        (self.root / "3.json").write_text(json.dumps(doc))
+        with self.assertRaisesRegex(RuntimeError, "mismatched reader controls"):
+            shape.audit(self.root)
+        doc["sdk"]["executor"]["workers"] = 4
         doc["samples"][1]["peak"] = 2
         (self.root / "3.json").write_text(json.dumps(doc))
         with self.assertRaisesRegex(RuntimeError, "executor"):

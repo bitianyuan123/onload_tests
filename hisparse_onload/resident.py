@@ -35,6 +35,7 @@ class ResidentSource:
 
     def __init__(self, primary, local=None, *, local_blocks=None, cache=None, overlap=True):
         self.primary, self.local = primary, local
+        self._read_stages = getattr(getattr(primary, "public", None), "read_stages", None)
         self.page_rows, self.width = primary.page_rows, primary.row_bytes
         n = primary.num_pages
         self.shm = np.zeros(n, dtype=np.int64)
@@ -110,6 +111,8 @@ class ResidentSource:
     def prepare_misses(self, rows, *, req_id_per_token, state_indices):
         if self._closed:
             raise RuntimeError("inactive source")
+        if self._read_stages:
+            return self._read_stages.call("local_plan", self.guard.exporter.decode, rows, array_min=1, native_pairs=True)
         return self.guard.exporter.decode(rows, array_min=1, native_pairs=True)
 
     def gather_layers(self, destination, pairs, followers):
@@ -155,12 +158,18 @@ class ResidentSource:
 
         return runs(direct, addresses), runs(copied, caches), a[local & ~direct], a[~local & ~copied]
 
+    def _wait_local(self, ticket):
+        if self._read_stages:
+            self._read_stages.wait(ticket, "local_ticket")
+        else:
+            ticket.wait()
+
     def _retire(self, limit):
         while len(self._pending) > limit:
             ticket = self._pending[0]
             start = now()
             with self.guard:
-                ticket.wait()
+                self._wait_local(ticket)
             self._pending.pop(0)
             self.counters["local_retire_ns"] += now() - start
 
@@ -181,7 +190,7 @@ class ResidentSource:
         plan.slots = slots
         with self.guard:
             detail = Counter() if self.primary.public.profile else None
-            ticket = _submit(plan, raw, stream, None, detail, self.reuse)
+            ticket = _submit(plan, raw, stream, None, detail, self.reuse, stages=self._read_stages, stage="local")
             if ticket is None:
                 self.counters["local_direct_declines"] += 1
                 return False
@@ -189,7 +198,7 @@ class ResidentSource:
                 self._pending.append(ticket)
                 self.counters["local_deferred_batches"] += 1
             else:
-                ticket.wait()
+                self._wait_local(ticket)
             if detail is not None:
                 self.counters.update(detail)
         self.counters.update(shm_rows=len(rows), routed_rows=len(rows), local_direct_rows=len(rows),
@@ -219,7 +228,11 @@ class ResidentSource:
         slots = destination.shape[0] * destination.shape[1]
         if self._direct and self._history(pairs, slots, raw, stream):
             return
-        mapped, cached, local, remote = self.split(pairs, slots, scratch=self._scratch)
+        if self._read_stages:
+            mapped, cached, local, remote = self._read_stages.call(
+                "local_route", self.split, pairs, slots, scratch=self._scratch)
+        else:
+            mapped, cached, local, remote = self.split(pairs, slots, scratch=self._scratch)
         self.counters.update(
             route_ns=now() - start,
             routed_rows=len(pairs),
@@ -249,21 +262,21 @@ class ResidentSource:
                 )
                 begin = now()
                 detail = Counter() if self.primary.public.profile else None
-                ticket = _submit(plan, raw, stream, None, detail, self.reuse)
+                ticket = _submit(plan, raw, stream, None, detail, self.reuse, stages=self._read_stages, stage="local")
                 if detail is not None:
                     self.counters.update(detail)
                 if ticket is None and self._pending:
                     self._retire(0)
-                    ticket = _submit(plan, raw, stream, None, detail, self.reuse)
+                    ticket = _submit(plan, raw, stream, None, detail, self.reuse, stages=self._read_stages, stage="local")
                 if ticket is None:
                     raise BufferError("insufficient pinned descriptor budget")
                 if defer:
                     self._pending.append(ticket)
                     self.counters["local_deferred_batches"] += 1
                 elif self.overlap:
-                    done.callback(ticket.wait)
+                    done.callback(self._wait_local, ticket)
                 else:
-                    ticket.wait()
+                    self._wait_local(ticket)
                 self.counters["shm_rows" if absolute else "cache_rows"] += len(spans)
                 self.counters["local_submit_ns"] += now() - begin
             if len(remote):

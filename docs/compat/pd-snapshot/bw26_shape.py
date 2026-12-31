@@ -24,7 +24,7 @@ from bw20_runtime import Case, trace
 from bw23_windows import waves
 from probe_pd import delta, require
 
-PATTERNS = ("reuse90", "scatter")
+PATTERNS = ("reuse90", "scatter", "reuse50", "reuse75")
 CHUNK = 4096
 STRIPE = 32
 
@@ -322,8 +322,9 @@ def audit(out):
         tested = set(d["profile"].split("+"))
         config = sdk["executor"]
         require(
-            config["workers"] == 4
-            and config["threads"] == (4 if "native" in tested else 0)
+            config["workers"] in (2, 4, 8)
+            and config["workers"] == docs[0]["sdk"]["executor"]["workers"]
+            and config["threads"] == (config["workers"] if "native" in tested else 0)
             and config["threshold"] >= 1,
             "mismatched reader controls",
         )
@@ -454,7 +455,7 @@ def main():
     mk = cmd.add_parser("make")
     mk.add_argument("trace", type=Path)
     mk.add_argument("pattern", choices=PATTERNS)
-    mk.add_argument("batch", type=int, choices=(1, 4, 8, 16, 32, 64))
+    mk.add_argument("batch", type=int, choices=(1, 4, 8, 16, 32, 64, 128, 256))
     mk.add_argument("seed", type=int)
     source = cmd.add_parser("captured")
     source.add_argument("trace", type=Path)

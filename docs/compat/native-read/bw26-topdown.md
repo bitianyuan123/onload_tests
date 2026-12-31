@@ -1,5 +1,7 @@
 # BW26　从 128 步关键路径定位到线程、访存和物理链路
 
+后续定位请用 [BW27 分析和曲线](bw27-diagnosis.md) 与 [双站采样任务](bw27-field.md)。本页保留 BW26 部署及历史复验步骤。
+
 本节用于双站确定优先优化哪一段，也用于开发机 SHM 回放。复用 [BW25 采集规范](bw25-topdown.md)、[原始时间轴校验](../pd-snapshot/bw25_system.py) 和 [BW26 复核工具](../pd-snapshot/bw26_topdown.py)。计分和诊断始终分开，B089 是唯一现场版本。光站聚焦 SDK，电站覆盖单层 HiSparseRuntime、pinned、本地和远端 DS。
 
 ## 先保留一个可以反驳的假设

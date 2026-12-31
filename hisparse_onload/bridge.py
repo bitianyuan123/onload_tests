@@ -325,6 +325,12 @@ class PageTransfer:
         if profile is None:
             profile = store._hisparse_host_cache_profile if configured is not None else os.getenv("HISPARSE_PROFILE") == "1"
         self.profile = profile
+        self.read_stages = None
+        timeline = os.getenv("HISPARSE_READ_TIMELINE") == "1"
+        if profile and (timeline or os.getenv("HISPARSE_READ_PROFILE") == "1"):
+            from .read_stages import ReadStages
+
+            self.read_stages = ReadStages(timeline=timeline)
         native = self.native_read_mode != "off"
         if native and any(k.startswith("HISPARSE_LAB_") and v not in ("", "0") for k, v in os.environ.items()):
             raise ValueError("native READ does not accept legacy Lab overrides")
@@ -426,6 +432,9 @@ class PageTransfer:
         self.index_readers = None
         workers = int(os.getenv("HISPARSE_INDEX_READERS", "0")) if self.native_index else 0
         self.index_workers = workers
+        self.index_defer_last = int(os.getenv("HISPARSE_INDEX_DEFER_LAST", "0")) if workers else 0
+        if self.index_defer_last not in (0, 1, 2):
+            raise ValueError("invalid indexed completion policy")
         self.index_ready_first = os.getenv("HISPARSE_INDEX_READY_FIRST") == "1"
         self.index_dynamic = os.getenv("HISPARSE_INDEX_ADAPTIVE") == "1"
         self.index_lookahead = int(os.getenv("HISPARSE_INDEX_LOOKAHEAD", "0")) if workers else 0
@@ -498,6 +507,8 @@ class PageTransfer:
     def stats(self):
         with self._lock:
             result = dict(self._counts)
+        if self.read_stages is not None:
+            result.update(self.read_stages.snapshot())
         if self.staged_cache is not None:
             result.update(self.staged_cache.stats())
         if self.tail_pool:

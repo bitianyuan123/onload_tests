@@ -9,7 +9,7 @@ mkdir "$out"
 case "$1" in
     logical)
         trace="$out/logical.npz"
-        python3 -B "$program" make "$trace" "${3:?reuse90 or scatter}" "${4:?batch}" "${5:-2027}" >"$out/input.json"
+        python3 -B "$program" make "$trace" "${3:?reuse50, reuse75, reuse90 or scatter}" "${4:?batch}" "${5:-2027}" >"$out/input.json"
         ;;
     captured)
         trace=${3:?local Runtime npz}
@@ -27,7 +27,8 @@ else
     args=(--config "$CFG5")
 fi
 source "$pd/bw25-env.sh"
-export BW20_ARM=t1 BW23_WIDTH=4 BW23_CHUNK=4096 BW20_STRIPE=32 BW23_STAGES=4 BW25_PIPE_DEPTH=4 BW25_RETIRE=3
+case ${BW27_WORKERS:-4} in 2|4|8) ;; *) echo "expected 2, 4 or 8 readers" >&2; exit 2;; esac
+export BW20_ARM=t1 BW23_WIDTH=${BW27_WORKERS:-4} BW23_CHUNK=4096 BW20_STRIPE=32 BW23_STAGES=4 BW25_PIPE_DEPTH=4 BW25_RETIRE=3
 export BW25_READ=${BW26_SHAPE_READ:-compact+wide+scope+shared+native+balance+defer+tail}
 unset BW23_WINDOW_DIR BW23_DIAG_SECONDS BW24_DIAG_IO_ONLY BW23_RECORD_PAIRS BW23_DISABLE
 unset DS_NATIVE_READ_TRACE DS_NATIVE_READ_PROFILE DS_NATIVE_READ_QUEUE_STATS DS_NATIVE_READ_LANE_STATS

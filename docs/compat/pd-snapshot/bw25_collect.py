@@ -25,6 +25,8 @@ FAILURES = (
 
 
 def failure(exc):
+    if isinstance(exc, TimeoutError):
+        return "sensor_deadline"
     x = str(exc)
     if isinstance(exc, (ValueError, RuntimeError)) and re.fullmatch(r"[a-zA-Z0-9 _-]{1,100}", x):
         return x.strip().lower().replace(" ", "_")
@@ -115,12 +117,18 @@ def capture(a, private, focus):
         )
         return bpf_counts(text)
     if a.kind == "sched":
+        source = os.environ.get("BW27_SCHED_SOURCE", "auto")
+        check(source in ("auto", "perf", "tracefs"), "invalid_scheduler_source")
+        if source == "perf":
+            return dict(sysdiag.collect(a, private, focus), source="perf_sched", tracefs_gap=None)
         try:
             result = bw17_trace.capture(
                 [focus[0]], a.seconds, False, int(os.getenv("BW24_TRACE_KIB", "4096"))
             )
             return dict(result, source="tracefs_sched")
         except FAILURES as exc:
+            if source == "tracefs":
+                raise
             return dict(sysdiag.collect(a, private, focus), source="perf_sched", tracefs_gap=failure(exc))
     if a.kind in ("stall", "tlb"):
         events = (
@@ -229,9 +237,15 @@ def spe_by_phase(path, phases, begin, end):
 def decode(a, private, detail, phases):
     from bw24_topdown import by_phase, footprint
 
+    max_mib = int(os.environ.get("BW27_PERF_MAX_MIB", "0"))
+    check(max_mib >= 0, "negative_decode_limit")
+    if max_mib:
+        check((private / "perf.data").stat().st_size <= max_mib * 1024**2, "perf_record_exceeds_decode_budget")
     begin, end = detail["begin_ns"], detail["end_ns"]
     data = str(private / "perf.data")
     path, proof = script(private, data)
+    if max_mib:
+        check(path.stat().st_size <= max_mib * 1024**2, "perf_script_exceeds_decode_budget")
     samples, best = sysdiag.samples(path, begin, end)
     with path.open(errors="replace") as f:
         hot = by_phase(f, phases, begin, end)

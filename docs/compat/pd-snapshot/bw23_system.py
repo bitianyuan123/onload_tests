@@ -1,6 +1,7 @@
 """Collect one diagnostic pass, without changing the target or global kernel settings."""
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -136,6 +137,29 @@ def samples(path, clock, end):
     return result, best
 
 
+class _Alarm(BaseException):
+    pass
+
+
+@contextmanager
+def deadline(seconds):
+    """Bound an entire decode, including Python parsing and any fallback commands."""
+    check(0 < seconds <= 3600 and not any(signal.getitimer(signal.ITIMER_REAL)), "invalid_or_busy_timer")
+
+    def expire(*_):
+        raise _Alarm()
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    except _Alarm:
+        raise TimeoutError("sensor_deadline") from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def invoke(private, name, cmd, timeout, allowed=(0,)):
     (private/(name+".cmd")).write_text(json.dumps(cmd))
     with (private/name).open("xb") as out, (private/(name+".err")).open("xb") as err:
@@ -143,6 +167,9 @@ def invoke(private, name, cmd, timeout, allowed=(0,)):
                               env=dict(os.environ, LC_ALL="C", PERF_PAGER="cat")) as proc:
             try:
                 status = proc.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, _Alarm):
+                (private/(name+".timeout")).write_text("timeout\n")
+                raise
             finally:
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -195,6 +222,10 @@ def collect(a, private, focus):
     if kind == "spe":
         check(a.spe in doctor()["pmu"] and a.spe.startswith("arm_spe_"), "no_spe_device")
         event = ["-e", a.spe+"//"]
+        period = int(os.environ.get("BW27_SPE_PERIOD", "0"))
+        check(0 <= period <= 0xffffff00 and period % 256 == 0, "invalid_spe_period")
+        if period:
+            event.extend(["-c", str(period)])
     else:
         event = ["-e", "cache-misses:u" if kind == "cache" else "cycles:u", "-F", "199", "--call-graph", "fp"]
     clock = time.monotonic_ns()

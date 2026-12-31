@@ -1,0 +1,436 @@
+{
+  "scope": "x86 VM, no GPU/URMA. Unmodified vLLM SourceLayer plus anonymous SHM. Diagnostic timings only.",
+  "vllm": "a70aec72494d5f28ee41693ae0b622147fda24bb",
+  "index": "Ordinary per-new-row median, real derived SDK index on/off, active private pages until close. Order alternates ABBA/BAAB. Method timings are separate.",
+  "fixed_payload": "Logical input generation and validation only. No device or SDK transfer for these three shapes on this VM.",
+  "shapes": {
+    "64": {
+      "pattern": "scatter",
+      "cold_rows": 65536,
+      "ordinary_rows": 65536,
+      "ordinary_windows": 16,
+      "bytes_all": 5502926848
+    },
+    "128": {
+      "pattern": "reuse50",
+      "cold_rows": 131072,
+      "ordinary_rows": 65536,
+      "ordinary_windows": 16,
+      "bytes_all": 5545918464
+    },
+    "256": {
+      "pattern": "reuse75",
+      "cold_rows": 262144,
+      "ordinary_rows": 65536,
+      "ordinary_windows": 16,
+      "bytes_all": 5631901696
+    }
+  },
+  "runs": {
+    "ds-b089": {
+      "revision": "32070574a67dc94787818a655c69e808bd58bd93",
+      "index_ns_per_new_row": {
+        "pages_only": 6204.876793032787,
+        "indexed": 7446.364946209016
+      },
+      "index_trials": [
+        {
+          "index": false,
+          "ordinary_ns": 48191164,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 57441837,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 57388603,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 48688259,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 57739667,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 48799190,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 48361024,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 61918237,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 48398984,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 58660929,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 58542768,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 48496372,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        }
+      ],
+      "derived_index_updates": {
+        "meta_install_page_calls": 8320,
+        "meta_row_set_calls": 8320,
+        "meta_row_erase_calls": 0,
+        "meta_sdk_set_local_calls": 8192,
+        "meta_sdk_set_calls": 128,
+        "meta_sdk_erase_calls": 0,
+        "meta_indexes_changed": 0
+      },
+      "compare_private_until_close": {
+        "backend": "anonymous_shm_nx",
+        "batch": 256,
+        "steps": 128,
+        "samples": [
+          {
+            "data_receipt": false,
+            "private_cache": null,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 237780745,
+            "drain_ns": 645826
+          },
+          {
+            "data_receipt": false,
+            "private_cache": {
+              "pages": 512,
+              "peak_payload_bytes": 21495808,
+              "flushed": 512
+            },
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 181012520,
+            "drain_ns": 30613278
+          },
+          {
+            "data_receipt": false,
+            "private_cache": {
+              "pages": 512,
+              "peak_payload_bytes": 21495808,
+              "flushed": 512
+            },
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 181094573,
+            "drain_ns": 31044570
+          },
+          {
+            "data_receipt": false,
+            "private_cache": null,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 182683364,
+            "drain_ns": 667136
+          }
+        ]
+      },
+      "read_correctness_only": [
+        {
+          "order": "ABBA",
+          "pattern": "scatter",
+          "batch": 8,
+          "rows": 1048576,
+          "bytes": 687865856,
+          "windows": 256,
+          "steps": 128,
+          "differing_steps": 0,
+          "reader_threads": 2
+        },
+        {
+          "order": "ABBA",
+          "pattern": "scatter",
+          "batch": 8,
+          "rows": 1048576,
+          "bytes": 687865856,
+          "windows": 256,
+          "steps": 128,
+          "differing_steps": 0,
+          "reader_threads": 8
+        }
+      ],
+      "system_evidence": {
+        "status": "gap",
+        "limited_symbols": [
+          "cache",
+          "cpu"
+        ],
+        "missing": [],
+        "sensors": {
+          "threads": {},
+          "stat": {},
+          "syscalls": {},
+          "sched": {},
+          "ftrace": {},
+          "waitstack": {},
+          "bpf": {},
+          "cpu": {
+            "resolved_fraction": 0.594017094017094,
+            "samples": 234
+          },
+          "cache": {
+            "resolved_fraction": 0.3564356435643564,
+            "samples": 202
+          }
+        }
+      }
+    },
+    "ds-mainline": {
+      "revision": "d12280660eb810475a77a68ababe2df69b9aff49",
+      "index_ns_per_new_row": {
+        "pages_only": 6300.259861680328,
+        "indexed": 7469.03662909836
+      },
+      "index_trials": [
+        {
+          "index": false,
+          "ordinary_ns": 49494745,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 57694999,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 58782831,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 49125329,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 58384653,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 49259529,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 48714221,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 57989726,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 49064463,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 58261100,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": true,
+          "ordinary_ns": 58375376,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        },
+        {
+          "index": false,
+          "ordinary_ns": 49484185,
+          "ordinary_count": 122,
+          "pages": 128,
+          "payload_bytes": 5373952
+        }
+      ],
+      "derived_index_updates": {
+        "meta_install_page_calls": 8320,
+        "meta_row_set_calls": 8320,
+        "meta_row_erase_calls": 0,
+        "meta_sdk_set_local_calls": 8192,
+        "meta_sdk_set_calls": 128,
+        "meta_sdk_erase_calls": 0,
+        "meta_indexes_changed": 0
+      },
+      "compare_private_until_close": {
+        "backend": "anonymous_shm_nx",
+        "batch": 256,
+        "steps": 128,
+        "samples": [
+          {
+            "data_receipt": false,
+            "private_cache": null,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 250191391,
+            "drain_ns": 655726
+          },
+          {
+            "data_receipt": false,
+            "private_cache": {
+              "pages": 512,
+              "peak_payload_bytes": 21495808,
+              "flushed": 512
+            },
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 186207798,
+            "drain_ns": 41195167
+          },
+          {
+            "data_receipt": false,
+            "private_cache": {
+              "pages": 512,
+              "peak_payload_bytes": 21495808,
+              "flushed": 512
+            },
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 179227956,
+            "drain_ns": 31629727
+          },
+          {
+            "data_receipt": false,
+            "private_cache": null,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 195816006,
+            "drain_ns": 728444
+          }
+        ]
+      },
+      "read_correctness_only": [
+        {
+          "order": "ABBA",
+          "pattern": "scatter",
+          "batch": 8,
+          "rows": 1048576,
+          "bytes": 687865856,
+          "windows": 256,
+          "steps": 128,
+          "differing_steps": 0,
+          "reader_threads": 2
+        },
+        {
+          "order": "ABBA",
+          "pattern": "scatter",
+          "batch": 8,
+          "rows": 1048576,
+          "bytes": 687865856,
+          "windows": 256,
+          "steps": 128,
+          "differing_steps": 0,
+          "reader_threads": 8
+        }
+      ],
+      "system_evidence": {
+        "status": "pass",
+        "limited_symbols": [],
+        "missing": [],
+        "sensors": {
+          "threads": {},
+          "stat": {},
+          "syscalls": {},
+          "sched": {},
+          "ftrace": {}
+        }
+      }
+    }
+  },
+  "known_caller": {
+    "entered": 1839,
+    "returned": 1839,
+    "slow": 1839,
+    "caller_resolved": 1839
+  }
+}

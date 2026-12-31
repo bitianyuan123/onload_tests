@@ -1,0 +1,51 @@
+// Trace one caller, not every worker on the host. Raw stacks stay in the private directory.
+BEGIN { printf("BEGIN %llu\n", nsecs(monotonic)); }
+tracepoint:syscalls:sys_enter_futex
+/pid == $1 && tid == $2 && ((args->op & 127) == 0 || (args->op & 127) == 9)/
+{
+    @start = nsecs(monotonic);
+    @addr = (uint64)args->uaddr;
+    @away = (uint64)0;
+    @waker = 0;
+    @wake = (uint64)0;
+    @ready = (uint64)0;
+    @entered++;
+}
+tracepoint:sched:sched_switch
+/args->prev_pid == (int32)$2 && @start/
+{
+    @off = nsecs(monotonic);
+}
+tracepoint:sched:sched_waking
+/args->pid == (int32)$2 && @off/
+{
+    @waker = tid;
+    @wake = nsecs(monotonic);
+}
+tracepoint:sched:sched_switch
+/args->next_pid == (int32)$2 && @off/
+{
+    $now = nsecs(monotonic);
+    @away += $now - @off;
+    if (@wake) { @ready += $now - @wake; }
+    @off = 0;
+    @wake = (uint64)0;
+}
+tracepoint:syscalls:sys_exit_futex
+/tid == $2 && @start/
+{
+    $now = nsecs(monotonic);
+    @returned++;
+    if ($now - @start >= $3) {
+        @slow++;
+        printf("WAIT %llu %llu %llu %llu %lld %llu %lld\n%s\nDONE\n",
+               @start, $now, @away, @ready, (int64)args->ret, @addr, @waker, ustack(16));
+    }
+    @start = 0;
+}
+END
+{
+    printf("END %llu %lld %lld %lld\n", nsecs(monotonic), @entered, @returned, @slow);
+    clear(@start); clear(@off); clear(@away); clear(@ready); clear(@addr);
+    clear(@wake); clear(@waker); clear(@entered); clear(@returned); clear(@slow);
+}

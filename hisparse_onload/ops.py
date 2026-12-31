@@ -277,17 +277,23 @@ class Completion:
         self._lock = Lock() if event is not None else None
 
     def wait(self):
+        self._wait()
+
+    def _wait(self, profile=None, stage=None, window=None):
         if self._lock is not None:
             with self._lock:
-                self._wait()
+                self._synchronize(profile, stage, window)
 
-    def _wait(self):
+    def _synchronize(self, profile, stage, window):
         if self._error:
             raise self._error
         if self._event is None:
             return
         try:
-            self._event.synchronize()
+            if profile is None:
+                self._event.synchronize()
+            else:
+                profile.event(stage, self._event.synchronize, window)
         except BaseException as exc:
             _quarantined.append(self._buffers)
             self._error = DrainError("device stream did not confirm completion")

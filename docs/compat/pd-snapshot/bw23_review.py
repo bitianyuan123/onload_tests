@@ -45,11 +45,15 @@ def unobserved(doc):
         "DS_NATIVE_SEAL_PROFILE",
         "HISPARSE_BW23_DIAGNOSTIC",
         "HISPARSE_BW23_PROFILE",
+        "HISPARSE_READ_PROFILE",
+        "HISPARSE_READ_TIMELINE",
+        "HISPARSE_SEAL_TIMING",
         "HISPARSE_GC_TRACE",
         "HISPARSE_PROFILE",
     )
     require(
-        not any(int(cfg.get(k, 0)) for k in keys)
+        str(cfg.get("HISPARSE_INDEX_TIMING", "0")) == "0"
+        and not any(int(cfg.get(k, 0)) for k in keys)
         and not doc.get("diag_seconds")
         and not doc.get("diag_io_only")
         and not doc.get("observed")

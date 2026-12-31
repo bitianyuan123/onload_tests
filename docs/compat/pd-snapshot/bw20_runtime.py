@@ -18,7 +18,7 @@ from shared_decode import scalar_json
 
 MODES = ("hbm", "pinned", "local", "remote")
 GROUPS = ("smoke", "batch", "context", "locality", "mixed", "mixed128", "cache", "tune", "holdout",
-          "fixedhot", "long", "long256", "pool", "observer", "working", "focus", "pressure", "boundary", "knee")
+          "fixedhot", "long", "long256", "pool", "observer", "working", "focus", "pressure", "boundary", "knee", "equalrows")
 MIB = 1 << 20
 
 
@@ -97,6 +97,11 @@ def cases(group, seed=2027, high=256, export="packed", width=656, sample=0, loca
     elif group == "boundary":
         for b in dict.fromkeys((4, 64, high)):
             add(b, pattern="seal", modes=("pinned", "local", "remote", 50))
+    elif group == "equalrows":
+        if high != 256:
+            raise ValueError("equalrows requires B64, B128 and B256")
+        for b, pat in ((64, "scatter"), (128, "reuse50"), (256, "reuse75")):
+            add(b, pattern=pat, modes=("pinned", "local", "remote"))
     elif group == "pressure":
         for b in dict.fromkeys((64, high)):
             for pat in ("reuse50", "scatter"):
@@ -220,6 +225,9 @@ def settings():
             or not any(s in k for s in ("KEY", "TOKEN", "SECRET", "PASS", "AUTH"))
         )
     }
+    index_level = os.getenv("HISPARSE_INDEX_TIMING")
+    if index_level in ("install", "row", "sdk"):
+        result["HISPARSE_INDEX_TIMING"] = index_level
     phase = os.getenv("DS_NATIVE_SEAL_PHASE")
     if phase in ("data", "metadata"):
         result["DS_NATIVE_SEAL_PHASE"] = phase
@@ -242,8 +250,21 @@ def builds(names=("VLLM", "ONLOAD", "DS_B089")):
 
 def execute(case, args, output):
     diag = int(os.getenv("HISPARSE_BW23_DIAGNOSTIC", "0"))
-    if diag not in (0, 1, 2) or (diag and args.group not in ("focus", "pressure")):
-        raise ValueError("diagnostic fences and no-mirror require a history-only diagnostic group")
+    if diag not in (0, 1, 2, 3) or (diag and args.group not in ("focus", "pressure", "equalrows")):
+        raise ValueError("diagnostics require a history-only group")
+    trigger = int(os.getenv("BW27_START_STEP", "0"))
+    if trigger and (not os.getenv("BW23_WINDOW_DIR") or not 1 <= trigger <= case.steps):
+        raise ValueError("step trigger requires a marked runtime")
+    if diag == 3 and (case.mode not in ("local", "remote") or case.batch < 4):
+        raise ValueError("private page diagnostic requires DS and B>=4")
+    level = os.getenv("HISPARSE_INDEX_TIMING", "0")
+    if level not in ("0", "install", "row", "sdk"):
+        raise ValueError("invalid index timing level")
+    if os.getenv("HISPARSE_READ_TIMELINE") == "1" and os.getenv("HISPARSE_READ_PROFILE") != "1":
+        raise ValueError("read timeline requires read profile")
+    tracing = level != "0" or os.getenv("HISPARSE_SEAL_TIMING") == "1" or os.getenv("HISPARSE_READ_PROFILE") == "1"
+    if tracing and os.getenv("HISPARSE_BW23_PROFILE") != "1":
+        raise ValueError("stage counters require diagnostic profile")
     preflight(case, args)
     import inspect
 
@@ -309,22 +330,35 @@ def execute(case, args, output):
 
             record = os.getenv("BW23_RECORD_PAIRS")
             capture = Capture(case, src.public.store) if record else None
+            import bw27_runtime
+            delayed = bw27_runtime.configure(case, src) if diag == 3 else None
             marker = bw23_windows.mark()
+            if level != "0" and src is not None:
+                from bw27_index import IndexTiming
+                runtime.index_clock = IndexTiming(src, level)
             replay_begin = now()
             replay_cpu = process_time_ns()
             try:
                 with capture if capture is not None else nullcontext():
                     for selected in trace(case):
                         digest.update(selected)
+                        if trigger and len(samples) + 1 == trigger:
+                            bw27_runtime.signal_step(os.environ["BW23_WINDOW_DIR"], trigger)
                         samples.append(runtime.step(selected))
                         if checkpoint and len(samples) == 1:
                             checkpoint("after_step_1")
                         if capture:
                             capture.step(samples[-1]["misses"])
             finally:
+                if delayed:
+                    info["before_close_pages"] = dict(queued=delayed.queued, flushed=delayed.flushed)
                 drain_cpu = process_time_ns()
-                drain = runtime.close()
-                info["drain_cpu_ns"] = process_time_ns() - drain_cpu
+                try:
+                    drain = runtime.close()
+                    info["drain_cpu_ns"] = process_time_ns() - drain_cpu
+                finally:
+                    if runtime.index_clock is not None:
+                        runtime.index_clock.close()
                 info["drain_stages"] = runtime.drain_stages
             elapsed = now() - replay_begin
             info["replay_cpu_ns"] = process_time_ns() - replay_cpu
@@ -340,6 +374,16 @@ def execute(case, args, output):
                 info["pairs_digest"] = sha256(Path(record).read_bytes()).hexdigest()
             if runtime.detail:
                 info["post_drain"] = runtime._profile()
+                if src is not None and os.getenv("HISPARSE_READ_TIMELINE") == "1":
+                    info["read_timeline"] = src.public.read_stages.windows()
+                if src is not None and os.getenv("HISPARSE_SEAL_TIMING") == "1":
+                    pipeline = vars(src.guard).get("writes")
+                    if pipeline is not None:
+                        info["seal_timeline"] = pipeline.seals.timeline_snapshot()
+            if delayed:
+                info["private_cache"] = delayed.verify()
+                if info["before_close_pages"] != {"queued": delayed.pages, "flushed": 0}:
+                    raise RuntimeError("early publication invalidates the private page diagnostic")
         peak = torch.cuda.max_memory_allocated()
     if sample_memory:
         info["memory"].append(sample_memory())

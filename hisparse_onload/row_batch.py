@@ -115,16 +115,26 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
     dst = targets[0][1]
     capacity = ((min(bounds) + dst.page_bytes - 1) // dst.page_bytes) * dst.page_rows
     ready = []
-    parts = iter(rows[i:i + chunk] for i in range(0, len(rows), chunk))
+    cursor = 0
+    defer = getattr(tx, "index_defer_last", 0)
+    lone_close = defer_last = defer_ready = 0
     eager = getattr(tx, "index_ready_first", False)
     reserve = min(depth, getattr(tx, "index_workers", depth))
     clock = perf_counter_ns if tx.profile else None
+    stages = getattr(tx, "read_stages", None)
 
-    def read(part, stamp):
+    pipeline = stages.pipeline() if stages else None
+
+    def read(part, stamp, window):
         begin = clock() if clock else 0
+        start = stages.start() if stages else None
         slots = _plan_slots(tx, part, True)
         tails = []
         held = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tails)
+        if window is not None:
+            window.update(reader_start_ns=begin, reader_end_ns=clock())
+        if stages:
+            stages.finish("reader", start)
         return held, slots, tails, begin - stamp, (clock() - begin if clock else 0)
 
     native = getattr(tx.store, "submit_indexed_rows", None)
@@ -155,16 +165,22 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
 
     # The READ currently being consumed still owns its destination until the GPU fence.
     def fill(consuming=0):
-        while len(ready) < reserve and len(ready) + len(pending) + consuming < depth:
-            part = next(parts, None)
-            if part is None:
-                break
+        nonlocal cursor
+        while cursor < len(rows) and len(ready) < reserve and len(ready) + len(pending) + consuming < depth:
+            part = rows[cursor:cursor + chunk]
+            cursor += len(part)
             stamp = clock() if clock else 0
+            window = stages.window(pipeline, len(part), stamp) if pipeline else None
+            posting = stages.start() if stages else None
             ticket = native(part, tables, source, target, bounds, capacity) if native else None
             if ticket is not None:
-                ready.append((part, ticket, True, stamp))
+                ready.append((part, ticket, True, stamp, window))
             else:
-                ready.append((part, tx.index_readers.submit(read, part, stamp), False, stamp))
+                ready.append((part, tx.index_readers.submit(read, part, stamp, window), False, stamp, window))
+            if window is not None:
+                window.update(issue_end_ns=clock(), native=ticket is not None)
+            if stages:
+                stages.finish("issue", posting)
             if clock and consuming:
                 with tx._lock:
                     tx._counts["read_row_early_refills"] += 1
@@ -173,15 +189,23 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
         fill()
         while ready:
             # Destinations are disjoint. Consume a ready job without spinning or changing CUDA streams.
-            head = next((i for i, (_, f, _, _) in enumerate(ready)
+            head = next((i for i, (_, f, _, _, _) in enumerate(ready)
                          if getattr(f, "done", lambda: False)()), 0) if eager else 0
-            part, future, direct, stamp = ready[head]
+            part, future, direct, stamp, window = ready[head]
             start = clock() if clock else 0
-            result = future.result()
+            if window is not None:
+                window["result_start_ns"] = start
+            result = stages.call("future", future.result) if stages else future.result()
+            if window is not None:
+                window["result_end_ns"] = clock()
             if direct:
                 lease, slots, tails = result, part, []
                 begin, end = lease.async_times_ns if clock and lease is not None else (stamp, stamp)
                 delay, active = begin - stamp, end - begin
+                if window is not None and lease is not None:
+                    window.update(reader_start_ns=begin, reader_end_ns=end)
+                    if hasattr(lease, "async_cpu_ns"):
+                        window["reader_cpu_ns"] = lease.async_cpu_ns
             else:
                 lease, slots, tails, delay, active = result
             wait = clock() - start if clock else 0
@@ -208,15 +232,35 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
                     except BaseException:
                         tx._release_read(lease)
                         raise
-                if not submit(part, (lease, slots, tails, bounds, wait)):
+                prepared = (lease, slots, tails, bounds, wait)
+                if window is not None:
+                    window["submit_start_ns"] = clock()
+                    prepared += (window,)
+                if not submit(part, prepared):
                     raise RuntimeError("indexed read declined after acquisition")
+                if window is not None:
+                    window["submit_end_ns"] = clock()
             if len(ready) + len(pending) >= depth:
+                # No credit is needed to consume a READ that owns its window already.
+                if defer and ready and cursor == len(rows):
+                    defer_last += 1
+                    continue
+                if (defer == 2 and len(pending) == 1 and ready
+                        and any(getattr(f, "done", lambda: False)()
+                                for _, f, _, _, _ in (ready if eager else ready[:1]))):
+                    defer_ready += 1
+                    continue
+                lone_close += len(pending) == 1
                 finish(pending.pop(0))
             fill()
         return True
     finally:
+        if clock:
+            with tx._lock:
+                tx._counts.update(read_row_prefetch_lone_close=lone_close,
+                                  read_row_prefetch_defer_last=defer_last, read_row_prefetch_defer_ready=defer_ready)
         with ExitStack() as drain:
-            for _, future, direct, _ in ready:
+            for _, future, direct, _, _ in ready:
                 drain.callback(discard, future, direct)
 
 
@@ -236,10 +280,14 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
         raise ValueError("invalid indexed batch")
     slots = rows[:, -1]
     bound = ((capacity + dst.page_bytes - 1) // dst.page_bytes) * dst.page_rows
+    stages = getattr(tx, "read_stages", None)
+    checking = stages.start() if stages else None
     if not cpu_plan.disjoint(rows, bound):
         if slots.min() < 0 or slots.max() >= bound or (slots.max() < 4 * len(rows) and np.bincount(slots).max() != 1
                                     or slots.max() >= 4 * len(rows) and len(np.unique(slots)) != len(slots)):
             raise ValueError("indexed windows require disjoint destinations")
+    if stages:
+        stages.finish("slot_check", checking)
     start = perf_counter_ns() if tx.profile else 0
     rows, chunk = _stripe(rows, chunk, getattr(tx, "index_stripe", 0))
     if tx.profile:
@@ -258,7 +306,15 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
 
     def finish(job):
         start = perf_counter_ns() if tx.profile else 0
-        job.close()
+        if stages:
+            window = getattr(job, "_read_window", None)
+            if window is not None:
+                window["close_start_ns"] = start
+            stages.call("window_close", job.close)
+            if window is not None:
+                window["close_end_ns"] = perf_counter_ns()
+        else:
+            job.close()
         if tx.profile:
             elapsed = perf_counter_ns() - start
             with tx._lock:
@@ -272,7 +328,11 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
         pending.append(job)
         if prepared is not None:
             from functools import partial
-            job.push(partial(_release, tx, prepared[0]))
+            window = None
+            if len(prepared) == 6:
+                prepared, window = prepared[:5], prepared[5]
+                job._read_window = window
+            job.push(partial(_release, tx, prepared[0], window=window))
         if _gather(tx, part, targets, lookup, stream, layout, indexes, pending=job, prepared=prepared):
             issued += 1
             return True
@@ -300,7 +360,10 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
             if callable(reap):
                 def drain_jobs():
                     start = perf_counter_ns() if tx.profile else 0
-                    reap()
+                    if stages:
+                        stages.call("reap", reap)
+                    else:
+                        reap()
                     if tx.profile:
                         with tx._lock:
                             tx._counts["read_row_window_drain_ns"] += perf_counter_ns() - start
@@ -355,14 +418,27 @@ def _tails_only(tx, rows, targets, layout, dst, indexes, stream):
     return True
 
 
-def _release(tx, lease, kind, error, trace):
-    if isinstance(error, ops.DrainError):
-        ops._quarantined.append(lease)
+def _return_lease(tx, lease):
+    stages = getattr(tx, "read_stages", None)
+    if stages:
+        stages.call("lease", tx._release_read, lease)
     else:
         tx._release_read(lease)
 
 
+def _release(tx, lease, kind, error, trace, *, window=None):
+    if isinstance(error, ops.DrainError):
+        ops._quarantined.append(lease)
+    else:
+        if window is not None:
+            window["lease_start_ns"] = perf_counter_ns()
+        _return_lease(tx, lease)
+        if window is not None:
+            window["lease_end_ns"] = perf_counter_ns()
+
+
 def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None, prepared=None):
+    stages = getattr(tx, "read_stages", None)
     clock = perf_counter_ns if tx.profile else None
     start = clock() if clock else 0
     if not targets or len(rows) > 10000 or any(t != targets[0][1] for _, t in targets):
@@ -386,7 +462,11 @@ def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None, pr
         tail_reads = []
         if attempted:
             selected = resolved = clock() if clock else 0
-            lease = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_reads)
+            if stages:
+                lease = stages.call("sync_read", _indexed, tx, slots, targets, layout, dst, indexes,
+                                    bounds, capacity, tail_reads)
+            else:
+                lease = _indexed(tx, slots, targets, layout, dst, indexes, bounds, capacity, tail_reads)
     indexed = lease is not None
     if not indexed and pending is not None:
         if attempted and all(isinstance(t, RowIndex) and t._layout == layout and t.tails
@@ -463,7 +543,12 @@ def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None, pr
                 raise RuntimeError("DS mapped gather requires a CUDA destination")
             ticket = ops.gather_rows(lease.view, tensor, src, dst, slots, stream=stream, mapped=tx.mapped)
             if pending is None:
-                ticket.wait()
+                if stages:
+                    stages.wait(ticket)
+                else:
+                    ticket.wait()
+            elif stages:
+                pending.callback(stages.wait, ticket, window=getattr(pending, "_read_window", None))
             else:
                 pending.callback(ticket.wait)
         drained = clock() if clock else 0
@@ -476,7 +561,7 @@ def _gather(tx, rows, targets, lookup, stream, layout, indexes, pending=None, pr
         raise
     finally:
         if lease is not None and pending is None:
-            tx._release_read(lease)
+            _return_lease(tx, lease)
     if clock:
         times = dict(read_row_batches=1, read_index_batches=int(indexed), read_row_misses=len(slots), read_row_unique=unique,
                      read_row_tails=len(tail_reads),
