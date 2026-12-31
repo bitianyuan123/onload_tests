@@ -79,7 +79,7 @@ def check(args):
         try:
             report["checks"][name] = fn()
         except (OSError, KeyError, ValueError, RuntimeError, TypeError, IndexError, ArithmeticError) as err:
-            reason = str(err)[:180] if isinstance(err, RuntimeError) else type(err).__name__
+            reason = previous.system.sensors.failure(err)
             failures.append(dict(section=name, reason=reason))
 
     def diagnostics(name, directories, mode, case, kinds):

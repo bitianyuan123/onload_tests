@@ -6,7 +6,7 @@ bw24_profile() {
     IFS=+ read -r -a features <<<"$arm"
     for token in "${features[@]}"; do
         case "$token" in
-            base|compact|wide|scope|shared|ring|credits|legacy|caller|refill|balance|defer|pull|tail|spin|handshake|join|idle|notify|ticket|mask|stats|ordinal|overflow|scratch|slices) ;;
+            inline1|inline2|inline4|base|compact|wide|scope|shared|ring|credits|legacy|caller|refill|balance|defer|pull|tail|spin|handshake|join|idle|notify|ticket|mask|stats|ordinal|overflow|scratch|slices) ;;
             fused) [[ $old == parallel ]] || old=fused ;;
             parallel|native) old=parallel ;;
             *) echo "Unknown BW24 feature $token" >&2; return 2 ;;
@@ -14,6 +14,7 @@ bw24_profile() {
     done
     : "${BW20_ARM:=index}"
     bw23_profile "$pd" "$old" || return
+    export DS_NATIVE_READ_CALLER_SQS=0 DS_NATIVE_READ_FLIGHT_EDGES=0
     export DS_NATIVE_READ_WIDE_ORDINALS=0 DS_NATIVE_READ_BIND_OVERFLOW=0
     export DS_NATIVE_READ_INSTALL_SLICES=0 DS_NATIVE_READ_SCRATCH_KIB=0
     export DS_NATIVE_READ_COMPACT_CHUNKS=0 DS_NATIVE_READ_WIDE_DIRECTORY=0
@@ -26,6 +27,9 @@ bw24_profile() {
     export DS_NATIVE_READ_SQ_RING=0 DS_NATIVE_READ_CREDIT_SHARDS=0 BW24_SINGLE_DIRECT=1
     for token in "${features[@]}"; do
         case "$token" in
+            inline[124])
+                (( DS_NATIVE_READ_CALLER_SQS == 0 )) || { echo "conflicting inline widths" >&2; return 2; }
+                export DS_NATIVE_READ_CALLER_SQS=${token#inline} ;;
             ordinal) export DS_NATIVE_READ_WIDE_ORDINALS=1 ;;
             overflow) export DS_NATIVE_READ_BIND_OVERFLOW=1 ;;
             scratch) export DS_NATIVE_READ_SCRATCH_KIB=512 ;;
@@ -61,6 +65,15 @@ bw24_profile() {
                 export DS_NATIVE_READ_CREDIT_SHARDS=1 ;;
         esac
     done
+    if (( DS_NATIVE_READ_CALLER_SQS )); then
+        if (( DS_NATIVE_READ_SQ_RING || DS_NATIVE_READ_RING_PULL || ${DS_NATIVE_READ_SQ_PIPELINE:-0} != 1 ||
+              ${DS_NATIVE_READ_SERIAL_MAX_PIECES:-0} || ${BW12_ROUTES:-1} != 1 ||
+              ${DS_NATIVE_READ_JETTIES:-0} < DS_NATIVE_READ_CALLER_SQS ||
+              ${DS_NATIVE_READ_JETTIES:-0} % DS_NATIVE_READ_CALLER_SQS )); then
+            echo "inline needs a single rail, independent SQs divisible by the width, no ring/pull/serial" >&2
+            return 2
+        fi
+    fi
     if (( DS_NATIVE_READ_LANE_NOTIFY || DS_NATIVE_READ_LANE_TICKET )); then
         (( DS_NATIVE_READ_ASYNC_THREADS )) || { echo "notify and ticket require native" >&2; return 2; }
     fi

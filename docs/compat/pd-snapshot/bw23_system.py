@@ -118,7 +118,7 @@ def samples(path, clock, end):
                 m = re.match(r"^\s*(\d+)\.(\d{9}):\s+(.*)$", line)
                 if m:
                     mono = int(m[1]) * 10**9 + int(m[2])
-                    if not clock <= mono <= end:
+                    if not clock <= mono < end:
                         continue
                     bins[(mono - clock) // 100_000_000] += 1
                     yield m[3]
@@ -221,18 +221,25 @@ def collect(a, private, focus):
     data = str(private/"perf.data")
     if kind == "spe":
         check(a.spe in doctor()["pmu"] and a.spe.startswith("arm_spe_"), "no_spe_device")
-        event = ["-e", a.spe+"//"]
+        user = os.environ.get("BW31_SPE_USER", "0")
+        check(user in ("0", "1"), "invalid_spe_user")
+        event = ["-e", a.spe + ("//u" if user == "1" else "//")]
         period = int(os.environ.get("BW27_SPE_PERIOD", "0"))
         check(0 <= period <= 0xffffff00 and period % 256 == 0, "invalid_spe_period")
         if period:
             event.extend(["-c", str(period)])
     else:
-        event = ["-e", "cache-misses:u" if kind == "cache" else "cycles:u", "-F", "199", "--call-graph", "fp"]
+        hz = int(os.environ.get("BW31_" + kind.upper() + "_HZ", "199"))
+        graph = os.environ.get("BW31_CALLGRAPH", "fp")
+        check(1 <= hz <= 4999 and graph in ("none", "fp"), "invalid_perf_sampling")
+        event = ["-e", "cache-misses:u" if kind == "cache" else "cycles:u", "-F", str(hz)]
+        if graph == "fp":
+            event.extend(["--call-graph", graph])
     clock = time.monotonic_ns()
     invoke(private, "record", ["perf", "record", "-N", "--clockid", "mono", "-o", data, *event, *target, *pause],
            a.seconds+15)
     end = time.monotonic_ns()
-    return dict(begin_ns=clock, end_ns=end)
+    return dict(begin_ns=clock, end_ns=end, perf_options=event)
 
 
 def disassemble(private, trace, symbol):

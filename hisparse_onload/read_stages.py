@@ -10,7 +10,8 @@ from . import ops
 class ReadStages:
     _LIMIT = 16384
 
-    def __init__(self, *, timeline=False):
+    def __init__(self, *, timeline=False, prefix="read_stage_"):
+        self._prefix = prefix
         self._lock = Lock()
         self._counts = Counter()
         self._records = [] if timeline else None
@@ -46,7 +47,7 @@ class ReadStages:
     def finish(self, name, start):
         cpu = thread_time_ns() - start[1]
         wall = perf_counter_ns() - start[0]
-        key = "read_stage_" + name
+        key = self._prefix + name
         with self._lock:
             self._counts[key + "_calls"] += 1
             self._counts[key + "_wall_ns"] += wall

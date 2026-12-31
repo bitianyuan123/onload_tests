@@ -18,6 +18,7 @@ for ring in "${!profiles[@]}"; do
         printf '%s\n' "$profile" >"$trial/profile.txt"
         bw24_profile "$pd" "$profile"
         export BW24_LABEL=$profile DS_NATIVE_READ_TRACE=1 DS_NATIVE_READ_QUEUE_STATS=1
+        export DS_NATIVE_READ_FLIGHT_EDGES=${BW31_FLIGHT_EDGES:-0}
         export DS_NATIVE_READ_PROFILE=1 DS_NATIVE_READ_SCOPE=1 DS_NATIVE_READ_LANE_STATS=1
         python3 -B "$pd/bw20_linear.py" run --config "${CFG5:?}" --out "$trial" \
             --memory-mib "${BW20_MEMORY_MIB:?}" --batch "${BW28_BATCH:-256}" --context "${BW28_CONTEXT:-131072}" --chunk "$BW23_CHUNK" \

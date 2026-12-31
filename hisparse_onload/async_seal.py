@@ -82,6 +82,9 @@ def _commit_group(items, enqueued, affinity=None, trace=None):
         used = thread_time_ns() - cpu if tx.profile else 0
         if trace is not None:
             trace.update(worker_end_ns=finished, worker_cpu_ns=used)
+            stages = getattr(items[0][3], "_seal_stages", None)
+            if stages is not None:
+                trace["sdk"] = stages
         return refs, finished - start, start - enqueued, finished, used
     except BaseException:
         _abort(items)

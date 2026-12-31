@@ -77,7 +77,7 @@ class Phases:
 
 def by_phase(lines, phases, begin, end):
     counts, unknown, events = Counter(), Counter(), Counter()
-    funcs, offsets = defaultdict(Counter), defaultdict(Counter)
+    funcs, offsets, unresolved_dso = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
     for line in lines:
         m = re.match(r"^\s*(\d+)\.(\d{9}):\s+(.*)$", line)
         if not m:
@@ -93,13 +93,15 @@ def by_phase(lines, phases, begin, end):
         events[clean_label(sample[1])] += 1
         if not loc or loc[1].startswith(("[unknown]", "0x")):
             unknown[phase] += 1
+            unresolved_dso[phase][clean_label(Path(sample[3]).name)] += 1
             continue
         f = clean_label(Path(sample[3]).name), clean_label(loc[1])
         funcs[phase][f] += 1
         offsets[phase][(*f, "0x"+loc[2])] += 1
     require(counts, "no samples in application interval")
     return dict(events=dict(events), phases={
-        k: dict(samples=n, unresolved=unknown[k], functions=funcs[k].most_common(10),
+        k: dict(samples=n, unresolved=unknown[k], unresolved_modules=unresolved_dso[k].most_common(8),
+                functions=funcs[k].most_common(10),
                 instructions=offsets[k].most_common(10)) for k, n in counts.items()})
 
 

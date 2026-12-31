@@ -35,7 +35,25 @@ def validate(report):
     for phase, requests in (("remote", remote), ("local", local)):
         if requests:
             check(phase, requests, "private_request history_put_extent")
-            check(phase, n * requests, "generate_history put_extent")
+            check(phase, n * requests, "generate_history")
+            width = int(config.get("DS_NATIVE_PD_EXTENTS", 0))
+            if not width:
+                check(phase, n * requests, "put_extent")
+                continue
+            side = "producer" if phase == "remote" else "local"
+            actual = info["extent_width"][side]
+            require(0 < actual <= width <= 32, "invalid extent width")
+            groups = ((n + actual - 1) // actual) * requests
+            check(phase, groups, "put_extents")
+            counters = info["admission_sdk"][side]
+            parallel = int(config.get("DS_NATIVE_PD_HASH_WORKERS", 0)) > 1 and actual > 1
+            eligible = n - int(n % actual == 1)
+            require(counters.get("pd_parallel_hash_parents", 0) == (requests * eligible if parallel else 0),
+                    "unexpected parallel hash coverage")
+            require("put_extent" not in costs[phase] and counters["pd_extent_groups"] == groups
+                    and counters["pd_extent_parents"] == requests * n
+                    and counters["pd_extent_borrowed_bytes"] == requests * case["context"] * case["row_bytes"]
+                    and side in info["retirement_sdk"], "history commit evidence mismatch")
     if remote:
         check("remote", remote * 2 + 1, "journal_sync")
         if case.get("cache_pages"):
@@ -69,6 +87,7 @@ def validate(report):
         source_cost=costs,
         history_batches=info.get("remote_admit_counts", {}).get("history_batches", 0),
         control=info.get("pd_profile", {}),
+        admitted=info.get("admission_sdk", {}), released=info.get("retirement_sdk", {}),
         retire_ns=info["retire_ns"],
         remote_admit_ns=info.get("remote_admit_ns", 0),
         local_admit_ns=info.get("local_admit_ns", 0),

@@ -66,7 +66,7 @@ def check_site(args):
             missing.append(
                 dict(
                     section=name,
-                    reason=(str(exc)[:256] if isinstance(exc, RuntimeError) else type(exc).__name__),
+                    reason=system.sensors.failure(exc),
                 )
             )
 

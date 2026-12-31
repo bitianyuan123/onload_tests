@@ -55,7 +55,10 @@ def check_profile(detail, expected):
     switches = dict(compact="COMPACT_CHUNKS", wide="WIDE_DIRECTORY", scope="BATCH_SCOPE",
                     shared="SHARED_SNAPSHOT", ring="SQ_RING", credits="CREDIT_SHARDS")
     optional = dict(ordinal="WIDE_ORDINALS", overflow="BIND_OVERFLOW", slices="INSTALL_SLICES")
-    require(set(tokens) <= set(switches) | set(optional) | {"scratch"} | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull", "tail", "spin", "handshake", "join", "idle", "notify", "ticket", "mask", "stats"}
+    widths = [i for i in (1, 2, 4) if f"inline{i}" in tokens]
+    require(len(widths) <= 1 and cfg.get("CALLER_SQS", 0) == (widths[0] if widths else 0)
+            and (not widths or not {"ring", "pull"}.intersection(tokens)), "invalid caller SQ profile")
+    require(set(tokens) <= {"inline1", "inline2", "inline4"} | set(switches) | set(optional) | {"scratch"} | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull", "tail", "spin", "handshake", "join", "idle", "notify", "ticket", "mask", "stats"}
             and len(set(tokens)) == len(tokens), "unknown or duplicated feature")
     fused = int(bool(set(tokens) & {"fused", "parallel", "native"}))
     require(all(cfg[key] == fused for key in ("FUSED_ACQUIRE", "PAIR_SNAPSHOT", "PARENT_SLOTS"))
@@ -184,6 +187,8 @@ def sdk(a):
             controls = ("route_sha256", "rails", "JFC_SHARDS", "PIPELINE_CPUS", "POLL_CPUS", "affinity",
                         "window_bytes", "JETTIES", "CHAIN", "PIPELINE", "WR_BUDGET", "JFS_DEPTH", "SUBMITTERS",
                         "SQ_PIPELINE", "EVENTS", "PLAN_THREADS", "PHYSICAL_INDEX", "LINEAR_PLAN")
+            require(len({tuple(sorted((k, v) for k, v in d["settings"].items() if k.startswith("PD_")))
+                         for d in details}) == 1, "different producer setup")
             require(len({(d["settings"].get("CLIENT_RANGES"), d["settings"].get("PIPELINE_TEAMS"))
                          for d in details}) == 1, "client range or team budget mismatch")
             require(len({d["settings"].get("CALLER_CPU", -1) for d in details}) == 1,
@@ -206,7 +211,8 @@ def sdk(a):
                 policy = row["policy_sha256"]
                 require(identities.setdefault((b, arm), policy) == policy, "arm drift or wrong ABBA / BAAB order")
                 issues.extend(f"{arm}: {reason}" for reason in proof(row, detail))
-                evidence.append(dict(arm=arm, index=detail["index_before"], **{k: row[k] for k in (
+                evidence.append(dict(arm=arm, index=detail["index_before"],
+                                     **{k: row[k] for k in row if k.startswith("caller_sq_")}, **{k: row[k] for k in (
                     "evidence_sha256", "policy_sha256", "executor", "async_calls", "async_retired",
                     "max_overlap", "peak_inflight", "pulls", "pull_pieces", "team_busy", "team_dedicated",
                     "sq_ring_batches", "sq_ring_posts", "sq_ring_refills",

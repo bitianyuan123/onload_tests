@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 from collections import Counter, defaultdict
+from hashlib import sha256
 from pathlib import Path
 
 import bw17_trace
@@ -34,7 +35,7 @@ def failure(exc):
 
 
 def bpf_counts(text):
-    scalar, maps, duration = {}, defaultdict(dict), None
+    scalar, maps, clock = {}, defaultdict(dict), {}
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("@"):
@@ -51,10 +52,12 @@ def bpf_counts(text):
             check(m[1] not in field, "duplicate_bpf_key")
             field[m[1]] = int(m[4])
             continue
-        m = re.fullmatch(r"@span_ns:\s*(\d+)", line)
-        check(m and duration is None, "unsupported_bpf_output")
-        duration = int(m[1])
-    check(duration and scalar.get("syscalls"), "no_bpf_coverage")
+        m = re.fullmatch(r"@(span_ns|begin_ns|end_ns):\s*(\d+)", line)
+        check(m and m[1] not in clock, "unsupported_bpf_output")
+        clock[m[1]] = int(m[2])
+    check(clock.get("span_ns") and scalar.get("syscalls"), "no_bpf_coverage")
+    check(len(clock) == 1 or (len(clock) == 3 and 0 < clock["begin_ns"]
+          and clock["end_ns"] - clock["begin_ns"] == clock["span_ns"]), "inconsistent_bpf_clock")
     groups, totals, done = [], Counter(), Counter()
     for (op, rc), item in sorted(maps.items()):
         count, wall, off = item["calls"], item["duration"], item["offcpu"]
@@ -79,7 +82,7 @@ def bpf_counts(text):
     entries = scalar.get("entries", {})
     check(all(n <= entries.get(key, 0) for key, n in done.items()), "unpaired_futex_exit")
     return {
-        "span_ns": duration,
+        **clock,
         "syscalls": scalar["syscalls"],
         "entries": entries,
         "completed": groups,
@@ -97,14 +100,14 @@ def capture(a, private, focus):
                 "timeout",
                 "--signal=INT",
                 "--kill-after=4s",
-                str(a.seconds),
+                str(a.seconds + 2),
                 "bpftrace",
                 str(HERE / "bw25_wait.bt"),
                 str(a.pid),
                 str(a.tid or 0),
+                str(round(a.seconds * 1000) - 200),
             ],
             a.seconds + 7,
-            (0, 124),
         )
         text = path.read_text()
         check(
@@ -115,7 +118,11 @@ def capture(a, private, focus):
             ),
             "lost_bpf_events",
         )
-        return bpf_counts(text)
+        data = bpf_counts(text)
+        nr = {"aarch64": "98", "x86_64": "202"}.get(os.uname().machine)
+        if nr is not None:
+            data["raw_futex_calls"] = data["syscalls"].get(nr, 0)
+        return data
     if a.kind == "sched":
         source = os.environ.get("BW27_SCHED_SOURCE", "auto")
         check(source in ("auto", "perf", "tracefs"), "invalid_scheduler_source")
@@ -185,8 +192,8 @@ def decode_schedule(a, private, detail):
     return dict(result, source="perf_sched", tracefs_gap=detail["tracefs_gap"])
 
 
-def script(private, data):
-    cmd = ["perf", "script", "-G", "--ns", "-i", data, "-F", "time,event,ip,sym,symoff,dso"]
+def script(private, data, target=()):
+    cmd = ["perf", "script", *target, "-G", "--ns", "-i", data, "-F", "time,event,ip,sym,symoff,dso"]
     try:
         path = invoke(private, "script", [*cmd, "--show-lost-events"], 90)
         proof = "script_show_lost_events"
@@ -203,11 +210,32 @@ def script(private, data):
     return path, proof
 
 
-def spe_by_phase(path, phases, begin, end):
+def spe_memory(lines, begin, end, metadata, *, keep_event=False):
+    events, stamps = Counter(), sha256()
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = re.match(r"^\s*((\d+)\.(\d{9}):)\s+(\S+):\s+(.+)$", line)
+        check(m, "malformed_spe_event")
+        if begin <= int(m[2]) * 10**9 + int(m[3]) < end:
+            name = sysdiag.clean_label(m[4])
+            events[name] += 1
+            if name == "memory":
+                stamps.update(m[1].encode())
+                yield line if keep_event else f"{m[1]} {m[5]}\n"
+    check(events["memory"], "no_memory_events")
+    if keep_event:
+        metadata.update(spe_events=dict(events), memory_clock_sha256=stamps.hexdigest())
+    else:
+        check(metadata["memory_clock_sha256"] == stamps.hexdigest()
+              and events["memory"] == metadata["spe_events"]["memory"], "spe_memory_timestamps_disagree")
+
+
+def spe_by_phase(path, phases, begin, end, metadata=None):
     """Decode Linux perf_event.h PERF_MEM_* shifts without relying on localized descriptions."""
     counts = defaultdict(Counter)
     with path.open(errors="replace") as src:
-        for line in src:
+        for line in src if metadata is None else spe_memory(src, begin, end, metadata):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             m = re.match(r"^\s*(\d+)\.(\d{9}):\s+(?:0[xX])?([0-9a-fA-F]{1,16})\b", line)
@@ -243,10 +271,17 @@ def decode(a, private, detail, phases):
         check((private / "perf.data").stat().st_size <= max_mib * 1024**2, "perf_record_exceeds_decode_budget")
     begin, end = detail["begin_ns"], detail["end_ns"]
     data = str(private / "perf.data")
-    path, proof = script(private, data)
+    target = ["--tid", str(a.tid)] if a.tid else ["--pid", str(a.pid)]
+    path, proof = script(private, data, target)
     if max_mib:
         check(path.stat().st_size <= max_mib * 1024**2, "perf_script_exceeds_decode_budget")
+    metadata = dict(target_filter=target[0], perf_options=detail.get("perf_options"))
+    if a.kind == "spe":
+        with path.open(errors="replace") as src, (private / "memory_script").open("x") as dst:
+            dst.writelines(spe_memory(src, begin, end, metadata, keep_event=True))
+        path = private / "memory_script"
     samples, best = sysdiag.samples(path, begin, end)
+    samples.update(metadata)
     with path.open(errors="replace") as f:
         hot = by_phase(f, phases, begin, end)
     samples.update(
@@ -261,16 +296,17 @@ def decode(a, private, detail, phases):
         for name, field in (("sources", "data_src"), ("addresses", "addr")):
             try:
                 source = invoke(
-                    private, name, ["perf", "script", "--ns", "-i", data, "-F", "time," + field], 90
+                    private, name, ["perf", "script", *target, "-G", "--ns", "-i", data, "-F", "time,event," + field], 90
                 )
                 with (private / (name + ".err")).open(errors="replace") as errors:
                     check_loss(errors)
                 if name == "sources":
-                    samples["memory"] = spe_by_phase(source, phases, begin, end)
+                    samples["memory"] = spe_by_phase(source, phases, begin, end, metadata)
                 else:
                     with source.open(errors="replace") as f:
                         samples["footprint"] = footprint(
-                            f, phases, begin, end, a.line_bytes, os.sysconf("SC_PAGESIZE")
+                            spe_memory(f, begin, end, metadata), phases, begin, end,
+                            a.line_bytes, os.sysconf("SC_PAGESIZE")
                         )
             except FAILURES as exc:
                 samples[name + "_gap"] = failure(exc)
@@ -302,6 +338,8 @@ def decode(a, private, detail, phases):
 
 def verify(kind, detail, seconds):
     if kind == "bpf":
+        if "begin_ns" in detail or "end_ns" in detail:
+            check(detail["end_ns"] - detail["begin_ns"] == detail["span_ns"], "inconsistent_bpf_clock")
         check(
             detail["span_ns"] >= min(0.5, seconds / 2) * 1e9 and sum(detail["syscalls"].values()),
             "short_or_idle_bpf_window",

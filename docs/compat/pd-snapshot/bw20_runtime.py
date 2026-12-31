@@ -262,7 +262,8 @@ def execute(case, args, output):
         raise ValueError("invalid index timing level")
     if os.getenv("HISPARSE_READ_TIMELINE") == "1" and os.getenv("HISPARSE_READ_PROFILE") != "1":
         raise ValueError("read timeline requires read profile")
-    tracing = level != "0" or os.getenv("HISPARSE_SEAL_TIMING") == "1" or os.getenv("HISPARSE_READ_PROFILE") == "1"
+    tracing = level != "0" or any(os.getenv(k) == "1" for k in (
+        "HISPARSE_SEAL_TIMING", "HISPARSE_READ_PROFILE", "HISPARSE_WRITE_PROFILE"))
     if tracing and os.getenv("HISPARSE_BW23_PROFILE") != "1":
         raise ValueError("stage counters require diagnostic profile")
     preflight(case, args)

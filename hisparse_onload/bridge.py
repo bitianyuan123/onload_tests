@@ -325,12 +325,16 @@ class PageTransfer:
         if profile is None:
             profile = store._hisparse_host_cache_profile if configured is not None else os.getenv("HISPARSE_PROFILE") == "1"
         self.profile = profile
-        self.read_stages = None
+        self.read_stages = self.write_stages = None
         timeline = os.getenv("HISPARSE_READ_TIMELINE") == "1"
         if profile and (timeline or os.getenv("HISPARSE_READ_PROFILE") == "1"):
             from .read_stages import ReadStages
 
             self.read_stages = ReadStages(timeline=timeline)
+        if profile and os.getenv("HISPARSE_WRITE_PROFILE") == "1":
+            from .read_stages import ReadStages
+
+            self.write_stages = ReadStages(prefix="write_stage_")
         native = self.native_read_mode != "off"
         if native and any(k.startswith("HISPARSE_LAB_") and v not in ("", "0") for k, v in os.environ.items()):
             raise ValueError("native READ does not accept legacy Lab overrides")
@@ -512,6 +516,8 @@ class PageTransfer:
             result = dict(self._counts)
         if self.read_stages is not None:
             result.update(self.read_stages.snapshot())
+        if self.write_stages is not None:
+            result.update(self.write_stages.snapshot())
         if self.staged_cache is not None:
             result.update(self.staged_cache.stats())
         if self.tail_pool:

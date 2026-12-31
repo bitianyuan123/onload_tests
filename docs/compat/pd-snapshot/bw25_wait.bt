@@ -1,36 +1,42 @@
 // Aggregate only calls that enter and return in this probe window.
-BEGIN
+interval:ms:100
 {
-    @started = nsecs;
+    $now = nsecs(monotonic);
+    if (!@started) {
+        @started = $now;
+    } else if (!@end_ns && $now - @started >= $3 * 1000000) {
+        @end_ns = $now;
+        exit();
+    }
 }
 tracepoint:raw_syscalls:sys_enter
-/pid == $1 && ($2 == 0 || tid == $2)/
+/pid == $1 && ($2 == 0 || tid == $2) && @started && !@end_ns/
 {
     @syscalls[args->id] = count();
 }
 tracepoint:syscalls:sys_enter_futex
-/pid == $1 && ($2 == 0 || tid == $2)/
+/pid == $1 && ($2 == 0 || tid == $2) && @started && !@end_ns/
 {
-    @begin[tid] = nsecs;
+    @begin[tid] = nsecs(monotonic);
     @op[tid] = args->op;
     @entries[args->op] = count();
 }
 tracepoint:sched:sched_switch
-/@begin[tid]/
+/@begin[tid] && !@end_ns/
 {
-    @off[tid] = nsecs;
+    @off[tid] = nsecs(monotonic);
 }
 tracepoint:sched:sched_switch
-/@off[args->next_pid]/
+/@off[(uint32)args->next_pid] && !@end_ns/
 {
-    $t = args->next_pid;
-    @away[$t] = @away[$t] + (nsecs - @off[$t]);
+    $t = (uint32)args->next_pid;
+    @away[$t] = @away[$t] + (nsecs(monotonic) - @off[$t]);
     delete(@off[$t]);
 }
 tracepoint:syscalls:sys_exit_futex
-/@begin[tid]/
+/@begin[tid] && !@end_ns/
 {
-    $ns = nsecs - @begin[tid];
+    $ns = nsecs(monotonic) - @begin[tid];
     $op = @op[tid];
     $ret = (int64)args->ret;
     // Bound the key count for WAKE which may return any positive number.
@@ -45,7 +51,8 @@ tracepoint:syscalls:sys_exit_futex
 }
 END
 {
-    @span_ns = nsecs - @started;
+    @begin_ns = @started;
+    @span_ns = @end_ns - @begin_ns;
     clear(@started);
     clear(@begin);
     clear(@op);

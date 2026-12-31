@@ -366,7 +366,7 @@ class Runtime:
                 counters = layer.public.stats()
                 if self.detail:
                     for k, v in counters.items():
-                        if k != "write_tail_batch_rows" and k.startswith(("seal_", "write_tail_", "read_row_prefetch_",
+                        if k != "write_tail_batch_rows" and k.startswith(("seal_", "write_tail_", "write_stage_", "read_ds_map_run_", "read_row_prefetch_",
                                 "read_stage_", "read_row_small_", "read_row_single_", "read_row_early_", "read_row_gpu_", "read_ds_map_direct_",
                                 "read_ds_map_fallback_", "read_row_decline_")):
                             values[k] = values.get(k, 0) + v

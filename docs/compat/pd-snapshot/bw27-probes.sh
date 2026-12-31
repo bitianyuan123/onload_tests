@@ -64,6 +64,12 @@ if ! audit_target initial && [[ -s "$root/initial.json" ]]; then
         fi
         case $kind in
             cpu|cache)
+                export BW31_CALLGRAPH=${BW31_RETRY_CALLGRAPH:-none}
+                if [[ $kind == cpu ]]; then
+                    export BW31_CPU_HZ=${BW31_RETRY_CPU_HZ:-997}
+                else
+                    export BW31_CACHE_HZ=${BW31_RETRY_CACHE_HZ:-997}
+                fi
                 if [[ $target == exit ]]; then
                     observe "retry-$kind" "$kind" 108 "${BW27_CPU_RETRY_SEC:-5}" --crop-tail
                 else

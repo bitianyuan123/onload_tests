@@ -63,7 +63,7 @@ def review(report, target):
     ):
         raise ValueError("target requires the matching Runtime workload")
     if target == "exit":
-        if not any(r["kind"] == "cpu" and r.get("sample_counts", {}).get("127", 0) for r in records):
+        if not any(r["kind"] == "cpu" and r.get("resolved_counts", r.get("sample_counts", {})).get("127", 0) for r in records):
             gaps.add("last_step_samples")
     if any(obs.get("source") != "verified_directory" for obs in report["observations"]):
         gaps.add("raw_capture_required")

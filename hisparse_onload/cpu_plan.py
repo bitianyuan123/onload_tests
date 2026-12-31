@@ -111,7 +111,7 @@ def route(source, rows, slots, *, scratch=None):
     return direct[:a] if a else None, cached[:b] if b else None, local[:c], remote[:d]
 
 
-def window(cache, spans, base, size, offset, guard, counters, held, payload, bound, *, stages=None):
+def window(cache, spans, base, size, offset, guard, counters, held, payload, bound, *, stages=None, aliases=None):
     from .mapped_read import _Declined
 
     if (
@@ -152,30 +152,36 @@ def window(cache, spans, base, size, offset, guard, counters, held, payload, bou
         raise _Declined("overlap")
     if n < 0:
         raise ValueError("span outside registered window")
-    start = stages.start() if stages else None
-    aliases = np.zeros(blocks, dtype=np.uint64)
-    indices = np.flatnonzero(touched).tolist()
-    locking = stages.start() if stages else None
-    with cache.lock:
+    if aliases is None:
+        start = stages.start() if stages else None
+        aliases = np.zeros(blocks, dtype=np.uint64)
+        indices = np.flatnonzero(touched).tolist()
+        locking = stages.start() if stages else None
+        with cache.lock:
+            if stages:
+                stages.finish("map_lock", locking)
+            if cache.faulted:
+                raise ops.DrainError("DS registration cache quarantined")
+            for i in indices:
+                block = (first + i) * stride
+                address = base + block
+                entry = held[address] = cache._acquire(address, min(stride, size - block), guard, counters)
+                aliases[i] = entry.alias
         if stages:
-            stages.finish("map_lock", locking)
-        if cache.faulted:
-            raise ops.DrainError("DS registration cache quarantined")
-        for i in indices:
-            block = (first + i) * stride
-            address = base + block
-            entry = held[address] = cache._acquire(address, min(stride, size - block), guard, counters)
-            aliases[i] = entry.alias
-    if stages:
-        stages.finish("map_blocks", start)
-        start = stages.start()
+            stages.finish("map_blocks", start)
+        mapped = len(indices)
+    else:
+        if aliases.shape != (blocks,) or aliases.dtype != np.uint64 or not aliases.flags.c_contiguous:
+            raise ValueError("invalid registered alias table")
+        mapped = blocks
+    start = stages.start() if stages else None
     if cache.cpu_plan.hisparse_window_alias(runs.ctypes.data, n, aliases.ctypes.data, blocks, stride):
         raise ValueError("invalid registered alias")
     if stages:
         stages.finish("map_alias", start)
     counters["read_ds_map_vector_batches"] += 1
     counters["read_ds_map_linear_batches"] += 1
-    counters["read_ds_map_linear_blocks"] += len(indices)
+    counters["read_ds_map_linear_blocks"] += mapped
     counters["read_ds_map_split_rows"] += n - len(spans)
     return runs[:n], width * len(spans)
 

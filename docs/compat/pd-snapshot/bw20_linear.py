@@ -235,9 +235,41 @@ def sample(d, index, shape, pairs, tags, pool=None, workers=1, asynchronous=Fals
     }
 
 
+def check_producer(stats, shape, settings):
+    width = settings.get("PD_EXTENTS", 0)
+    if not width:
+        require(not stats.get("pd_extent_groups"), "unexpected grouped uploads")
+        return
+    width = min(width, min(64 << 20, settings["window_bytes"]) // (WIDTH * 4096))
+    parents = shape.context // 4096
+    require(width > 0 and stats.get("pd_extent_parents") == shape.keys
+            and stats.get("pd_extent_groups") == shape.batch * ceil(parents / width)
+            and stats.get("pd_extent_borrowed_bytes") == shape.keys * 4096 * WIDTH,
+            "missing or partial frozen P/D batches")
+    full = parents - int(parents % width == 1)
+    expected = full * shape.batch if settings.get("PD_HASH_WORKERS", 0) > 1 and width > 1 else 0
+    require(stats.get("pd_parallel_hash_parents", 0) == expected, "unexpected parallel hash activity")
+
+
+def check_inline(native, settings, calls):
+    width = settings.get("CALLER_SQS", 0)
+    batches = native.get("caller_sq_batches", 0)
+    shared = native.get("caller_sq_shared", 0)
+    lanes = native.get("caller_sq_lanes", 0)
+    fallback = native.get("caller_sq_fallbacks", 0)
+    if width:
+        require(width in (1, 2, 4) and calls > 0 and batches == calls and lanes == calls * width
+                and 0 <= shared <= batches and not fallback and not native.get("issuer_team_batches", 0)
+                and not native.get("issuer_team_busy", 0)
+                and not native.get("issuer_team_dedicated", 0), "incomplete caller-driven SQ coverage")
+    else:
+        require(not any((batches, shared, lanes, fallback)), "unexpected caller-driven SQ")
+
+
 def check_sample(s, shape, settings):
     n, sdk = s["native"], s["sdk"]
     k = len(shape.slices)
+    check_inline(n, settings, k)
     waves = s.get("waves", [])
     workers = settings.get("WAVE", 1)
     mode = executor(shape, settings)
@@ -330,6 +362,7 @@ def run_stores(p, d, shape, journal, settings):
     )
     admit = now()
     admit_cpu = cpu()
+    producer = {k: v for k, v in p.profile_snapshot().items() if k.startswith(("pd_", "write_", "extent"))}
     index = d.new_row_index(64)
     trace = sha256()
     samples = []
@@ -426,6 +459,7 @@ def run_stores(p, d, shape, journal, settings):
         "samples": samples,
         "trace": trace.hexdigest(),
         "admit_ns": admit - started,
+        "producer": producer,
         "build_ns": built - admit,
         "index_bytes": size,
         "history_batches": getattr(index, "history_batches", 0),
@@ -446,6 +480,7 @@ def run_stores(p, d, shape, journal, settings):
 
 def audit(data, shape):
     settings, samples = data["settings"], data["samples"]
+    check_producer(data.get("producer", {}), shape, settings)
     require(data.get("history_batches", 0) == (shape.keys if settings.get("INSTALL_SLICES") else 0),
             "history batch count does not match extent count")
     require(
@@ -634,8 +669,10 @@ def main():
         settings["FUSED_ACQUIRE"] = int(os.getenv("DS_NATIVE_READ_FUSED_ACQUIRE","0"))
         settings["WAVE"] = int(os.getenv("BW23_WAVE", "1"))
         settings["SINGLE_DIRECT"] = int(os.getenv("BW24_SINGLE_DIRECT", "1"))
+        for flag in ("EXTENTS", "HASH_WORKERS", "BATCH", "INDEX", "BITMAP", "CONFIRM", "PROFILE"):
+            settings["PD_" + flag] = int(os.getenv("DS_NATIVE_PD_" + flag, "0"))
         settings["CALLER_CPU"] = int(os.getenv("BW29_SDK_CPU", "-1"))
-        for key in ("SPARSE_MASK", "DIRECT_STATS", "WIDE_ORDINALS", "BIND_OVERFLOW", "SCRATCH_KIB", "INSTALL_SLICES"):
+        for key in ("CALLER_SQS", "FLIGHT_EDGES", "SPARSE_MASK", "DIRECT_STATS", "WIDE_ORDINALS", "BIND_OVERFLOW", "SCRATCH_KIB", "INSTALL_SLICES"):
             settings[key] = int(os.getenv("DS_NATIVE_READ_" + key, "0"))
         settings["OWNER_RETIRE"] = int(os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1"))
         settings["REFILL"] = int(os.getenv("BW25_REFILL", "0"))
@@ -659,6 +696,11 @@ def main():
         require(
             all(settings[k] == 1 for k in ("COMPACT_PLAN", "FAST_ROWS", "DENSE_PLAN"))
             and settings["CALLER_CPU"] >= -1
+            and settings["CALLER_SQS"] in (0, 1, 2, 4) and settings["FLIGHT_EDGES"] in (0, 1)
+            and (not settings["CALLER_SQS"] or (settings["rails"] == settings["SQ_PIPELINE"] == 1
+                 and settings["SQ_RING"] == settings["RING_PULL"] == settings["SERIAL_MAX_PIECES"] == 0
+                 and settings["JETTIES"] >= settings["CALLER_SQS"]
+                 and not settings["JETTIES"] % settings["CALLER_SQS"]))
             and 0 <= settings["SCRATCH_KIB"] <= 4096
             and all(settings[k] in (0, 1) for k in ("INSTALL_SLICES", "WIDE_ORDINALS", "BIND_OVERFLOW"))
             and 0 <= settings["ASYNC_THREADS"] <= 8

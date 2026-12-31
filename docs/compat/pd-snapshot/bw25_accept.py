@@ -10,7 +10,9 @@ from bw23_review import collect, digest, inspect_runtime, provenance
 from probe_pd import require
 
 LIMITS = dict(mean_us=0.95, wall_p99_us=1.05, cpu_total_ns=1.10)
+INLINE = ("inline1", "inline2", "inline4")
 BW30_FLAGS = {
+    "runs": ("HISPARSE_DS_MAP_RUNS", 1),
     "mirror": ("HISPARSE_MIRROR_PLAN", 1),
     "alias": ("HISPARSE_PACK_ALIAS_REUSE", 1),
     "slices": ("DS_NATIVE_READ_INSTALL_SLICES", 1),
@@ -18,7 +20,7 @@ BW30_FLAGS = {
     "overflow": ("DS_NATIVE_READ_BIND_OVERFLOW", 1),
     "scratch": ("DS_NATIVE_READ_SCRATCH_KIB", 512),
 }
-VARIANTS = (*BW30_FLAGS, "write", "read", "local", "combined", "map", "purge", "receipt", "drain", "stream", "fusion")
+VARIANTS = ("pairs", *INLINE, *BW30_FLAGS, "write", "read", "local", "combined", "map", "purge", "receipt", "drain", "stream", "fusion")
 ROUND = ("r1", "r2", "r3", "hold")
 
 
@@ -69,6 +71,11 @@ def activation(doc):
     single_rows = info.get("plan", {}).get("mirror_single_rows", 0)
     aliases = sum(info.get(k, {}).get("read_pack_alias_hits", 0) for k in ("routes", "local_tx", "remote_tx"))
     installed = info.get("remote_admit_counts", {}).get("history_batches", 0)
+    if ds and cfg.get("DS_NATIVE_SEAL_PAIRS") == "1":
+        if (counts.get("write_pair_keys", 0) != c["batch"] * 2
+                or counts.get("write_pair_receipts", 0) != c["batch"] * 2
+                or counts.get("write_pair_retry_keys", 0) or counts.get("write_receipt_set_keys", 0)):
+            gaps.append("unconfirmed or inactive seal pairs")
     if ds and cfg.get("HISPARSE_MIRROR_PLAN") == "1" and not single_rows:
         gaps.append("no single-row mirror plan")
     if ds and cfg.get("HISPARSE_PACK_ALIAS_REUSE") == "1" and not aliases:
@@ -103,6 +110,16 @@ def activation(doc):
     if int(cfg.get("DS_NATIVE_READ_RING_PULL", 0)) and c["mode"] in ("remote", "mixed"):
         if not native.get("sq_ring_pulls"):
             gaps.append("no extra SQ work pulled")
+    if c["mode"] in ("remote", "mixed"):
+        if cfg.get("HISPARSE_DS_MAP_RUNS") == "1" and not (
+                tx.get("read_ds_map_run_hits") == tx.get("read_ds_map_run_batches", 0) > 0):
+            gaps.append("no mapped run hits")
+        lanes = int(cfg.get("DS_NATIVE_READ_CALLER_SQS", 0))
+        submitted = native.get("caller_sq_batches", 0)
+        if lanes and (not submitted or native.get("caller_sq_lanes") != lanes * submitted
+                      or native.get("caller_sq_fallbacks") or native.get("issuer_team_busy")
+                      or native.get("issuer_team_dedicated")):
+            gaps.append("incomplete caller SQ path")
     if cfg.get("HISPARSE_DS_MAP_DIRECT") == "1" and c["mode"] in ("remote", "mixed"):
         if not tx.get("read_ds_map_direct_batches"):
             gaps.append("no direct registered window")
@@ -114,11 +131,11 @@ def activation(doc):
     return dict(
         inactive=gaps, mirror_rows=single_rows, alias_hits=aliases, history_batches=installed,
         pipeline={k: v for k, v in tx.items() if k.startswith(("read_row_small", "read_row_single",
-                  "read_row_early", "read_row_prefetch", "read_ds_map_direct", "read_ds_map_fallback"))},
-        transport={k: v for k, v in native.items() if k.startswith(("issuer_team", "sq_ring", "peak_",
+                  "read_row_early", "read_row_prefetch", "read_ds_map_direct", "read_ds_map_run", "read_ds_map_fallback"))},
+        transport={k: v for k, v in native.items() if k.startswith(("issuer_team", "caller_sq_", "sq_ring", "peak_",
                    "credit_", "physical_index")) or k in ("wrs", "bytes", "completed", "posts", "bind_rpc_calls")},
         confirmation={k: v for k, v in counts.items() if k.startswith(("write_decode_batch", "write_data_receipt",
-                      "write_intent_set", "write_receipt_set", "seal_native_"))},
+                      "write_intent_set", "write_receipt_set", "write_pair_", "seal_native_"))},
         ready_drains=sum(info.get(k, {}).get("seal_ready_drain_groups", 0) for k in ("local_tx", "remote_tx")),
         jobs=n,
         index_before=info.get("index_before"),
@@ -180,6 +197,7 @@ def round_report(out, group, index, variant, label):
     collect(paths, True)
     order = "BAAB" if label == "r2" else "ABBA"
     rows, ids = [], {}
+    baseline = None
     expected = cases(group, seed=seed)
     require(0 <= index < len(expected), "unknown case")
     for kind, path in zip(order, paths):
@@ -190,13 +208,25 @@ def round_report(out, group, index, variant, label):
         require(doc["group"] == group and doc["case"] == c, "unexpected workload, verification or seed")
         cfg = doc["settings"]
         require(variant in VARIANTS, "unsupported variant")
+        factor = {"pairs": "DS_NATIVE_SEAL_PAIRS", "runs": "HISPARSE_DS_MAP_RUNS",
+                  **dict.fromkeys(INLINE, "DS_NATIVE_READ_CALLER_SQS")}.get(variant)
+        if factor:
+            other = digest([doc["builds"], doc["runtime_sha"], doc["budget"], doc["cpu_placement"],
+                            {k: v for k, v in cfg.items() if k != factor}])
+            baseline = baseline or other
+            require(other == baseline, "single-factor comparison changed other controls")
         if variant in BW30_FLAGS:
             for name, (key, value) in BW30_FLAGS.items():
                 require(int(cfg.get(key, 0)) == (value if kind == "B" and name == variant else 0),
                         "unexpected BW30 switch " + key)
-        write = kind == "B" and variant in ("write", "combined")
+        write = variant == "pairs" or (kind == "B" and variant in ("write", "combined"))
+        require(int(cfg.get("DS_NATIVE_SEAL_PAIRS", 0)) == int(kind == "B" and variant == "pairs"),
+                "seal pairs require native writers in both arms")
         local = kind == "B" and variant in ("local", "combined")
-        read = kind == "B" and variant in ("read", "combined", "stream", "fusion")
+        read = variant in INLINE or (kind == "B" and variant in ("read", "combined", "stream", "fusion"))
+        if variant in INLINE:
+            require(int(cfg.get("DS_NATIVE_READ_CALLER_SQS", 0)) == (int(variant[-1]) if kind == "B" else 0),
+                    "caller SQ comparison requires stream as control")
         for name, flag in (("receipt", "HISPARSE_DECODE_DATA_RECEIPT"),
                            ("drain", "HISPARSE_SEAL_READY_DRAIN"), ("map", "HISPARSE_DS_MAP_DIRECT")):
             if kind != "B" or variant != "fusion":
@@ -218,12 +248,12 @@ def round_report(out, group, index, variant, label):
                 ev["inactive"].append("no ready seal groups drained")
             if variant == "purge" and not ev["purge"]:
                 ev["inactive"].append("no purge observed")
-            if variant == "stream" and not ev["jobs"]:
+            if variant in ("stream", *INLINE) and not ev["jobs"]:
                 ev["inactive"].append("no native READ jobs in target")
         rows.append(result)
     require(ids["A"] != ids["B"], "identical profiles")
     require(variant != "local" or rows[0]["mode"] == "local", "wrong local experiment")
-    require(variant not in ("slices", "ordinal", "overflow", "scratch") or
+    require(variant not in ("slices", "ordinal", "overflow", "scratch", "runs", *INLINE) or
             (rows[0]["mode"] in ("remote", "mixed") and all(r["wrs"] > 0 for r in rows)),
             "requires real remote READs")
     require(variant not in ("stream", "fusion", "map", "purge", "read") or rows[0]["mode"] in ("remote", "mixed"), "wrong read experiment")

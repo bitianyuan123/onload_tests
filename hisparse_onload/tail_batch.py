@@ -20,6 +20,8 @@ def write_tail_batch(tx, source, layout, target, updates, stream=None, *, bounda
     if target != RowLayout.linear(target.page_rows, width) or n * width > tx.store.window_bytes:
         return None
     start = perf_counter_ns() if tx.profile else 0
+    stages = getattr(tx, "write_stages", None)
+    planning = stages.start() if stages else None
     full = (1 << target.page_rows) - 1
     seen = set()
     fresh = complete = 0
@@ -79,6 +81,9 @@ def write_tail_batch(tx, source, layout, target, updates, stream=None, *, bounda
     out = slab if slab is not None else bytearray(width * n)
     out_layout = target if slab is not None else RowLayout.linear(n, width)
     issued = perf_counter_ns() if tx.profile else 0
+    if stages:
+        stages.finish("tail_plan", planning)
+        submitting = stages.start()
     try:
         done = None
         if isinstance(slab, np.ndarray) and ops._tensor(source) and source.is_cuda and source.is_contiguous():
@@ -92,20 +97,29 @@ def write_tail_batch(tx, source, layout, target, updates, stream=None, *, bounda
                     raise ValueError("tail stream belongs to another device")
                 spans = compile_spans(layout, out_layout, plans, source.numel() * source.element_size(), slab.nbytes)
                 plan = _MappedPlan(spans, n * width, kernel, source=slab.ctypes.data, owners=slab)
-                done = _submit(plan, source, stream, None, None, pool.reuse)
+                done = _submit(plan, source, stream, None, None, pool.reuse, stages=stages, stage="tail")
         pinned = done is not None
         if done is None:
             done = write_blocks(source, out, layout, out_layout, plans, stream=stream)
         submitted = perf_counter_ns() if tx.profile else 0
-        done.wait()
+        if stages:
+            try:
+                stages.finish("tail_submit", submitting)
+            finally:
+                stages.wait(done, name="tail_wait")
+        else:
+            done.wait()
     except DrainError:
         _quarantined.append((source, out, result))
         raise
     received = perf_counter_ns() if tx.profile else 0
     if slab is None:
+        scattering = stages.start() if stages else None
         rows = memoryview(out)
         for i, (_, _, _, dst, _) in enumerate(updates):
             result[i].data[dst * width : (dst + 1) * width] = rows[i * width : (i + 1) * width]
+        if stages:
+            stages.finish("tail_scatter", scattering)
     if tx.profile:
         tx._record(
             "write",

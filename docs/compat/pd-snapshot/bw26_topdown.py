@@ -87,6 +87,8 @@ def perf_summary(kind, e):
                       for f in ("level_hit", "level_miss", "tlb_hit", "tlb_miss")), "missing_spe_footprint")
     return dict(samples=n, resolved_fraction=1 - e["unresolved"] / n, active_resolved=active,
                 events=e["events"], phases=phases, annotated_function=e.get("annotated"),
+                target_filter=e.get("target_filter"), perf_options=e.get("perf_options"),
+                spe_events=e.get("spe_events"), memory_clock_sha256=e.get("memory_clock_sha256"),
                 within_function_pct=e.get("annotate"), opcode_samples=e.get("opcodes"),
                 memory=e.get("memory"), footprint=e.get("footprint"))
 
@@ -125,7 +127,16 @@ def sensor(record, probe):
         wake = [x for x in e["completed"] if x["command"] == "wake"]
         calls = sum(x["calls"] for x in wake)
         zero = sum(x["calls"] for x in wake if x["result"] == 0)
-        return dict(plain_wake_calls=calls, wake_zero_fraction=zero / calls if calls else None,
+        waits = Counter()
+        for group in e["completed"]:
+            if group["command"] in ("wait", "wait_bitset"):
+                waits[str(group["result"])] += group["calls"]
+        entries = sum(e["entries"].values())
+        raw = e.get("raw_futex_calls")
+        return dict(plain_wake_calls=calls, plain_wake_zero=zero, wake_zero_fraction=zero / calls if calls else None,
+                    wait_returns=dict(waits), entries=entries, raw_futex_calls=raw,
+                    raw_minus_entries=None if raw is None else raw - entries,
+                    clock="bpf_monotonic" if "begin_ns" in e else "launcher_only",
                     completed=e["completed"], censored=e["censored"], totals=e["totals"], span_ns=e["span_ns"])
     if k in ("sched", "ftrace") and e.get("threads"):
         return {"source": e.get("source", "tracefs" if k == "ftrace" else "unknown"),
@@ -149,7 +160,18 @@ def runtime(steps, data):
                 values=[[r.get(k) for k in MEASURES] for r in rows])
 
 
-def attribute(lines, phases, begin, end, expected):
+def tail_retry(phases):
+    steps = phases.steps
+    final = steps[-1]["start_ns"]
+    start = max((s for s in steps if s["start_ns"] <= final - 500_000_000),
+                key=lambda s: s["start_ns"], default=steps[0])
+    end = max((b for _, b, phase in phases.spans if phase == "drain_seal"), default=steps[-1]["end_ns"])
+    seconds = max(1, (end - start["start_ns"] + 1_499_999_999) // 1_000_000_000)
+    return dict(start_step=start["step"] + 1, seconds=min(seconds, 10), crop_tail=True,
+                end_beyond_budget=seconds > 10)
+
+
+def attribute(lines, phases, begin, end, expected, resolved=None):
     by_phase = Counter()
     starts = [s["start_ns"] for s in phases.steps]
     counts = Counter()
@@ -162,6 +184,12 @@ def attribute(lines, phases, begin, end, expected):
                 key = str(i) if i >= 0 and t < phases.steps[i]["end_ns"] else phases.at(t)
                 counts[key] += 1
                 by_phase[phases.at(t)] += 1
+                if resolved is not None:
+                    sample = capture.sysdiag.profile_samples.SAMPLE.fullmatch(line[stamp.end():].strip())
+                    check(sample, "bad_instruction_attribution")
+                    loc = capture.sysdiag.profile_samples.LOCATION.fullmatch(sample[2])
+                    if loc and not loc[1].startswith(("[unknown]", "0x")):
+                        resolved[key] += 1
     check(dict(by_phase) == {k: v["samples"] for k, v in expected.items()}, "step_samples_disagree")
     return dict(counts)
 
@@ -180,10 +208,18 @@ def observation(row, raw, item, probe, root, phases):
                                      for s in phases.steps if s["start_ns"] < b and s["end_ns"] > a}
         if row["kind"] in PERF:
             fname = "script" if e["loss_check"] == "script_show_lost_events" else "script_basic"
+            if "memory_clock_sha256" in e:
+                fname = "memory_script"
             path = root / (row["kind"] + ".private") / fname
+            check(path.is_file() or "target_filter" not in e, "missing_perf_timeline")
             if path.is_file():
                 with path.open(errors="replace") as f:
-                    result["sample_counts"] = attribute(f, phases, a, b, detail["phases"])
+                    resolved = Counter() if row["kind"] == "cpu" else None
+                    result["sample_counts"] = attribute(f, phases, a, b, detail["phases"], resolved)
+                    if resolved is not None:
+                        check(sum(resolved.values()) == detail["samples"] - e["unresolved"],
+                              "resolved_samples_disagree")
+                        result["resolved_counts"] = dict(resolved)
     return result
 
 
@@ -204,6 +240,29 @@ def collect(path, scope, case, requested):
     return doc, detail, phases, ledger
 
 
+def failed_sensor(row, cause):
+    kind = row["kind"]
+    gap = dict(kind=kind, cause=cause)
+    for key in ("stage", "commands", "step_range", "seconds"):
+        if key in row:
+            gap[key] = row[key]
+    e = row.get("evidence", {})
+    if kind in PERF and "phases" in e:
+        gap["phase_counts"] = {
+            phase: {k: value[k] for k in ("samples", "unresolved", "unresolved_modules") if k in value}
+            for phase, value in e["phases"].items()
+        }
+        gap["decode_gaps"] = {k: v for k, v in e.items() if k.endswith("_gap")}
+    if kind == "ummu":
+        parts = (e.get("idle_before", {}), e, e.get("idle_after", {}))
+        gap["pmcg"] = {
+            event: [part.get("counters", {}).get(event) for part in parts]
+            for event in sorted(e.get("events", {}))
+        }
+        gap["control_errors"] = [part.get("cause") for part in parts]
+    return gap
+
+
 def audit(paths, scope, case, requested):
     check(case > 0 and requested and set(requested) <= set(capture.KINDS)
           and len(set(requested)) == len(requested), "invalid_selection")
@@ -220,17 +279,19 @@ def audit(paths, scope, case, requested):
             seen.add(item["evidence"])
             result = dict(ledger=item["ledger"], evidence=item["evidence"], trace=ledger,
                           source="compact" if path.is_file() else "verified_directory", records=[])
+            if isinstance(phases, capture.RuntimePhases):
+                result["tail_retry"] = tail_retry(phases)
             runs.append(result)
             for row in item["records"]:
                 kind = row["kind"]
                 if row["status"] != "pass":
-                    result["records"].append(dict(kind=kind, cause=row.get("cause", "unknown")))
+                    result["records"].append(failed_sensor(row, row.get("cause", "unknown")))
                     continue
                 try:
                     check(kind in capture.KINDS, "unknown_probe")
                     record = observation(row, private.get(kind, {}), item, identity, path, phases)
                 except (ValueError, KeyError, TypeError, OSError) as exc:
-                    result["records"].append(dict(kind=kind, cause=capture.sensors.failure(exc)))
+                    result["records"].append(failed_sensor(row, capture.sensors.failure(exc)))
                     continue
                 observed.add(kind)
                 if kind in PERF and record["detail"]["resolved_fraction"] >= 0.70:
@@ -242,8 +303,9 @@ def audit(paths, scope, case, requested):
                 if kind == "threads" and record["cpu"] and record["cpu"]["all_matched"]:
                     threads = True
                 if kind == "cpu":
-                    final |= bool(record.get("sample_counts", {}).get("127"))
-                    seal |= bool(record.get("sample_counts", {}).get("drain_seal"))
+                    counts = record.get("resolved_counts", record.get("sample_counts", {}))
+                    final |= bool(counts.get("127"))
+                    seal |= bool(counts.get("drain_seal"))
                 result["records"].append(record)
     missing = sorted(set(requested) - observed)
     gaps = []

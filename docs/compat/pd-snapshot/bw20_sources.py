@@ -69,10 +69,26 @@ def _install(primary, first, pages, transfer, binding, page_type):
 
 def extent_history(owner, rank, context, width, pattern):
     refs = []
+    cap = getattr(getattr(owner, "store", None), "extent_batch", 0)
+    if cap:
+        cap = min(cap, min(owner.store.window_bytes, 64 << 20) // (4096 * width))
+    pending = []
     for pos in range(0, context, 4096):
         block = _stage("generate_history", pattern, rank, pos, 4096, width).reshape(64, -1)
-        refs.extend(_stage("put_extent", owner.put_extent, role(pos // 64), block))
+        if cap:
+            pending.append((role(pos // 64), memoryview(block).cast("B").toreadonly()))
+            if len(pending) == cap or pos + 4096 >= context:
+                refs.extend(_stage("put_extents", owner.put_extents, pending, 64 * width))
+                pending.clear()
+        else:
+            refs.extend(_stage("put_extent", owner.put_extent, role(pos // 64), block))
     return refs
+
+
+def _lifecycle(stores):
+    return {role: {k: v for k, v in store.profile_snapshot().items()
+                   if k.startswith(("pd_", "write_", "extent")) and type(v) is int}
+            for role, store in stores.items() if store}
 
 
 def remote_claim(p, d, rank, context, width, pattern, journal, *, first_remote):
@@ -296,12 +312,21 @@ def source_layer(case, config, path, device, pattern, info):
             if before.get("held_keys") != remotes * case.context // 4096:
                 raise RuntimeError("incomplete physical prebind")
             counters = far.profile_snapshot()
+        if _STAGES:
+            stores = dict(producer=p, consumer=far, local=here)
+            info["admission_sdk"] = _lifecycle(stores)
+            info["extent_width"] = {
+                key: min(store._pd_extents, min(store.window_bytes, 64 << 20) // (4096 * width))
+                for key, store in stores.items() if store and key != "consumer" and hasattr(store, "_pd_extents")
+            }
         try:
             yield src
         finally:
             if guard.error is not None:
                 _quarantined.append((src, pool, history, claims, cleanup))
                 raise DrainError("source still in use, keep its private journal")
+            if _STAGES:
+                end_decode = _lifecycle(stores)
             start = now()
             info["plan"] = dict(guard.exporter.counters)
             if src is not primary:
@@ -342,6 +367,7 @@ def source_layer(case, config, path, device, pattern, info):
                     raise RuntimeError("leaked SHM binding")
             info["retire_ns"] = now() - start
             if _STAGES:
+                info["retirement_sdk"] = {k: difference(end_decode[k], v) for k, v in _lifecycle(stores).items()}
                 info["pd_profile"] = {
                     role: {k: v for k, v in store.profile_snapshot().items() if k.startswith("pd_")}
                     for role, store in (("producer", p), ("consumer", far), ("local", here)) if store

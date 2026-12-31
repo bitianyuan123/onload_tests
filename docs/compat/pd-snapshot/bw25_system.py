@@ -94,6 +94,25 @@ class RuntimePhases:
         return dict(result)
 
 
+def command_identity(root, command, previous=None):
+    normalized = list(command)
+    if previous is None:
+        slots = [i for i, arg in enumerate(command) if arg == str(root.resolve() / "app")]
+        proof = {"command_sha256": digest(command), "output_slots": slots}
+    elif "command_sha256" in previous or "output_slots" in previous:
+        slots = previous.get("output_slots")
+        check(previous.get("command_sha256") == digest(command), "changed_ledger_command")
+        check(isinstance(slots, list) and len(slots) <= 1, "invalid_output_slots")
+        proof = {"command_sha256": digest(command), "output_slots": slots}
+    else:
+        return ["@OUT@" if arg == str(root.resolve() / "app") else arg for arg in command], {}
+    for i in slots:
+        check(type(i) is int and 0 <= i < len(command)
+              and Path(command[i]).is_absolute() and Path(command[i]).name == "app", "invalid_output_slot")
+        normalized[i] = "@OUT@"
+    return normalized, proof
+
+
 def workload(root, scope):
     from bw24_topdown import Phases
 
@@ -141,7 +160,9 @@ def workload(root, scope):
         "cpu_placement",
     )
     command = read(root / "command.private")
-    normalized = ["@OUT@" if arg == str(root.resolve() / "app") else arg for arg in command]
+    manifest = root / "evidence.private"
+    normalized, proof = command_identity(root, command, read(manifest) if manifest.exists() else None)
+    check(not proof or scope == "shm" or len(proof["output_slots"]) == 1, "invalid_output_count")
     if scope == "shm" and "--seconds" in normalized:
         normalized[normalized.index("--seconds") + 1] = "@SECONDS@"
     ingredients = [normalized, {k: data.get(k) for k in keys}]
@@ -152,6 +173,7 @@ def workload(root, scope):
         phases,
         mark,
         {
+            **proof,
             "identity": identity,
             "shape": data.get("case") or data["shape"],
             "clock_sha256": digest(mark),
@@ -479,6 +501,22 @@ def run(a):
     return result
 
 
+def verify_perf_target(private, detail, kind, target, pid, tid):
+    flag, identity = ("--tid", tid) if target == "thread" else ("--pid", pid)
+    record = read(private / "record.cmd")
+    cmd = ["perf", "record", "-N", "--clockid", "mono", "-o"]
+    check(detail["target_filter"] == flag and record[:6] == cmd
+          and record[7:-5] == detail["perf_options"] and record[-5:-3] == ["-t" if flag == "--tid" else "-p", identity],
+          "wrong_perf_record_target")
+    script = "script" if detail["loss_check"] == "script_show_lost_events" else "script_basic"
+    for name in ((script, "addresses", "sources") if kind == "spe" else (script,)):
+        check(read(private / (name + ".cmd"))[:4] == ["perf", "script", flag, identity],
+              "wrong_perf_decode_target")
+    if kind == "spe":
+        check(detail["events"] == {"memory": detail["spe_events"]["memory"]}
+              and len(detail["memory_clock_sha256"]) == 64, "wrong_spe_denominator")
+
+
 def audit(paths, scope, case, required):
     seen, collected, missing = set(), [], set(required)
     baseline = None
@@ -491,7 +529,8 @@ def audit(paths, scope, case, required):
             doc["case"] == case and doc["scope"] == scope and doc["clock"] == "CLOCK_MONOTONIC", "wrong_case"
         )
         phases, mark, meta = workload(root, scope)
-        check(all(doc[k] == v for k, v in meta.items()), "changed_ledger")
+        for key, value in meta.items():
+            check(doc.get(key) == value, "changed_ledger_" + key)
         if doc.get("trigger_step"):
             index, stamp = map(int, (root / "window" / "trigger").read_text().split())
             check(scope == "runtime" and 1 <= index == doc["trigger_step"] <= 128
@@ -519,6 +558,12 @@ def audit(paths, scope, case, required):
                     r["commands"] == {p.stem: int(p.read_text()) for p in private.glob("*.rc")},
                     "changed_tool_exit",
                 )
+                if kind in ("cpu", "cache", "spe") and "target_filter" in r["detail"]:
+                    verify_perf_target(private, r["detail"], kind, r["target"], pid, tid)
+                if kind == "bpf" and "begin_ns" in r["detail"]:
+                    parsed = sensors.bpf_counts((private / "bpf").read_text())
+                    check(r["commands"].get("bpf") == 0 and all(r["detail"].get(k) == v for k, v in parsed.items()),
+                          "changed_bpf_summary")
                 if kind == "syncstack":
                     saved = r["detail"]
                     check(

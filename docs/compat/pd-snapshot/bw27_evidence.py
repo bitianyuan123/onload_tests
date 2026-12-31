@@ -80,8 +80,21 @@ def timeline(t, expected, width):
             and g["bytes"] == g["pages"] * 64 * width,
             "invalid_write_clock_or_bytes",
         )
+        sdk = {}
+        if "sdk" in g:
+            s = g["sdk"]
+            phases = ("begin", "hashed", "encoded", "intents", "data", "verified", "done")
+            clocks = [b, *(s[name] for name in phases), c]
+            check(clocks == sorted(clocks) and 0 <= s["pairs"] <= g["pages"]
+                  and (s["paired"] or not s["pairs"])
+                  and min(s["data_service_ns"], s["receipt_service_ns"]) >= 0, "bad SDK seal timeline")
+            names = ("hash", "encode", "intents", "pairs" if s["paired"] else "data", "verify", "receipts")
+            sdk = dict(zip(names, (s[y] - s[x] for x, y in zip(phases, phases[1:]))))
+            sdk.update(first_created=s["pairs"], data_service_ns=s["data_service_ns"],
+                       receipt_service_ns=s["receipt_service_ns"], start_offset_ns=s["begin"] - base)
         records.append(
             dict(
+                sdk=sdk,
                 group=g["group"],
                 pages=g["pages"],
                 worker=workers.setdefault(g["worker_tid"], len(workers)),
@@ -290,6 +303,15 @@ def analyze(doc):
             any(k.startswith("read_stage_") and k.endswith("_calls") and v for k, v in post.items()),
             "missing_read_stages",
         )
+    if ds and enabled(cfg, "HISPARSE_WRITE_PROFILE") and stage != 2:
+        check(post.get("write_stage_tail_plan_calls", 0) > 0 and post.get("write_stage_tail_wait_calls", 0) > 0,
+              "missing_tail_write_trace")
+        if enabled(cfg, "HISPARSE_SEAL_TIMING") and row["batch"] >= 16 and stage != 3:
+            groups = result["writes"]["groups"]
+            check(all(g["sdk"] for g in groups if g["pages"] > 1), "missing_group_service_times")
+            if enabled(cfg, "DS_NATIVE_SEAL_PAIRS"):
+                check(sum(g["sdk"].get("first_created", 0) for g in groups) == expected,
+                      "incomplete_native_receipt_creation")
     result["post"] = {
         k: v
         for k, v in post.items()
@@ -299,7 +321,7 @@ def analyze(doc):
                 "mirror_index_", "read_row_gpu_", "far_read_index_lane_", "here_read_index_lane_",
                 "read_stage_",
                 "seal_",
-                "write_tail_",
+                "write_tail_", "write_stage_",
                 "transport_",
                 "read_row_prefetch_",
                 "far_write_",
