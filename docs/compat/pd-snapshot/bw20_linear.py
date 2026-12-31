@@ -342,8 +342,12 @@ def run_stores(p, d, shape, journal, settings):
         for rank, (reader, refs, _) in enumerate(sources):
             base = 1 + rank * (shape.context // 64 + 2)
             require(len(refs) == shape.context // 64, "incomplete history")
-            for i, ref in enumerate(refs):
-                require(index.set(base + i, reader, ref, (1 << 64) - 1), "unindexed history page")
+            if getattr(index, "batch_history", False):
+                installed = index.install_history(range(base, base + len(refs)), reader, refs, [(1 << 64) - 1] * len(refs))
+                require(installed, "history batch declined")
+            else:
+                for i, ref in enumerate(refs):
+                    require(index.set(base + i, reader, ref, (1 << 64) - 1), "unindexed history page")
         built, built_cpu = now(), cpu()
         table_before = dict(read_stats()) if read_stats else {}
         size = table_before["storage_bytes"] if table_before else index.storage_bytes
@@ -424,6 +428,7 @@ def run_stores(p, d, shape, journal, settings):
         "admit_ns": admit - started,
         "build_ns": built - admit,
         "index_bytes": size,
+        "history_batches": getattr(index, "history_batches", 0),
         "index_before": table_before,
         "index_after": table_after,
         "executor": mode,
@@ -441,6 +446,8 @@ def run_stores(p, d, shape, journal, settings):
 
 def audit(data, shape):
     settings, samples = data["settings"], data["samples"]
+    require(data.get("history_batches", 0) == (shape.keys if settings.get("INSTALL_SLICES") else 0),
+            "history batch count does not match extent count")
     require(
         data["schema"] == "bw20-linear-656"
         and data["shape"] == asdict(shape)
@@ -628,7 +635,7 @@ def main():
         settings["WAVE"] = int(os.getenv("BW23_WAVE", "1"))
         settings["SINGLE_DIRECT"] = int(os.getenv("BW24_SINGLE_DIRECT", "1"))
         settings["CALLER_CPU"] = int(os.getenv("BW29_SDK_CPU", "-1"))
-        for key in ("SPARSE_MASK", "DIRECT_STATS"):
+        for key in ("SPARSE_MASK", "DIRECT_STATS", "WIDE_ORDINALS", "BIND_OVERFLOW", "SCRATCH_KIB", "INSTALL_SLICES"):
             settings[key] = int(os.getenv("DS_NATIVE_READ_" + key, "0"))
         settings["OWNER_RETIRE"] = int(os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1"))
         settings["REFILL"] = int(os.getenv("BW25_REFILL", "0"))
@@ -652,6 +659,8 @@ def main():
         require(
             all(settings[k] == 1 for k in ("COMPACT_PLAN", "FAST_ROWS", "DENSE_PLAN"))
             and settings["CALLER_CPU"] >= -1
+            and 0 <= settings["SCRATCH_KIB"] <= 4096
+            and all(settings[k] in (0, 1) for k in ("INSTALL_SLICES", "WIDE_ORDINALS", "BIND_OVERFLOW"))
             and 0 <= settings["ASYNC_THREADS"] <= 8
             and all(settings[k] in (0, 1) for k in ("SPARSE_MASK", "DIRECT_STATS", "SINGLE_DIRECT", "OWNER_RETIRE", "SQ_RING",
                                                    "COMPACT_CHUNKS", "BATCH_SCOPE", "SHARED_SNAPSHOT",

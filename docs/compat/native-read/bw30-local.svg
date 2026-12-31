@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1056 708" width="1056" height="708" role="img" aria-labelledby="title desc">
+<title id="title">BW30 本机 B089 逐项对照</title><desc id="desc">大批读计划 CPU 时间与 p99 下降，向量复用受分配器影响。写入总时间下降，等待确认变长。</desc>
+<style>text{font:16px "Noto Sans CJK SC","Microsoft YaHei",sans-serif;fill:#21374a}.sub{font-size:14px;fill:#4b647a}.num{font:15px monospace}.heading{font-size:19px;font-weight:650}.title{font-size:25px;font-weight:700}</style><rect width="1056" height="708" fill="#f6f9fc"/>
+<text x="32" y="43" class="title" text-anchor="start">BW30   |   B089 本机 SHM 配对结果</text>
+<text x="32" y="72" class="sub" text-anchor="start">4 vCPU  ·  x86 KVM  ·  各区间独立计量  ·  数值为各次运行的中位数</text>
+<circle cx="720" cy="64" r="5" fill="#455b86"/>
+<text x="732" y="69" class="sub" text-anchor="start">基线</text>
+<circle cx="824" cy="64" r="5" fill="#047c72"/>
+<text x="836" y="69" class="sub" text-anchor="start">耗时下降</text>
+<circle cx="928" cy="64" r="5" fill="#b24b27"/>
+<text x="940" y="69" class="sub" text-anchor="start">耗时上升</text>
+<rect x="26" y="98" width="492" height="265" rx="12" fill="white" stroke="#d6e0e9"/>
+<text x="46" y="131" class="heading" text-anchor="start">大窗读取   /   每 4096 行，µs</text>
+<text x="46" y="157" class="sub" text-anchor="start">B256 · 临时表、冲突槽、向量复用合开</text>
+<text x="46" y="192" class="" text-anchor="start">线程 CPU</text>
+<text x="311" y="192" class="num" text-anchor="end">474.68 → 377.06</text>
+<path d="M371 187H358.25" stroke="#047c72" stroke-width="3"/><circle cx="371" cy="187" r="4" fill="#455b86"/><circle cx="358.25" cy="187" r="4" fill="#047c72"/>
+<text x="498" y="192" class="num" text-anchor="end">-20.6%</text>
+<text x="46" y="224" class="" text-anchor="start">墙钟 p99</text>
+<text x="311" y="224" class="num" text-anchor="end">610.32 → 487.57</text>
+<path d="M371 219H358.53" stroke="#047c72" stroke-width="3"/><circle cx="371" cy="219" r="4" fill="#455b86"/><circle cx="358.53" cy="219" r="4" fill="#047c72"/>
+<text x="498" y="224" class="num" text-anchor="end">-20.1%</text>
+<text x="46" y="256" class="" text-anchor="start">查表与计划</text>
+<text x="311" y="256" class="num" text-anchor="end">163.70 → 150.02</text>
+<path d="M371 251H365.82" stroke="#047c72" stroke-width="3"/><circle cx="371" cy="251" r="4" fill="#455b86"/><circle cx="365.82" cy="251" r="4" fill="#047c72"/>
+<text x="498" y="256" class="num" text-anchor="end">-8.4%</text>
+<text x="46" y="288" class="" text-anchor="start">物理绑定</text>
+<text x="311" y="288" class="num" text-anchor="end">69.01 → 48.71</text>
+<path d="M371 283H352.76" stroke="#047c72" stroke-width="3"/><circle cx="371" cy="283" r="4" fill="#455b86"/><circle cx="352.76" cy="283" r="4" fill="#047c72"/>
+<text x="498" y="288" class="num" text-anchor="end">-29.4%</text>
+<text x="46" y="320" class="" text-anchor="start">队列分配</text>
+<text x="311" y="320" class="num" text-anchor="end">89.97 → 45.73</text>
+<path d="M371 315H340.51" stroke="#047c72" stroke-width="3"/><circle cx="371" cy="315" r="4" fill="#455b86"/><circle cx="340.51" cy="315" r="4" fill="#047c72"/>
+<text x="498" y="320" class="num" text-anchor="end">-49.2%</text>
+<rect x="538" y="98" width="492" height="265" rx="12" fill="white" stroke="#d6e0e9"/>
+<text x="558" y="131" class="heading" text-anchor="start">分配器对照   /   每窗 CPU，µs</text>
+<text x="558" y="157" class="sub" text-anchor="start">同形状 · 前三项仅复用临时向量，后两项合开</text>
+<text x="558" y="192" class="" text-anchor="start">默认</text>
+<text x="823" y="192" class="num" text-anchor="end">474.68 → 423.74</text>
+<path d="M883 187H876.35" stroke="#047c72" stroke-width="3"/><circle cx="883" cy="187" r="4" fill="#455b86"/><circle cx="876.35" cy="187" r="4" fill="#047c72"/>
+<text x="1010" y="192" class="num" text-anchor="end">-10.7%</text>
+<text x="558" y="224" class="" text-anchor="start">jemalloc</text>
+<text x="823" y="224" class="num" text-anchor="end">424.43 → 426.88</text>
+<path d="M883 219H883.36" stroke="#b24b27" stroke-width="3"/><circle cx="883" cy="219" r="4" fill="#455b86"/><circle cx="883.36" cy="219" r="4" fill="#b24b27"/>
+<text x="1010" y="224" class="num" text-anchor="end">+0.6%</text>
+<text x="558" y="256" class="" text-anchor="start">glibc 调阈值</text>
+<text x="823" y="256" class="num" text-anchor="end">421.77 → 430.36</text>
+<path d="M883 251H884.26" stroke="#b24b27" stroke-width="3"/><circle cx="883" cy="251" r="4" fill="#455b86"/><circle cx="884.26" cy="251" r="4" fill="#b24b27"/>
+<text x="1010" y="256" class="num" text-anchor="end">+2.0%</text>
+<text x="558" y="288" class="" text-anchor="start">jemalloc 合开</text>
+<text x="823" y="288" class="num" text-anchor="end">424.43 → 375.68</text>
+<path d="M883 283H875.88" stroke="#047c72" stroke-width="3"/><circle cx="883" cy="283" r="4" fill="#455b86"/><circle cx="875.88" cy="283" r="4" fill="#047c72"/>
+<text x="1010" y="288" class="num" text-anchor="end">-11.5%</text>
+<text x="558" y="320" class="" text-anchor="start">glibc 合开</text>
+<text x="823" y="320" class="num" text-anchor="end">421.77 → 372.40</text>
+<path d="M883 315H875.74" stroke="#047c72" stroke-width="3"/><circle cx="883" cy="315" r="4" fill="#455b86"/><circle cx="875.74" cy="315" r="4" fill="#047c72"/>
+<text x="1010" y="320" class="num" text-anchor="end">-11.7%</text>
+<rect x="26" y="381" width="492" height="265" rx="12" fill="white" stroke="#d6e0e9"/>
+<text x="46" y="414" class="heading" text-anchor="start">历史安装与新行写入   /   ms</text>
+<text x="46" y="440" class="sub" text-anchor="start">安装为单请求，写入为 B256 连续分配 × 128 步</text>
+<text x="46" y="475" class="" text-anchor="start">安装 CPU</text>
+<text x="311" y="475" class="num" text-anchor="end">8.09 → 2.73</text>
+<path d="M371 470H329.92" stroke="#047c72" stroke-width="3"/><circle cx="371" cy="470" r="4" fill="#455b86"/><circle cx="329.92" cy="470" r="4" fill="#047c72"/>
+<text x="498" y="475" class="num" text-anchor="end">-66.3%</text>
+<text x="46" y="507" class="" text-anchor="start">普通步 CPU¹</text>
+<text x="311" y="507" class="num" text-anchor="end">168.15 → 142.62</text>
+<path d="M371 502H361.58" stroke="#047c72" stroke-width="3"/><circle cx="371" cy="502" r="4" fill="#455b86"/><circle cx="361.58" cy="502" r="4" fill="#047c72"/>
+<text x="498" y="507" class="num" text-anchor="end">-15.2%</text>
+<text x="46" y="539" class="" text-anchor="start">含确认总时间</text>
+<text x="311" y="539" class="num" text-anchor="end">206.93 → 185.69</text>
+<path d="M371 534H364.64" stroke="#047c72" stroke-width="3"/><circle cx="371" cy="534" r="4" fill="#455b86"/><circle cx="364.64" cy="534" r="4" fill="#047c72"/>
+<text x="498" y="539" class="num" text-anchor="end">-10.3%</text>
+<text x="46" y="571" class="" text-anchor="start">末次确认等待</text>
+<text x="311" y="571" class="num" text-anchor="end">6.47 → 11.85</text>
+<path d="M371 566H416.00" stroke="#b24b27" stroke-width="3"/><circle cx="371" cy="566" r="4" fill="#455b86"/><circle cx="416.00" cy="566" r="4" fill="#b24b27"/>
+<text x="498" y="571" class="num" text-anchor="end">+83.2%</text>
+<rect x="538" y="381" width="492" height="265" rx="12" fill="white" stroke="#d6e0e9"/>
+<text x="558" y="414" class="heading" text-anchor="start">小窗回放   /   每批，µs</text>
+<text x="558" y="440" class="sub" text-anchor="start">B16 · 两个 C++ 读取线程 · 512 行 × 2</text>
+<text x="558" y="475" class="" text-anchor="start">进程 CPU</text>
+<text x="823" y="475" class="num" text-anchor="end">384.32 → 383.22</text>
+<path d="M883 470H882.82" stroke="#047c72" stroke-width="3"/><circle cx="883" cy="470" r="4" fill="#455b86"/><circle cx="882.82" cy="470" r="4" fill="#047c72"/>
+<text x="1010" y="475" class="num" text-anchor="end">-0.3%</text>
+<text x="558" y="507" class="" text-anchor="start">墙钟 p50</text>
+<text x="823" y="507" class="num" text-anchor="end">227.75 → 225.76</text>
+<path d="M883 502H882.46" stroke="#047c72" stroke-width="3"/><circle cx="883" cy="502" r="4" fill="#455b86"/><circle cx="882.46" cy="502" r="4" fill="#047c72"/>
+<text x="1010" y="507" class="num" text-anchor="end">-0.9%</text>
+<text x="558" y="539" class="" text-anchor="start">墙钟 p99</text>
+<text x="823" y="539" class="num" text-anchor="end">379.83 → 974.65</text>
+<path d="M883 534H928.00" stroke="#b24b27" stroke-width="3"/><circle cx="883" cy="534" r="4" fill="#455b86"/><circle cx="928.00" cy="534" r="4" fill="#b24b27"/>
+<text x="1010" y="539" class="num" text-anchor="end">+156.6%</text>
+<text x="558" y="571" class="" text-anchor="start">主线 p99²</text>
+<text x="823" y="571" class="num" text-anchor="end">797.25 → 373.15</text>
+<path d="M883 566H850.02" stroke="#047c72" stroke-width="3"/><circle cx="883" cy="566" r="4" fill="#455b86"/><circle cx="850.02" cy="566" r="4" fill="#047c72"/>
+<text x="1010" y="571" class="num" text-anchor="end">-53.2%</text>
+<text x="32" y="681" class="sub" text-anchor="start">¹ 122 个普通步的累计值。  ² 主线为同条件复测，长尾方向相反。线段以 ±72% 截断，数值为实际变化。未计真实 URMA 或 GPU。</text>
+</svg>

@@ -1,4 +1,5 @@
 #include "spans.h"
+#include <cstdlib>
 #include <cstring>
 
 extern "C" int hisparse_copy_host(const void *source, std::size_t source_size,
@@ -59,11 +60,12 @@ bool First(std::uint64_t *seen, std::size_t index)
     return true;
 }
 
-template <typename I>
+template <std::size_t FixedRows, typename I>
 int Route(const I *pairs, std::size_t count, std::size_t slots, std::size_t pages,
           std::size_t pageRows, std::size_t width, const std::int64_t *mapped,
           const std::int64_t *cache, const std::uint8_t *local, std::uint64_t *seen, RowRoutes &out)
 {
+    if (FixedRows) pageRows = FixedRows;
     for (auto &n : out.counts) n = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const auto row = static_cast<std::uint64_t>(pairs[2 * i]);
@@ -97,12 +99,17 @@ extern "C" int hisparse_route_rows(const void *pairs, std::size_t count, std::si
     if (!pairs || !mapped || !cache || !local || !seen || !out || !out->direct || !out->cached
         || !out->local || !out->remote || !pageRows || !width || count > slots
         || pageRows > INT64_MAX / width || slots > INT64_MAX / width || pages > INT64_MAX / pageRows) return -1;
-    if (itemBytes == 4)
-        return Route(static_cast<const std::int32_t *>(pairs), count, slots, pages, pageRows,
-                     width, mapped, cache, local, seen, *out);
-    if (itemBytes == 8)
-        return Route(static_cast<const std::int64_t *>(pairs), count, slots, pages, pageRows,
-                     width, mapped, cache, local, seen, *out);
+    static const bool fixed64 = [] {
+        const char *flag = std::getenv("HISPARSE_ROUTE64");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    auto route = [&](auto *src) {
+        if (pageRows == 64 && fixed64)
+            return Route<64>(src, count, slots, pages, pageRows, width, mapped, cache, local, seen, *out);
+        return Route<0>(src, count, slots, pages, pageRows, width, mapped, cache, local, seen, *out);
+    };
+    if (itemBytes == 4) return route(static_cast<const std::int32_t *>(pairs));
+    if (itemBytes == 8) return route(static_cast<const std::int64_t *>(pairs));
     return -1;
 }
 

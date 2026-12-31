@@ -218,7 +218,7 @@ def settings():
     result = {
         k: v
         for k, v in os.environ.items()
-        if k.startswith(("DS_NATIVE_READ_", "DS_NATIVE_SEAL_", "HISPARSE_", "DS_URMA_POLL_"))
+        if k.startswith(("DS_NATIVE_READ_", "DS_NATIVE_SEAL_", "DS_NATIVE_PD_", "HISPARSE_", "DS_URMA_POLL_"))
         and re.fullmatch(r"[0-9]+", v)
         and (
             k == "DS_NATIVE_READ_WINDOW_KEYS"

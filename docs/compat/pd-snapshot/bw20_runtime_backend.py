@@ -167,6 +167,10 @@ class Runtime:
         self.detail = os.getenv("HISPARSE_BW23_PROFILE") == "1"
         self.diagnostic = int(os.getenv("HISPARSE_BW23_DIAGNOSTIC", "0"))
         self.mode, self.source = mode, source
+        self.mirror_runs = None
+        if source is not None and os.getenv("HISPARSE_MIRROR_PLAN") == "1":
+            from vllm.v1.hisparse.mirror_plan import MirrorRuns
+            self.mirror_runs = MirrorRuns
         self.batch, self.context, self.topk, self.page_rows = batch, context, topk, page_rows
         self.steps, self.step_index, self.verify_rows = steps, 0, verify_rows
         self.device, self.row_bytes, self.closed = device, row_bytes, False
@@ -306,9 +310,9 @@ class Runtime:
             self.dst.numpy()[:] = self.host.data_ptr() + dst * self.row_bytes
             self.runtime.backend.swap_blocks_batch(self.src, self.dst, self.sizes)
         else:
-            self.source.mirror(
-                self.handle.view.cache, ((int(a), int(b), 1) for a, b in zip(src, dst, strict=True)), stream
-            )
+            rows = ((int(a), int(b), 1) for a, b in zip(src, dst, strict=True))
+            runs = self.mirror_runs(rows) if self.mirror_runs is not None else rows
+            self.source.mirror(self.handle.view.cache, runs, stream)
 
     def _verify(self, step, physical):
         import torch

@@ -29,6 +29,24 @@ class RowIndex:
         self.sdk = tx.store.new_row_index(layout.page_rows)
         self.tails = {}
 
+    @property
+    def batch_history(self):
+        return getattr(self.sdk, "batch_history", False)
+
+    def install_history(self, owner, entries):
+        if (not self.batch_history or getattr(owner, "_lock", None) is not self._lock
+                or not owner.scoped_reads):
+            return False
+        pages, refs, masks = [], [], []
+        for block, page in entries:
+            if (page.transfer is not owner or block in self.tails or not page.valid
+                    or getattr(page.ref, "size", None) != self._layout.page_bytes):
+                return False
+            pages.append(block)
+            refs.append(page.ref)
+            masks.append(page.valid)
+        return self.sdk.install_history(pages, owner.store, refs, masks)
+
     def set(self, page_id, owner, ref, valid_mask):
         self.tails.pop(page_id, None)
         if (getattr(owner, "_lock", None) is not self._lock or not owner.scoped_reads

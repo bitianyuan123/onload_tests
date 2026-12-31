@@ -11,6 +11,9 @@ import numpy as np
 from .layout import compile_spans, merge_adjacent_spans
 
 
+_READ_VIEWS = os.getenv("HISPARSE_READ_VIEWS", "1") == "1"
+
+
 def _tensor(x):
     torch = sys.modules.get("torch")
     return torch is not None and isinstance(x, torch.Tensor)
@@ -22,6 +25,12 @@ def _bytes(x, writable):
 
         if x.layout != torch.strided or x.is_conj() or x.is_neg():
             raise ValueError("expected a physical strided tensor")
+        if (_READ_VIEWS and x.dtype == torch.uint8 and x.ndim == 1 and x.stride(0) == 1
+                and (not x.is_inference() or torch.is_inference_mode_enabled())):
+            if x.is_cuda:
+                return x.detach()
+            if x.device.type == "cpu":
+                return x.numpy()
         size = (
             (1 + sum((n - 1) * s for n, s in zip(x.shape, x.stride())))
             * x.element_size()
@@ -54,6 +63,8 @@ def _native():
         lib.hisparse_copy_device.argtypes = [ptr, ptr, ptr, size, ptr]
     if hasattr(lib, "hisparse_copy_registered"):
         lib.hisparse_copy_registered.argtypes = [ptr, ptr, size, ptr]
+    if hasattr(lib, "hisparse_copy_registered_reuse"):
+        lib.hisparse_copy_registered_reuse.argtypes = [ptr, ptr, size, ptr, ctypes.POINTER(ptr)]
     if hasattr(lib, "hisparse_write_pinned"):
         lib.hisparse_write_pinned.argtypes = [ptr, ptr, ptr, size, ptr]
     if hasattr(lib, "hisparse_copy_pinned"):

@@ -54,11 +54,14 @@ def check_profile(detail, expected):
     cfg = detail["settings"]
     switches = dict(compact="COMPACT_CHUNKS", wide="WIDE_DIRECTORY", scope="BATCH_SCOPE",
                     shared="SHARED_SNAPSHOT", ring="SQ_RING", credits="CREDIT_SHARDS")
-    require(set(tokens) <= set(switches) | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull", "tail", "spin", "handshake", "join", "idle", "notify", "ticket", "mask", "stats"}
+    optional = dict(ordinal="WIDE_ORDINALS", overflow="BIND_OVERFLOW", slices="INSTALL_SLICES")
+    require(set(tokens) <= set(switches) | set(optional) | {"scratch"} | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull", "tail", "spin", "handshake", "join", "idle", "notify", "ticket", "mask", "stats"}
             and len(set(tokens)) == len(tokens), "unknown or duplicated feature")
     fused = int(bool(set(tokens) & {"fused", "parallel", "native"}))
     require(all(cfg[key] == fused for key in ("FUSED_ACQUIRE", "PAIR_SNAPSHOT", "PARENT_SLOTS"))
             and all(cfg[variable] == int(name in tokens) for name, variable in switches.items())
+            and all(cfg.get(k, 0) == int(t in tokens) for t, k in optional.items())
+            and cfg.get("SCRATCH_KIB", 0) == (512 if "scratch" in tokens else 0)
             and cfg["SINGLE_DIRECT"] == int("legacy" not in tokens)
             and (cfg.get("RING_PULL", 0) > 0) == ("pull" in tokens)
             and ("pull" not in tokens or "ring" in tokens)

@@ -1,0 +1,476 @@
+[
+  {
+    "arm": "base",
+    "steps": 256,
+    "probe": "perf",
+    "evidence": [
+      {
+        "task-clock": {
+          "value": 640.48,
+          "unit": "msec",
+          "coverage": 100.0
+        },
+        "minor-faults": {
+          "value": 92133.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "major-faults": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "context-switches": {
+          "value": 10.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cpu-migrations": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cycles": {
+          "value": 1959894896.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "instructions": {
+          "value": 4848296715.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "branches": {
+          "value": 866168175.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "branch-misses": {
+          "value": 8013300.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      },
+      {
+        "cycles": {
+          "value": 1956857523.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "instructions": {
+          "value": 4826279711.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cache-references": {
+          "value": 258847367.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cache-misses": {
+          "value": 34000506.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      },
+      {
+        "syscalls:sys_enter_brk": {
+          "value": 2099.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_mmap": {
+          "value": 39.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_munmap": {
+          "value": 11.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_madvise": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      }
+    ]
+  },
+  {
+    "arm": "both",
+    "steps": 256,
+    "probe": "perf",
+    "evidence": [
+      {
+        "task-clock": {
+          "value": 634.06,
+          "unit": "msec",
+          "coverage": 100.0
+        },
+        "minor-faults": {
+          "value": 116690.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "major-faults": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "context-switches": {
+          "value": 45.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cpu-migrations": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cycles": {
+          "value": 1931784445.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "instructions": {
+          "value": 4873450127.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "branches": {
+          "value": 871570889.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "branch-misses": {
+          "value": 4724430.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      },
+      {
+        "cycles": {
+          "value": 1903221838.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "instructions": {
+          "value": 4834138077.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cache-references": {
+          "value": 257364021.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cache-misses": {
+          "value": 32681376.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      },
+      {
+        "syscalls:sys_enter_brk": {
+          "value": 4144.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_mmap": {
+          "value": 39.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_munmap": {
+          "value": 11.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_madvise": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      }
+    ]
+  },
+  {
+    "arm": "all",
+    "steps": 256,
+    "probe": "perf",
+    "evidence": [
+      {
+        "task-clock": {
+          "value": 523.7,
+          "unit": "msec",
+          "coverage": 100.0
+        },
+        "minor-faults": {
+          "value": 34906.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "major-faults": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "context-switches": {
+          "value": 9.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cpu-migrations": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cycles": {
+          "value": 1603468915.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "instructions": {
+          "value": 4456159752.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "branches": {
+          "value": 788581301.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "branch-misses": {
+          "value": 4185054.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      },
+      {
+        "cycles": {
+          "value": 1613852799.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "instructions": {
+          "value": 4443367681.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cache-references": {
+          "value": 240975068.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "cache-misses": {
+          "value": 27960560.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      },
+      {
+        "syscalls:sys_enter_brk": {
+          "value": 54.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_mmap": {
+          "value": 39.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_munmap": {
+          "value": 11.0,
+          "unit": "",
+          "coverage": 100.0
+        },
+        "syscalls:sys_enter_madvise": {
+          "value": 0.0,
+          "unit": "",
+          "coverage": 100.0
+        }
+      }
+    ]
+  },
+  {
+    "arm": "base",
+    "steps": 256,
+    "probe": "bpf",
+    "evidence": {
+      "calls": 2099,
+      "elapsed_ns": 15849619
+    }
+  },
+  {
+    "arm": "both",
+    "steps": 256,
+    "probe": "bpf",
+    "evidence": {
+      "calls": 4144,
+      "elapsed_ns": 19290103
+    }
+  },
+  {
+    "arm": "all",
+    "steps": 256,
+    "probe": "bpf",
+    "evidence": {
+      "calls": 54,
+      "elapsed_ns": 107189
+    }
+  },
+  {
+    "arm": "base",
+    "steps": 2048,
+    "probe": "sched",
+    "evidence": {
+      "clock": "mono",
+      "buffer_kib": 128,
+      "enabled": [
+        "sched/sched_switch",
+        "sched/sched_wakeup",
+        "sched/sched_migrate_task",
+        "compaction/mm_compaction_begin",
+        "vmscan/mm_vmscan_direct_reclaim_begin"
+      ],
+      "unavailable": [],
+      "entries": 72,
+      "threads": [
+        {
+          "index": 0,
+          "events": {
+            "switch_in": 36,
+            "unpaired_in": 1,
+            "switch_out": 36
+          },
+          "wake_to_run": {
+            "n": 0,
+            "total_ns": 0,
+            "p50_ns": null,
+            "p99_ns": null,
+            "max_ns": null
+          },
+          "runnable_to_run": {
+            "n": 35,
+            "total_ns": 699000,
+            "p50_ns": 9000,
+            "p99_ns": null,
+            "max_ns": 228000
+          },
+          "offcpu": {
+            "n": 35,
+            "total_ns": 699000,
+            "p50_ns": 9000,
+            "p99_ns": null,
+            "max_ns": 228000
+          },
+          "outstanding": true
+        }
+      ],
+      "interval_ns": 600264412
+    }
+  },
+  {
+    "arm": "both",
+    "steps": 2048,
+    "probe": "sched",
+    "evidence": {
+      "clock": "mono",
+      "buffer_kib": 128,
+      "enabled": [
+        "sched/sched_switch",
+        "sched/sched_wakeup",
+        "sched/sched_migrate_task",
+        "compaction/mm_compaction_begin",
+        "vmscan/mm_vmscan_direct_reclaim_begin"
+      ],
+      "unavailable": [],
+      "entries": 72,
+      "threads": [
+        {
+          "index": 0,
+          "events": {
+            "switch_in": 36,
+            "unpaired_in": 1,
+            "switch_out": 36
+          },
+          "wake_to_run": {
+            "n": 0,
+            "total_ns": 0,
+            "p50_ns": null,
+            "p99_ns": null,
+            "max_ns": null
+          },
+          "runnable_to_run": {
+            "n": 35,
+            "total_ns": 757000,
+            "p50_ns": 14000,
+            "p99_ns": null,
+            "max_ns": 80000
+          },
+          "offcpu": {
+            "n": 35,
+            "total_ns": 757000,
+            "p50_ns": 14000,
+            "p99_ns": null,
+            "max_ns": 80000
+          },
+          "outstanding": true
+        }
+      ],
+      "interval_ns": 600206705
+    }
+  },
+  {
+    "arm": "all",
+    "steps": 2048,
+    "probe": "sched",
+    "evidence": {
+      "clock": "mono",
+      "buffer_kib": 128,
+      "enabled": [
+        "sched/sched_switch",
+        "sched/sched_wakeup",
+        "sched/sched_migrate_task",
+        "compaction/mm_compaction_begin",
+        "vmscan/mm_vmscan_direct_reclaim_begin"
+      ],
+      "unavailable": [],
+      "entries": 18,
+      "threads": [
+        {
+          "index": 0,
+          "events": {
+            "switch_in": 9,
+            "unpaired_in": 1,
+            "switch_out": 9
+          },
+          "wake_to_run": {
+            "n": 0,
+            "total_ns": 0,
+            "p50_ns": null,
+            "p99_ns": null,
+            "max_ns": null
+          },
+          "runnable_to_run": {
+            "n": 8,
+            "total_ns": 280000,
+            "p50_ns": 22000,
+            "p99_ns": null,
+            "max_ns": 98000
+          },
+          "offcpu": {
+            "n": 8,
+            "total_ns": 280000,
+            "p50_ns": 22000,
+            "p99_ns": null,
+            "max_ns": 98000
+          },
+          "outstanding": true
+        }
+      ],
+      "interval_ns": 600358272
+    }
+  }
+]

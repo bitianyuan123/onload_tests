@@ -10,7 +10,15 @@ from bw23_review import collect, digest, inspect_runtime, provenance
 from probe_pd import require
 
 LIMITS = dict(mean_us=0.95, wall_p99_us=1.05, cpu_total_ns=1.10)
-VARIANTS = ("write", "read", "local", "combined", "map", "purge", "receipt", "drain", "stream", "fusion")
+BW30_FLAGS = {
+    "mirror": ("HISPARSE_MIRROR_PLAN", 1),
+    "alias": ("HISPARSE_PACK_ALIAS_REUSE", 1),
+    "slices": ("DS_NATIVE_READ_INSTALL_SLICES", 1),
+    "ordinal": ("DS_NATIVE_READ_WIDE_ORDINALS", 1),
+    "overflow": ("DS_NATIVE_READ_BIND_OVERFLOW", 1),
+    "scratch": ("DS_NATIVE_READ_SCRATCH_KIB", 512),
+}
+VARIANTS = (*BW30_FLAGS, "write", "read", "local", "combined", "map", "purge", "receipt", "drain", "stream", "fusion")
 ROUND = ("r1", "r2", "r3", "hold")
 
 
@@ -58,6 +66,16 @@ def activation(doc):
         "unexpected read control or fallback",
     )
     gaps = []
+    single_rows = info.get("plan", {}).get("mirror_single_rows", 0)
+    aliases = sum(info.get(k, {}).get("read_pack_alias_hits", 0) for k in ("routes", "local_tx", "remote_tx"))
+    installed = info.get("remote_admit_counts", {}).get("history_batches", 0)
+    if ds and cfg.get("HISPARSE_MIRROR_PLAN") == "1" and not single_rows:
+        gaps.append("no single-row mirror plan")
+    if ds and cfg.get("HISPARSE_PACK_ALIAS_REUSE") == "1" and not aliases:
+        gaps.append("no reused CUDA descriptor address")
+    if c["mode"] in ("remote", "mixed") and cfg.get("DS_NATIVE_READ_INSTALL_SLICES") == "1":
+        if not installed or installed != info["remote_requests"] * c["context"] // 4096:
+            gaps.append("incomplete batched history installation")
     if (cfg.get("DS_NATIVE_READ_SPARSE_TAIL") == "1" and c["mode"] == "remote"
             and c.get("context") == 16384 and c["batch"] >= 64):
         after = info["index_after"]
@@ -94,7 +112,7 @@ def activation(doc):
     require(not any(info.get(k, {}).get("seal_failed_groups") for k in ("local_tx", "remote_tx")),
             "failed seal group")
     return dict(
-        inactive=gaps,
+        inactive=gaps, mirror_rows=single_rows, alias_hits=aliases, history_batches=installed,
         pipeline={k: v for k, v in tx.items() if k.startswith(("read_row_small", "read_row_single",
                   "read_row_early", "read_row_prefetch", "read_ds_map_direct", "read_ds_map_fallback"))},
         transport={k: v for k, v in native.items() if k.startswith(("issuer_team", "sq_ring", "peak_",
@@ -172,6 +190,10 @@ def round_report(out, group, index, variant, label):
         require(doc["group"] == group and doc["case"] == c, "unexpected workload, verification or seed")
         cfg = doc["settings"]
         require(variant in VARIANTS, "unsupported variant")
+        if variant in BW30_FLAGS:
+            for name, (key, value) in BW30_FLAGS.items():
+                require(int(cfg.get(key, 0)) == (value if kind == "B" and name == variant else 0),
+                        "unexpected BW30 switch " + key)
         write = kind == "B" and variant in ("write", "combined")
         local = kind == "B" and variant in ("local", "combined")
         read = kind == "B" and variant in ("read", "combined", "stream", "fusion")
@@ -201,6 +223,9 @@ def round_report(out, group, index, variant, label):
         rows.append(result)
     require(ids["A"] != ids["B"], "identical profiles")
     require(variant != "local" or rows[0]["mode"] == "local", "wrong local experiment")
+    require(variant not in ("slices", "ordinal", "overflow", "scratch") or
+            (rows[0]["mode"] in ("remote", "mixed") and all(r["wrs"] > 0 for r in rows)),
+            "requires real remote READs")
     require(variant not in ("stream", "fusion", "map", "purge", "read") or rows[0]["mode"] in ("remote", "mixed"), "wrong read experiment")
     require(rows[0]["mode"] in ("local", "remote", "mixed"), "no DS work in either arm")
     a, b, c, d = rows if order == "ABBA" else [rows[i] for i in (1, 0, 3, 2)]

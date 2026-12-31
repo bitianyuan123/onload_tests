@@ -167,16 +167,21 @@ def admitted(ds, module, shape, *, slots=2, profile=True):
             sources.append((reader, refs, ticket))
             for parent in dict.fromkeys(ref.parent for ref in refs):
                 raw.Save(parent.key, objects[parent.key])
-            for i, ref in enumerate(refs):
-                require(
-                    index.set(
-                        1 + rank * (shape.context // 64 + 2) + i,
-                        reader,
-                        ref,
-                        (1 << 64) - 1,
-                    ),
-                    "index refused page",
-                )
+            if getattr(index, "batch_history", False):
+                base = 1 + rank * (shape.context // 64 + 2)
+                require(index.install_history(range(base, base + len(refs)), reader, refs,
+                                              [(1 << 64) - 1] * len(refs)), "batch history refused")
+            else:
+                for i, ref in enumerate(refs):
+                    require(
+                        index.set(
+                            1 + rank * (shape.context // 64 + 2) + i,
+                            reader,
+                            ref,
+                            (1 << 64) - 1,
+                        ),
+                        "index refused page",
+                    )
         require(
             d.native_read_stats()["held_keys"] == shape.history_bytes // (4096 * WIDTH),
             "incomplete grants",

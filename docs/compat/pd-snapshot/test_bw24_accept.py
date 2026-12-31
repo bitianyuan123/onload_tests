@@ -138,6 +138,21 @@ class Ledger(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "identical SDK"):
             review.collect(paths[1], True)
 
+    def test_bw30_profile(self):
+        doc = trial("B")
+        _, detail = review.inspect_sdk(doc, True)
+        label = "parallel+ordinal+overflow+scratch+slices"
+        detail["profile_label"] = label
+        cfg = detail["settings"]
+        cfg.update(WIDE_ORDINALS=1, BIND_OVERFLOW=1, SCRATCH_KIB=512, INSTALL_SLICES=1)
+        gate.check_profile(detail, label)
+        for key in ("WIDE_ORDINALS", "BIND_OVERFLOW", "SCRATCH_KIB", "INSTALL_SLICES"):
+            with patch.dict(cfg, {key: 0}), self.assertRaisesRegex(RuntimeError, "disagree"):
+                gate.check_profile(detail, label)
+        doc["settings"]["INSTALL_SLICES"] = 1
+        with self.assertRaisesRegex(RuntimeError, "history batch"):
+            linear.audit(doc, linear.Shape(**doc["shape"]))
+
     def test_profile_evidence(self):
         doc = trial("B")
         _, detail = review.inspect_sdk(doc, True)

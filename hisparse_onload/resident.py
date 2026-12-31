@@ -59,6 +59,9 @@ class ResidentSource:
         if self._defer not in (0, 1, 2, 4):
             raise ValueError("invalid resident completion depth")
         self._pending = []
+        self._mirror_vector_min = int(os.getenv("HISPARSE_RESIDENT_VECTOR_MIN", "0"))
+        if self._mirror_vector_min < 0:
+            raise ValueError("invalid resident mirror vector threshold")
         self._scratch = {} if os.getenv("HISPARSE_ROUTE_REUSE") == "1" else None
         self.cpu_plan = cpu_plan.library()
         self._direct = (os.getenv("HISPARSE_RESIDENT_DIRECT") == "1" and primary is local
@@ -284,23 +287,55 @@ class ResidentSource:
             if len(local):
                 self.local.gather(destination, local, stream)
 
+    def _mirror_layer(self, singles):
+        if self._mirror_vector_min and len(singles) >= self._mirror_vector_min:
+            pages = np.fromiter(singles, np.intp, count=len(singles))
+            if self.shm[pages].any() or (self.cached[pages] >= 0).any():
+                raise ValueError("cannot overwrite immutable history")
+            if self.local is self.primary:
+                return self.primary
+            here = self.local_blocks[pages]
+            if here.all():
+                return self.local
+            return None if here.any() else self.primary
+        target = None
+        for page in singles:
+            if self.shm[page] or self.cached[page] >= 0:
+                raise ValueError("cannot overwrite immutable history")
+            layer = self.local if self.local_blocks[page] else self.primary
+            if target is not None and target is not layer:
+                return None
+            target = layer
+        return target
+
     def mirror(self, source, runs, stream=None):
         if self._closed:
             raise RuntimeError("inactive source")
+        replayable = getattr(runs, "replayable_mirrors", False) is True
+        if replayable and getattr(self.primary, "_mirror_plan", False):
+            singles = runs.single_rows(source.shape[0] * source.shape[1], len(self.shm), self.page_rows)
+            target = self._mirror_layer(singles) if singles else None
+            if target is not None:
+                target.mirror(source, runs, stream)
+                return
         groups = ([], [])
         for src, dst, length in runs:
             if dst < 0 or length < 0:
                 raise ValueError("invalid mirror span")
+            if not length:
+                replayable = False
             while length:
                 page, off = divmod(dst, self.page_rows)
                 if page == 0 or self.shm[page] or self.cached[page] >= 0:
                     raise ValueError("cannot overwrite immutable history")
                 n = min(length, self.page_rows - off)
+                if n != length:
+                    replayable = False
                 groups[int(self.local_blocks[page])].append((src, dst, n))
                 src, dst, length = src + n, dst + n, length - n
         for target, writes in zip((self.primary, self.local), groups, strict=False):
             if writes:
-                target.mirror(source, writes, stream)
+                target.mirror(source, runs if replayable and (not groups[0] or not groups[1]) else writes, stream)
 
     def drain_resident(self):
         self._retire(0)

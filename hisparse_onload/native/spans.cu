@@ -86,17 +86,27 @@ extern "C" int hisparse_write_pinned(void *destination, const void *source,
     return hisparse_copy_device(source, target, static_cast<const ByteSpan *>(spans), count, stream);
 }
 
+// The caller owns a private alias cell per pinned allocation and CUDA device.
+extern "C" int hisparse_copy_registered_reuse(void *destination, const ByteSpan *plan,
+                                              std::size_t count, cudaStream_t stream, void **alias)
+{
+    if (!count) return cudaSuccess;
+    if (!alias) return cudaErrorInvalidValue;
+    if (!*alias) {
+        int status = pinned_alias(plan, alias);
+        if (status) return status;
+    }
+    const int blocks = static_cast<int>(std::min<std::size_t>(1 + (count - 1) / 8, 65535));
+    copy_kernel<false, true><<<blocks, 256, 0, stream>>>(nullptr, static_cast<char *>(destination),
+            static_cast<const ByteSpan *>(*alias), count, nullptr, 0, 0);
+    return cudaGetLastError();
+}
+
 extern "C" int hisparse_copy_registered(void *destination, const ByteSpan *plan,
                                         std::size_t count, cudaStream_t stream)
 {
-    if (!count) return cudaSuccess;
     void *alias = nullptr;
-    int status = pinned_alias(plan, &alias);
-    if (status) return status;
-    const int blocks = static_cast<int>(std::min<std::size_t>(1 + (count - 1) / 8, 65535));
-    copy_kernel<false, true><<<blocks, 256, 0, stream>>>(nullptr, static_cast<char *>(destination),
-            static_cast<const ByteSpan *>(alias), count, nullptr, 0, 0);
-    return cudaGetLastError();
+    return hisparse_copy_registered_reuse(destination, plan, count, stream, &alias);
 }
 
 extern "C" int hisparse_copy_hybrid(const void *source, void *destination, const ByteSpan *plan,

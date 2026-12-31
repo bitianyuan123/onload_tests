@@ -118,6 +118,23 @@ class TestCampaign(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 gate.round_report(out, "focus", 14, "write", "r2")
 
+    def test_bw30_activation(self):
+        doc = dict(case=dict(mode="local", batch=16), drain_ns=0, settings={},
+                   info=dict(drain_stages=dict(write=0), drain_cpu_ns=0))
+        for key, source, counter in (("HISPARSE_MIRROR_PLAN", "plan", "mirror_single_rows"),
+                                     ("HISPARSE_PACK_ALIAS_REUSE", "routes", "read_pack_alias_hits")):
+            doc["settings"] = {key: "1"}
+            self.assertTrue(gate.activation(doc)["inactive"])
+            doc["info"][source] = {counter: 5}
+            self.assertFalse(gate.activation(doc)["inactive"])
+        doc["case"].update(mode="mixed", context=16384)
+        table = dict(storage_bytes=2048, chunks=8)
+        doc["info"].update(remote_requests=8, index_before=table, index_after=table)
+        doc["settings"] = {"DS_NATIVE_READ_INSTALL_SLICES": "1"}
+        for actual in (0, 31, 32, 33):
+            doc["info"]["remote_admit_counts"] = {"history_batches": actual}
+            self.assertEqual(bool(gate.activation(doc)["inactive"]), actual != 32)
+
     def test_native_trace(self):
         case = rt.cases("focus")[15]
 

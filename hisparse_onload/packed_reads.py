@@ -1,5 +1,6 @@
 """Pack verified staged reads under one bounded host reservation and one stream fence."""
 
+import ctypes
 import os
 from dataclasses import dataclass
 from time import perf_counter_ns
@@ -8,6 +9,8 @@ import numpy as np
 
 from . import ops
 from .layout import CompactSource, compile_spans
+
+_REUSE_ALIAS = os.getenv("HISPARSE_PACK_ALIAS_REUSE", "0") == "1"
 
 
 @dataclass
@@ -155,6 +158,9 @@ class _Scratch:
     host: object
     device: object
     event: object
+    mapped_view: np.ndarray | None = None
+    mapped_ptr: int = 0
+    mapped_alias: object = None
 
 
 def _allocate(torch, size, device, scatter):
@@ -184,7 +190,7 @@ def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0, *, stages=None,
     except BufferError:
         return _decline(counters, "quota")
     keep = [dst, stream]
-    started = False
+    started = packed = False
     try:
         if counters is not None:
             counters["read_pack_reserve_ns"] = perf_counter_ns() - begin
@@ -197,26 +203,48 @@ def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0, *, stages=None,
                 if counters is not None:
                     counters["read_pack_allocate_ns"] = perf_counter_ns() - allocate
             keep.append(slot)
-            pinned = slot.host if size == slot.capacity else slot.host.narrow(0, 0, size)
             begin = perf_counter_ns() if counters is not None else 0
-            if stages:
-                stages.call(stage + "_pack", plan.pack, pinned.numpy())
+            mapped = isinstance(plan, _MappedPlan)
+            if mapped and reuse and ops._READ_VIEWS:
+                if slot.mapped_view is None:
+                    slot.mapped_ptr = slot.host.data_ptr()
+                    slot.mapped_view = slot.host.numpy()
+                view = slot.mapped_view if size == slot.capacity else slot.mapped_view[:size]
+                ptr = slot.mapped_ptr
             else:
-                plan.pack(pinned.numpy())
+                pinned = slot.host if size == slot.capacity else slot.host.narrow(0, 0, size)
+                view = pinned.numpy()
+                if mapped:
+                    ptr = pinned.data_ptr()
+            if stages:
+                stages.call(stage + "_pack", plan.pack, view)
+            else:
+                plan.pack(view)
+            packed = True
             if counters is not None:
                 counters["read_pack_cpu_ns"] = perf_counter_ns() - begin
             enqueue = perf_counter_ns() if counters is not None else 0
-            if isinstance(plan, _MappedPlan):
+            if mapped:
                 if plan.owners is not None:
                     keep.append(plan.owners)
                 started = True
                 if stages:
                     launch = stages.start()
                 if plan.absolute:
-                    status = plan.kernel(dst.data_ptr(), pinned.data_ptr(), len(plan.runs), stream.cuda_stream)
+                    lib = ops._native() if reuse and _REUSE_ALIAS else None
+                    if (lib is not None and plan.kernel is getattr(lib, "hisparse_copy_registered", None)
+                            and hasattr(lib, "hisparse_copy_registered_reuse")):
+                        if slot.mapped_alias is None:
+                            slot.mapped_alias = ctypes.pointer(ctypes.c_void_p())
+                        if counters is not None:
+                            counters["read_pack_alias_hits" if slot.mapped_alias[0] else "read_pack_alias_misses"] = 1
+                        status = lib.hisparse_copy_registered_reuse(
+                            dst.data_ptr(), ptr, len(plan.runs), stream.cuda_stream, slot.mapped_alias)
+                    else:
+                        status = plan.kernel(dst.data_ptr(), ptr, len(plan.runs), stream.cuda_stream)
                 else:
-                    status = plan.kernel(plan.source or pinned.data_ptr(), dst.data_ptr(),
-                                         pinned.data_ptr() + plan.plan_offset, len(plan.runs), stream.cuda_stream)
+                    status = plan.kernel(plan.source or ptr, dst.data_ptr(),
+                                         ptr + plan.plan_offset, len(plan.runs), stream.cuda_stream)
                 if stages:
                     stages.finish(stage + "_launch", launch)
                 if status == -1:
@@ -269,7 +297,10 @@ def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0, *, stages=None,
             except BaseException as exc:
                 ops._quarantined.append(keep)
                 raise ops.DrainError("packed read submission could not be drained") from exc
-        quota.release(slot.capacity if slot is not None else size)
+        if isinstance(error, _Unmapped) and not packed and slot is not None and reuse and ops._READ_VIEWS:
+            quota.retire_pack(key, slot, reuse_bytes, epoch)
+        else:
+            quota.release(slot.capacity if slot is not None else size)
         if isinstance(error, _Unmapped):
             return None
         if not started and isinstance(error, getattr(torch, "OutOfMemoryError", ())):

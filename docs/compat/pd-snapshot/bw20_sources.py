@@ -5,7 +5,7 @@ import os
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from time import perf_counter_ns as now
+from time import perf_counter_ns as now, process_time_ns, thread_time_ns
 from uuid import uuid4
 
 import numpy as np
@@ -19,24 +19,33 @@ from cold_decode import role
 
 _STAGES = os.environ.get("BW23_SOURCE_STAGES") == "1"
 _STAGE_NS = {}
+_STAGE_COST = {}
 
 
 def _stage(name, fn, *args, **kwargs):
     """Diagnostic-only sub-stage timer (BW23_SOURCE_STAGES=1); otherwise a plain call."""
     if not _STAGES:
         return fn(*args, **kwargs)
+    thread, process = thread_time_ns(), process_time_ns()
     begin = now()
     try:
         return fn(*args, **kwargs)
     finally:
-        _STAGE_NS[name] = _STAGE_NS.get(name, 0) + now() - begin
+        elapsed = now() - begin
+        _STAGE_NS[name] = _STAGE_NS.get(name, 0) + elapsed
+        row = _STAGE_COST.setdefault(name, Counter())
+        row.update(calls=1, wall_ns=elapsed, thread_ns=thread_time_ns() - thread, process_ns=process_time_ns() - process)
 
 
-def _take_stages(prefix):
+def _take_stages(prefix, info, phase):
     if not _STAGES:
         return None
     out = {prefix + "_" + k: v for k, v in _STAGE_NS.items()}
+    total = info.setdefault("source_cost", {}).setdefault(phase, {})
+    for name, cost in _STAGE_COST.items():
+        total.setdefault(name, Counter()).update(cost)
     _STAGE_NS.clear()
+    _STAGE_COST.clear()
     return out
 
 
@@ -47,11 +56,22 @@ def index_stats(layer):
     return dict(stats()) if callable(stats) else {}
 
 
+def _install(primary, first, pages, transfer, binding, page_type):
+    if getattr(primary._row_index, "batch_history", False):
+        primary.install_history([
+            (i, page_type(ref, transfer, primary.full_mask, binding=binding, users=1))
+            for i, ref in enumerate(pages, first)
+        ])
+    else:
+        for i, ref in enumerate(pages, first):
+            primary.install_page(i, page_type(ref, transfer, primary.full_mask, binding=binding, users=1))
+
+
 def extent_history(owner, rank, context, width, pattern):
     refs = []
     for pos in range(0, context, 4096):
-        block = pattern(rank, pos, 4096, width).reshape(64, -1)
-        refs.extend(owner.put_extent(role(pos // 64), block))
+        block = _stage("generate_history", pattern, rank, pos, 4096, width).reshape(64, -1)
+        refs.extend(_stage("put_extent", owner.put_extent, role(pos // 64), block))
     return refs
 
 
@@ -62,11 +82,13 @@ def remote_claim(p, d, rank, context, width, pattern, journal, *, first_remote):
     journal("private", owner.secret)
     refs = _stage("history_put_extent", extent_history, owner, rank, context, width, pattern)
     metadata = {"layout": "linear/64", "rank": rank, "pages": len(refs), "page_bytes": width * 64}
-    _stage("publish_request", p.publish_request, ticket, {role(i): (owner.store, ref) for i, ref in enumerate(refs)}, metadata)
+    roles = _stage("make_roles", lambda: {role(i): (owner.store, ref) for i, ref in enumerate(refs)})
+    _stage("publish_request", p.publish_request, ticket, roles, metadata)
+    del roles
     _stage("owner_close", owner.close, batch_size=128)
     claim = _stage("claim_request", d.claim_request, ticket, uuid4().hex, expected_metadata=metadata)
     reader = _stage("claim_adopt", claim.adopt)
-    pages = [claim.shards[role(i)] for i in range(len(refs))]
+    pages = _stage("expand_pages", lambda: [claim.shards[role(i)] for i in range(len(refs))])
     if first_remote and d.native_read_mode == "client":
         journal("recovery_hex", d.native_read_recovery_ticket(pages[0]).hex())
     if _stage("prepare_native_reads", reader.prepare_native_reads) != context // 4096:
@@ -123,6 +145,8 @@ def source_layer(case, config, path, device, pattern, info):
     from vllm.v1.hisparse.external_source import Page, SourceLayer, TransferGuard
     from vllm.v1.hisparse.plan_export import HostPlanExporter
 
+    _STAGE_NS.clear()
+    _STAGE_COST.clear()
     cfg = json.loads(Path(config).read_text())
     if (
         cfg.get("durable")
@@ -173,7 +197,7 @@ def source_layer(case, config, path, device, pattern, info):
         selected = np.zeros(count, bool)
         for r in local:
             selected[1 + r * stride : 1 + (r + 1) * stride] = True
-        here = far = pool = cache = None
+        here = far = pool = cache = p = None
         history = []
         claims = []
         if local:
@@ -213,6 +237,8 @@ def source_layer(case, config, path, device, pattern, info):
             else primary
         )
         info["open_ns"] = now() - start
+        if _STAGES:
+            _take_stages("open", info, "open")
         offset = 0
         for rank in range(case.batch):
             start = now()
@@ -220,15 +246,15 @@ def source_layer(case, config, path, device, pattern, info):
             if rank in local:
                 owner = _stage("private_request", here.private_request)
                 journal("local", owner.secret)
-                cleanup.callback(owner.close, batch_size=128)
+                cleanup.callback(_stage, "local_owner_close", owner.close, batch_size=128)
                 pages = _stage("history_put_extent", extent_history, owner, rank, case.context, width, pattern)
                 parents = list(dict.fromkeys(r.parent for r in pages))
                 binding = _stage("bind_addresses", pool.bind_addresses, owner.store, parents)
-                cleanup.callback(binding.close)
+                cleanup.callback(_stage, "local_binding_close", binding.close)
                 _stage("bind_table", src.bind, first, pages, binding)
                 if _STAGES:
                     stages = info.setdefault("local_admit_stages", {})
-                    for k, v in _take_stages("admit").items():
+                    for k, v in _take_stages("admit", info, "local").items():
                         stages[k] = stages.get(k, 0) + v
                 info["local_admit_ns"] = info.get("local_admit_ns", 0) + now() - start
             else:
@@ -239,22 +265,23 @@ def source_layer(case, config, path, device, pattern, info):
                 transfer = primary.public.for_store(reader)
                 binding = History(len(pages))
                 history.append(binding)
-                installed = now() if _STAGES else 0
-                for i, ref in enumerate(pages, first):
-                    primary.install_page(i, Page(ref, transfer, primary.full_mask, binding=binding, users=1))
-                if _STAGES:
-                    _STAGE_NS["install_pages"] = now() - installed
+                _stage("install_pages", _install, primary, first, pages, transfer, binding, Page)
+                if primary._row_index is not None and (_STAGES or getattr(primary._row_index, "batch_history", False)):
+                    stats = info.setdefault("remote_admit_counts", {})
+                    stats["history_batches"] = getattr(primary._row_index.sdk, "history_batches", 0)
                 if primary._row_index is None:
                     raise RuntimeError("lost physical row index at admission")
                 info["remote_admit_ns"] = info.get("remote_admit_ns", 0) + now() - start
-                stages = _take_stages("admit")
+                stages = _take_stages("admit", info, "remote")
                 if stages:
                     merged = info.setdefault("remote_admit_stages", {})
                     for k, v in stages.items():
                         merged[k] = merged.get(k, 0) + v
                 if case.cache_pages:
                     begin = now()
-                    offset = fill_cache(src, reader, pages, first, offset, case.cache_pages)
+                    offset = _stage("fill_cache", fill_cache, src, reader, pages, first, offset, case.cache_pages)
+                    if _STAGES:
+                        _take_stages("fill", info, "cache")
                     info["cache_fill_ns"] = info.get("cache_fill_ns", 0) + now() - begin
         info.update(local_requests=len(local), remote_requests=remotes, cached_bytes=offset)
         if pool:
@@ -314,7 +341,12 @@ def source_layer(case, config, path, device, pattern, info):
                 ):
                     raise RuntimeError("leaked SHM binding")
             info["retire_ns"] = now() - start
-            stages = _take_stages("retire")
+            if _STAGES:
+                info["pd_profile"] = {
+                    role: {k: v for k, v in store.profile_snapshot().items() if k.startswith("pd_")}
+                    for role, store in (("producer", p), ("consumer", far), ("local", here)) if store
+                }
+            stages = _take_stages("retire", info, "retire")
             if stages:
                 info["retire_stages"] = stages
     journal_path.unlink()

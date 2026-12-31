@@ -7,7 +7,7 @@ bw25_profile() {
     export BW23_CHUNK=${BW23_CHUNK:-4096} BW23_DEPTH=${BW23_DEPTH:-256}
     export BW23_MIN_WINDOWS=${BW23_MIN_WINDOWS:-2}
     case "$name" in
-        bw23|write|local|purge|receipt|map|drain) ;;
+        bw23|write|local|purge|receipt|map|drain|mirror|alias|slices|ordinal|overflow|scratch) ;;
         read|combined) read=${BW25_READ:-compact+wide+scope+shared+native+balance+defer} ;;
         stream|fusion) read=${BW26_READ:-compact+wide+scope+shared+native+balance+defer+tail} ;;
         *) echo "Unknown Runtime profile" >&2; return 2 ;;
@@ -21,6 +21,15 @@ bw25_profile() {
     export HISPARSE_DS_MAP_DIRECT=0 HISPARSE_DS_MAP_STRIDE_BYTES=${BW26_BASE_STRIDE:-65536}
     export HISPARSE_SEAL_READY_DRAIN=0 HISPARSE_DECODE_DATA_RECEIPT=0 DS_NATIVE_SEAL_PHASE=all
     unset DS_NATIVE_SEAL_CPUS HISPARSE_SEAL_CPUS
+    export HISPARSE_MIRROR_PLAN=0 HISPARSE_PACK_ALIAS_REUSE=0
+    case "$name" in
+        mirror) export HISPARSE_MIRROR_PLAN=1 ;;
+        alias) export HISPARSE_PACK_ALIAS_REUSE=1 ;;
+        slices) export DS_NATIVE_READ_INSTALL_SLICES=1 ;;
+        ordinal) export DS_NATIVE_READ_WIDE_ORDINALS=1 ;;
+        overflow) export DS_NATIVE_READ_BIND_OVERFLOW=1 ;;
+        scratch) export DS_NATIVE_READ_SCRATCH_KIB=512 ;;
+    esac
     if [[ $name == read || $name == combined ]]; then
         export HISPARSE_INDEX_STAGES=${BW25_PIPE_DEPTH:-8}
         export HISPARSE_INDEX_READY_FIRST=${BW25_READY:-1} HISPARSE_INDEX_ADAPTIVE=${BW25_ADAPTIVE:-1}
