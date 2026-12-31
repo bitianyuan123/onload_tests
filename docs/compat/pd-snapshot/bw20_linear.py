@@ -1,6 +1,7 @@
 """Single D process, one 64x656 native row index, real P/D claims, no GPU or H2D."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import argparse
 import bw23_windows
 import csv
@@ -335,6 +336,7 @@ def run_stores(p, d, shape, journal, settings):
     workers = settings.get("WAVE", 1)
     mode = executor(shape, settings)
     pool = ThreadPoolExecutor(workers, thread_name_prefix="hs-read") if mode == "python" else None
+    placement = ExitStack()
     read_stats = getattr(index._table, "storage_stats", None)
     try:
         for rank, (reader, refs, _) in enumerate(sources):
@@ -358,6 +360,12 @@ def run_stores(p, d, shape, journal, settings):
         replay = [window(shape, i) for i in range(min(shape.windows, 128))] if io_only else []
         for step in range(-WARMUP, shape.windows):
             if not step:
+                if settings.get("CALLER_CPU", -1) >= 0:
+                    from bw29_placement import placed
+                    require(mode == "native", "caller affinity needs warm native lanes")
+                    cpus = tuple(map(int, os.environ["DS_NATIVE_READ_ASYNC_CPUS"].split(",")))
+                    require(len(cpus) == workers, "unexpected number of pinned readers")
+                    placement.enter_context(placed(settings["CALLER_CPU"], cpus))
                 start_marker = bw23_windows.mark()
                 if diagnostic:
                     deadline = now() + diagnostic * 1e9
@@ -394,12 +402,15 @@ def run_stores(p, d, shape, journal, settings):
             "wrong issuer geometry",
         )
     finally:
-        retiring, retiring_cpu = now(), cpu()
-        if pool is not None:
-            pool.shutdown()
-        index.clear()
-        retire(p, d, sources)
-        retired, retired_cpu = now(), cpu()
+        try:
+            placement.close()
+        finally:
+            retiring, retiring_cpu = now(), cpu()
+            if pool is not None:
+                pool.shutdown()
+            index.clear()
+            retire(p, d, sources)
+            retired, retired_cpu = now(), cpu()
     return {
         "schema": "bw20-linear-656",
         "session_peaks": {k:v for k,v in state.items() if k.startswith("peak_")},
@@ -616,6 +627,9 @@ def main():
         settings["FUSED_ACQUIRE"] = int(os.getenv("DS_NATIVE_READ_FUSED_ACQUIRE","0"))
         settings["WAVE"] = int(os.getenv("BW23_WAVE", "1"))
         settings["SINGLE_DIRECT"] = int(os.getenv("BW24_SINGLE_DIRECT", "1"))
+        settings["CALLER_CPU"] = int(os.getenv("BW29_SDK_CPU", "-1"))
+        for key in ("SPARSE_MASK", "DIRECT_STATS"):
+            settings[key] = int(os.getenv("DS_NATIVE_READ_" + key, "0"))
         settings["OWNER_RETIRE"] = int(os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1"))
         settings["REFILL"] = int(os.getenv("BW25_REFILL", "0"))
         for key in ("RETIRE_DEPTH", "LANE_STATS", "LANE_BALANCE", "RING_PULL", "PURGE_BATCH",
@@ -637,8 +651,9 @@ def main():
         settings["rails"] = int(os.environ["BW12_ROUTES"])
         require(
             all(settings[k] == 1 for k in ("COMPACT_PLAN", "FAST_ROWS", "DENSE_PLAN"))
+            and settings["CALLER_CPU"] >= -1
             and 0 <= settings["ASYNC_THREADS"] <= 8
-            and all(settings[k] in (0, 1) for k in ("SINGLE_DIRECT", "OWNER_RETIRE", "SQ_RING",
+            and all(settings[k] in (0, 1) for k in ("SPARSE_MASK", "DIRECT_STATS", "SINGLE_DIRECT", "OWNER_RETIRE", "SQ_RING",
                                                    "COMPACT_CHUNKS", "BATCH_SCOPE", "SHARED_SNAPSHOT",
                                                    "WIDE_DIRECTORY", "CREDIT_SHARDS"))
             and (not settings["SQ_RING"] or settings["SQ_PIPELINE"] == 1)

@@ -6,7 +6,7 @@ bw24_profile() {
     IFS=+ read -r -a features <<<"$arm"
     for token in "${features[@]}"; do
         case "$token" in
-            base|compact|wide|scope|shared|ring|credits|legacy|caller|refill|balance|defer|pull|tail|spin|handshake|join|idle|notify|ticket) ;;
+            base|compact|wide|scope|shared|ring|credits|legacy|caller|refill|balance|defer|pull|tail|spin|handshake|join|idle|notify|ticket|mask|stats) ;;
             fused) [[ $old == parallel ]] || old=fused ;;
             parallel|native) old=parallel ;;
             *) echo "Unknown BW24 feature $token" >&2; return 2 ;;
@@ -19,6 +19,7 @@ bw24_profile() {
     export DS_NATIVE_READ_ASYNC_THREADS=0 DS_NATIVE_READ_ASYNC_CPUS="" DS_NATIVE_READ_OWNER_RETIRE=1
     export DS_NATIVE_READ_RING_PULL=0 BW25_REFILL=0 DS_NATIVE_READ_LANE_BALANCE=0 DS_NATIVE_READ_RETIRE_DEPTH=0
     export DS_NATIVE_READ_SPARSE_TAIL=0 DS_NATIVE_READ_LANE_SPIN_US=0 DS_NATIVE_READ_TEAM_HANDSHAKE=0
+    export DS_NATIVE_READ_SPARSE_MASK=0 DS_NATIVE_READ_DIRECT_STATS=0
     export DS_NATIVE_READ_LANE_NOTIFY=0 DS_NATIVE_READ_LANE_TICKET=0 DS_NATIVE_READ_TEAM_JOIN=0 DS_URMA_POLL_IDLE_US=0
     export DS_NATIVE_READ_SQ_RING=0 DS_NATIVE_READ_CREDIT_SHARDS=0 BW24_SINGLE_DIRECT=1
     for token in "${features[@]}"; do
@@ -26,6 +27,8 @@ bw24_profile() {
             compact) export DS_NATIVE_READ_COMPACT_CHUNKS=1 ;;
             tail) export DS_NATIVE_READ_SPARSE_TAIL=1 ;;
             spin) export DS_NATIVE_READ_LANE_SPIN_US=${BW26_SPIN_US:-4} ;;
+            mask) export DS_NATIVE_READ_SPARSE_MASK=1 ;;
+            stats) export DS_NATIVE_READ_DIRECT_STATS=1 ;;
             notify) export DS_NATIVE_READ_LANE_NOTIFY=1 ;;
             ticket) export DS_NATIVE_READ_LANE_TICKET=1 ;;
             join) export DS_NATIVE_READ_TEAM_JOIN=1 ;;

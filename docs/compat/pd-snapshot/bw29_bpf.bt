@@ -1,0 +1,62 @@
+// Arm only between the child harness's two sentinel writes. Keep addresses in maps, never print them.
+tracepoint:syscalls:sys_enter_write
+/pid == cpid && tid == cpid && args->fd == 1/
+{
+    if (args->count == 21) { @phase = 1; @start = nsecs(monotonic); }
+    if (args->count == 22) { @phase = 2; @stop = nsecs(monotonic); }
+}
+
+__PROBES__
+
+tracepoint:syscalls:sys_enter_futex
+/pid == cpid && @phase == 1/
+{
+    $operation = args->op & 127;
+    if ($operation == 0 || $operation == 1 || $operation == 9 || $operation == 10) {
+        $site = (int64) (tid == cpid ? 9 : 8);
+        if (@scope[tid]) { $site = @scope[tid]; }
+        if (@submit[tid]) { $site = @submit[tid]; }
+        if (@once[tid] && @once[tid] == (uint64)args->uaddr) {
+            $site += 10;
+        }
+        if (($site == 8 && @lane_mutex[tid] && @lane_mutex[tid] == (uint64)args->uaddr)
+            || (@mutex[tid] && @mutex[tid] == (uint64)args->uaddr)) {
+            $site += 20;
+        }
+        @site[tid] = $site;
+        @op[tid] = args->op;
+        @entries[tid, $site, args->op] = count();
+        @since[tid] = nsecs(monotonic);
+    }
+}
+
+tracepoint:sched:sched_switch
+/@phase == 1/
+{
+    $next = (uint32) args->next_pid;
+    if (@since[tid]) { @left[tid] = nsecs(monotonic); }
+    if (@left[$next]) {
+        @off[$next] += nsecs(monotonic) - @left[$next];
+        delete(@left[$next]);
+    }
+}
+
+tracepoint:syscalls:sys_exit_futex
+/pid == cpid && @phase == 1 && @since[tid]/
+{
+    $elapsed = nsecs(monotonic) - @since[tid];
+    $s = @site[tid];
+    $op = @op[tid];
+    $ret = (int64)args->ret;
+    @completed[tid, $s, $op, $ret] = count();
+    @wall[tid, $s, $op, $ret] = sum($elapsed);
+    @away[tid, $s, $op, $ret] = sum(@off[tid]);
+    if (@off[tid]) { @switched[tid, $s, $op, $ret] = count(); delete(@off[tid]); }
+    delete(@since[tid]); delete(@op[tid]); delete(@site[tid]);
+}
+
+END
+{
+    clear(@lane_mutex); clear(@once); clear(@scope); clear(@submit); clear(@mutex);
+    clear(@since); clear(@off); clear(@site); clear(@op); clear(@left);
+}

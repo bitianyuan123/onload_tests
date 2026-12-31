@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="764" viewBox="0 0 1100 764" role="img">
+<title>BW29 本地 SHM 实测　调度重叠、通知切换与 CPU 成本</title>
+<rect width="100%" height="100%" fill="white"/>
+<g font-family="system-ui,sans-serif" fill="#162b44">
+<text x="30" y="38" font-size="24" text-anchor="start" font-weight="600" fill="#162b44">同一批 1,024 行，通知次数、并行度与 CPU 成本分别变化</text>
+<text x="30" y="70" font-size="16" text-anchor="start" font-weight="400" fill="#162b44">B089 · 本地 x86 虚拟机 · 2 个读线程 · 16 × 64 × 656 B · 时间单位为 µs</text>
+<text x="30" y="111" font-size="18" text-anchor="start" font-weight="600" fill="#162b44">通知与完成方式切换后的 p99</text>
+<text x="30" y="135" font-size="14" text-anchor="start" font-weight="400" fill="#162b44">每点为一次独立进程的 2,048 波 p99，横轴为配对轮次</text>
+<text x="562" y="111" font-size="18" text-anchor="start" font-weight="600" fill="#162b44">调用线程放置与两项 READ 的实际重叠</text>
+<text x="562" y="135" font-size="14" text-anchor="start" font-weight="400" fill="#162b44">相同任务量。每组取 2 次独立回放的中位数</text>
+<line x1="81" y1="342.0" x2="504" y2="342.0" stroke="#d9e3eb" stroke-width="1"/>
+<text x="70" y="347.0" font-size="12" text-anchor="end" font-weight="400" fill="#162b44">200</text>
+<line x1="81" y1="306.0" x2="504" y2="306.0" stroke="#d9e3eb" stroke-width="1"/>
+<text x="70" y="311.0" font-size="12" text-anchor="end" font-weight="400" fill="#162b44">300</text>
+<line x1="81" y1="270.0" x2="504" y2="270.0" stroke="#d9e3eb" stroke-width="1"/>
+<text x="70" y="275.0" font-size="12" text-anchor="end" font-weight="400" fill="#162b44">400</text>
+<line x1="81" y1="234.0" x2="504" y2="234.0" stroke="#d9e3eb" stroke-width="1"/>
+<text x="70" y="239.0" font-size="12" text-anchor="end" font-weight="400" fill="#162b44">500</text>
+<line x1="81" y1="198.0" x2="504" y2="198.0" stroke="#d9e3eb" stroke-width="1"/>
+<text x="70" y="203.0" font-size="12" text-anchor="end" font-weight="400" fill="#162b44">600</text>
+<line x1="81" y1="162.0" x2="504" y2="162.0" stroke="#d9e3eb" stroke-width="1"/>
+<text x="70" y="167.0" font-size="12" text-anchor="end" font-weight="400" fill="#162b44">700</text>
+<circle cx="106" cy="302.65452" r="4" fill="#125188"/>
+<text x="106" y="361" font-size="13" text-anchor="middle" font-weight="400" fill="#162b44">1</text>
+<line x1="106" y1="302.65452" x2="180" y2="268.5816" stroke="#125188" stroke-width="2"/>
+<circle cx="180" cy="268.5816" r="4" fill="#125188"/>
+<text x="180" y="361" font-size="13" text-anchor="middle" font-weight="400" fill="#162b44">2</text>
+<line x1="180" y1="268.5816" x2="254" y2="259.29359999999997" stroke="#125188" stroke-width="2"/>
+<circle cx="254" cy="259.29359999999997" r="4" fill="#125188"/>
+<text x="254" y="361" font-size="13" text-anchor="middle" font-weight="400" fill="#162b44">3</text>
+<line x1="254" y1="259.29359999999997" x2="328" y2="163.02456" stroke="#125188" stroke-width="2"/>
+<circle cx="328" cy="163.02456" r="4" fill="#125188"/>
+<text x="328" y="361" font-size="13" text-anchor="middle" font-weight="400" fill="#162b44">4</text>
+<line x1="328" y1="163.02456" x2="402" y2="267.13800000000003" stroke="#125188" stroke-width="2"/>
+<circle cx="402" cy="267.13800000000003" r="4" fill="#125188"/>
+<text x="402" y="361" font-size="13" text-anchor="middle" font-weight="400" fill="#162b44">5</text>
+<line x1="402" y1="267.13800000000003" x2="476" y2="288.00576" stroke="#125188" stroke-width="2"/>
+<circle cx="476" cy="288.00576" r="4" fill="#125188"/>
+<text x="476" y="361" font-size="13" text-anchor="middle" font-weight="400" fill="#162b44">6</text>
+<text x="76" y="391" font-size="15" text-anchor="start" font-weight="600" fill="#125188">原通知   405.9</text>
+<circle cx="106" cy="200.29104" r="4" fill="#c44b25"/>
+<line x1="106" y1="200.29104" x2="180" y2="218.69748000000004" stroke="#c44b25" stroke-width="2"/>
+<circle cx="180" cy="218.69748000000004" r="4" fill="#c44b25"/>
+<line x1="180" y1="218.69748000000004" x2="254" y2="302.98572" stroke="#c44b25" stroke-width="2"/>
+<circle cx="254" cy="302.98572" r="4" fill="#c44b25"/>
+<line x1="254" y1="302.98572" x2="328" y2="305.64936" stroke="#c44b25" stroke-width="2"/>
+<circle cx="328" cy="305.64936" r="4" fill="#c44b25"/>
+<line x1="328" y1="305.64936" x2="402" y2="230.2992" stroke="#c44b25" stroke-width="2"/>
+<circle cx="402" cy="230.2992" r="4" fill="#c44b25"/>
+<line x1="402" y1="230.2992" x2="476" y2="277.24644" stroke="#c44b25" stroke-width="2"/>
+<circle cx="476" cy="277.24644" r="4" fill="#c44b25"/>
+<text x="287" y="391" font-size="15" text-anchor="start" font-weight="600" fill="#c44b25">两开关开启   445.1</text>
+<rect x="698" y="171" width="293.26388000000003" height="20" rx="3" fill="#125188"/>
+<text x="565" y="192" font-size="15" text-anchor="start" font-weight="600" fill="#162b44">共用逻辑 CPU</text>
+<text x="1000.26388" y="187" font-size="14" text-anchor="start" font-weight="600" fill="#125188">322.3</text>
+<rect x="698" y="200" width="1.01374" height="20" rx="3" fill="#c44b25"/>
+<text x="708.01374" y="216" font-size="14" text-anchor="start" font-weight="600" fill="#c44b25">1.1</text>
+<rect x="698" y="260" width="218.2687325" height="20" rx="3" fill="#125188"/>
+<text x="565" y="281" font-size="15" text-anchor="start" font-weight="600" fill="#162b44">分开逻辑 CPU</text>
+<text x="925.2687324999999" y="276" font-size="14" text-anchor="start" font-weight="600" fill="#125188">239.9</text>
+<rect x="698" y="289" width="66.34946500000001" height="20" rx="3" fill="#c44b25"/>
+<text x="773.349465" y="305" font-size="14" text-anchor="start" font-weight="600" fill="#c44b25">72.9</text>
+<text x="635" y="371" font-size="15" text-anchor="start" font-weight="600" fill="#125188">每波 p50</text>
+<text x="806" y="371" font-size="15" text-anchor="start" font-weight="600" fill="#c44b25">两个任务重叠时间的均值</text>
+<line x1="30" y1="409" x2="1070" y2="409" stroke="#d9e3eb" stroke-width="1"/>
+<text x="30" y="443" font-size="18" text-anchor="start" font-weight="600" fill="#162b44">独立种子复测　保留全部 SDK 统计，比较原实现与位图加轻量计数</text>
+<text x="30" y="469" font-size="15" text-anchor="start" font-weight="400" fill="#162b44">同一版本内前后配对。每个值为 4 个独立进程统计量的中位数，每进程 1,024 波。</text>
+<text x="156" y="508" font-size="16" text-anchor="start" font-weight="600" fill="#162b44">p50</text>
+<text x="30" y="554" font-size="16" text-anchor="start" font-weight="600" fill="#162b44">B089</text>
+<rect x="156" y="526" width="124.11997000000001" height="18" rx="3" fill="#125188"/>
+<text x="288.11997" y="541" font-size="14" text-anchor="start" font-weight="600" fill="#125188">238.7</text>
+<rect x="156" y="551" width="115.26307" height="18" rx="3" fill="#c44b25"/>
+<text x="279.26306999999997" y="566" font-size="14" text-anchor="start" font-weight="600" fill="#c44b25">221.7</text>
+<text x="30" y="634" font-size="16" text-anchor="start" font-weight="600" fill="#162b44">主线</text>
+<rect x="156" y="606" width="124.88671" height="18" rx="3" fill="#125188"/>
+<text x="288.88671" y="621" font-size="14" text-anchor="start" font-weight="600" fill="#125188">240.2</text>
+<rect x="156" y="631" width="114.38063000000001" height="18" rx="3" fill="#c44b25"/>
+<text x="278.38063" y="646" font-size="14" text-anchor="start" font-weight="600" fill="#c44b25">220.0</text>
+<text x="466" y="508" font-size="16" text-anchor="start" font-weight="600" fill="#162b44">p99</text>
+<rect x="466" y="526" width="148.45142" height="18" rx="3" fill="#125188"/>
+<text x="622.45142" y="541" font-size="14" text-anchor="start" font-weight="600" fill="#125188">285.5</text>
+<rect x="466" y="551" width="131.55506" height="18" rx="3" fill="#c44b25"/>
+<text x="605.55506" y="566" font-size="14" text-anchor="start" font-weight="600" fill="#c44b25">253.0</text>
+<rect x="466" y="606" width="160.65555999999998" height="18" rx="3" fill="#125188"/>
+<text x="634.6555599999999" y="621" font-size="14" text-anchor="start" font-weight="600" fill="#125188">309.0</text>
+<rect x="466" y="631" width="133.16680000000002" height="18" rx="3" fill="#c44b25"/>
+<text x="607.1668" y="646" font-size="14" text-anchor="start" font-weight="600" fill="#c44b25">256.1</text>
+<text x="776" y="508" font-size="16" text-anchor="start" font-weight="600" fill="#162b44">进程 CPU 均值</text>
+<rect x="776" y="526" width="207.89054" height="18" rx="3" fill="#125188"/>
+<text x="991.89054" y="541" font-size="14" text-anchor="start" font-weight="600" fill="#125188">399.8</text>
+<rect x="776" y="551" width="193.7793" height="18" rx="3" fill="#c44b25"/>
+<text x="977.7793" y="566" font-size="14" text-anchor="start" font-weight="600" fill="#c44b25">372.7</text>
+<rect x="776" y="606" width="208.6526" height="18" rx="3" fill="#125188"/>
+<text x="992.6526" y="621" font-size="14" text-anchor="start" font-weight="600" fill="#125188">401.3</text>
+<rect x="776" y="631" width="193.29569999999998" height="18" rx="3" fill="#c44b25"/>
+<text x="977.2957" y="646" font-size="14" text-anchor="start" font-weight="600" fill="#c44b25">371.7</text>
+<text x="156" y="692" font-size="15" text-anchor="start" font-weight="600" fill="#125188">蓝色为原实现</text>
+<text x="466" y="692" font-size="15" text-anchor="start" font-weight="600" fill="#c44b25">橙色为两项优化</text>
+<text x="30" y="738" font-size="15" text-anchor="start" font-weight="400" fill="#162b44">各图采用独立对照。READ 与租约释放计时不含校验。p99 对运行顺序敏感，不能外推到 Arm 或 URMA。</text>
+</g>
+</svg>

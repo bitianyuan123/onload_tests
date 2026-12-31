@@ -119,7 +119,7 @@ def mapped_window(limit):
 
 
 @contextmanager
-def admitted(ds, module, shape, *, slots=2):
+def admitted(ds, module, shape, *, slots=2, profile=True):
     client = load_client(ds, module)
     from yr.datasystem import hisparse as sdk
 
@@ -143,7 +143,7 @@ def admitted(ds, module, shape, *, slots=2):
         "native_read_trusted": True,
         "extent_pages": 64,
         "request_index_format": "compact",
-        "profile": True,
+        "profile": profile,
     }
     budget = max(8 * MIB, shape.pitch * (slots + 1))
     p = sdk.HiSparseStore(LocalEndpoint(objects), budget, **opts)

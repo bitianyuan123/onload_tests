@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW29**　[SHM 上的 futex、调度与 CPU 成本](bw29-analysis.md) · [逐轮图](bw29-local.svg) · [复测步骤](bw29-field.md) · [BPF](../pd-snapshot/bw29-bpf.md) · [ftrace](../pd-snapshot/bw29-sched.md)
+
 **BW28**　[两站证据、瓶颈与优化](bw28-analysis.md) · [光站配对图](bw28-optical.svg) · [本地验证](bw28-local.json) · [双站接续任务](bw28-field.md) · [通知控制](../pd-snapshot/bw28-notify.md) · [同步栈采集](../pd-snapshot/bw28-sync.md)
 
 **BW27**　[批量读取的耗时和 CPU 分析](bw27-diagnosis.md) · [双站采样、反证实验与复验](bw27-field.md) · [本地验证数据](bw27-local.json)
