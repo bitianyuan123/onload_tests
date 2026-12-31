@@ -191,7 +191,7 @@ def sample(d, index, shape, pairs, tags, pool=None, workers=1, asynchronous=Fals
     if pool is not None or asynchronous:
         calls, waves = bw23_windows.waves(
             d, tables, LAYOUT, [capacity * WIDTH], capacity, pairs, tags, shape.chunk, pool, workers, check_bytes,
-            native=asynchronous, timeline=timeline,
+            native=asynchronous, timeline=timeline, refill=asynchronous and os.getenv("BW25_REFILL") == "1",
         )
     for start in range(0, 0 if waves else shape.rows, shape.chunk):
         part = pairs[start : start + shape.chunk]
@@ -250,15 +250,16 @@ def check_sample(s, shape, settings):
                 and sdk.get("read_index_async_submit_ns", 0) > 0 and sdk.get("read_index_async_wait_ns", 0) > 0,
                 "incomplete native asynchronous timings or wrong release mode")
     if mode != "direct":
-        require(len(waves) == ceil(k / workers), "incomplete concurrent window ledger")
+        width = k if asynchronous and settings.get("REFILL") else workers
+        require(len(waves) == ceil(k / width), "incomplete concurrent window ledger")
         index = 0
         for w in waves:
             jobs = w["jobs"]
             require(w.get("executor", "python") == mode and 0 < w["ns"] and w["cpu_ns"] >= 0 and w["release_ns"] > 0
-                    and len(jobs) == w["count"] == min(workers, k - index)
+                    and len(jobs) == w["count"] == min(width, k - index)
                     and all(0 <= a < b <= w["ns"] and b-a == s["calls"][index+j]["ns"]
                             for j, (a, b) in enumerate(jobs))
-                    and w["peak"] == max(sum(c <= a < d for c, d in jobs) for a, _ in jobs),
+                    and w["peak"] <= workers and w["peak"] == max(sum(c <= a < d for c, d in jobs) for a, _ in jobs),
                     "invalid concurrent timings")
             index += w["count"]
     else:
@@ -615,6 +616,12 @@ def main():
         settings["WAVE"] = int(os.getenv("BW23_WAVE", "1"))
         settings["SINGLE_DIRECT"] = int(os.getenv("BW24_SINGLE_DIRECT", "1"))
         settings["OWNER_RETIRE"] = int(os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1"))
+        settings["REFILL"] = int(os.getenv("BW25_REFILL", "0"))
+        for key in ("RETIRE_DEPTH", "LANE_STATS", "LANE_BALANCE", "RING_PULL", "PURGE_BATCH"):
+            settings[key] = int(os.getenv("DS_NATIVE_READ_" + key, "0"))
+        require(settings["REFILL"] in (0, 1) and (not settings["REFILL"] or
+                (settings["ASYNC_THREADS"] and cfg["window_bytes"] >= WIDTH * max(s.rows for s in shapes))),
+                "refill requires native workers and enough space for all retained outputs")
         settings["ASYNC_CPUS"] = os.getenv("DS_NATIVE_READ_ASYNC_CPUS", "")
         settings["affinity"] = sorted(os.sched_getaffinity(0))
         settings["PIPELINE_CPUS"] = os.getenv("DS_NATIVE_READ_PIPELINE_CPUS", "")

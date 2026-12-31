@@ -37,11 +37,12 @@ def digest(value):
 
 def unobserved(doc):
     cfg, info = doc["settings"], doc.get("info", {})
-    flags = ("PROFILE", "TRACE", "PLAN_TRACE", "QUEUE_STATS", "SCOPE", "POLL_STATS")
+    flags = ("LANE_STATS", "PROFILE", "TRACE", "PLAN_TRACE", "QUEUE_STATS", "SCOPE", "POLL_STATS")
     keys = (
         *flags,
         *("DS_NATIVE_READ_" + s for s in flags),
         "DS_URMA_POLL_STATS",
+        "DS_NATIVE_SEAL_PROFILE",
         "HISPARSE_BW23_DIAGNOSTIC",
         "HISPARSE_BW23_PROFILE",
         "HISPARSE_GC_TRACE",
@@ -205,6 +206,10 @@ def inspect_sdk(doc, score=False):
         async_calls=sum(s["sdk"].get("read_index_async_calls", 0) for s in doc["samples"]),
         async_retired=sum(s["sdk"].get("read_index_async_retired", 0) for s in doc["samples"]),
         overlap_unproven=int(stalled),
+        pulls=sum(s["native"].get("sq_ring_pulls", 0) for s in doc["samples"]),
+        pull_pieces=sum(s["native"].get("sq_ring_pull_pieces", 0) for s in doc["samples"]),
+        team_busy=sum(s["native"].get("issuer_team_busy", 0) for s in doc["samples"]),
+        team_dedicated=sum(s["native"].get("issuer_team_dedicated", 0) for s in doc["samples"]),
         sq_ring_batches=sum(s["native"].get("sq_ring_batches", 0) for s in doc["samples"]),
         sq_ring_posts=sum(s["native"].get("sq_ring_posts", 0) for s in doc["samples"]),
         sq_ring_refills=sum(s["native"].get("sq_ring_refills", 0) for s in doc["samples"]),

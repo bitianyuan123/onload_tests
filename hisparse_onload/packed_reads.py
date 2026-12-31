@@ -221,7 +221,7 @@ def _submit(plan, dst, stream, scatter, counters, reuse_bytes=0):
                     counters["read_lab_mapped_launch_ns"] = perf_counter_ns() - enqueue
                     counters["read_lab_mapped_cache_batches" if plan.source else "read_lab_mapped_pack_batches"] = 1
                     counters.update(read_lab_mapped_payload_bytes=plan.payload,
-                                    read_lab_mapped_descriptor_bytes=plan.runs.nbytes, read_lab_mapped_launches=1)
+                                    read_lab_mapped_descriptor_bytes=size - plan.plan_offset, read_lab_mapped_launches=1)
             elif plan.segmented:
                 for src, target, length in plan.runs.tolist():
                     piece = pinned.narrow(0, src, length)

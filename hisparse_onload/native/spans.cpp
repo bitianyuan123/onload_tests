@@ -184,3 +184,24 @@ extern "C" int hisparse_pack_misses(const std::int32_t *source, const std::int32
     }
     return static_cast<int>(n);
 }
+
+// One 64-row immutable page table. A missing entry must take the mixed/CoW path before CUDA submission.
+extern "C" int hisparse_mapped_pairs(const std::int32_t *pairs, std::size_t count, std::size_t slots,
+                                    const std::int64_t *addresses, std::size_t pages, std::size_t width,
+                                    std::uint64_t *seen, ByteSpan *out)
+{
+    if (!pairs || !addresses || !seen || !out || !width || count > slots || count > INT32_MAX ||
+        width > INT64_MAX / 64 || slots > INT64_MAX / width) return -1;
+    std::memset(seen, 0, ((slots + 63) / 64) * sizeof(*seen));
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto row = static_cast<std::uint32_t>(pairs[2*i]);
+        const auto slot = static_cast<std::uint32_t>(pairs[2*i+1]);
+        if (pairs[2*i] < 0 || pairs[2*i+1] < 0 || (row >> 6) >= pages ||
+            slot >= slots || !First(seen, slot)) return -1;
+        const auto base = addresses[row >> 6];
+        if (!base) return 0;
+        if (base < 0 || static_cast<std::uint64_t>(base) > INT64_MAX - 64 * width) return -1;
+        out[i] = {base + (row & 63U) * width, slot * width, width};
+    }
+    return 1;
+}

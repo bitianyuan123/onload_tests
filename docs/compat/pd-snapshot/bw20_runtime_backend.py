@@ -82,9 +82,14 @@ class Runtime:
         page_rows=64,
         device="cuda:0",
         source=None,
+        rank_start=0,
         verify_rows=0,
     ):
         stride = _shape(mode, batch, context, topk, hot_rows, steps, row_bytes, page_rows, verify_rows)
+        if not 0 <= rank_start <= 512 - batch:
+            raise ValueError("request tag overflow")
+        self.rank_start = rank_start
+        self.step_trace = [] if os.getenv("BW23_WINDOW_DIR") else None
         num_pages = 1 + batch * stride
         if (source is None) != (mode in ("pinned", "hbm")):
             raise ValueError("DS placement requires exactly one admitted HiSparse source")
@@ -202,10 +207,10 @@ class Runtime:
                 for pos in range(0, context, 8192):
                     n = min(8192, context - pos)
                     target[start + pos : start + pos + n].copy_(
-                        torch.from_numpy(history(req, pos, n, row_bytes))
+                        torch.from_numpy(history(req + rank_start, pos, n, row_bytes))
                     )
         self.new_rows = torch.from_numpy(
-            np.stack([history(req, context, steps, row_bytes) for req in range(batch)], axis=1)
+            np.stack([history(req + rank_start, context, steps, row_bytes) for req in range(batch)], axis=1)
         ).to(device)
         self.columns = torch.arange(row_bytes // 4, dtype=torch.int32, device=device) * -1640531535
         if mode == "pinned":
@@ -261,7 +266,7 @@ class Runtime:
         actual = self.group.physical_kv_cache(0).view(-1, self.row_bytes)
         if not bool(((physical > 0) & (physical < len(actual))).all()):
             raise ValueError("invalid GPU attention slot")
-        tags = ((self.metadata.req_id_per_token[:, None] << 22) | logical).view(-1)
+        tags = (((self.metadata.req_id_per_token[:, None] + self.rank_start) << 22) | logical).view(-1)
         ok = torch.ones((), dtype=torch.bool, device=self.device)
         for rows, ids in zip(indices.flatten().split(16384), tags.split(16384), strict=True):
             data = actual.index_select(0, rows).view(torch.int32)
@@ -301,7 +306,7 @@ class Runtime:
                     store = layer.public.store
                     scope = "far_" if store.native_read_mode != "off" else "here_"
                     for k, v in store.profile_snapshot().items():
-                        if k.startswith(("write_", "read_index_")):
+                        if k.startswith(("write_", "seal_native_", "read_index_")):
                             values[scope + k] = v
                     for k, v in store.native_read_stats().items():
                         if k.endswith("_ns") or k in ("bytes", "wrs", "posts", "completed", "binds",
@@ -316,7 +321,8 @@ class Runtime:
                     "read_ds_map_hits", "read_ds_map_evictions", "read_ds_map_bytes",
                     "read_ds_map_linear_batches", "read_ds_map_linear_blocks", "read_ds_map_split_rows",
                     "read_pack_allocate_ns", "read_pack_cpu_ns", "read_pack_reuse_hits", "read_pack_reuse_misses",
-                    "read_row_window_wait_release_ns",
+                    "read_row_window_wait_release_ns", "read_row_window_drain_ns", "read_row_stripe_ns",
+                    "read_row_pipeline_batches",
                     "write_tail_batch_rows",
                     "write_tail_batches",
                 ):
@@ -361,6 +367,8 @@ class Runtime:
         e3.synchronize()
         done = perf_counter_ns()
         cpu, process = thread_time_ns() - cpu, process_time_ns() - process
+        if self.step_trace is not None:
+            self.step_trace.append(dict(pid=os.getpid(), step=step, start_ns=start, end_ns=done))
         after = self._profile()
         verified = self._verify(step, physical)
         shared = self.runtime.index_group.shared_topk
@@ -400,11 +408,19 @@ class Runtime:
             return 0
         start = perf_counter_ns()
         torch.cuda.synchronize(self.device)
+        fenced = perf_counter_ns()
         if self.source is not None:
             self.source.guard.check()
             self.source.guard.poll_seals(drain=True)
-            if hasattr(self.source, "drain_resident"):
-                self.source.drain_resident()
+        sealed = perf_counter_ns()
+        if self.source is not None and hasattr(self.source, "drain_resident"):
+            self.source.drain_resident()
+        released = perf_counter_ns()
         self.handle.unbind_cache()
         self.closed = True
-        return perf_counter_ns() - start
+        end = perf_counter_ns()
+        if self.step_trace is not None:
+            self.drain_trace = dict(pid=os.getpid(), spans=[start, fenced, sealed, released, end])
+        self.drain_stages = dict(gpu_ns=fenced-start, seal_ns=sealed-fenced, resident_ns=released-sealed,
+                                 unbind_ns=end-released)
+        return end - start

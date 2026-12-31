@@ -4,7 +4,8 @@ import os
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from hashlib import sha256
-from time import perf_counter_ns
+from threading import local
+from time import perf_counter_ns, thread_time_ns
 
 from .private_tail import PrivateTail
 
@@ -35,10 +36,17 @@ def _abort(items):
             cleanup.callback(tail.transfer.store.abort, lease)
 
 
-def _commit_group(items, enqueued):
+_worker = local()
+
+
+def _commit_group(items, enqueued, affinity=None):
     start = perf_counter_ns()
     tx = items[0][0].transfer
+    cpu = thread_time_ns() if tx.profile else 0
     try:
+        if affinity and getattr(_worker, "affinity", None) != affinity:
+            os.sched_setaffinity(0, affinity)
+            _worker.affinity = affinity
         commit_batch = getattr(tx.store, "commit_decode_batch", None)
         refs = NotImplemented
         if len(items) > 1 and callable(commit_batch):
@@ -59,7 +67,8 @@ def _commit_group(items, enqueued):
         for ref, (tail, op_id, _, _) in zip(refs, items, strict=True):
             if ref.size != tail.size or ref.op_id != op_id:
                 raise ValueError("decode seal receipt mismatch")
-        return refs, perf_counter_ns() - start, start - enqueued
+        finished = perf_counter_ns()
+        return refs, finished - start, start - enqueued, finished, thread_time_ns() - cpu if tx.profile else 0
     except BaseException:
         _abort(items)
         raise
@@ -75,7 +84,15 @@ class DeferredSeals:
         self.allow_direct = os.getenv("HISPARSE_DIRECT_ASYNC_SEAL") == "1"
         self.workers = int(os.getenv("HISPARSE_ASYNC_SEAL_WORKERS", "1"))
         self.batch = int(os.getenv("HISPARSE_SEAL_BATCH", "1"))
-        if self.depth not in (0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512) or self.workers not in (1, 2, 4):
+        self.balance = os.getenv("HISPARSE_SEAL_BALANCE", "0") == "1"
+        self.max_bytes = int(os.getenv("HISPARSE_SEAL_MAX_BYTES", "0"))
+        if self.max_bytes < 0:
+            raise ValueError("expected a nonnegative seal byte budget")
+        cpus = os.getenv("HISPARSE_SEAL_CPUS")
+        self.affinity = frozenset(int(c) for c in cpus.split(",")) if cpus else None
+        if self.affinity and not self.affinity <= os.sched_getaffinity(0):
+            raise ValueError("seal CPUs outside the process affinity mask")
+        if self.depth not in (0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512) or self.workers not in (1, 2, 4, 8):
             raise ValueError("invalid async seal depth or worker count")
         if not 1 <= self.batch <= 256:
             raise ValueError("expected 1 to 256 pages per seal batch")
@@ -90,14 +107,14 @@ class DeferredSeals:
         mode = base.transfer.rh2d_mode
         return mode == "staged" or (mode == "required" and self.allow_direct)
 
-    def _complete(self, job):
+    def _complete(self, job, reason="poll"):
         future, items, size = job
         tx = items[0][0].transfer
         start = perf_counter_ns() if tx.profile else 0
         try:
             while True:
                 try:
-                    refs, cost, delay = future.result()
+                    refs, cost, delay, finished, cpu = future.result()
                     break
                 except BaseException as exc:
                     if future.done():
@@ -108,10 +125,17 @@ class DeferredSeals:
                 install(ref)
             if tx.profile:
                 with tx._lock:
-                    tx._counts["seal_commit_ns"] += cost
-                    tx._counts["seal_queue_ns"] += delay
-                    tx._counts["seal_install_ns"] += perf_counter_ns() - ready
-                    tx._counts["seal_confirmed"] += len(items)
+                    c = tx._counts
+                    c["seal_commit_ns"] += cost
+                    c["seal_commit_max_ns"] = max(c["seal_commit_max_ns"], cost)
+                    c["seal_queue_ns"] += delay
+                    c["seal_queue_max_ns"] = max(c["seal_queue_max_ns"], delay)
+                    c["seal_worker_cpu_ns"] += cpu
+                    c["seal_ready_lag_ns"] += max(0, start - finished)
+                    c["seal_install_ns"] += perf_counter_ns() - ready
+                    c["seal_confirmed"] += len(items)
+                    c["seal_" + reason + "_pages"] += len(items)
+                    c["seal_" + reason + "_wait_ns"] += ready - start
         except BaseException as exc:
             if self.failure is None:
                 self.failure = type(exc).__name__
@@ -123,11 +147,12 @@ class DeferredSeals:
                     tx._counts["seal_wait_ns"] += perf_counter_ns() - start
 
     def poll(self, *, drain=False, store=None):
+        reason = "drain" if drain else "store" if store is not None else "poll"
         for _ in range(len(self.jobs)):
             job = self.jobs.popleft()
             if (drain or job[0].done()
                     or (store is not None and any(item[0].transfer.store is store for item in job[1]))):
-                self._complete(job)
+                self._complete(job, reason)
             else:
                 self.jobs.append(job)
         if self.failure is not None:
@@ -159,6 +184,8 @@ class DeferredSeals:
         store = tx.store
         start = perf_counter_ns() if tx.profile else 0
         limit = store.window_bytes // 4
+        if self.max_bytes:
+            limit = min(limit, self.max_bytes)
         while self.jobs and (self.pending >= self.depth or self.held + tail.size > limit
                              or store.window_bytes - store.window_used < tail.size):
             waiting = perf_counter_ns() if tx.profile else 0
@@ -166,7 +193,7 @@ class DeferredSeals:
                 wait([job[0] for job in self.jobs], return_when=FIRST_COMPLETED)
                 self.poll()
             else:
-                self._complete(self.jobs.popleft())
+                self._complete(self.jobs.popleft(), "pressure")
                 if self.failure:
                     self.poll()
             if tx.profile:
@@ -175,7 +202,13 @@ class DeferredSeals:
                     tx._counts["seal_backpressure_ns"] += perf_counter_ns() - waiting
         inline = tail.size > limit
         budget = min(limit - self.held, store.window_bytes - store.window_used)
-        count = min(self.batch, self.depth - self.pending, len(updates) - index)
+        available = min(self.depth - self.pending, len(updates) - index)
+        count = min(self.batch, available)
+        if self.balance and not inline and count > 2 and self.workers > 1:
+            available = min(available, budget // tail.size)
+            lanes = min(self.workers - len(self.jobs), available // 2)
+            if lanes > 1:
+                count = min(count, (available + lanes - 1) // lanes)
         allocating = perf_counter_ns() if tx.profile else 0
         items = []
         size = borrowed = 0
@@ -202,12 +235,12 @@ class DeferredSeals:
             if not inline:
                 if self.executor is None:
                     self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal")
-                future = self.executor.submit(_commit_group, items, perf_counter_ns())
+                future = self.executor.submit(_commit_group, items, perf_counter_ns(), self.affinity)
         except BaseException:
             _abort(items)
             raise
         if inline:
-            refs, cost, _ = _commit_group(items, perf_counter_ns())
+            refs, cost, _, _, _ = _commit_group(items, perf_counter_ns())
             items[0][2](refs[0])
         else:
             self.jobs.append((future, items, size))
@@ -226,6 +259,8 @@ class DeferredSeals:
                 if size > borrowed:
                     counts["seal_copy_bytes"] += size - borrowed
                 counts["seal_peak"] = max(counts["seal_peak"], self.pending)
+                counts["seal_held_peak_bytes"] = max(counts["seal_held_peak_bytes"], self.held)
+                counts["seal_outstanding_groups_peak"] = max(counts["seal_outstanding_groups_peak"], len(self.jobs))
                 if inline:
                     counts["seal_commit_ns"] += cost
         return len(items)

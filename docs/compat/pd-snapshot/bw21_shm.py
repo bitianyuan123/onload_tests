@@ -119,7 +119,7 @@ def mapped_window(limit):
 
 
 @contextmanager
-def admitted(ds, module, shape):
+def admitted(ds, module, shape, *, slots=2):
     client = load_client(ds, module)
     from yr.datasystem import hisparse as sdk
 
@@ -145,11 +145,11 @@ def admitted(ds, module, shape):
         "request_index_format": "compact",
         "profile": True,
     }
-    budget = max(8 * MIB, shape.pitch * 3)
+    budget = max(8 * MIB, shape.pitch * (slots + 1))
     p = sdk.HiSparseStore(LocalEndpoint(objects), budget, **opts)
     d = sdk.HiSparseStore(endpoint, budget, native_read_prebind="all", **opts)
     raw = client._client
-    raw.ConfigureShm(shape.history_bytes, shape.pitch, 2)
+    raw.ConfigureShm(shape.history_bytes, shape.pitch, slots)
     sources = []
     index = d.new_row_index(64)
     try:

@@ -24,17 +24,24 @@ class Capture:
             and case.row_bytes == WIDTH
             and not case.cache_pages
             and case.pattern != "seal"
-            and not int(os.getenv("HISPARSE_INDEX_READERS", "0")),
-            "capture one 656B pure remote history case with readers disabled",
+            and (not int(os.getenv("HISPARSE_INDEX_READERS", "0")) or getattr(store, "async_indexed_rows", False)),
+            "capture 656B pure remote history with direct or native readers",
         )
         self.store, self.case = store, case
         self.read = store.acquire_indexed_rows
+        self.submit = getattr(store, "submit_indexed_rows", None)
         self.rows = []
         self.offsets = [0]
         self.ends = [0]
         self.capacity = None
 
-    def acquire(self, rows, indexes, src, dst, bounds, capacity, **kwargs):
+    def acquire(self, *args, **kwargs):
+        return self._capture(self.read, False, *args, **kwargs)
+
+    def issue(self, *args, **kwargs):
+        return self._capture(self.submit, True, *args, **kwargs)
+
+    def _capture(self, fn, native, rows, indexes, src, dst, bounds, capacity, **kwargs):
         require(
             src == dst == LAYOUT
             and bounds == [capacity * WIDTH]
@@ -46,13 +53,14 @@ class Capture:
         )
         require(self.capacity in (None, capacity), "changing hot cache geometry")
         self.capacity = capacity
-        held = self.read(rows, indexes, src, dst, bounds, capacity, **kwargs)
+        held = fn(rows, indexes, src, dst, bounds, capacity, **kwargs)
+        require(not native or held is not None, "native capture declined before submission")
         if held is not None:
             try:
                 self.rows.append(rows.astype(np.int32, copy=True))
                 self.offsets.append(self.offsets[-1] + len(rows))
             except BaseException:
-                held.release()
+                held.close() if native else held.release()
                 raise
         return held
 
@@ -77,10 +85,14 @@ class Capture:
 
     def __enter__(self):
         self.store.acquire_indexed_rows = self.acquire
+        if self.submit is not None:
+            self.store.submit_indexed_rows = self.issue
         return self
 
     def __exit__(self, *args):
         del self.store.acquire_indexed_rows
+        if self.submit is not None:
+            del self.store.submit_indexed_rows
 
 
 def read_trace(path):

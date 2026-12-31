@@ -54,12 +54,18 @@ def check_profile(detail, expected):
     cfg = detail["settings"]
     switches = dict(compact="COMPACT_CHUNKS", wide="WIDE_DIRECTORY", scope="BATCH_SCOPE",
                     shared="SHARED_SNAPSHOT", ring="SQ_RING", credits="CREDIT_SHARDS")
-    require(set(tokens) <= set(switches) | {"base", "legacy", "caller", "parallel", "native", "fused"}
+    require(set(tokens) <= set(switches) | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull"}
             and len(set(tokens)) == len(tokens), "unknown or duplicated feature")
     fused = int(bool(set(tokens) & {"fused", "parallel", "native"}))
     require(all(cfg[key] == fused for key in ("FUSED_ACQUIRE", "PAIR_SNAPSHOT", "PARENT_SLOTS"))
             and all(cfg[variable] == int(name in tokens) for name, variable in switches.items())
             and cfg["SINGLE_DIRECT"] == int("legacy" not in tokens)
+            and (cfg.get("RING_PULL", 0) > 0) == ("pull" in tokens)
+            and ("pull" not in tokens or "ring" in tokens)
+            and cfg.get("REFILL", 0) == int("refill" in tokens)
+            and cfg.get("LANE_BALANCE", 0) == int("balance" in tokens)
+            and (cfg.get("RETIRE_DEPTH", 0) > 0) == ("defer" in tokens)
+            and (not set(tokens) & {"balance", "defer", "refill"} or "native" in tokens)
             and cfg["OWNER_RETIRE"] == int("caller" not in tokens)
             and cfg["ASYNC_THREADS"] == (cfg["WAVE"] if "native" in tokens else 0)
             and (cfg["WAVE"] > 1) == bool(set(tokens) & {"native", "parallel"}),
@@ -93,6 +99,12 @@ def proof(row, detail):
     inactive = []
     if cfg["COMPACT_CHUNKS"] and idx["dense_chunks"]:
         inactive.append("unexpected dense chunks in linear history")
+    if cfg.get("REFILL") and (row["calls_per_batch"] <= cfg["WAVE"] or row["executor"] != "native"):
+        inactive.append("no pending job beyond first wave")
+    if cfg.get("RETIRE_DEPTH") and row["calls_per_batch"] < cfg["RETIRE_DEPTH"]:
+        inactive.append("retirement depth never reached")
+    if cfg.get("RING_PULL") and not row.get("pulls"):
+        inactive.append("no dynamic SQ work claimed")
     if row["overlap_unproven"]:
         inactive.append("unproven session overlap")
     if cfg["SQ_RING"]:
@@ -169,7 +181,8 @@ def sdk(a):
                 issues.extend(f"{arm}: {reason}" for reason in proof(row, detail))
                 evidence.append(dict(arm=arm, index=detail["index_before"], **{k: row[k] for k in (
                     "evidence_sha256", "policy_sha256", "executor", "async_calls", "async_retired",
-                    "max_overlap", "peak_inflight", "sq_ring_batches", "sq_ring_posts", "sq_ring_refills",
+                    "max_overlap", "peak_inflight", "pulls", "pull_pieces", "team_busy", "team_dedicated",
+                    "sq_ring_batches", "sq_ring_posts", "sq_ring_refills",
                     "call_GBps", "read_release_GBps", "series_GBps", "series_cpu_us", "outside_read_cpu_us",
                     "admit_ns", "build_ns", "retire_ns", "admit_cpu_ns", "build_cpu_ns", "retire_cpu_ns",
                     "release_us", "release_cpu_us",
@@ -178,6 +191,7 @@ def sdk(a):
                                   pairs=paired(rows, reverse), evidence=evidence, inactive=sorted(set(issues))))
     cases = {}
     for b, runs in trials.items():
+        require(identities[b, "A"] != identities[b, "B"], "identical reference and candidate")
         training = summary(runs[:-1])
         final = summary(runs[-1:])
         keep = (training["within_limits"] and final["within_limits"] and not any(g["inactive"] for g in runs))

@@ -29,7 +29,7 @@ def mark(start=None):
     return start
 
 
-def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, workers, verify, *, native=False, timeline=None):
+def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, workers, verify, *, native=False, timeline=None, refill=False):
     parts = range(0, len(pairs), chunk)
     results = []
     timing = []
@@ -43,7 +43,8 @@ def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, wor
             raise RuntimeError("concurrent linear READ declined")
         return lease, rows, begin, monotonic_ns(), thread_time_ns() - cpu
 
-    for i in range(0, len(parts), workers):
+    width = len(parts) if refill else workers
+    for i in range(0, len(parts), width):
         batch = []
         cpu = process_time_ns()
         begin = monotonic_ns()
@@ -55,7 +56,7 @@ def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, wor
 
             if native:
                 held.callback(store.drain_indexed_rows)
-            for offset in parts[i : i + workers]:
+            def issue(offset, batch=batch):
                 if native:
                     rows = pairs[offset : offset + chunk]
                     work = store.submit_indexed_rows(rows, tables, layout, layout, bounds, capacity)
@@ -66,8 +67,13 @@ def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, wor
                     work = pool.submit(read, offset)
                     held.callback(retire, work)
                 batch.append((offset, work))
+            remaining = iter(parts[i : i + width])
+            for _ in range(min(workers, width, len(parts) - i)):
+                issue(next(remaining))
             done = []
-            for offset, work in batch:
+            while batch:
+                slot = next((j for j, (_, item) in enumerate(batch) if item.done()), 0) if refill else 0
+                offset, work = batch.pop(slot)
                 if not native:
                     done.append((offset, *work.result()))
                     continue
@@ -75,10 +81,16 @@ def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, wor
                 if lease is None:
                     raise RuntimeError("asynchronous READ declined")
                 held.callback(lease.release)
+                if refill:
+                    following = next(remaining, None)
+                    if following is not None:
+                        issue(following)
                 done.append((offset, lease, pairs[offset : offset + chunk], *lease.async_times_ns,
                              lease.async_cpu_ns))
             end = monotonic_ns()
             spent = process_time_ns() - cpu
+            if refill:
+                done.sort(key=lambda item: item[0])
             boundaries = sorted((t, diff) for _, _, _, a, b, _ in done for t, diff in ((a, 1), (b, -1)))
             peak = active = 0
             for _, diff in boundaries:
@@ -105,7 +117,7 @@ def waves(store, tables, layout, bounds, capacity, pairs, tags, chunk, pool, wor
                 release_ns=perf_counter_ns() - releasing,
                 release_cpu_ns=process_time_ns() - release_cpu,
                 executor="native" if native else "python",
-                count=len(batch),
+                count=len(done),
                 peak=peak,
                 jobs=[[a - begin, b - begin] for _, _, _, a, b, _ in done],
             )

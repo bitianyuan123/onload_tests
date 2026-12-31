@@ -1,0 +1,54 @@
+// Aggregate only calls that enter and return in this probe window.
+BEGIN
+{
+    @started = nsecs;
+}
+tracepoint:raw_syscalls:sys_enter
+/pid == $1 && ($2 == 0 || tid == $2)/
+{
+    @syscalls[args->id] = count();
+}
+tracepoint:syscalls:sys_enter_futex
+/pid == $1 && ($2 == 0 || tid == $2)/
+{
+    @begin[tid] = nsecs;
+    @op[tid] = args->op;
+    @entries[args->op] = count();
+}
+tracepoint:sched:sched_switch
+/@begin[tid]/
+{
+    @off[tid] = nsecs;
+}
+tracepoint:sched:sched_switch
+/@off[args->next_pid]/
+{
+    $t = args->next_pid;
+    @away[$t] = @away[$t] + (nsecs - @off[$t]);
+    delete(@off[$t]);
+}
+tracepoint:syscalls:sys_exit_futex
+/@begin[tid]/
+{
+    $ns = nsecs - @begin[tid];
+    $op = @op[tid];
+    $ret = (int64)args->ret;
+    // Bound the key count for WAKE which may return any positive number.
+    if ($ret > 0) { $ret = 1; }
+    @calls[$op, $ret] = count();
+    @duration[$op, $ret] = sum($ns);
+    @longest[$op, $ret] = max($ns);
+    @offcpu[$op, $ret] = sum(@away[tid]);
+    delete(@begin[tid]);
+    delete(@op[tid]);
+    if (@away[tid]) { delete(@away[tid]); }
+}
+END
+{
+    @span_ns = nsecs - @started;
+    clear(@started);
+    clear(@begin);
+    clear(@op);
+    clear(@off);
+    clear(@away);
+}

@@ -16,6 +16,20 @@ from hisparse_onload.mapped_read import ReadMappings, _Declined
 from hisparse_onload.testing import Buffer, NativeKVFixture, load_test_sdk
 
 
+def fake_plan(np, size, copied, intervals):
+    """Stand-in for the native plan: a buffer whose bytes are the span table, with plan attributes.
+
+    The SDK exposes plan buffers through the buffer protocol when DS_NATIVE_READ_SPAN_VIEW=1
+    (memoryview(plan)), and through ``plan.spans`` otherwise; a plain object cannot satisfy both.
+    """
+    class Plan(bytes):
+        pass
+
+    plan = Plan(np.array([[0, 2, 2]], np.int64).tobytes())
+    plan.size, plan.copied, plan.intervals, plan.spans = size, copied, intervals, bytes(plan)
+    return plan
+
+
 class Client(NativeKVFixture):
     def __init__(self):
         super().__init__()
@@ -294,8 +308,7 @@ class NativeRowAdapterTest(unittest.TestCase):
             def plan_native_rows(self, selection, keys, slices, source, target, bounds):
                 if selection.count != 1 or slices != [(0, 0)] or bounds != [4]:
                     raise ValueError("invalid compact source")
-                return type("Plan", (), dict(size=2, copied=2, intervals=1,
-                                              spans=np.array([[0, 2, 2]], np.int64).tobytes()))()
+                return fake_plan(np, 2, 2, 1)
 
             def native_read_rows(self, mode, keys, plan, *, trusted):
                 self.calls.append(keys)
@@ -334,8 +347,7 @@ class NativeRowAdapterTest(unittest.TestCase):
         index = self.tx.new_row_index(layout)
         self.assertTrue(index.set(0, self.owner, self.ref, 3))
         self.assertTrue(index.set(1, self.owner, self.tail, 3))
-        plan = type("Plan", (), dict(size=2, copied=2, intervals=1,
-                                     spans=np.array([[0, 2, 2]], np.int64).tobytes()))()
+        plan = fake_plan(np, 2, 2, 1)
         batch = backend.PlanIndexedRows.return_value
         batch.plan, batch.tails = plan, [(0, 1, [(1, 0)])]
         batch.count = batch.pages = batch.keys = batch.scopes = 1

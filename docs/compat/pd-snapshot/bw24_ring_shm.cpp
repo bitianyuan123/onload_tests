@@ -9,6 +9,9 @@
 #include <unistd.h>
 
 #include "datasystem/common/rdma/native_read_pipeline.h"
+#ifdef BW25_RING_PULL
+#include "datasystem/common/object_cache/native_row_pipeline.h"
+#endif
 
 namespace {
 using namespace datasystem;
@@ -32,6 +35,8 @@ struct Sample {
     uint64_t refills = 0;
     uint64_t wrs = 0;
     uint64_t ns = 0;
+    uint64_t pulls = 0;
+    uint64_t pulled = 0;
 };
 
 void Replay(size_t bytes, size_t batch)
@@ -71,12 +76,34 @@ void Replay(size_t bytes, size_t batch)
     const auto cfg = PipelineConfig::Select(plan, 16);
     Check(cfg.posters == 4, "expected four independent slices");
 
+#ifdef BW25_RING_PULL
+    native_rows::ReadLanes readers({ -1, -1, -1, -1 }, false, false);
+    auto launch = [&](size_t n, auto work) {
+        std::array<std::future<void>, 4> jobs;
+        try {
+            for (size_t i = 0; i < n; ++i) {
+                jobs[i] = readers.Next()->Post([&, i] { work(i, i); });
+            }
+            for (auto &job : jobs) {
+                job.get();
+            }
+        } catch (...) {
+            for (auto &job : jobs) {
+                if (job.valid()) {
+                    job.wait();
+                }
+            }
+            throw;
+        }
+    };
+#else
     // Run posters serially to isolate queue accounting. Alternate ready SQs to exercise non-FIFO reaping.
     auto launch = [](size_t n, auto work) {
         for (size_t i = 0; i < n; ++i) {
             work(i, i);
         }
     };
+#endif
     auto post = [bytes](NativeReadStats &part, size_t, size_t, const Piece *pieces, size_t n, Submitted &s) {
         ++part.posts;
         s.jettyId = (s.laneBase + s.lane) % 4;
@@ -98,7 +125,12 @@ void Replay(size_t bytes, size_t batch)
     std::array<Sample, 2> arms{};
     for (size_t step = 0; step < STEPS; ++step) {
         const bool ring = step % 4 == 1 || step % 4 == 2;
+#ifdef BW25_RING_PULL
+        plan.sqRing = true;
+        plan.ringPull = ring ? BW25_RING_PULL : 0;
+#else
         plan.sqRing = ring;
+#endif
         NativeReadStats stats;
         std::memset(dst, 0, length);
         const auto begin = TraceNowNs();
@@ -106,8 +138,17 @@ void Replay(size_t bytes, size_t batch)
         auto &sample = arms[ring];
         sample.ns += TraceNowNs() - begin;
         Check(stats.wrs == rows && stats.completed == rows && stats.drained, "incomplete WR accounting");
-        Check(stats.sqRingBatches == static_cast<uint64_t>(ring) && stats.sqRingPosts == (ring ? stats.posts : 0),
-              "ring activation mismatch");
+        Check(stats.sqRingBatches == static_cast<uint64_t>(plan.sqRing) &&
+                  stats.sqRingPosts == (plan.sqRing ? stats.posts : 0), "ring activation mismatch");
+#ifdef BW25_RING_PULL
+        constexpr size_t window = 16 * 64;
+        constexpr size_t chunk = BW25_RING_PULL * 64;
+        const size_t extra = ring && rows / 2 > window ? rows / 2 - window : 0;
+        Check(stats.sqRingPullPieces == extra * 2 && stats.sqRingPulls == 2 * ((extra + chunk - 1) / chunk),
+              "missing, duplicated or unexpected claim");
+        sample.pulls += stats.sqRingPulls;
+        sample.pulled += stats.sqRingPullPieces;
+#endif
         Check(stats.bytes == length && stats.railBytes[0] == length / 2 && stats.railBytes[1] == length / 2,
               "uneven or incomplete transfer");
         sample.posts += stats.posts;
@@ -120,12 +161,19 @@ void Replay(size_t bytes, size_t batch)
     }
     const auto &base = arms[0];
     const auto &ring = arms[1];
-    Check(base.posts == ring.posts && base.wrs == ring.wrs && !base.refills, "unmatched A/B workload");
+    Check(base.posts == ring.posts && base.wrs == ring.wrs, "unmatched A/B workload");
+#ifndef BW25_RING_PULL
+    Check(!base.refills, "baseline unexpectedly used ring refill");
+#endif
     Check(batch < 64 || ring.refills > 0, "deep ring did not refill");
     Check(munmap(src, pitch * 2) == 0, "SHM unmap failed");
     constexpr auto runs = STEPS / 2;
     std::cout << bytes << ',' << batch << ',' << runs << ',' << base.wrs << ',' << base.posts << ','
-              << ring.refills << ',' << base.ns / runs << ',' << ring.ns / runs << ',' << rows * STEPS << '\n';
+              << ring.refills << ',' << base.ns / runs << ',' << ring.ns / runs << ',' << rows * STEPS;
+#ifdef BW25_RING_PULL
+    std::cout << ',' << BW25_RING_PULL << ',' << ring.pulls << ',' << ring.pulled;
+#endif
+    std::cout << '\n';
 }
 }  // namespace
 
@@ -133,7 +181,11 @@ int main()
 {
     try {
         std::cout << "bytes,batch,steps_per_arm,wrs_per_arm,posts_per_arm,ring_refills,"
+#ifdef BW25_RING_PULL
+                     "static_ring_mean_ns,pull_ring_mean_ns,verified_rows,pull_chains,pulls,pulled_pieces\n";
+#else
                      "serial_base_mean_ns,serial_ring_mean_ns,verified_rows\n";
+#endif
         for (size_t batch : { 16, 64, 256 }) {
             for (size_t bytes : { 584, 656 }) {
                 Replay(bytes, batch);

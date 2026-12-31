@@ -9,11 +9,42 @@ from time import perf_counter_ns as now
 from uuid import uuid4
 
 import numpy as np
+
 from hisparse_onload import DrainError, PageTransfer, open_store
 from hisparse_onload.ops import _quarantined
 from hisparse_onload.resident import ResidentSource
 
 from cold_decode import role
+
+
+_STAGES = os.environ.get("BW23_SOURCE_STAGES") == "1"
+_STAGE_NS = {}
+
+
+def _stage(name, fn, *args, **kwargs):
+    """Diagnostic-only sub-stage timer (BW23_SOURCE_STAGES=1); otherwise a plain call."""
+    if not _STAGES:
+        return fn(*args, **kwargs)
+    begin = now()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _STAGE_NS[name] = _STAGE_NS.get(name, 0) + now() - begin
+
+
+def _take_stages(prefix):
+    if not _STAGES:
+        return None
+    out = {prefix + "_" + k: v for k, v in _STAGE_NS.items()}
+    _STAGE_NS.clear()
+    return out
+
+
+def index_stats(layer):
+    row_index = getattr(layer, "_row_index", None)
+    table = getattr(getattr(row_index, "sdk", None), "_table", None)
+    stats = getattr(table, "storage_stats", None)
+    return dict(stats()) if callable(stats) else {}
 
 
 def extent_history(owner, rank, context, width, pattern):
@@ -27,21 +58,21 @@ def extent_history(owner, rank, context, width, pattern):
 def remote_claim(p, d, rank, context, width, pattern, journal, *, first_remote):
     ticket = uuid4().hex
     journal("ticket", ticket)
-    owner = p.private_request()
+    owner = _stage("private_request", p.private_request)
     journal("private", owner.secret)
-    refs = extent_history(owner, rank, context, width, pattern)
+    refs = _stage("history_put_extent", extent_history, owner, rank, context, width, pattern)
     metadata = {"layout": "linear/64", "rank": rank, "pages": len(refs), "page_bytes": width * 64}
-    p.publish_request(ticket, {role(i): (owner.store, ref) for i, ref in enumerate(refs)}, metadata)
-    owner.close(batch_size=128)
-    claim = d.claim_request(ticket, uuid4().hex, expected_metadata=metadata)
-    reader = claim.adopt()
+    _stage("publish_request", p.publish_request, ticket, {role(i): (owner.store, ref) for i, ref in enumerate(refs)}, metadata)
+    _stage("owner_close", owner.close, batch_size=128)
+    claim = _stage("claim_request", d.claim_request, ticket, uuid4().hex, expected_metadata=metadata)
+    reader = _stage("claim_adopt", claim.adopt)
     pages = [claim.shards[role(i)] for i in range(len(refs))]
     if first_remote and d.native_read_mode == "client":
         journal("recovery_hex", d.native_read_recovery_ticket(pages[0]).hex())
-    if reader.prepare_native_reads() != context // 4096:
+    if _stage("prepare_native_reads", reader.prepare_native_reads) != context // 4096:
         raise RuntimeError("incomplete READ grant")
-    claim.ack()
-    p.finish_request(ticket)
+    _stage("claim_ack", claim.ack)
+    _stage("finish_request", p.finish_request, ticket)
     return reader, pages, ticket
 
 
@@ -133,7 +164,7 @@ def source_layer(case, config, path, device, pattern, info):
         def journal(kind, value):
             handle.write(json.dumps([kind, value]) + "\n")
             handle.flush()
-            os.fsync(handle.fileno())
+            _stage("journal_sync", os.fsync, handle.fileno())
 
         journal("namespace", cfg["namespace"])
         guard = TransferGuard(HostPlanExporter(mode=case.export))
@@ -187,14 +218,18 @@ def source_layer(case, config, path, device, pattern, info):
             start = now()
             first = 1 + rank * stride
             if rank in local:
-                owner = here.private_request()
+                owner = _stage("private_request", here.private_request)
                 journal("local", owner.secret)
                 cleanup.callback(owner.close, batch_size=128)
-                pages = extent_history(owner, rank, case.context, width, pattern)
+                pages = _stage("history_put_extent", extent_history, owner, rank, case.context, width, pattern)
                 parents = list(dict.fromkeys(r.parent for r in pages))
-                binding = pool.bind_addresses(owner.store, parents)
+                binding = _stage("bind_addresses", pool.bind_addresses, owner.store, parents)
                 cleanup.callback(binding.close)
-                src.bind(first, pages, binding)
+                _stage("bind_table", src.bind, first, pages, binding)
+                if _STAGES:
+                    stages = info.setdefault("local_admit_stages", {})
+                    for k, v in _take_stages("admit").items():
+                        stages[k] = stages.get(k, 0) + v
                 info["local_admit_ns"] = info.get("local_admit_ns", 0) + now() - start
             else:
                 reader, pages, ticket = remote_claim(
@@ -204,11 +239,19 @@ def source_layer(case, config, path, device, pattern, info):
                 transfer = primary.public.for_store(reader)
                 binding = History(len(pages))
                 history.append(binding)
+                installed = now() if _STAGES else 0
                 for i, ref in enumerate(pages, first):
                     primary.install_page(i, Page(ref, transfer, primary.full_mask, binding=binding, users=1))
+                if _STAGES:
+                    _STAGE_NS["install_pages"] = now() - installed
                 if primary._row_index is None:
                     raise RuntimeError("lost physical row index at admission")
                 info["remote_admit_ns"] = info.get("remote_admit_ns", 0) + now() - start
+                stages = _take_stages("admit")
+                if stages:
+                    merged = info.setdefault("remote_admit_stages", {})
+                    for k, v in stages.items():
+                        merged[k] = merged.get(k, 0) + v
                 if case.cache_pages:
                     begin = now()
                     offset = fill_cache(src, reader, pages, first, offset, case.cache_pages)
@@ -218,7 +261,10 @@ def source_layer(case, config, path, device, pattern, info):
             info["local_map"] = pool.stats()
             if pool.cuda and pool.stats()["mapped_history_shm_leases"] != len(local) * case.context // 4096:
                 raise RuntimeError("unproven local SHM")
+        if here:
+            here_before = here.profile_snapshot()
         if far:
+            info["index_before"] = index_stats(primary)
             before = far.native_read_stats()
             if before.get("held_keys") != remotes * case.context // 4096:
                 raise RuntimeError("incomplete physical prebind")
@@ -233,30 +279,34 @@ def source_layer(case, config, path, device, pattern, info):
             info["plan"] = dict(guard.exporter.counters)
             if src is not primary:
                 info["routes"] = dict(src.counters)
-                src.close()
+                _stage("src_close", src.close)
             if far:
+                info["index_after"] = index_stats(primary)
                 info["native"] = difference(before, far.native_read_stats())
                 info["sdk"] = difference(counters, far.profile_snapshot())
                 info["remote_tx"] = primary.public.stats()
-                primary.close()
+                _stage("primary_close", primary.close)
                 if any(b.count for b in history):
                     raise RuntimeError("unreleased snapshot block")
                 for reader, _ in claims:
-                    reader.close()
-                far.release_native_reads()
+                    _stage("reader_close", reader.close)
+                _stage("far_release_native_reads", far.release_native_reads)
                 final = far.native_read_stats()
                 if far.window_used or any(
                     final.get(k)
                     for k in ("resident_keys", "pending_drops", "held_keys", "inflight", "grant_sets")
                 ):
                     raise RuntimeError("leaked READ grants")
-                p.purge_requests_offline([ticket for _, ticket in claims])
-                p.release_native_reads()
+                purge_start = p.profile_snapshot()
+                _stage("purge_requests_offline", p.purge_requests_offline, [ticket for _, ticket in claims])
+                info["purge"] = difference(purge_start, p.profile_snapshot())
+                _stage("p_release_native_reads", p.release_native_reads)
             if here:
                 info["local_tx"] = local_layer.public.stats()
-                local_layer.close()
-                cleanup.close()
-                here.release_native_reads()
+                info["local_sdk"] = difference(here_before, here.profile_snapshot())
+                _stage("local_layer_close", local_layer.close)
+                _stage("cleanup_close", cleanup.close)
+                _stage("here_release_native_reads", here.release_native_reads)
                 if (
                     here.window_used
                     or pool.stats()["mapped_history_leases"]
@@ -264,6 +314,9 @@ def source_layer(case, config, path, device, pattern, info):
                 ):
                     raise RuntimeError("leaked SHM binding")
             info["retire_ns"] = now() - start
+            stages = _take_stages("retire")
+            if stages:
+                info["retire_stages"] = stages
     journal_path.unlink()
 
 

@@ -43,3 +43,7 @@ extern "C" int hisparse_disjoint_slots(const void *rows, std::size_t count, std:
 extern "C" int hisparse_pack_misses(const std::int32_t *source, const std::int32_t *destination,
                                     const std::int32_t *counts, std::size_t batch, std::size_t pitch,
                                     std::int32_t *pairs, std::size_t limit);
+
+extern "C" int hisparse_mapped_pairs(const std::int32_t *pairs, std::size_t count, std::size_t slots,
+                                    const std::int64_t *addresses, std::size_t pages, std::size_t width,
+                                    std::uint64_t *seen, ByteSpan *out);

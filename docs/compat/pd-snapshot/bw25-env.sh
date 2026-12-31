@@ -1,0 +1,32 @@
+# Source once for each D process after selecting the endpoint and CPU masks.
+bw25_profile() {
+    local pd=$1 name=$2 read=base
+    source "$pd/bw23-env.sh"
+    source "$pd/bw24-env.sh"
+    export BW20_ARM=${BW20_ARM:-t1} BW23_WIDTH=${BW23_WIDTH:-4} BW23_STAGES=${BW23_STAGES:-4}
+    export BW23_CHUNK=${BW23_CHUNK:-4096} BW23_DEPTH=${BW23_DEPTH:-256}
+    export BW23_MIN_WINDOWS=${BW23_MIN_WINDOWS:-2}
+    case "$name" in
+        bw23|write|local) ;;
+        read|combined) read=${BW25_READ:-compact+wide+scope+shared+native+balance+defer} ;;
+        *) echo "Unknown Runtime profile" >&2; return 2 ;;
+    esac
+    bw24_profile "$pd" "$read" || return
+    bw23_profile "$pd" candidate || return
+    export HISPARSE_INDEX_READY_FIRST=0 HISPARSE_INDEX_ADAPTIVE=0 HISPARSE_INDEX_MIN_BYTES=0
+    export DS_NATIVE_SEAL_WRITERS=0 DS_NATIVE_SEAL_CHUNK=1 DS_NATIVE_SEAL_MIN_KEYS=4
+    export HISPARSE_SEAL_BALANCE=0 HISPARSE_RESIDENT_DIRECT=0 DS_NATIVE_READ_PURGE_BATCH=1
+    unset DS_NATIVE_SEAL_CPUS HISPARSE_SEAL_CPUS
+    if [[ $name == read || $name == combined ]]; then
+        export HISPARSE_INDEX_STAGES=${BW25_PIPE_DEPTH:-8}
+        export HISPARSE_INDEX_READY_FIRST=${BW25_READY:-1} HISPARSE_INDEX_ADAPTIVE=${BW25_ADAPTIVE:-1}
+        export HISPARSE_INDEX_MIN_BYTES=${BW25_MIN_BYTES:-0} DS_NATIVE_READ_PURGE_BATCH=${BW25_PURGE:-32}
+    fi
+    if [[ $name == write || $name == combined ]]; then
+        export DS_NATIVE_SEAL_WRITERS=${BW25_WRITERS:-4} DS_NATIVE_SEAL_CHUNK=${BW25_WRITE_CHUNK:-1}
+        export HISPARSE_SEAL_BALANCE=${BW25_BALANCE:-1} DS_NATIVE_SEAL_CPUS=${BW25_WRITER_CPUS:-}
+    fi
+    if [[ $name == local || $name == combined ]]; then
+        export HISPARSE_RESIDENT_DIRECT=${BW25_DIRECT:-1}
+    fi
+}

@@ -1,8 +1,10 @@
 # NR 基线的版本、证据与复现方法
 
+**BW25 电站和光站**　[融合设计与本地验证](bw25-design.md) · [本机 SHM 数据](bw25-shm.json) · [电站 Runtime 与容量](bw25-electric.md) · [光站 SDK 与 URMA](bw25-optical.md) · [系统分析](bw25-topdown.md)
+
 **BW24 光站**　[设计与本地回放](bw24-design.md) · [光组网完整任务](bw24-optical.md) · [自顶向下的性能分析](bw24-topdown.md)
 
-**BW23 电站继续执行，光站已封存**　[设计、BW22 证据与本机结果](bw23-design.md) · [共同准备与迭代](bw23-field.md) · [电站](bw23-electric.md) · [光站](bw23-optical.md) · [裸读与系统观测](bw23-system.md)
+**BW23 历史基线**　[设计、BW22 证据与本机结果](bw23-design.md) · [共同准备与迭代](bw23-field.md) · [电站](bw23-electric.md) · [光站](bw23-optical.md) · [裸读与系统观测](bw23-system.md)
 
 **BW22 历史基线**　[停止 BW18.1 与 SDK 验收](bw22-field.md) · [迭代与归档](bw22-iteration.md) · [电站 Runtime 和最终对比](bw22-electric.md) · [光站多设备和大工作集](bw22-optical.md)
 

@@ -4,6 +4,9 @@
 #if __has_include("datasystem/common/object_cache/native_row_index.h")
 #include "datasystem/common/object_cache/native_row_index.h"
 #endif
+#if __has_include("datasystem/common/object_cache/native_seal_batch.h")
+#include "datasystem/common/object_cache/native_seal_batch.h"
+#endif
 #if __has_include("datasystem/common/object_cache/native_row_pipeline.h")
 #include "datasystem/common/object_cache/native_row_pipeline.h"
 #endif
@@ -208,6 +211,7 @@ struct SharedArena {
 };
 #endif
 struct ObjectClientImpl {
+    bool PrepareReadIssuers() const { return true; }
 #ifdef BW21_SHM
     std::shared_ptr<SharedArena> shared;
 #endif

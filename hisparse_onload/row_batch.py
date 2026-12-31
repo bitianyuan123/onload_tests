@@ -116,6 +116,7 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
     capacity = ((min(bounds) + dst.page_bytes - 1) // dst.page_bytes) * dst.page_rows
     ready = []
     parts = iter(rows[i:i + chunk] for i in range(0, len(rows), chunk))
+    eager = getattr(tx, "index_ready_first", False)
     reserve = min(depth, getattr(tx, "index_workers", depth))
     clock = perf_counter_ns if tx.profile else None
 
@@ -160,7 +161,10 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
     try:
         fill()
         while ready:
-            part, future, direct, stamp = ready[0]
+            # Destinations are disjoint. Consume a ready job without spinning or changing CUDA streams.
+            head = next((i for i, (_, f, _, _) in enumerate(ready)
+                         if getattr(f, "done", lambda: False)()), 0) if eager else 0
+            part, future, direct, stamp = ready[head]
             start = clock() if clock else 0
             result = future.result()
             if direct:
@@ -173,9 +177,11 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
             if clock:
                 with tx._lock:
                     tx._counts.update(read_row_prefetch_calls=1, read_row_prefetch_queue_ns=delay,
+                                      read_row_prefetch_native=int(direct), read_row_prefetch_ready_first=int(head != 0),
+                                      read_row_prefetch_rows=len(part), read_row_prefetch_width=len(ready),
                                       read_row_prefetch_active_ns=active, read_row_prefetch_wait_ns=wait,
                                       read_row_prefetch_declines=int(lease is None))
-            ready.pop(0)
+            ready.pop(head)
             if lease is None:
                 # Only this window declined before transport. Keep the other successful READs.
                 while pending:
@@ -208,16 +214,19 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
     capacity = min(t.numel() * t.element_size() if ops._tensor(t) else len(ops._bytes(t, True))
                    for t, _ in targets)
     dst = targets[0][1]
-    if (rows.ndim != 2 or rows.shape[1] not in (2, 3) or rows.dtype.kind != "i"
-            or rows[:, -1].min() < 0 or rows[:, -1].max() >= (capacity // dst.page_bytes + 1) * dst.page_rows):
+    if rows.ndim != 2 or rows.shape[1] not in (2, 3) or rows.dtype.kind != "i":
         raise ValueError("invalid indexed batch")
     slots = rows[:, -1]
     bound = ((capacity + dst.page_bytes - 1) // dst.page_bytes) * dst.page_rows
     if not cpu_plan.disjoint(rows, bound):
-        if slots.max() >= bound or (slots.max() < 4 * len(rows) and np.bincount(slots).max() != 1
+        if slots.min() < 0 or slots.max() >= bound or (slots.max() < 4 * len(rows) and np.bincount(slots).max() != 1
                                     or slots.max() >= 4 * len(rows) and len(np.unique(slots)) != len(slots)):
             raise ValueError("indexed windows require disjoint destinations")
+    start = perf_counter_ns() if tx.profile else 0
     rows, chunk = _stripe(rows, chunk, getattr(tx, "index_stripe", 0))
+    if tx.profile:
+        with tx._lock:
+            tx._counts["read_row_stripe_ns"] += perf_counter_ns() - start
     pending = []
     issued = 0
 
@@ -252,14 +261,24 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
     try:
         if (getattr(tx, "index_readers", None) is not None and depth > 1
                 and len(rows) > chunk * (tx.index_min_windows - 1) and tx.native_index
+                and len(rows) * len(targets) * sum(s.length for s in layout.segments) >= getattr(tx, "index_min_bytes", 0)
                 and len(indexes) == len(targets) and all(t == dst for _, t in targets)):
+            if tx.profile:
+                with tx._lock:
+                    tx._counts["read_row_pipeline_batches"] += 1
             return _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, pending)
         return all(submit(rows[i:i + chunk]) for i in range(0, len(rows), chunk))
     finally:
         with ExitStack() as drain:
             reap = getattr(tx.store, "drain_indexed_rows", None)
             if callable(reap):
-                drain.callback(reap)
+                def drain_jobs():
+                    start = perf_counter_ns() if tx.profile else 0
+                    reap()
+                    if tx.profile:
+                        with tx._lock:
+                            tx._counts["read_row_window_drain_ns"] += perf_counter_ns() - start
+                drain.callback(drain_jobs)
             for job in reversed(pending):
                 drain.callback(finish, job)
 
@@ -268,7 +287,15 @@ def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
     chunk = getattr(tx, "index_chunk", 0)
     if chunk and targets and indexes and len(rows) > 0:
         depth = tx.index_stages
-        window = tx.store.window_bytes // (depth * len(targets) * sum(s.length for s in layout.segments))
+        width = len(targets) * sum(s.length for s in layout.segments)
+        if getattr(tx, "index_dynamic", False):
+            # Do not split a small batch just to populate every reader.
+            usable = min(chunk, 10000 // (len(layout.segments) * len(targets)), tx.store.window_bytes // width)
+            if usable and len(rows) <= usable:
+                return _gather(tx, rows, targets, lookup, stream, layout, indexes)
+            if usable:
+                depth = min(depth, (len(rows) + usable - 1) // usable)
+        window = tx.store.window_bytes // (depth * width)
         limit = min(window, chunk, 10000 // (len(layout.segments) * len(targets)))
         if limit > 0 and len(rows) > min(limit, 256):
             return _chunks(tx, np.asarray(rows), targets, lookup, stream, layout, indexes, limit, depth)

@@ -426,6 +426,11 @@ class PageTransfer:
         self.index_readers = None
         workers = int(os.getenv("HISPARSE_INDEX_READERS", "0")) if self.native_index else 0
         self.index_workers = workers
+        self.index_ready_first = os.getenv("HISPARSE_INDEX_READY_FIRST") == "1"
+        self.index_dynamic = os.getenv("HISPARSE_INDEX_ADAPTIVE") == "1"
+        self.index_min_bytes = int(os.getenv("HISPARSE_INDEX_MIN_BYTES", "0")) if workers else 0
+        if self.index_min_bytes < 0:
+            raise ValueError("negative READ threshold")
         self.index_min_windows = int(os.getenv("HISPARSE_INDEX_MIN_WINDOWS", "2")) if workers else 2
         if workers:
             if not self.index_chunk or not 1 <= workers <= min(8, self.index_stages) or self.index_min_windows < 2:

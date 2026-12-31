@@ -165,6 +165,48 @@ class SealTests(TestCase):
         self.assertEqual(self.tx.stats()["seal_inline"], 1)
         self.assertFalse(self.store.window_used)
 
+    @patch.dict(os.environ, HISPARSE_ASYNC_SEAL_DEPTH="8", HISPARSE_SEAL_BATCH="8",
+                HISPARSE_ASYNC_SEAL_WORKERS="2", HISPARSE_SEAL_BALANCE="1", HISPARSE_SEAL_MAX_BYTES="16")
+    def test_split_on_available_credit_and_drain_while_holding_borrowed_views(self):
+        from threading import Barrier
+
+        queue = DeferredSeals()
+        started = Barrier(3, timeout=4)
+        allow = Event()
+        result = []
+
+        def batch(leases):
+            started.wait()
+            self.assertTrue(allow.wait(4))
+            return [self.writer.commit(lease) for lease in leases]
+
+        with patch.object(self.writer, "commit_decode_batch", batch, create=True):
+            try:
+                queue.submit_many([(self.tail(k), k, result.append) for k in ("a", "b", "c", "d")])
+                started.wait()
+                self.assertEqual((queue.pending, queue.held, len(queue.jobs)), (4, 16, 2))
+                self.assertFalse(result)
+            finally:
+                allow.set()
+                queue.close()
+        self.assertCountEqual([ref.op_id for ref in result], list("abcd"))
+        stats = self.tx.stats()
+        self.assertEqual(stats["seal_drain_pages"], 4)
+        self.assertEqual(stats["seal_group_peak"], 2)
+        self.assertEqual(stats["seal_outstanding_groups_peak"], 2)
+        self.assertEqual(stats["seal_held_peak_bytes"], 16)
+        self.assertGreaterEqual(stats["seal_commit_ns"], stats["seal_commit_max_ns"])
+        self.assertGreater(stats["seal_worker_cpu_ns"], 0)
+        self.assertFalse(self.store.window_used)
+
+    def test_affinity_error_releases_prepared_leases(self):
+        self.queue.affinity = {0}
+        with patch("os.sched_setaffinity", side_effect=OSError("affinity failure")):
+            self.queue.submit(self.tail("unavailable"), "unavailable", self.fail)
+            with self.assertRaisesRegex(RuntimeError, "seal failed"):
+                self.queue.close()
+        self.assertEqual((self.queue.held, self.queue.pending, self.store.window_used), (0, 0, 0))
+
     def test_batch_window_and_depth_are_charged_per_page(self):
         refs = []
         self.queue.batch = 16

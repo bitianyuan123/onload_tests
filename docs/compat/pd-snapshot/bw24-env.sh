@@ -6,7 +6,7 @@ bw24_profile() {
     IFS=+ read -r -a features <<<"$arm"
     for token in "${features[@]}"; do
         case "$token" in
-            base|compact|wide|scope|shared|ring|credits|legacy|caller) ;;
+            base|compact|wide|scope|shared|ring|credits|legacy|caller|refill|balance|defer|pull) ;;
             fused) [[ $old == parallel ]] || old=fused ;;
             parallel|native) old=parallel ;;
             *) echo "Unknown BW24 feature $token" >&2; return 2 ;;
@@ -17,6 +17,7 @@ bw24_profile() {
     export DS_NATIVE_READ_COMPACT_CHUNKS=0 DS_NATIVE_READ_WIDE_DIRECTORY=0
     export DS_NATIVE_READ_BATCH_SCOPE=0 DS_NATIVE_READ_SHARED_SNAPSHOT=0
     export DS_NATIVE_READ_ASYNC_THREADS=0 DS_NATIVE_READ_ASYNC_CPUS="" DS_NATIVE_READ_OWNER_RETIRE=1
+    export DS_NATIVE_READ_RING_PULL=0 BW25_REFILL=0 DS_NATIVE_READ_LANE_BALANCE=0 DS_NATIVE_READ_RETIRE_DEPTH=0
     export DS_NATIVE_READ_SQ_RING=0 DS_NATIVE_READ_CREDIT_SHARDS=0 BW24_SINGLE_DIRECT=1
     for token in "${features[@]}"; do
         case "$token" in
@@ -30,6 +31,10 @@ bw24_profile() {
                 if (( BW23_WAVE < 2 )); then echo "native requires BW23_WIDTH>=2" >&2; return 2; fi
                 export DS_NATIVE_READ_ASYNC_THREADS=$BW23_WAVE DS_NATIVE_READ_ASYNC_CPUS=${BW24_CPUS:-}
                 ;;
+            pull) export DS_NATIVE_READ_RING_PULL=${BW25_PULL:-4} ;;
+            refill) export BW25_REFILL=1 ;;
+            balance) export DS_NATIVE_READ_LANE_BALANCE=1 ;;
+            defer) export DS_NATIVE_READ_RETIRE_DEPTH=${BW25_RETIRE:-8} ;;
             ring)
                 [[ ${DS_NATIVE_READ_SQ_PIPELINE:-0} == 1 ]] || { echo "Set independent SQ pipelines" >&2; return 2; }
                 export DS_NATIVE_READ_SQ_RING=1 ;;

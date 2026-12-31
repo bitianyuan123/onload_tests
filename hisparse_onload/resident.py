@@ -8,7 +8,26 @@ from time import perf_counter_ns as now
 import numpy as np
 
 from . import cpu_plan, ops
-from .packed_reads import _MappedPlan, _submit
+from .packed_reads import _MappedPlan, _Unmapped, _submit
+
+
+class _HistoryPlan(_MappedPlan):
+    @property
+    def wire_bytes(self):
+        return len(self.runs) * 24
+
+    def pack(self, buffer):
+        src = self.owners
+        if buffer.nbytes != self.wire_bytes or buffer.ctypes.data % 8:
+            raise ValueError("misaligned mapped history descriptors")
+        status = src.cpu_plan.hisparse_mapped_pairs(
+            self.runs.ctypes.data, len(self.runs), self.slots, src.shm.ctypes.data,
+            len(src.shm), src.width, src._seen.ctypes.data, buffer.ctypes.data)
+        if status < 0:
+            raise ValueError("invalid mapped rows or duplicate destinations")
+        if not status:
+            raise _Unmapped
+
 
 
 class ResidentSource:
@@ -41,6 +60,10 @@ class ResidentSource:
         self._pending = []
         self._scratch = {} if os.getenv("HISPARSE_ROUTE_REUSE") == "1" else None
         self.cpu_plan = cpu_plan.library()
+        self._direct = (os.getenv("HISPARSE_RESIDENT_DIRECT") == "1" and primary is local
+                        and self.page_rows == 64 and hasattr(self.cpu_plan, "hisparse_mapped_pairs")
+                        and hasattr(self.cpu_plan, "hisparse_copy_registered"))
+        self._seen = np.empty(0, dtype=np.uint64)
 
     def __getattr__(self, name):
         return getattr(self.primary, name)
@@ -141,6 +164,38 @@ class ResidentSource:
             self._pending.pop(0)
             self.counters["local_retire_ns"] += now() - start
 
+    def _history(self, rows, slots, raw, stream):
+        if (not isinstance(rows, np.ndarray) or rows.dtype != np.int32 or rows.shape != (len(rows), 2)
+                or not rows.flags.aligned or not rows.flags.c_contiguous or slots > 1 << 24):
+            return False
+        words = (slots + 63) // 64
+        if len(self._seen) < words:
+            self._seen = np.empty(words, dtype=np.uint64)
+        key = (raw.device, stream.cuda_stream)
+        defer = self._defer if self.overlap else 0
+        self._retire(defer - 1 if defer and getattr(self, "_stream", None) == key else 0)
+        self._stream = key
+        start = now()
+        plan = _HistoryPlan(rows, self.width * len(rows), self.cpu_plan.hisparse_copy_registered,
+                            owners=self, absolute=True)
+        plan.slots = slots
+        with self.guard:
+            detail = Counter() if self.primary.public.profile else None
+            ticket = _submit(plan, raw, stream, None, detail, self.reuse)
+            if ticket is None:
+                self.counters["local_direct_declines"] += 1
+                return False
+            if defer:
+                self._pending.append(ticket)
+                self.counters["local_deferred_batches"] += 1
+            else:
+                ticket.wait()
+            if detail is not None:
+                self.counters.update(detail)
+        self.counters.update(shm_rows=len(rows), routed_rows=len(rows), local_direct_rows=len(rows),
+                             local_direct_batches=1, local_submit_ns=now() - start)
+        return True
+
     def gather(self, destination, pairs, stream=None):
         import torch
 
@@ -158,16 +213,19 @@ class ResidentSource:
             raise ValueError("expected contiguous CUDA hot cache")
         start = now()
         raw = self.primary._raw(destination)
-        mapped, cached, local, remote = self.split(pairs, destination.shape[0] * destination.shape[1], scratch=self._scratch)
+        stream = torch.cuda.current_stream(raw.device) if stream is None else stream
+        if stream.device != raw.device or torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("eager gather requires the destination stream")
+        slots = destination.shape[0] * destination.shape[1]
+        if self._direct and self._history(pairs, slots, raw, stream):
+            return
+        mapped, cached, local, remote = self.split(pairs, slots, scratch=self._scratch)
         self.counters.update(
             route_ns=now() - start,
             routed_rows=len(pairs),
             local_dynamic=len(local),
             remote_dynamic=len(remote),
         )
-        stream = torch.cuda.current_stream(raw.device) if stream is None else stream
-        if stream.device != raw.device or torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("eager gather requires the destination stream")
         defer = self._defer and self.overlap and mapped is not None and cached is None and not len(local) and not len(remote)
         # Only immutable mapped history can outlive this call. A stream change requires a fence.
         key = (raw.device, stream.cuda_stream)

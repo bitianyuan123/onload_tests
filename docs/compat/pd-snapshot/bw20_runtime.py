@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter_ns as now
-from time import time_ns
+from time import process_time_ns, time_ns
 
 import numpy as np
 
@@ -150,13 +150,23 @@ def cases(group, seed=2027, high=256, export="packed", width=656, sample=0, loca
     return result
 
 
+def cohort(case):
+    if not case.pattern.startswith("queue-"):
+        return 0, case.batch, case.pattern
+    _, start, total, pattern = case.pattern.split("-")
+    start, total = int(start), int(total)
+    if not 0 <= start < start + case.batch <= total <= 512 or pattern != "reuse90":
+        raise ValueError("invalid constrained replay rank interval")
+    return start, total, pattern
+
+
 def trace(case):
     """Rolling subsets of a per-request permutation. Never force or simulate a hit."""
     b, k, n = case.batch, case.topk, case.context
     rng = np.random.default_rng(case.seed)
-    offsets = rng.integers(0, n, size=(b, 1), dtype=np.int64)
-    strides = rng.integers(0, n // 2, size=(b, 1), dtype=np.int64) * 2 + 1
-    pattern = case.pattern
+    rank, total, pattern = cohort(case)
+    offsets = rng.integers(0, n, size=(total, 1), dtype=np.int64)[rank:rank+b]
+    strides = rng.integers(0, n // 2, size=(total, 1), dtype=np.int64)[rank:rank+b] * 2 + 1
     keep = int(pattern[5:]) if pattern.startswith("reuse") else (100 if pattern == "fixed" else 0)
     advance = k - round(k * keep / 100)
     if pattern == "sequential":
@@ -203,7 +213,7 @@ def settings():
     return {
         k: v
         for k, v in os.environ.items()
-        if (k.startswith(("DS_NATIVE_READ_", "HISPARSE_", "DS_URMA_POLL_")))
+        if (k.startswith(("DS_NATIVE_READ_", "DS_NATIVE_SEAL_", "HISPARSE_", "DS_URMA_POLL_")))
         and re.fullmatch(r"[0-9]+", v)
         and (
             k == "DS_NATIVE_READ_WINDOW_KEYS"
@@ -237,17 +247,30 @@ def execute(case, args, output):
     from vllm.v1.hisparse.runtime import HiSparseRuntime
 
     from bw20_runtime_backend import Runtime, history
+    from bw20_linear import sdk_images
 
     module = Path(inspect.getsourcefile(HiSparseRuntime))
     expected = Path(os.environ["VLLM"]) / "vllm/v1/hisparse/runtime.py"
     if module.read_bytes() != expected.read_bytes():
         raise RuntimeError("vLLM checkout and imported HiSparseRuntime differ")
+    from vllm.v1.hisparse import external_source
+    src_file = Path(inspect.getsourcefile(external_source))
+    if src_file.read_bytes() != expected.with_name("external_source.py").read_bytes():
+        raise RuntimeError("wrong vLLM HiSparse SourceLayer loaded")
     digest = sha256()
     samples, info = [], {}
+    sample_memory = getattr(args, "memory_snapshot", None)
+    if sample_memory:
+        info["memory"] = [sample_memory()]
     start = time_ns()
     with torch.cuda.device(args.device), torch.inference_mode():
         torch.cuda.reset_peak_memory_stats()
-        with source_layer(case, args.config, output, args.device, history, info) as src:
+        rank, _, _ = cohort(case)
+
+        def request_history(i, *args):
+            return history(i + rank, *args)
+
+        with source_layer(case, args.config, output, args.device, request_history, info) as src:
             tick = now()
             runtime = Runtime(
                 **{
@@ -264,10 +287,12 @@ def execute(case, args, output):
                     )
                 },
                 device=args.device,
-                source=src,
+                source=src, rank_start=rank,
             )
             torch.cuda.synchronize()
             init = now() - tick
+            if sample_memory:
+                info["memory"].append(sample_memory())
             import bw23_windows
             from contextlib import nullcontext
             from bw23_trace import Capture
@@ -276,6 +301,7 @@ def execute(case, args, output):
             capture = Capture(case, src.public.store) if record else None
             marker = bw23_windows.mark()
             replay_begin = now()
+            replay_cpu = process_time_ns()
             try:
                 with capture if capture is not None else nullcontext():
                     for selected in trace(case):
@@ -284,25 +310,41 @@ def execute(case, args, output):
                         if capture:
                             capture.step(samples[-1]["misses"])
             finally:
+                drain_cpu = process_time_ns()
                 drain = runtime.close()
+                info["drain_cpu_ns"] = process_time_ns() - drain_cpu
+                info["drain_stages"] = runtime.drain_stages
             elapsed = now() - replay_begin
+            info["replay_cpu_ns"] = process_time_ns() - replay_cpu
             bw23_windows.mark(marker)
+            if runtime.step_trace is not None:
+                with (Path(os.environ["BW23_WINDOW_DIR"]) / "drain.private").open("x") as fp:
+                    print(json.dumps(runtime.drain_trace), file=fp)
+                with (Path(os.environ["BW23_WINDOW_DIR"]) / "steps.private").open("x") as fp:
+                    for row in runtime.step_trace:
+                        print(json.dumps(row), file=fp)
             if capture:
                 capture.save(record)
                 info["pairs_digest"] = sha256(Path(record).read_bytes()).hexdigest()
             if runtime.detail:
                 info["post_drain"] = runtime._profile()
         peak = torch.cuda.max_memory_allocated()
+    if sample_memory:
+        info["memory"].append(sample_memory())
     report = {
         "schema": 20,
-        "observed": bool(os.getenv("BW23_WINDOW_DIR") or record),
-        "builds": builds(),
+        "observed": bool(os.getenv("BW23_WINDOW_DIR") or os.getenv("BW23_SOURCE_STAGES") == "1" or record),
+        "builds": {**builds(), **sdk_images()},
+        "cpu_placement": {"allowed": sorted(os.sched_getaffinity(0)), **{
+            k: os.getenv(k, "") for k in ("DS_NATIVE_READ_ASYNC_CPUS", "DS_URMA_POLL_CPUS",
+            "DS_NATIVE_READ_PIPELINE_CPUS", "DS_NATIVE_SEAL_CPUS", "HISPARSE_SEAL_CPUS")}},
         "group": args.group,
         "case": asdict(case),
         "trace": digest.hexdigest(),
         "start": start,
         "stop": time_ns(),
         "runtime_sha": sha256(module.read_bytes()).hexdigest(),
+        "source_sha": sha256(src_file.read_bytes()).hexdigest(),
         "torch": torch.__version__,
         "device": torch.cuda.get_device_name(args.device),
         "settings": settings(),
