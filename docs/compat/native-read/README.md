@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW26**　[设计与开发机验证](bw26-design.md) · [光站 indexed READ](bw26-optical.md) · [电站 Runtime](bw26-electric.md) · [共同准备](bw26-field.md) · [缺行回放](bw26-shape.md) · [真实容量限制](bw26-capacity.md) · [系统诊断](bw26-topdown.md)
+
 **BW25 电站和光站**　[融合设计与本地验证](bw25-design.md) · [本机 SHM 数据](bw25-shm.json) · [电站 Runtime 与容量](bw25-electric.md) · [光站 SDK 与 URMA](bw25-optical.md) · [系统分析](bw25-topdown.md)
 
 **BW24 光站**　[设计与本地回放](bw24-design.md) · [光组网完整任务](bw24-optical.md) · [自顶向下的性能分析](bw24-topdown.md)

@@ -54,7 +54,7 @@ def check_profile(detail, expected):
     cfg = detail["settings"]
     switches = dict(compact="COMPACT_CHUNKS", wide="WIDE_DIRECTORY", scope="BATCH_SCOPE",
                     shared="SHARED_SNAPSHOT", ring="SQ_RING", credits="CREDIT_SHARDS")
-    require(set(tokens) <= set(switches) | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull"}
+    require(set(tokens) <= set(switches) | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull", "tail", "spin", "handshake"}
             and len(set(tokens)) == len(tokens), "unknown or duplicated feature")
     fused = int(bool(set(tokens) & {"fused", "parallel", "native"}))
     require(all(cfg[key] == fused for key in ("FUSED_ACQUIRE", "PAIR_SNAPSHOT", "PARENT_SLOTS"))
@@ -62,6 +62,12 @@ def check_profile(detail, expected):
             and cfg["SINGLE_DIRECT"] == int("legacy" not in tokens)
             and (cfg.get("RING_PULL", 0) > 0) == ("pull" in tokens)
             and ("pull" not in tokens or "ring" in tokens)
+            and cfg.get("SPARSE_TAIL", 0) == int("tail" in tokens)
+            and ("tail" not in tokens or "compact" in tokens)
+            and cfg.get("TEAM_HANDSHAKE", 0) == int("handshake" in tokens)
+            and 0 <= cfg.get("LANE_SPIN_US", 0) <= 100
+            and (cfg.get("LANE_SPIN_US", 0) > 0) == ("spin" in tokens)
+            and ("spin" not in tokens or "native" in tokens)
             and cfg.get("REFILL", 0) == int("refill" in tokens)
             and cfg.get("LANE_BALANCE", 0) == int("balance" in tokens)
             and (cfg.get("RETIRE_DEPTH", 0) > 0) == ("defer" in tokens)
@@ -87,6 +93,11 @@ def proof(row, detail):
             and 0 < idx["chunks"] and 0 <= idx["dense_chunks"] + idx["two_run_chunks"] <= idx["chunks"]
             and all(idx[k] == cfg[k.upper()] for k in ("compact_chunks", "batch_scope", "shared_snapshot", "wide_directory")),
             "missing or unstable index accounting")
+    if "CLIENT_RANGES" in cfg:
+        require(idx.get("client_ranges") == cfg["CLIENT_RANGES"] * cfg["PHYSICAL_INDEX"],
+                "wrong client interval policy")
+    if cfg.get("SPARSE_TAIL"):
+        require(idx.get("sparse_tail") == 1, "SDK did not enable sparse tail")
     if cfg["COMPACT_CHUNKS"]:
         require(idx["two_run_chunks"] > 0, "no split extent compressed")
     calls = row["calls_per_batch"] * row["windows"]
@@ -161,6 +172,8 @@ def sdk(a):
             controls = ("route_sha256", "rails", "JFC_SHARDS", "PIPELINE_CPUS", "POLL_CPUS", "affinity",
                         "window_bytes", "JETTIES", "CHAIN", "PIPELINE", "WR_BUDGET", "JFS_DEPTH", "SUBMITTERS",
                         "SQ_PIPELINE", "EVENTS", "PLAN_THREADS", "PHYSICAL_INDEX", "LINEAR_PLAN")
+            require(len({(d["settings"].get("CLIENT_RANGES"), d["settings"].get("PIPELINE_TEAMS"))
+                         for d in details}) == 1, "client range or team budget mismatch")
             require(all(d["settings"][k] == details[0]["settings"][k] for d in details for k in controls),
                     "unmatched transport, CPU placement or index policy")
             first = rows[0]

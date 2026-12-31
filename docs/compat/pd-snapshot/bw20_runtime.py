@@ -210,16 +210,20 @@ def preflight(case, args):
 def settings():
     import re
 
-    return {
+    result = {
         k: v
         for k, v in os.environ.items()
-        if (k.startswith(("DS_NATIVE_READ_", "DS_NATIVE_SEAL_", "HISPARSE_", "DS_URMA_POLL_")))
+        if k.startswith(("DS_NATIVE_READ_", "DS_NATIVE_SEAL_", "HISPARSE_", "DS_URMA_POLL_"))
         and re.fullmatch(r"[0-9]+", v)
         and (
             k == "DS_NATIVE_READ_WINDOW_KEYS"
             or not any(s in k for s in ("KEY", "TOKEN", "SECRET", "PASS", "AUTH"))
         )
     }
+    phase = os.getenv("DS_NATIVE_SEAL_PHASE")
+    if phase in ("data", "metadata"):
+        result["DS_NATIVE_SEAL_PHASE"] = phase
+    return result
 
 
 def builds(names=("VLLM", "ONLOAD", "DS_B089")):
@@ -246,7 +250,7 @@ def execute(case, args, output):
     import torch
     from vllm.v1.hisparse.runtime import HiSparseRuntime
 
-    from bw20_runtime_backend import Runtime, history
+    from bw20_runtime_backend import Runtime, capacity_host_pool, history
     from bw20_linear import sdk_images
 
     module = Path(inspect.getsourcefile(HiSparseRuntime))
@@ -260,7 +264,10 @@ def execute(case, args, output):
     digest = sha256()
     samples, info = [], {}
     sample_memory = getattr(args, "memory_snapshot", None)
+    checkpoint = getattr(args, "memory_checkpoint", None)
+    exact_pinned = os.getenv("HISPARSE_BW26_VLLM_PINNED") == "1"
     if sample_memory:
+        info["probe"] = checkpoint is not None
         info["memory"] = [sample_memory()]
     start = time_ns()
     with torch.cuda.device(args.device), torch.inference_mode():
@@ -270,7 +277,10 @@ def execute(case, args, output):
         def request_history(i, *args):
             return history(i + rank, *args)
 
-        with source_layer(case, args.config, output, args.device, request_history, info) as src:
+        with source_layer(case, args.config, output, args.device, request_history, info) as src, capacity_host_pool(
+            case.footprint()["pinned"] if sample_memory or exact_pinned else 0,
+            getattr(args, "allocator", "vllm"), info, checkpoint
+        ) as host_pool:
             tick = now()
             runtime = Runtime(
                 **{
@@ -287,10 +297,10 @@ def execute(case, args, output):
                     )
                 },
                 device=args.device,
-                source=src, rank_start=rank,
+                source=src, rank_start=rank, host_pool=host_pool,
             )
             torch.cuda.synchronize()
-            init = now() - tick
+            init = now() - tick + info.get("allocation", {}).get("allocate_ns", 0)
             if sample_memory:
                 info["memory"].append(sample_memory())
             import bw23_windows
@@ -307,6 +317,8 @@ def execute(case, args, output):
                     for selected in trace(case):
                         digest.update(selected)
                         samples.append(runtime.step(selected))
+                        if checkpoint and len(samples) == 1:
+                            checkpoint("after_step_1")
                         if capture:
                             capture.step(samples[-1]["misses"])
             finally:

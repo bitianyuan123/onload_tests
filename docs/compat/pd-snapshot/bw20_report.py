@@ -122,14 +122,19 @@ def metrics(report, c):
                 check(n["bytes"] == expected, "remote bytes diverged from exact history")
     if report["settings"].get("HISPARSE_VERIFY_MAPPED") == "1" and c.mode in ("remote", "mixed"):
         tx = info["remote_tx"]
+        evidence = {k: v for k, v in tx.items() if k.startswith((
+            "read_ds_map_", "read_row_decline_", "read_row_single_", "read_row_prefetch_calls",
+            "read_row_layers", "read_row_mapped_layers")) and v}
+        evidence["received"] = n.get("bytes", 0)
+        reason = json.dumps(evidence, sort_keys=True)
         check(tx.get("read_row_layers",0) > 0
               and tx.get("read_row_layers") == tx.get("read_row_mapped_layers")
               and not any(v for k,v in tx.items() if k.startswith("read_ds_map_fallback_")),
-              "unproven mapped READ, fallback or partial coverage")
+              "unproven mapped READ, fallback or partial coverage " + reason)
         if c.pattern != "seal":
-            check(tx.get("read_ds_map_bytes") == n["bytes"],"missing mapped bytes")
+            check(tx.get("read_ds_map_bytes") == n["bytes"],"missing mapped bytes " + reason)
         if report["settings"].get("HISPARSE_CPU_PLANS") == "1":
-            check(tx.get("read_ds_map_linear_batches",0)>0,"no native window plans")
+            check(tx.get("read_ds_map_linear_batches",0)>0,"no native window plans " + reason)
     active = sum(r["wall_ns"] for r in rows)
     check(report["replay_ns"] >= active + report["drain_ns"], "invalid replay interval")
     workload = c.footprint()

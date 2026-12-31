@@ -199,6 +199,16 @@ class SealTests(TestCase):
         self.assertGreater(stats["seal_worker_cpu_ns"], 0)
         self.assertFalse(self.store.window_used)
 
+    def test_interrupted_ready_wait_still_drains_and_reports_failure(self):
+        self.queue.ready_drain = True
+        refs = []
+        self.queue.submit_many([(self.tail(name), name, refs.append) for name in ("a", "b")])
+        with patch("hisparse_onload.async_seal.as_completed", side_effect=InterruptedError("wait")):
+            with self.assertRaisesRegex(RuntimeError, "wait during ready drain"):
+                self.queue.close()
+        self.assertCountEqual([r.op_id for r in refs], ["a", "b"])
+        self.assertEqual((self.queue.held, self.queue.pending, self.store.window_used), (0, 0, 0))
+
     def test_affinity_error_releases_prepared_leases(self):
         self.queue.affinity = {0}
         with patch("os.sched_setaffinity", side_effect=OSError("affinity failure")):
@@ -295,3 +305,58 @@ class SealTests(TestCase):
             with owner.store.acquire_read(ref) as lease:
                 self.assertEqual(bytes(lease.view), b"abcd")
         self.assertFalse(store.window_used)
+
+    def test_lost_batch_response_after_all_lease_views_were_released(self):
+        self.queue.batch = 2
+        refs = []
+
+        def lost(leases):
+            for lease in leases:
+                self.writer.commit(lease)
+            raise TimeoutError("lost completed result")
+
+        with patch.object(self.writer, "commit_decode_batch", lost, create=True):
+            self.queue.submit_many([(self.tail(name), name, refs.append) for name in ("a", "b")])
+            self.queue.close()
+        self.assertEqual([ref.op_id for ref in refs], ["a", "b"])
+        self.assertFalse(self.store.window_used)
+        self.assertEqual(self.tx.stats()["seal_batch_recoveries"], 1)
+
+    def test_ready_drain_installs_completed_later_group_first(self):
+        self.queue.ready_drain = True
+        seen, unblock = [], Event()
+        commit = self.writer.commit
+
+        def delayed(lease):
+            if lease.op_id == "first" and not unblock.wait(3):
+                raise AssertionError("drain blocked behind unfinished group")
+            return commit(lease)
+
+        def install(ref):
+            seen.append(ref.op_id)
+            if ref.op_id == "second":
+                unblock.set()
+
+        with patch.object(self.writer, "commit", delayed):
+            try:
+                for name in ("first", "second"):
+                    self.queue.submit(self.tail(name), name, install)
+                self.queue.jobs[-1][0].result(timeout=3)
+                self.queue.close()
+            finally:
+                unblock.set()
+        self.assertEqual(seen, ["second", "first"])
+        self.assertEqual(self.tx.stats()["seal_ready_drain_groups"], 1)
+
+    def test_error_in_install_identifies_stage_and_preserves_cause_after_drain(self):
+        def fail(ref):
+            raise ValueError("install failed")
+
+        self.queue.submit(self.tail("bad"), "bad", fail)
+        with self.assertRaisesRegex(RuntimeError, "install") as caught:
+            self.queue.close()
+        self.assertIsInstance(caught.exception.__cause__, ValueError)
+        self.assertEqual(str(caught.exception.__cause__), "install failed")
+        self.assertFalse(self.store.window_used)
+        self.assertEqual(self.tx.stats()["seal_install_failures"], 1)
+        self.assertEqual(self.tx.stats()["seal_failed_groups"], 1)

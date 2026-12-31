@@ -12,7 +12,7 @@ from time import perf_counter_ns
 import numpy as np
 
 from . import cpu_plan, ops
-from .layout import compile_spans
+from .layout import CompactSource, compile_spans
 from .packed_reads import _MappedPlan, _submit
 
 
@@ -29,6 +29,16 @@ class _Region:
     users: int = 0
 
 
+class _DirectPlan(_MappedPlan):
+    def pack(self, buffer):
+        if buffer.nbytes != self.wire_bytes or buffer.ctypes.data % 8:
+            raise ValueError("invalid pinned descriptor buffer")
+        seen = np.zeros((self.bound // self.width + 63) // 64, dtype=np.uint64)
+        if self.convert(self.runs.ctypes.data, len(self.runs), self.width, self.payload,
+                        self.bound, self.alias, seen.ctypes.data, buffer.ctypes.data):
+            raise ValueError("invalid DS window or overlapping destinations")
+
+
 class ReadMappings:
     def __init__(self, limit, device, library, quota):
         self.limit, self.device = limit, device
@@ -38,6 +48,8 @@ class ReadMappings:
             raise ValueError("DS mapping stride must be page-aligned and at most 1 GiB")
         self.stride = min(stride, limit) // PAGESIZE * PAGESIZE or PAGESIZE
         self.cpu_plan = cpu_plan.library()
+        self.direct = (os.getenv("HISPARSE_DS_MAP_DIRECT") == "1"
+                       and hasattr(self.cpu_plan, "hisparse_direct_window"))
         self.regions = OrderedDict()
         self.lock = Lock()
         self.used = 0
@@ -141,7 +153,7 @@ class ReadMappings:
         return runs, int(spans[:, 2].sum())
 
     @contextmanager
-    def plan(self, leases, items, bound, counters):
+    def plan(self, leases, items, bound, counters, *, direct=False):
         rows, held = [], {}
         payload = 0
         try:
@@ -161,7 +173,36 @@ class ReadMappings:
                     raise ValueError("invalid DS read mapping")
                 if base % PAGESIZE:
                     raise _Declined("alignment")
-                if len(leases) == len(items) == 1 and len(spans) >= 32:
+                if (direct and self.direct and len(leases) == len(items) == 1
+                        and type(source) is CompactSource and len(target.segments) == 1
+                        and spans.dtype == np.int64 and spans.flags.c_contiguous and spans.flags.aligned
+                        and spans.shape[1:] == (3,) and len(spans) <= 1 << 20):
+                    seg = target.segments[0]
+                    width = seg.length
+                    block, delta = divmod(offset, self.stride)
+                    window_size = len(lease.view)
+                    if (not seg.offset and seg.stride == width and target.page_bytes == target.page_rows * width
+                            and 0 < bound // width <= 1 << 24 and len(spans) * width == window_size
+                            and delta + window_size <= self.stride):
+                        payload = window_size
+                        address = base + block * self.stride
+                        with self.lock:
+                            if self.faulted:
+                                raise ops.DrainError("DS registration cache quarantined")
+                            entry = held[address] = self._acquire(
+                                address, min(self.stride, size - block * self.stride), guard, counters)
+                        if entry.alias + delta + payload > (1 << 64) - 1:
+                            raise ValueError("invalid DS device alias")
+                        plan = _DirectPlan(spans, payload, self.library.hisparse_copy_registered,
+                                           owners=leases, absolute=True)
+                        plan.width, plan.bound, plan.alias = width, bound, entry.alias + delta
+                        plan.convert = self.cpu_plan.hisparse_direct_window
+                        counters.update(read_ds_map_linear_batches=1, read_ds_map_direct_batches=1,
+                                        read_ds_map_vector_batches=1, read_ds_map_linear_blocks=1,
+                                        read_ds_map_direct_bytes=payload)
+                        yield plan, payload
+                        return
+                if len(leases) == len(items) == 1 and (self.cpu_plan is not None or len(spans) >= 32):
                     result = None
                     if self.cpu_plan is not None:
                         result = cpu_plan.window(self, spans, base, size, offset, guard, counters, held,
@@ -244,12 +285,13 @@ def gather_registered(transfer, leases, items, stream, *, pending=None):
                 lambda: ReadMappings(transfer.ds_map_bytes, dst.device, lib, ops._pinned_quota))
             if dst.device != cache.device or transfer.ds_map_bytes != cache.limit:
                 raise _Declined("device")
-            guard = cache.plan(leases, items, len(dst), counters)
+            guard = cache.plan(leases, items, len(dst), counters, direct=True)
             if pending is not None:
                 from contextlib import nullcontext
                 guard = nullcontext(pending.enter_context(guard))
             with guard as (runs, payload):
-                plan = _MappedPlan(runs, payload, lib.hisparse_copy_registered, owners=leases, absolute=True)
+                plan = runs if isinstance(runs, _DirectPlan) else _MappedPlan(
+                    runs, payload, lib.hisparse_copy_registered, owners=leases, absolute=True)
                 reuse = int(os.getenv("HISPARSE_PACK_REUSE_BYTES", "0"))
                 if transfer.profile:
                     prepared = perf_counter_ns()
@@ -271,7 +313,7 @@ def gather_registered(transfer, leases, items, stream, *, pending=None):
                 if transfer.profile:
                     counters["read_ds_map_submit_ns"] = submitted - prepared
                     counters["read_ds_map_wait_ns"] = perf_counter_ns() - submitted
-                counters.update(read_ds_map_batches=1, read_ds_map_bytes=payload, read_ds_map_spans=len(runs))
+                counters.update(read_ds_map_batches=1, read_ds_map_bytes=payload, read_ds_map_spans=len(plan.runs))
                 return payload, submitted
     except _Declined as exc:
         counters["read_ds_map_fallback_" + str(exc)] += 1

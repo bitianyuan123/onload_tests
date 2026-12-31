@@ -428,6 +428,10 @@ class PageTransfer:
         self.index_workers = workers
         self.index_ready_first = os.getenv("HISPARSE_INDEX_READY_FIRST") == "1"
         self.index_dynamic = os.getenv("HISPARSE_INDEX_ADAPTIVE") == "1"
+        self.index_lookahead = int(os.getenv("HISPARSE_INDEX_LOOKAHEAD", "0")) if workers else 0
+        self.index_native_min = int(os.getenv("HISPARSE_INDEX_NATIVE_MIN_WINDOWS", "1")) if workers else 1
+        if not 0 <= self.index_lookahead <= 8 or not 1 <= self.index_native_min <= 65536:
+            raise ValueError("invalid indexed lookahead or native window threshold")
         self.index_min_bytes = int(os.getenv("HISPARSE_INDEX_MIN_BYTES", "0")) if workers else 0
         if self.index_min_bytes < 0:
             raise ValueError("negative READ threshold")

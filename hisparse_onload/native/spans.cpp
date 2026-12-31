@@ -205,3 +205,18 @@ extern "C" int hisparse_mapped_pairs(const std::int32_t *pairs, std::size_t coun
     }
     return 1;
 }
+
+extern "C" int hisparse_direct_window(const ByteSpan *input, std::size_t count, std::size_t width,
+                                      std::size_t payload, std::size_t bound, std::uint64_t alias,
+                                      std::uint64_t *seen, ByteSpan *out)
+{
+    if (!input || !count || !width || !seen || !out || !alias || alias > UINT64_MAX - payload
+        || count > SIZE_MAX / width || payload != count * width || width > bound) return -1;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto &span = input[i];
+        if (span.size != width || span.source > payload - width || span.destination > bound - width
+            || span.destination % width || !First(seen, span.destination / width)) return -1;
+        out[i] = {alias + span.source, span.destination, width};
+    }
+    return 0;
+}

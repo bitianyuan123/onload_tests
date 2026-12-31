@@ -2,7 +2,7 @@
 
 import os
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from hashlib import sha256
 from threading import local
 from time import perf_counter_ns, thread_time_ns
@@ -10,9 +10,9 @@ from time import perf_counter_ns, thread_time_ns
 from .private_tail import PrivateTail
 
 
-def commit_confirmed(store, lease, op_id, size):
+def commit_confirmed(store, lease, op_id, size, *, replay_payload=None):
     # A lost response can arrive after the SDK has already released its view.
-    with memoryview(lease.view) as payload:
+    with memoryview(lease.view if replay_payload is None else replay_payload) as payload:
         try:
             return store.commit(lease)
         except (OSError, RuntimeError) as error:
@@ -62,11 +62,12 @@ def _commit_group(items, enqueued, affinity=None):
                     tx._counts["seal_batch_calls"] += 1
                     tx._counts["seal_batch_pages"] += len(items)
         if refs is NotImplemented:
-            refs = [commit_confirmed(tail.transfer.store, lease, op_id, tail.size)
+            refs = [commit_confirmed(tail.transfer.store, lease, op_id, tail.size, replay_payload=tail.data)
                     for tail, op_id, _, lease in items]
-        for ref, (tail, op_id, _, _) in zip(refs, items, strict=True):
-            if ref.size != tail.size or ref.op_id != op_id:
-                raise ValueError("decode seal receipt mismatch")
+        for i, (ref, (tail, op_id, _, lease)) in enumerate(zip(refs, items, strict=True)):
+            expected = getattr(lease, "decode_ref", None)
+            if ref.size != tail.size or ref.op_id != op_id or (expected is not None and ref != expected):
+                raise ValueError(f"decode seal receipt mismatch at page {i} of {len(items)}")
         finished = perf_counter_ns()
         return refs, finished - start, start - enqueued, finished, thread_time_ns() - cpu if tx.profile else 0
     except BaseException:
@@ -85,6 +86,7 @@ class DeferredSeals:
         self.workers = int(os.getenv("HISPARSE_ASYNC_SEAL_WORKERS", "1"))
         self.batch = int(os.getenv("HISPARSE_SEAL_BATCH", "1"))
         self.balance = os.getenv("HISPARSE_SEAL_BALANCE", "0") == "1"
+        self.ready_drain = os.getenv("HISPARSE_SEAL_READY_DRAIN", "0") == "1"
         self.max_bytes = int(os.getenv("HISPARSE_SEAL_MAX_BYTES", "0"))
         if self.max_bytes < 0:
             raise ValueError("expected a nonnegative seal byte budget")
@@ -98,7 +100,7 @@ class DeferredSeals:
             raise ValueError("expected 1 to 256 pages per seal batch")
         self.jobs = deque()
         self.executor = None
-        self.failure = None
+        self.failure = self._cause = None
         self.held = self.pending = 0
 
     def accepts(self, base):
@@ -107,10 +109,20 @@ class DeferredSeals:
         mode = base.transfer.rh2d_mode
         return mode == "staged" or (mode == "required" and self.allow_direct)
 
+    def _fail(self, exc, stage):
+        if self.failure is None:
+            import traceback
+
+            self.failure = f"{stage}: {type(exc).__name__}"
+            if hasattr(exc, "add_note"):
+                exc.add_note("".join(traceback.format_tb(exc.__traceback__)))
+            self._cause = exc.with_traceback(None)
+
     def _complete(self, job, reason="poll"):
         future, items, size = job
         tx = items[0][0].transfer
         start = perf_counter_ns() if tx.profile else 0
+        stage = "commit"
         try:
             while True:
                 try:
@@ -119,8 +131,9 @@ class DeferredSeals:
                 except BaseException as exc:
                     if future.done():
                         raise
-                    self.failure = self.failure or type(exc).__name__
+                    self._fail(exc, "wait")
             ready = perf_counter_ns() if tx.profile else 0
+            stage = "install"
             for ref, (_, _, install, _) in zip(refs, items, strict=True):
                 install(ref)
             if tx.profile:
@@ -137,8 +150,11 @@ class DeferredSeals:
                     c["seal_" + reason + "_pages"] += len(items)
                     c["seal_" + reason + "_wait_ns"] += ready - start
         except BaseException as exc:
-            if self.failure is None:
-                self.failure = type(exc).__name__
+            self._fail(exc, f"{stage} during {reason}, {len(items)} pages")
+            if tx.profile:
+                with tx._lock:
+                    tx._counts["seal_failed_groups"] += 1
+                    tx._counts[f"seal_{stage}_failures"] += 1
         finally:
             self.held -= size
             self.pending -= len(items)
@@ -146,7 +162,35 @@ class DeferredSeals:
                 with tx._lock:
                     tx._counts["seal_wait_ns"] += perf_counter_ns() - start
 
+    def _drain_ready(self):
+        if len(self.jobs) < 2:
+            return
+        pending = {job[0]: (index, job) for index, job in enumerate(self.jobs)}
+        self.jobs.clear()
+        try:
+            completed = as_completed(pending)
+            for index in range(len(pending)):
+                start = perf_counter_ns()
+                future = next(completed)
+                position, job = pending[future]
+                tx = job[1][0][0].transfer
+                if tx.profile:
+                    elapsed = perf_counter_ns() - start
+                    with tx._lock:
+                        tx._counts["seal_ready_drain_groups"] += position > index
+                        tx._counts["seal_ready_wait_ns"] += elapsed
+                        tx._counts["seal_wait_ns"] += elapsed
+                        tx._counts["seal_drain_wait_ns"] += elapsed
+                self._complete(job, "drain")
+                del pending[future]
+        except BaseException as exc:
+            self._fail(exc, "wait during ready drain")
+        finally:
+            self.jobs.extend(job for _, job in pending.values())
+
     def poll(self, *, drain=False, store=None):
+        if drain and self.ready_drain and self.workers > 1:
+            self._drain_ready()
         reason = "drain" if drain else "store" if store is not None else "poll"
         for _ in range(len(self.jobs)):
             job = self.jobs.popleft()
@@ -158,7 +202,7 @@ class DeferredSeals:
         if self.failure is not None:
             while self.jobs:
                 self._complete(self.jobs.popleft())
-            raise RuntimeError(f"private decode seal failed ({self.failure})")
+            raise RuntimeError(f"private decode seal failed ({self.failure})") from self._cause
 
     def submit(self, tail, op_id, install):
         self.submit_many([(tail, op_id, install)])
@@ -173,7 +217,7 @@ class DeferredSeals:
             while index < len(updates):
                 index += self._submit(updates, index)
         except BaseException as exc:
-            self.failure = self.failure or type(exc).__name__
+            self._fail(exc, "submit")
             while self.jobs:
                 self._complete(self.jobs.popleft())
             raise

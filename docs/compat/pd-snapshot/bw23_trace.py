@@ -181,12 +181,12 @@ def replay(store, index, work):
     return result, {k: v for k, v in counters.items() if k.startswith("read_index_")}
 
 
-def main():
+def main(argv=None, *, replay_fn=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trace", type=Path)
     p.add_argument("--config", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
-    args = p.parse_args()
+    args = p.parse_args(argv)
     work = read_trace(args.trace)
     batch, context = work[:2]
     cfg = json.loads(args.config.read_text())
@@ -232,7 +232,7 @@ def main():
                 for i, ref in enumerate(entry[1], 1 + rank * (context // 64 + 2)):
                     require(table.set(i, entry[0], ref, (1 << 64) - 1), "missing page")
             before = d.native_read_stats()
-            samples, sdk = replay(d, table, work)
+            samples, sdk = (replay_fn or replay)(d, table, work)
             native = delta(before, d.native_read_stats())
             require(
                 native["bytes"] == len(work[3]) * WIDTH

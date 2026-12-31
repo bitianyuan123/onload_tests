@@ -74,6 +74,25 @@ class PlanTests(unittest.TestCase):
         with patch.dict(os.environ, HISPARSE_CPU_PLANS="0"):
             self.assertIsNone(cpu_plan.library())
 
+    def test_direct_pinned_descriptor_bounds(self):
+        fn = cpu_plan.library().hisparse_direct_window
+        spans = np.asarray([[656, 0, 656], [0, 656, 656]], np.int64)
+        out = np.zeros_like(spans, dtype=np.uint64)
+        bits = np.zeros(1, np.uint64)
+
+        def pack(alias=65536):
+            bits.fill(0)
+            return fn(spans.ctypes.data, 2, 656, 1312, 1312, alias, bits.ctypes.data, out.ctypes.data)
+
+        self.assertEqual(pack(), 0)
+        np.testing.assert_array_equal(out, [[66192, 0, 656], [65536, 656, 656]])
+        self.assertLess(pack(2**64 - 8), 0)
+        for i, bad in enumerate((1312, 0, 655)):
+            saved = spans[1, i]
+            spans[1, i] = bad
+            self.assertLess(pack(), 0)
+            spans[1, i] = saved
+
     def test_registration(self):
         length = 512 * 1024
         mm = mmap.mmap(-1, length)

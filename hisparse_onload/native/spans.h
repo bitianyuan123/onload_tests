@@ -47,3 +47,7 @@ extern "C" int hisparse_pack_misses(const std::int32_t *source, const std::int32
 extern "C" int hisparse_mapped_pairs(const std::int32_t *pairs, std::size_t count, std::size_t slots,
                                     const std::int64_t *addresses, std::size_t pages, std::size_t width,
                                     std::uint64_t *seen, ByteSpan *out);
+
+extern "C" int hisparse_direct_window(const ByteSpan *input, std::size_t count, std::size_t width,
+                                      std::size_t payload, std::size_t bound, std::uint64_t alias,
+                                      std::uint64_t *seen, ByteSpan *out);

@@ -105,7 +105,7 @@ def _stripe(rows, chunk, width):
     np.take(source, order, axis=0, out=ordered[:blocks*width].reshape(source.shape))
     if tail:
         ordered[-tail:] = rows[-tail:]
-    return ordered, ((blocks + windows - 1)//windows) * width
+    return ordered, ((blocks + bool(tail) + windows - 1) // windows) * width
 
 
 def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, pending):
@@ -134,6 +134,13 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
             or any(not isinstance(t, RowIndex) or t._layout != layout or t._lock is not tx._lock
                    for t in indexes[0].values())):
         native = None
+    windows = (len(rows) + chunk - 1) // chunk
+    if native and windows < getattr(tx, "index_native_min", 1):
+        native = None
+        if clock:
+            with tx._lock:
+                tx._counts["read_row_small_pipeline"] += 1
+                tx._counts["read_row_small_windows"] += windows
     if native:
         tables = [{slot: t.sdk for slot, t in indexes[0].items()}]
         source, target = _layout(layout), _layout(dst)
@@ -146,8 +153,9 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
             if lease is not None:
                 tx._release_read(lease)
 
-    def fill():
-        while len(ready) < reserve and len(ready) + len(pending) < depth:
+    # The READ currently being consumed still owns its destination until the GPU fence.
+    def fill(consuming=0):
+        while len(ready) < reserve and len(ready) + len(pending) + consuming < depth:
             part = next(parts, None)
             if part is None:
                 break
@@ -157,6 +165,9 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
                 ready.append((part, ticket, True, stamp))
             else:
                 ready.append((part, tx.index_readers.submit(read, part, stamp), False, stamp))
+            if clock and consuming:
+                with tx._lock:
+                    tx._counts["read_row_early_refills"] += 1
 
     try:
         fill()
@@ -169,7 +180,7 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
             result = future.result()
             if direct:
                 lease, slots, tails = result, part, []
-                begin, end = lease.async_times_ns if lease is not None else (stamp, stamp)
+                begin, end = lease.async_times_ns if clock and lease is not None else (stamp, stamp)
                 delay, active = begin - stamp, end - begin
             else:
                 lease, slots, tails, delay, active = result
@@ -190,8 +201,15 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
                     tx.store.drain_indexed_rows()
                 if not submit(part):
                     return False
-            elif not submit(part, (lease, slots, tails, bounds, wait)):
-                raise RuntimeError("indexed read declined after acquisition")
+            else:
+                if depth > reserve and getattr(tx, "index_lookahead", 0):
+                    try:
+                        fill(consuming=1)
+                    except BaseException:
+                        tx._release_read(lease)
+                        raise
+                if not submit(part, (lease, slots, tails, bounds, wait)):
+                    raise RuntimeError("indexed read declined after acquisition")
             if len(ready) + len(pending) >= depth:
                 finish(pending.pop(0))
             fill()
@@ -227,6 +245,14 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
     if tx.profile:
         with tx._lock:
             tx._counts["read_row_stripe_ns"] += perf_counter_ns() - start
+    windows = (len(rows) + chunk - 1) // chunk
+    workers = getattr(tx, "index_workers", 0)
+    if (workers and windows >= getattr(tx, "index_native_min", 1)
+            and getattr(tx, "index_lookahead", 0) and tx.native_index):
+        # Bound outstanding READs plus GPU-held windows by the actual byte quota.
+        row_bytes = len(targets) * sum(s.length for s in layout.segments)
+        limit = tx.store.window_bytes // (chunk * row_bytes)
+        depth = max(depth, min(windows, workers + tx.index_lookahead, limit))
     pending = []
     issued = 0
 
@@ -292,6 +318,11 @@ def gather(tx, rows, targets, lookup, stream, layout, indexes=None):
             # Do not split a small batch just to populate every reader.
             usable = min(chunk, 10000 // (len(layout.segments) * len(targets)), tx.store.window_bytes // width)
             if usable and len(rows) <= usable:
+                if tx.profile:
+                    with tx._lock:
+                        tx._counts["read_row_single_windows"] += 1
+                if tx.native_index and getattr(tx, "ds_map_bytes", 0) and len(indexes) == len(targets):
+                    return _chunks(tx, np.asarray(rows), targets, lookup, stream, layout, indexes, usable, 1)
                 return _gather(tx, rows, targets, lookup, stream, layout, indexes)
             if usable:
                 depth = min(depth, (len(rows) + usable - 1) // usable)

@@ -10,6 +10,7 @@ from bw23_review import collect, digest, inspect_runtime, provenance
 from probe_pd import require
 
 LIMITS = dict(mean_us=0.95, wall_p99_us=1.05, cpu_total_ns=1.10)
+VARIANTS = ("write", "read", "local", "combined", "map", "purge", "receipt", "drain", "stream", "fusion")
 ROUND = ("r1", "r2", "r3", "hold")
 
 
@@ -31,6 +32,11 @@ def activation(doc):
             require(table["storage_bytes"] > 0 and table["chunks"] > 0, "missing page table")
             if cfg.get("DS_NATIVE_READ_COMPACT_CHUNKS") == "1":
                 require(table["compact_chunks"] and table["two_run_chunks"] > 0, "compaction not active")
+            if cfg.get("DS_NATIVE_READ_CLIENT_RANGES") == "1":
+                require(table.get("client_ranges"), "missing Client interval support")
+            if cfg.get("DS_NATIVE_READ_SPARSE_TAIL") == "1":
+                require(table["sparse_tail"] and 0 <= table["tail_chunks"] <= table["chunks"]
+                        and table["tail_entries"] >= table["tail_chunks"], "sparse index not available")
     require(n == counts.get("read_index_async_retired", 0), "lease not retired")
     require(
         sum(info["drain_stages"].values()) == doc["drain_ns"]
@@ -52,6 +58,11 @@ def activation(doc):
         "unexpected read control or fallback",
     )
     gaps = []
+    if (cfg.get("DS_NATIVE_READ_SPARSE_TAIL") == "1" and c["mode"] == "remote"
+            and c.get("context") == 16384 and c["batch"] >= 64):
+        after = info["index_after"]
+        if after.get("dense_chunks") or not after.get("tail_chunks"):
+            gaps.append("tail compression inactive after seal")
     if ds and c["batch"] >= 16 and int(cfg.get("DS_NATIVE_SEAL_WRITERS", 0)) > 1:
         if not counts.get("seal_native_keys") or not counts.get("seal_native_batches"):
             gaps.append("no native writes")
@@ -61,15 +72,36 @@ def activation(doc):
         if not active.get("shm_rows") or active["shm_rows"] != active.get("local_direct_rows", 0):
             gaps.append("unproven direct pinned descriptors")
     if int(cfg.get("DS_NATIVE_READ_ASYNC_THREADS", 0)) and c["mode"] in ("remote", "mixed"):
-        if not n or tx.get("read_row_prefetch_native") != n or n != tx.get("read_row_prefetch_calls"):
+        small = tx.get("read_row_small_windows", 0)
+        single = tx.get("read_row_single_windows", 0)
+        require(not small or (int(cfg.get("HISPARSE_INDEX_NATIVE_MIN_WINDOWS", 1)) > 1 and
+                              0 < tx.get("read_row_small_pipeline", 0) <= small), "invalid short pipeline")
+        require(not single or cfg.get("HISPARSE_INDEX_ADAPTIVE") == "1", "unexpected single window")
+        if (not (n or single or small) or tx.get("read_row_prefetch_native", 0) != n
+                or n + small != tx.get("read_row_prefetch_calls", 0)):
             gaps.append("inactive or partial native pipeline")
-        if not counts.get("read_index_async_owner") == n:
+        if not counts.get("read_index_async_owner", 0) == n:
             gaps.append("not retired by originating reader")
     if int(cfg.get("DS_NATIVE_READ_RING_PULL", 0)) and c["mode"] in ("remote", "mixed"):
         if not native.get("sq_ring_pulls"):
             gaps.append("no extra SQ work pulled")
+    if cfg.get("HISPARSE_DS_MAP_DIRECT") == "1" and c["mode"] in ("remote", "mixed"):
+        if not tx.get("read_ds_map_direct_batches"):
+            gaps.append("no direct registered window")
+    if cfg.get("HISPARSE_DECODE_DATA_RECEIPT") == "1" and ds and c["batch"] >= 16:
+        if counts.get("write_data_receipts") != c["batch"] * 2 or counts.get("write_receipt_set_keys"):
+            gaps.append("data-only confirmation unproven")
+    require(not any(info.get(k, {}).get("seal_failed_groups") for k in ("local_tx", "remote_tx")),
+            "failed seal group")
     return dict(
         inactive=gaps,
+        pipeline={k: v for k, v in tx.items() if k.startswith(("read_row_small", "read_row_single",
+                  "read_row_early", "read_row_prefetch", "read_ds_map_direct", "read_ds_map_fallback"))},
+        transport={k: v for k, v in native.items() if k.startswith(("issuer_team", "sq_ring", "peak_",
+                   "credit_", "physical_index")) or k in ("wrs", "bytes", "completed", "posts", "bind_rpc_calls")},
+        confirmation={k: v for k, v in counts.items() if k.startswith(("write_decode_batch", "write_data_receipt",
+                      "write_intent_set", "write_receipt_set", "seal_native_"))},
+        ready_drains=sum(info.get(k, {}).get("seal_ready_drain_groups", 0) for k in ("local_tx", "remote_tx")),
         jobs=n,
         index_before=info.get("index_before"),
         index_after=info.get("index_after"),
@@ -96,6 +128,16 @@ def summarize(doc):
     return dict(
         **row,
         last_step_plus_drain_ns=doc["samples"][-1]["wall_ns"] + row["drain_ns"],
+        **{k: doc["info"].get("native", {}).get(k, 0)
+           for k in ("wrs", "posts", "completed", "binds", "refreshes", "bind_rpc_calls",
+                     "read_rpc_calls", "rpc_calls", "trim_rpc_calls", "drop_rpc_calls")},
+        acquire_total_ns=sum(x.get("acquire_ns", 0) for x in doc["samples"]),
+        onload_total_ns=sum(x["onload_ns"] for x in doc["samples"]),
+        write_total_ns=sum(x["write_ns"] for x in doc["samples"]),
+        admission_ns=sum(doc["info"].get(k + "_admit_ns", 0) for k in ("local", "remote")),
+        outliers=[{k: v for k, v in x.items() if k in ("step", "wall_ns", "process_cpu_ns",
+                  "cpu_ns", "gpu_span_ns", "gpu_write_ns", "onload_ns", "write_ns", "acquire_ns", "read_row_gather_ns", "route_ns")}
+                  for x in sorted(doc["samples"], key=lambda x: -x["wall_ns"])[:6]],
         seal_step_ns=[doc["samples"][i]["wall_ns"] for i in (63, 127)],
         cpu_total_ns=cpu,
         replay_cpu_ns=replay_cpu,
@@ -114,7 +156,8 @@ def summarize(doc):
 
 
 def round_report(out, group, index, variant, label):
-    seed = 3037 if label == "hold" else 2027
+    require(label in (*ROUND, "extra"), "unknown Runtime round")
+    seed = {"hold": 3037, "extra": 4109}.get(label, 2027)
     paths = [out / label / str(i) for i in range(4)]
     collect(paths, True)
     order = "BAAB" if label == "r2" else "ABBA"
@@ -128,9 +171,17 @@ def round_report(out, group, index, variant, label):
         c = dict(vars(expected[index]), local_mib=doc["budget"]["local_mib"])
         require(doc["group"] == group and doc["case"] == c, "unexpected workload, verification or seed")
         cfg = doc["settings"]
-        write, local, read = (
-            kind == "B" and variant in (item, "combined") for item in ("write", "local", "read")
-        )
+        require(variant in VARIANTS, "unsupported variant")
+        write = kind == "B" and variant in ("write", "combined")
+        local = kind == "B" and variant in ("local", "combined")
+        read = kind == "B" and variant in ("read", "combined", "stream", "fusion")
+        for name, flag in (("receipt", "HISPARSE_DECODE_DATA_RECEIPT"),
+                           ("drain", "HISPARSE_SEAL_READY_DRAIN"), ("map", "HISPARSE_DS_MAP_DIRECT")):
+            if kind != "B" or variant != "fusion":
+                require(int(cfg.get(flag, 0)) == int(kind == "B" and variant == name),
+                        "unexpected " + flag)
+        if variant == "purge":
+            require((int(cfg["DS_NATIVE_READ_PURGE_BATCH"]) > 1) == (kind == "B"), "purge order")
         require(
             (int(cfg["DS_NATIVE_SEAL_WRITERS"]) > 0) == write
             and int(cfg["HISPARSE_RESIDENT_DIRECT"]) == int(local)
@@ -139,10 +190,18 @@ def round_report(out, group, index, variant, label):
         )
         result = summarize(doc)
         require(ids.setdefault(kind, result["policy"]) == result["policy"], "arm drift")
+        if kind == "B":
+            ev = result["evidence"]
+            if variant == "drain" and not ev["ready_drains"]:
+                ev["inactive"].append("no ready seal groups drained")
+            if variant == "purge" and not ev["purge"]:
+                ev["inactive"].append("no purge observed")
+            if variant == "stream" and not ev["jobs"]:
+                ev["inactive"].append("no native READ jobs in target")
         rows.append(result)
     require(ids["A"] != ids["B"], "identical profiles")
     require(variant != "local" or rows[0]["mode"] == "local", "wrong local experiment")
-    require(variant != "read" or rows[0]["mode"] in ("remote", "mixed"), "wrong read experiment")
+    require(variant not in ("stream", "fusion", "map", "purge", "read") or rows[0]["mode"] in ("remote", "mixed"), "wrong read experiment")
     require(rows[0]["mode"] in ("local", "remote", "mixed"), "no DS work in either arm")
     a, b, c, d = rows if order == "ABBA" else [rows[i] for i in (1, 0, 3, 2)]
     ratios = {
@@ -230,9 +289,9 @@ if __name__ == "__main__":
         q.add_argument("root", type=Path)
         q.add_argument("group")
         q.add_argument("id", type=int)
-        q.add_argument("variant", choices=["write", "read", "local", "combined"])
+        q.add_argument("variant", choices=VARIANTS)
         if name == "pair":
-            q.add_argument("round", choices=ROUND)
+            q.add_argument("round", choices=(*ROUND, "extra"))
     a = p.parse_args()
     if a.cmd == "matrix":
         output = matrix(a.root, a.groups)

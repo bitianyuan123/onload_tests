@@ -7,11 +7,12 @@ action=${1:?plan, run, audit}
 out=${2:?new experiment path}
 shape=${3:?focus or boundary or pressure or mixed}
 index=${4:?zero-based id}
-arm=${5:?local, write, read or combined}
-round=${6:?r1, r2, r3 or hold}
+arm=${5:?Runtime variant}
+round=${6:?r1, r2, r3, hold or extra}
 case "$round" in
     r1|r3) order=(bw23 "$arm" "$arm" bw23); seed=2027 ;;
     r2) order=("$arm" bw23 bw23 "$arm"); seed=2027 ;;
+    extra) order=(bw23 "$arm" "$arm" bw23); seed=4109 ;;
     hold) order=(bw23 "$arm" "$arm" bw23); seed=3037 ;;
     *) exit 2 ;;
 esac

@@ -610,6 +610,7 @@ def main():
                                                     str(settings["COMPACT_CHUNKS"])))
         settings["OVERLAP_PUBLISH"] = int(os.getenv("DS_NATIVE_READ_OVERLAP_PUBLISH", "0"))
         settings["POLL_STATS"] = int(os.getenv("DS_URMA_POLL_STATS","0"))
+        settings["CLIENT_RANGES"] = int(os.getenv("DS_NATIVE_READ_CLIENT_RANGES","1"))
         settings["PIPELINE_TEAMS"] = int(os.getenv("DS_NATIVE_READ_PIPELINE_TEAMS","1"))
         settings["PAIR_SNAPSHOT"] = int(os.getenv("DS_NATIVE_READ_PAIR_SNAPSHOT","0"))
         settings["FUSED_ACQUIRE"] = int(os.getenv("DS_NATIVE_READ_FUSED_ACQUIRE","0"))
@@ -617,7 +618,8 @@ def main():
         settings["SINGLE_DIRECT"] = int(os.getenv("BW24_SINGLE_DIRECT", "1"))
         settings["OWNER_RETIRE"] = int(os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1"))
         settings["REFILL"] = int(os.getenv("BW25_REFILL", "0"))
-        for key in ("RETIRE_DEPTH", "LANE_STATS", "LANE_BALANCE", "RING_PULL", "PURGE_BATCH"):
+        for key in ("RETIRE_DEPTH", "LANE_STATS", "LANE_BALANCE", "RING_PULL", "PURGE_BATCH",
+                    "SPARSE_TAIL", "TEAM_HANDSHAKE", "LANE_SPIN_US"):
             settings[key] = int(os.getenv("DS_NATIVE_READ_" + key, "0"))
         require(settings["REFILL"] in (0, 1) and (not settings["REFILL"] or
                 (settings["ASYNC_THREADS"] and cfg["window_bytes"] >= WIDTH * max(s.rows for s in shapes))),

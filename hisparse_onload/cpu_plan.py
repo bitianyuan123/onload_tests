@@ -34,6 +34,8 @@ def _configure(lib):
     lib.hisparse_route_rows.argtypes = [p, s, s, s, s, s, s, p, p, p, p, ct.POINTER(_Routes)]
     lib.hisparse_uniform_window.argtypes = [p, s, s, s, s, s, s, p, p, p]
     lib.hisparse_window_alias.argtypes = [p, s, p, s, s]
+    if hasattr(lib, "hisparse_direct_window"):
+        lib.hisparse_direct_window.argtypes = [p, s, s, s, s, ct.c_uint64, p, p]
     if hasattr(lib, "hisparse_mapped_pairs"):
         lib.hisparse_mapped_pairs.argtypes = [p, s, s, p, s, s, p, p]
     if hasattr(lib, "hisparse_pack_misses"):

@@ -1,5 +1,6 @@
 """One real vLLM sparse MLA index group. The workload supplies logical top-k only."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from time import perf_counter_ns, process_time_ns, thread_time_ns
@@ -66,6 +67,45 @@ class _DecodeBatch:
     max_query_len: int = 1
 
 
+@contextmanager
+def capacity_host_pool(size, allocator, info, checkpoint=None):
+    if not size:
+        yield None
+        return
+    import torch
+
+    if checkpoint:
+        checkpoint("before_allocate")
+    begin = perf_counter_ns()
+    if allocator == "vllm":
+        from vllm.v1.hisparse.runtime import allocate_pinned_host_pool, release_pinned_state
+
+        view, registered = allocate_pinned_host_pool(size)
+    elif allocator == "torch":
+        view = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+        registered = None
+    else:
+        raise ValueError("unknown pinned allocator")
+    try:
+        info["allocation"] = {
+            "allocator": allocator,
+            "bytes": view.nbytes,
+            "registered_bytes": registered.nbytes if registered is not None else None,
+            "allocate_ns": perf_counter_ns() - begin,
+        }
+        if checkpoint:
+            checkpoint("after_allocate")
+        yield view.view(torch.uint8), registered
+    finally:
+        if registered is not None:
+            pinned = [registered]
+            begin = perf_counter_ns()
+            release_pinned_state(pinned)
+            info["allocation"]["release_ns"] = perf_counter_ns() - begin
+            if pinned:
+                raise RuntimeError("registered host pool not released")
+
+
 class Runtime:
     """Inject an admitted SourceLayer or use the unmodified pinned/HBM path."""
 
@@ -83,6 +123,7 @@ class Runtime:
         device="cuda:0",
         source=None,
         rank_start=0,
+        host_pool=None,
         verify_rows=0,
     ):
         stride = _shape(mode, batch, context, topk, hot_rows, steps, row_bytes, page_rows, verify_rows)
@@ -133,13 +174,19 @@ class Runtime:
         self.cache = slab.view(-1, row_bytes)
         rt.external_source = source
         host_pages = 1 if hbm else num_pages
-        if source is None:
+        registered = None
+        if host_pool is not None:
+            if mode != "pinned":
+                raise ValueError("a supplied host pool is only valid for pinned mode")
+            backing, registered = host_pool
+            host = backing.view(host_pages, page_rows, row_bytes)
+        elif source is None:
             host = torch.empty(
                 (host_pages, page_rows, row_bytes), dtype=torch.uint8, device="cpu", pin_memory=True
             )
         else:
             host = torch.empty((host_pages, page_rows, row_bytes), dtype=torch.uint8, device="meta")
-        rt.bind_host_cache(host)
+        rt.bind_host_cache(host, registered_host_pool=registered)
         self.host = rt.host_cache
         self.host_base = (1 + np.arange(batch, dtype=np.int64) * stride) * page_rows
         table = torch.arange(1, num_pages, dtype=torch.int32, device=device).view(batch, stride)
@@ -301,7 +348,9 @@ class Runtime:
                 counters = layer.public.stats()
                 if self.detail:
                     for k, v in counters.items():
-                        if k != "write_tail_batch_rows" and k.startswith(("seal_", "write_tail_", "read_row_prefetch_")):
+                        if k != "write_tail_batch_rows" and k.startswith(("seal_", "write_tail_", "read_row_prefetch_",
+                                "read_row_small_", "read_row_single_", "read_row_early_", "read_ds_map_direct_",
+                                "read_ds_map_fallback_", "read_row_decline_")):
                             values[k] = values.get(k, 0) + v
                     store = layer.public.store
                     scope = "far_" if store.native_read_mode != "off" else "here_"

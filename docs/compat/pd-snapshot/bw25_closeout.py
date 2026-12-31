@@ -107,7 +107,7 @@ def check_site(args):
 
         def pair():
             cfg = json.loads((args.root / "pair.json").read_text())
-            require(cfg["variant"] in ("write", "read", "local", "combined"), "unsupported variant")
+            require(cfg["variant"] in runtime.VARIANTS, "unsupported variant")
             rows = [
                 runtime.round_report(args.root / "pair", cfg["group"], cfg["index"], cfg["variant"], k)
                 for k in runtime.ROUND

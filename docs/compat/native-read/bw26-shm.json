@@ -1,0 +1,1300 @@
+{
+  "scope": "x86 development VM, SHM only, CPU timers, no worker or accelerator",
+  "shape_order": "ABBA, steady steps 1..127, real client table and logical inputs",
+  "runs": {
+    "ds-b089": {
+      "shapes": [
+        {
+          "status": "diagnostic",
+          "origin": "logical",
+          "transport": "SHM",
+          "order": "ABBA",
+          "pattern": "scatter",
+          "batch": 4,
+          "rows": 524288,
+          "bytes": 343932928,
+          "windows": 128,
+          "steps": 128,
+          "windows_over_256": 128,
+          "first_max_ranges_per_extent": 266,
+          "max_ranges_per_extent": 278,
+          "differing_steps": 0,
+          "runtime_sha": null,
+          "digest": "be1b8f2829dedcf632ba91182d23fb926880836d64450721ade3f70b1b5fc2b4",
+          "ratios": {
+            "mean_us": 0.7974470039049364,
+            "p99_us": 0.6817860130269744,
+            "cpu_ns_per_row": 0.7976782724311098
+          },
+          "runs": [
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 734.125,
+                "p99_us": null,
+                "GBps": 3.66010693001873,
+                "cpu_ns_per_row": 178.95458984375,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "steady": {
+                "mean_us": 798.6006771653543,
+                "p99_us": 1019.308,
+                "GBps": 3.364605211126872,
+                "cpu_ns_per_row": 194.90837806040847,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 753.283,
+                "p99_us": null,
+                "GBps": 3.5670206283694177,
+                "cpu_ns_per_row": 183.24169921875,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "steady": {
+                "mean_us": 614.6574330708662,
+                "p99_us": 715.044,
+                "GBps": 4.371501677895122,
+                "cpu_ns_per_row": 150.0876906988189,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 737.122,
+                "p99_us": null,
+                "GBps": 3.6452256207249274,
+                "cpu_ns_per_row": 179.579345703125,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "steady": {
+                "mean_us": 623.0454094488189,
+                "p99_us": 676.327,
+                "GBps": 4.312648739964316,
+                "cpu_ns_per_row": 152.16642701156496,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 756.482,
+                "p99_us": null,
+                "GBps": 3.55193646378896,
+                "cpu_ns_per_row": 184.420654296875,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "steady": {
+                "mean_us": 754.9997795275591,
+                "p99_us": 1021.53,
+                "GBps": 3.5589096485317846,
+                "cpu_ns_per_row": 184.37391962967519,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            }
+          ]
+        },
+        {
+          "status": "diagnostic",
+          "origin": "logical",
+          "transport": "SHM",
+          "order": "ABBA",
+          "pattern": "reuse90",
+          "batch": 64,
+          "rows": 894592,
+          "bytes": 586852352,
+          "windows": 270,
+          "steps": 128,
+          "windows_over_256": 0,
+          "first_max_ranges_per_extent": 29,
+          "max_ranges_per_extent": 30,
+          "differing_steps": 0,
+          "runtime_sha": null,
+          "digest": "cc4e4544f3178cd45b57d0308d51e31237bf0c1b72840a71256478a1a20f7649",
+          "ratios": {
+            "mean_us": 0.7742127350630579,
+            "p99_us": 0.7226312000229558,
+            "cpu_ns_per_row": 0.8431883706672867
+          },
+          "runs": [
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 13470.846,
+                "p99_us": null,
+                "GBps": 3.1914562752777367,
+                "cpu_ns_per_row": 371.50335693359375,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "steady": {
+                "mean_us": 1946.9248897637794,
+                "p99_us": 2798.907,
+                "GBps": 2.199554806924051,
+                "cpu_ns_per_row": 370.3063520437703,
+                "peak_jobs": 2,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 13578.496,
+                "p99_us": null,
+                "GBps": 3.166154484266888,
+                "cpu_ns_per_row": 337.26788330078125,
+                "peak_jobs": 3,
+                "executors": [
+                  "native"
+                ]
+              },
+              "steady": {
+                "mean_us": 1427.4729763779528,
+                "p99_us": 2367.309,
+                "GBps": 2.999964322173028,
+                "cpu_ns_per_row": 316.3293927068859,
+                "peak_jobs": 2,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 9136.067,
+                "p99_us": null,
+                "GBps": 4.705702793116557,
+                "cpu_ns_per_row": 289.13636779785156,
+                "peak_jobs": 3,
+                "executors": [
+                  "native"
+                ]
+              },
+              "steady": {
+                "mean_us": 1024.4209212598425,
+                "p99_us": 1280.992,
+                "GBps": 4.180281670481215,
+                "cpu_ns_per_row": 283.0241672456384,
+                "peak_jobs": 2,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 11562.176,
+                "p99_us": null,
+                "GBps": 3.7182980089560997,
+                "cpu_ns_per_row": 340.69093322753906,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "steady": {
+                "mean_us": 1256.6007637795276,
+                "p99_us": 2136.893,
+                "GBps": 3.4078986130167177,
+                "cpu_ns_per_row": 340.1161586189594,
+                "peak_jobs": 2,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            }
+          ]
+        },
+        {
+          "status": "diagnostic",
+          "origin": "logical",
+          "transport": "SHM",
+          "order": "ABBA",
+          "pattern": "scatter",
+          "batch": 64,
+          "rows": 8388608,
+          "bytes": 5502926848,
+          "windows": 2048,
+          "steps": 128,
+          "windows_over_256": 0,
+          "first_max_ranges_per_extent": 29,
+          "max_ranges_per_extent": 30,
+          "differing_steps": 0,
+          "runtime_sha": null,
+          "digest": "eebb1d2bb5ad76b78dd907e0e9d1109774e05e794eb30c3ecc5cdfd275158d25",
+          "ratios": {
+            "mean_us": 0.8737313529662494,
+            "p99_us": 0.8952603203735001,
+            "cpu_ns_per_row": 0.8916649441599978
+          },
+          "runs": [
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 11361.492,
+                "p99_us": null,
+                "GBps": 3.783976259456064,
+                "cpu_ns_per_row": 355.5915222167969,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "steady": {
+                "mean_us": 9978.491637795276,
+                "p99_us": 14115.743,
+                "GBps": 4.308428323691906,
+                "cpu_ns_per_row": 314.9416521928442,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 9644.41,
+                "p99_us": null,
+                "GBps": 4.457671957123349,
+                "cpu_ns_per_row": 314.4921875,
+                "peak_jobs": 3,
+                "executors": [
+                  "native"
+                ]
+              },
+              "steady": {
+                "mean_us": 8693.132165354331,
+                "p99_us": 12887.817,
+                "GBps": 4.9454690417959,
+                "cpu_ns_per_row": 278.4696374127245,
+                "peak_jobs": 4,
+                "executors": [
+                  "native"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 10231.804,
+                "p99_us": null,
+                "GBps": 4.201763051755096,
+                "cpu_ns_per_row": 310.79046630859375,
+                "peak_jobs": 4,
+                "executors": [
+                  "native"
+                ]
+              },
+              "steady": {
+                "mean_us": 9018.803346456694,
+                "p99_us": 13992.215,
+                "GBps": 4.766886952567886,
+                "cpu_ns_per_row": 285.4899511862927,
+                "peak_jobs": 4,
+                "executors": [
+                  "native"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 11716.576,
+                "p99_us": null,
+                "GBps": 3.6692986073747145,
+                "cpu_ns_per_row": 353.3540344238281,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "steady": {
+                "mean_us": 10292.198283464568,
+                "p99_us": 15945.354,
+                "GBps": 4.1771072433641585,
+                "cpu_ns_per_row": 317.51604407603344,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            }
+          ]
+        }
+      ],
+      "windows": {
+        "cases": [
+          {
+            "rows": 102,
+            "windows": 1,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 128,
+            "verified_bytes": 8564736,
+            "p50_us": 192.6005
+          },
+          {
+            "rows": 408,
+            "windows": 1,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 128,
+            "verified_bytes": 34258944,
+            "p50_us": 258.82
+          },
+          {
+            "rows": 4095,
+            "windows": 1,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 128,
+            "verified_bytes": 343848960,
+            "p50_us": 1231.667
+          },
+          {
+            "rows": 4096,
+            "windows": 1,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 128,
+            "verified_bytes": 343932928,
+            "p50_us": 1239.233
+          },
+          {
+            "rows": 4097,
+            "windows": 2,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 256,
+            "verified_bytes": 344016896,
+            "p50_us": 1202.494
+          },
+          {
+            "rows": 6528,
+            "windows": 2,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 256,
+            "verified_bytes": 548143104,
+            "p50_us": 1845.595
+          },
+          {
+            "rows": 32768,
+            "windows": 8,
+            "steps": 128,
+            "lookahead": 0,
+            "early_refill": 0,
+            "peak_held": 3,
+            "native": 1024,
+            "direct": 0,
+            "verified_bytes": 2751463424,
+            "p50_us": 7795.0095
+          },
+          {
+            "rows": 32768,
+            "windows": 8,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 512,
+            "peak_held": 5,
+            "native": 1024,
+            "direct": 833,
+            "verified_bytes": 2751463424,
+            "p50_us": 7788.8005
+          },
+          {
+            "rows": 32768,
+            "windows": 8,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 512,
+            "peak_held": 5,
+            "native": 1024,
+            "direct": 822,
+            "verified_bytes": 2751463424,
+            "p50_us": 7575.395
+          },
+          {
+            "rows": 32768,
+            "windows": 8,
+            "steps": 128,
+            "lookahead": 0,
+            "early_refill": 0,
+            "peak_held": 3,
+            "native": 1024,
+            "direct": 0,
+            "verified_bytes": 2751463424,
+            "p50_us": 7865.108
+          }
+        ],
+        "lane": {
+          "read_index_lane_high_watermark": 2,
+          "read_index_lane_backpressure": 0,
+          "read_index_lane_retire_queue_ns": 568126055,
+          "read_index_lane_wakes": 7688,
+          "read_index_lane_spin_hits": 2,
+          "read_index_lane_spins": 7691,
+          "read_index_lane_queue_ns": 1163020976,
+          "read_index_lane_retire_jobs": 4096,
+          "read_index_lane_jobs": 8192
+        }
+      },
+      "index": [
+        {
+          "sparse_tail": 0,
+          "dense_chunks": 62,
+          "tail_chunks": 0,
+          "tail_entries": 0,
+          "storage_bytes": 155936,
+          "initial": 28864,
+          "verified": 343932928,
+          "p50_us": 872.2665
+        },
+        {
+          "sparse_tail": 1,
+          "dense_chunks": 0,
+          "tail_chunks": 62,
+          "tail_entries": 124,
+          "storage_bytes": 32928,
+          "initial": 28864,
+          "verified": 343932928,
+          "p50_us": 868.9855
+        },
+        {
+          "sparse_tail": 1,
+          "dense_chunks": 0,
+          "tail_chunks": 62,
+          "tail_entries": 124,
+          "storage_bytes": 32928,
+          "initial": 28864,
+          "verified": 343932928,
+          "p50_us": 865.9265
+        },
+        {
+          "sparse_tail": 0,
+          "dense_chunks": 62,
+          "tail_chunks": 0,
+          "tail_entries": 0,
+          "storage_bytes": 155936,
+          "initial": 28864,
+          "verified": 343932928,
+          "p50_us": 899.43
+        }
+      ],
+      "seal": {
+        "backend": "anonymous_shm_nx",
+        "batch": 256,
+        "steps": 128,
+        "samples": [
+          {
+            "data_receipt": false,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 240528785,
+            "drain_ns": 662926
+          },
+          {
+            "data_receipt": true,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21699474,
+            "writes": 1024,
+            "mirror_ns": 188422941,
+            "drain_ns": 962008
+          },
+          {
+            "data_receipt": true,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21699474,
+            "writes": 1024,
+            "mirror_ns": 182880299,
+            "drain_ns": 670356
+          },
+          {
+            "data_receipt": false,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 183483049,
+            "drain_ns": 706806
+          }
+        ]
+      }
+    },
+    "ds-mainline": {
+      "shapes": [
+        {
+          "status": "diagnostic",
+          "origin": "logical",
+          "transport": "SHM",
+          "order": "ABBA",
+          "pattern": "scatter",
+          "batch": 4,
+          "rows": 524288,
+          "bytes": 343932928,
+          "windows": 128,
+          "steps": 128,
+          "windows_over_256": 128,
+          "first_max_ranges_per_extent": 266,
+          "max_ranges_per_extent": 278,
+          "differing_steps": 0,
+          "runtime_sha": null,
+          "digest": "be1b8f2829dedcf632ba91182d23fb926880836d64450721ade3f70b1b5fc2b4",
+          "ratios": {
+            "mean_us": 0.9899884287132872,
+            "p99_us": 0.9742346028897682,
+            "cpu_ns_per_row": 0.9901346691882755
+          },
+          "runs": [
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 724.894,
+                "p99_us": null,
+                "GBps": 3.7067157405082676,
+                "cpu_ns_per_row": 176.478759765625,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "steady": {
+                "mean_us": 600.8852283464566,
+                "p99_us": 846.263,
+                "GBps": 4.4716958800836935,
+                "cpu_ns_per_row": 146.66891263225887,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 708.453,
+                "p99_us": null,
+                "GBps": 3.792737132879669,
+                "cpu_ns_per_row": 172.52392578125,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "steady": {
+                "mean_us": 594.9374645669292,
+                "p99_us": 785.914,
+                "GBps": 4.516400731219577,
+                "cpu_ns_per_row": 145.25763948695865,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 731.184,
+                "p99_us": null,
+                "GBps": 3.67482877087026,
+                "cpu_ns_per_row": 177.789794921875,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "steady": {
+                "mean_us": 602.0765433070866,
+                "p99_us": 849.631,
+                "GBps": 4.462847838650175,
+                "cpu_ns_per_row": 147.00623615895668,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 724.554,
+                "p99_us": null,
+                "GBps": 3.708455132398689,
+                "cpu_ns_per_row": 176.371337890625,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "steady": {
+                "mean_us": 608.2348031496064,
+                "p99_us": 833.15,
+                "GBps": 4.41766236671447,
+                "cpu_ns_per_row": 148.50742225947343,
+                "peak_jobs": 1,
+                "executors": [
+                  "direct"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            }
+          ]
+        },
+        {
+          "status": "diagnostic",
+          "origin": "logical",
+          "transport": "SHM",
+          "order": "ABBA",
+          "pattern": "reuse90",
+          "batch": 64,
+          "rows": 894592,
+          "bytes": 586852352,
+          "windows": 270,
+          "steps": 128,
+          "windows_over_256": 0,
+          "first_max_ranges_per_extent": 29,
+          "max_ranges_per_extent": 30,
+          "differing_steps": 0,
+          "runtime_sha": null,
+          "digest": "cc4e4544f3178cd45b57d0308d51e31237bf0c1b72840a71256478a1a20f7649",
+          "ratios": {
+            "mean_us": 0.9057482843753599,
+            "p99_us": 1.0009291014387514,
+            "cpu_ns_per_row": 0.9112647921957036
+          },
+          "runs": [
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 11585.178,
+                "p99_us": null,
+                "GBps": 3.710915447306895,
+                "cpu_ns_per_row": 341.5204315185547,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "steady": {
+                "mean_us": 1055.435220472441,
+                "p99_us": 1342.25,
+                "GBps": 4.057442765727581,
+                "cpu_ns_per_row": 290.3768973386599,
+                "peak_jobs": 2,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 11683.207,
+                "p99_us": null,
+                "GBps": 3.6797786772073797,
+                "cpu_ns_per_row": 318.5357360839844,
+                "peak_jobs": 4,
+                "executors": [
+                  "native"
+                ]
+              },
+              "steady": {
+                "mean_us": 998.2228110236221,
+                "p99_us": 1673.574,
+                "GBps": 4.289992126716348,
+                "cpu_ns_per_row": 276.01516544117646,
+                "peak_jobs": 2,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 9168.864,
+                "p99_us": null,
+                "GBps": 4.688870507840448,
+                "cpu_ns_per_row": 289.69683837890625,
+                "peak_jobs": 3,
+                "executors": [
+                  "native"
+                ]
+              },
+              "steady": {
+                "mean_us": 927.5407637795275,
+                "p99_us": 1028.898,
+                "GBps": 4.616905442031764,
+                "cpu_ns_per_row": 258.2874691215069,
+                "peak_jobs": 2,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 12731.692,
+                "p99_us": null,
+                "GBps": 3.3767401850437477,
+                "cpu_ns_per_row": 347.3826904296875,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "steady": {
+                "mean_us": 1071.4294803149608,
+                "p99_us": 1362.75,
+                "GBps": 3.996873409476415,
+                "cpu_ns_per_row": 296.2051260710977,
+                "peak_jobs": 2,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            }
+          ]
+        },
+        {
+          "status": "diagnostic",
+          "origin": "logical",
+          "transport": "SHM",
+          "order": "ABBA",
+          "pattern": "scatter",
+          "batch": 64,
+          "rows": 8388608,
+          "bytes": 5502926848,
+          "windows": 2048,
+          "steps": 128,
+          "windows_over_256": 0,
+          "first_max_ranges_per_extent": 29,
+          "max_ranges_per_extent": 30,
+          "differing_steps": 0,
+          "runtime_sha": null,
+          "digest": "eebb1d2bb5ad76b78dd907e0e9d1109774e05e794eb30c3ecc5cdfd275158d25",
+          "ratios": {
+            "mean_us": 0.8912426532910743,
+            "p99_us": 0.9175399705871008,
+            "cpu_ns_per_row": 0.893563516449533
+          },
+          "runs": [
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 12016.766,
+                "p99_us": null,
+                "GBps": 3.5776361127444773,
+                "cpu_ns_per_row": 351.14031982421875,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "steady": {
+                "mean_us": 10086.913732283463,
+                "p99_us": 15368.185,
+                "GBps": 4.262117942220926,
+                "cpu_ns_per_row": 314.69213879202294,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 8960.455,
+                "p99_us": null,
+                "GBps": 4.797927783801158,
+                "cpu_ns_per_row": 307.3651123046875,
+                "peak_jobs": 3,
+                "executors": [
+                  "native"
+                ]
+              },
+              "steady": {
+                "mean_us": 8689.369385826772,
+                "p99_us": 13406.029,
+                "GBps": 4.947610590720613,
+                "cpu_ns_per_row": 276.13506383220044,
+                "peak_jobs": 4,
+                "executors": [
+                  "native"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "compact+wide+scope+shared+native+balance+defer+tail",
+              "cold": {
+                "mean_us": 9313.879,
+                "p99_us": null,
+                "GBps": 4.615865849234245,
+                "cpu_ns_per_row": 315.89495849609375,
+                "peak_jobs": 4,
+                "executors": [
+                  "native"
+                ]
+              },
+              "steady": {
+                "mean_us": 9084.018149606298,
+                "p99_us": 13523.133,
+                "GBps": 4.732665136943089,
+                "cpu_ns_per_row": 285.5701806977039,
+                "peak_jobs": 4,
+                "executors": [
+                  "native"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 4,
+                "threshold": 4,
+                "refill": false
+              }
+            },
+            {
+              "profile": "bw23",
+              "cold": {
+                "mean_us": 11304.42,
+                "p99_us": null,
+                "GBps": 3.8030802111032678,
+                "cpu_ns_per_row": 355.69224548339844,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "steady": {
+                "mean_us": 9862.831196850393,
+                "p99_us": 14046.266,
+                "GBps": 4.358952834327022,
+                "cpu_ns_per_row": 313.93406304787464,
+                "peak_jobs": 4,
+                "executors": [
+                  "python"
+                ]
+              },
+              "executor": {
+                "workers": 4,
+                "threads": 0,
+                "threshold": 1,
+                "refill": false
+              }
+            }
+          ]
+        }
+      ],
+      "windows": {
+        "cases": [
+          {
+            "rows": 102,
+            "windows": 1,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 128,
+            "verified_bytes": 8564736,
+            "p50_us": 197.1755
+          },
+          {
+            "rows": 408,
+            "windows": 1,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 128,
+            "verified_bytes": 34258944,
+            "p50_us": 263.3195
+          },
+          {
+            "rows": 4095,
+            "windows": 1,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 128,
+            "verified_bytes": 343848960,
+            "p50_us": 1254.9475
+          },
+          {
+            "rows": 4096,
+            "windows": 1,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 128,
+            "verified_bytes": 343932928,
+            "p50_us": 1218.809
+          },
+          {
+            "rows": 4097,
+            "windows": 2,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 256,
+            "verified_bytes": 344016896,
+            "p50_us": 1275.512
+          },
+          {
+            "rows": 6528,
+            "windows": 2,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 0,
+            "peak_held": 1,
+            "native": 0,
+            "direct": 256,
+            "verified_bytes": 548143104,
+            "p50_us": 1890.074
+          },
+          {
+            "rows": 32768,
+            "windows": 8,
+            "steps": 128,
+            "lookahead": 0,
+            "early_refill": 0,
+            "peak_held": 3,
+            "native": 1024,
+            "direct": 0,
+            "verified_bytes": 2751463424,
+            "p50_us": 7870.2025
+          },
+          {
+            "rows": 32768,
+            "windows": 8,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 512,
+            "peak_held": 5,
+            "native": 1024,
+            "direct": 829,
+            "verified_bytes": 2751463424,
+            "p50_us": 7619.2985
+          },
+          {
+            "rows": 32768,
+            "windows": 8,
+            "steps": 128,
+            "lookahead": 2,
+            "early_refill": 512,
+            "peak_held": 5,
+            "native": 1024,
+            "direct": 827,
+            "verified_bytes": 2751463424,
+            "p50_us": 7653.457
+          },
+          {
+            "rows": 32768,
+            "windows": 8,
+            "steps": 128,
+            "lookahead": 0,
+            "early_refill": 0,
+            "peak_held": 3,
+            "native": 1024,
+            "direct": 0,
+            "verified_bytes": 2751463424,
+            "p50_us": 7985.816
+          }
+        ],
+        "lane": {
+          "read_index_lane_high_watermark": 2,
+          "read_index_lane_backpressure": 0,
+          "read_index_lane_retire_queue_ns": 481124521,
+          "read_index_lane_wakes": 7748,
+          "read_index_lane_spin_hits": 0,
+          "read_index_lane_spins": 7748,
+          "read_index_lane_queue_ns": 1091340876,
+          "read_index_lane_retire_jobs": 4096,
+          "read_index_lane_jobs": 8192
+        }
+      },
+      "index": [
+        {
+          "sparse_tail": 0,
+          "dense_chunks": 62,
+          "tail_chunks": 0,
+          "tail_entries": 0,
+          "storage_bytes": 155936,
+          "initial": 28864,
+          "verified": 343932928,
+          "p50_us": 874.441
+        },
+        {
+          "sparse_tail": 1,
+          "dense_chunks": 0,
+          "tail_chunks": 62,
+          "tail_entries": 124,
+          "storage_bytes": 32928,
+          "initial": 28864,
+          "verified": 343932928,
+          "p50_us": 874.785
+        },
+        {
+          "sparse_tail": 1,
+          "dense_chunks": 0,
+          "tail_chunks": 62,
+          "tail_entries": 124,
+          "storage_bytes": 32928,
+          "initial": 28864,
+          "verified": 343932928,
+          "p50_us": 865.471
+        },
+        {
+          "sparse_tail": 0,
+          "dense_chunks": 62,
+          "tail_chunks": 0,
+          "tail_entries": 0,
+          "storage_bytes": 155936,
+          "initial": 28864,
+          "verified": 343932928,
+          "p50_us": 868.851
+        }
+      ],
+      "seal": {
+        "backend": "anonymous_shm_nx",
+        "batch": 256,
+        "steps": 128,
+        "samples": [
+          {
+            "data_receipt": false,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 242195585,
+            "drain_ns": 642797
+          },
+          {
+            "data_receipt": true,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21699474,
+            "writes": 1024,
+            "mirror_ns": 182114147,
+            "drain_ns": 652715
+          },
+          {
+            "data_receipt": true,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21699474,
+            "writes": 1024,
+            "mirror_ns": 185428654,
+            "drain_ns": 643566
+          },
+          {
+            "data_receipt": false,
+            "pages": 512,
+            "payload_bytes": 21495808,
+            "shm_used": 21903140,
+            "writes": 1536,
+            "mirror_ns": 184392053,
+            "drain_ns": 707424
+          }
+        ]
+      }
+    }
+  }
+}
