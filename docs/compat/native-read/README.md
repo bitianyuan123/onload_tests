@@ -1,5 +1,7 @@
 # NR 基线的版本、证据与复现方法
 
+**BW28**　[两站证据、瓶颈与优化](bw28-analysis.md) · [光站配对图](bw28-optical.svg) · [本地验证](bw28-local.json) · [双站接续任务](bw28-field.md) · [通知控制](../pd-snapshot/bw28-notify.md) · [同步栈采集](../pd-snapshot/bw28-sync.md)
+
 **BW27**　[批量读取的耗时和 CPU 分析](bw27-diagnosis.md) · [双站采样、反证实验与复验](bw27-field.md) · [本地验证数据](bw27-local.json)
 
 **BW26**　[设计与开发机验证](bw26-design.md) · [光站 indexed READ](bw26-optical.md) · [电站 Runtime](bw26-electric.md) · [共同准备](bw26-field.md) · [缺行回放](bw26-shape.md) · [真实容量限制](bw26-capacity.md) · [系统诊断](bw26-topdown.md)

@@ -9,7 +9,7 @@ from bw25_system import write
 PHASE = {"read": "onload", "local": "write", "pinned": "finish", "exit": "drain_seal"}
 
 TARGETS = {
-    "read": ("cpu", "cache", "threads", "stat", "ftrace", "sched", "bpf", "syscalls", "spe", "ummu"),
+    "read": ("cpu", "cache", "threads", "stat", "ftrace", "sched", "bpf", "syncstack", "syscalls", "spe", "ummu"),
     "pinned": ("cpu", "cache", "threads", "stat", "ftrace"),
     "local": ("cpu", "cache", "threads", "stat", "ftrace"),
     "exit": ("cpu", "waitstack", "ftrace"),
@@ -37,6 +37,8 @@ def match(record, target):
                 and any(mem.get(k) for k in ("tlb_hit", "tlb_miss", "level_hit", "level_miss"))
             )
         return True
+    if kind == "syncstack":
+        return td.capture.bw28_sync.usable(detail, phase)
     if kind == "threads":
         return bool(record.get("cpu") and record["cpu"]["all_matched"])
     if kind == "waitstack":

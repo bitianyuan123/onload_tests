@@ -1,7 +1,7 @@
 """Seal append-only decode pages off the caller thread, install receipts on the caller."""
 
 import os
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from hashlib import sha256
 from threading import get_native_id, local
@@ -39,6 +39,10 @@ def _abort(items):
 _worker = local()
 
 
+def _pin_writer(cpus):
+    _worker.cpu = frozenset((next(cpus),))
+
+
 def _commit_group(items, enqueued, affinity=None, trace=None):
     start = perf_counter_ns()
     tx = items[0][0].transfer
@@ -46,9 +50,13 @@ def _commit_group(items, enqueued, affinity=None, trace=None):
     if trace is not None:
         trace.update(worker_start_ns=start, worker_tid=get_native_id())
     try:
+        affinity = getattr(_worker, "cpu", affinity) if affinity else None
         if affinity and getattr(_worker, "affinity", None) != affinity:
             os.sched_setaffinity(0, affinity)
             _worker.affinity = affinity
+            if tx.profile and getattr(_worker, "cpu", None):
+                with tx._lock:
+                    tx._counts["seal_pinned_workers"] += 1
         commit_batch = getattr(tx.store, "commit_decode_batch", None)
         refs = NotImplemented
         if len(items) > 1 and callable(commit_batch):
@@ -133,6 +141,11 @@ class DeferredSeals:
             raise ValueError("invalid async seal depth or worker count")
         if not 1 <= self.batch <= 256:
             raise ValueError("expected 1 to 256 pages per seal batch")
+        self.pin_workers = os.getenv("HISPARSE_SEAL_PIN_WORKERS") == "1"
+        if self.pin_workers and (not self.affinity or len(self.affinity) < min(self.depth, self.workers)):
+            raise ValueError("pinning writers requires one allowed CPU per worker")
+        self._ready = deque(maxlen=1) if os.getenv("HISPARSE_SEAL_NOTIFY") == "1" else None
+        self.notify_stats = Counter()
         self.jobs = deque()
         self.executor = None
         self.failure = self._cause = None
@@ -248,7 +261,14 @@ class DeferredSeals:
         finally:
             self.jobs.extend(job for _, job in pending.values())
 
-    def poll(self, *, drain=False, store=None):
+    def poll(self, *, drain=False, store=None, force=False):
+        if self._ready is not None and self.jobs:
+            if not (drain or force or store is not None or self.failure or self._ready):
+                self.notify_stats["seal_notify_skips"] += 1
+                self.notify_stats["seal_notify_checks_avoided"] += len(self.jobs)
+                return
+            # Clear before scanning. A concurrent completion can only request an extra scan.
+            self._ready.clear()
         if drain and self.ready_drain and self.workers > 1:
             self._drain_ready()
         reason = "drain" if drain else "store" if store is not None else "poll"
@@ -309,7 +329,7 @@ class DeferredSeals:
                     end = perf_counter_ns()
                     first_ns, first_cpu = end - waiting, thread_time_ns() - cpu_waiting
                     self._timeline.wait(cause, waiting, end, first_cpu, self.pending)
-                self.poll()
+                self.poll(force=True)
             else:
                 job = self.jobs.popleft()
                 if timing and job[3] is not None:
@@ -363,7 +383,8 @@ class DeferredSeals:
             allocated = perf_counter_ns() if tx.profile else 0
             cpu_prepared = thread_time_ns() - cpu_allocating if timing else 0
             if not inline and self.executor is None:
-                self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal")
+                init = dict(initializer=_pin_writer, initargs=(iter(sorted(self.affinity)),)) if self.pin_workers else {}
+                self.executor = ThreadPoolExecutor(min(self.workers, self.depth), thread_name_prefix="kv-seal", **init)
             trace = self._timeline.submit(len(items), size, self.pending, allocating, allocated) if timing else None
             enqueued = trace["submitted_ns"] if timing else perf_counter_ns()
             if not inline:
@@ -383,6 +404,9 @@ class DeferredSeals:
             self.jobs.append((future, items, size, trace))
             self.held += size
             self.pending += len(items)
+            if self._ready is not None:
+                future.add_done_callback(lambda _, ready=self._ready: ready.append(True))
+                self.notify_stats["seal_notify_groups"] += 1
         if tx.profile:
             with tx._lock:
                 counts = tx._counts

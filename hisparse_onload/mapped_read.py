@@ -336,6 +336,9 @@ def gather_registered(transfer, leases, items, stream, *, pending=None):
                     pending.callback(stages.wait, ticket, window=getattr(pending, "_read_window", None))
                 else:
                     pending.callback(ticket.wait)
+                fences = getattr(pending, "_window_fences", None)
+                if fences is not None:
+                    fences.attach(pending, ticket, stream)
                 if transfer.profile:
                     counters["read_ds_map_submit_ns"] = submitted - prepared
                     counters["read_ds_map_wait_ns"] = perf_counter_ns() - submitted

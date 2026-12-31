@@ -372,6 +372,10 @@ def execute(case, args, output):
             if capture:
                 capture.save(record)
                 info["pairs_digest"] = sha256(Path(record).read_bytes()).hexdigest()
+            if src is not None and os.getenv("HISPARSE_SEAL_NOTIFY") == "1":
+                pipeline = vars(src.guard).get("writes")
+                if pipeline is not None:
+                    info["seal_notifications"] = dict(pipeline.seals.notify_stats)
             if runtime.detail:
                 info["post_drain"] = runtime._profile()
                 if src is not None and os.getenv("HISPARSE_READ_TIMELINE") == "1":

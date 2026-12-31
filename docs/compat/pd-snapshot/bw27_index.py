@@ -28,8 +28,12 @@ class IndexTiming:
                 seen.add(id(index))
                 self._wrap(index, "set", "row_set")
                 self._wrap(index, "erase", "row_erase")
+                if callable(getattr(index, "append_local", None)):
+                    self._wrap(index, "append_local", "row_append_local")
                 if level == "sdk" and id(index.sdk) not in seen:
                     seen.add(id(index.sdk))
+                    if callable(getattr(index.sdk, "append_local", None)):
+                        self._wrap(index.sdk, "append_local", "sdk_append_local")
                     for method in ("set_local", "set", "erase"):
                         self._wrap(index.sdk, method, "sdk_" + method)
             if not self._layers:

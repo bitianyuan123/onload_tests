@@ -52,6 +52,10 @@ class LocalUntilBarrier:
         finally:
             self.inner.close()
 
+    @property
+    def notify_stats(self):
+        return self.inner.notify_stats
+
     def timeline_snapshot(self):
         return self.inner.timeline_snapshot()
 

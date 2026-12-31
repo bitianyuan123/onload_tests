@@ -619,7 +619,7 @@ def main():
         settings["OWNER_RETIRE"] = int(os.getenv("DS_NATIVE_READ_OWNER_RETIRE", "1"))
         settings["REFILL"] = int(os.getenv("BW25_REFILL", "0"))
         for key in ("RETIRE_DEPTH", "LANE_STATS", "LANE_BALANCE", "RING_PULL", "PURGE_BATCH",
-                    "SPARSE_TAIL", "TEAM_HANDSHAKE", "LANE_SPIN_US"):
+                    "SPARSE_TAIL", "TEAM_HANDSHAKE", "TEAM_JOIN", "LANE_NOTIFY", "LANE_TICKET", "LANE_SPIN_US"):
             settings[key] = int(os.getenv("DS_NATIVE_READ_" + key, "0"))
         require(settings["REFILL"] in (0, 1) and (not settings["REFILL"] or
                 (settings["ASYNC_THREADS"] and cfg["window_bytes"] >= WIDTH * max(s.rows for s in shapes))),
@@ -628,7 +628,7 @@ def main():
         settings["affinity"] = sorted(os.sched_getaffinity(0))
         settings["PIPELINE_CPUS"] = os.getenv("DS_NATIVE_READ_PIPELINE_CPUS", "")
         settings["POLL_CPUS"] = os.getenv("DS_URMA_POLL_CPUS", "")
-        for key in ("PORT_EIDS", "POLL_BATCH", "POLL_SPIN", "STRICT_DEVICE"):
+        for key in ("PORT_EIDS", "POLL_BATCH", "POLL_SPIN", "POLL_IDLE_US", "STRICT_DEVICE"):
             settings[key] = int(os.getenv("DS_URMA_" + key, "0"))
         routes = os.getenv("DS_HISPARSE_CLIENT_UDMA_RAILS") or os.getenv("DS_HISPARSE_UDMA_RAILS", "")
         settings["route_sha256"] = sha256(routes.encode()).hexdigest()

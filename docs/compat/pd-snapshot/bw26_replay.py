@@ -3,6 +3,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from statistics import median
 from time import perf_counter_ns
 from unittest.mock import patch
@@ -39,6 +40,20 @@ def replay(d, table, cache, shape, steps, lead):
     column = np.arange(WIDTH // 4, dtype=np.uint32) * np.uint32(2654435761)
     elapsed = []
     active = peak = 0
+    submitted, confirmed, waits = [], 0, 0
+    ordered = SimpleNamespace(device=0, cuda_stream=7)
+
+    class Marker:
+        def __init__(self):
+            self.position = len(submitted)
+
+        def synchronize(self):
+            nonlocal confirmed, waits
+            waits += 1
+            while confirmed < self.position:
+                submitted[confirmed]()
+                submitted[confirmed] = None
+                confirmed += 1
 
     def copy(transfer, leases, items, stream, *, pending):
         nonlocal active, peak
@@ -61,7 +76,16 @@ def replay(d, table, cache, shape, steps, lead):
             require(len(leases[0].view) == size, "source released before completion")
             ops._host_copy(wire, dst.view(np.ndarray), rel)
             active -= 1
-        pending.callback(complete)
+        fences = getattr(pending, "_window_fences", None)
+        if fences is None:
+            pending.callback(complete)
+        else:
+            submitted.append(complete)
+            marker = Marker()
+            ticket = ops.Completion(marker, finalize=lambda: require(
+                confirmed >= marker.position, "premature window release"))
+            pending.callback(ticket.wait)
+            fences.attach(pending, ticket, ordered)
         return size, 0
 
     def unexpected(*args):
@@ -93,7 +117,11 @@ def replay(d, table, cache, shape, steps, lead):
     require(n == (windows * steps if windows >= 4 else 0), "native threshold")
     early = s.get("read_row_early_refills", 0)
     require(bool(early) == bool(lead and windows > 4), "early refill was not exercised")
-    return dict(rows=shape.rows, windows=windows, steps=steps, lookahead=lead, early_refill=early,
+    saved = s.get("read_row_gpu_waits_saved", 0)
+    require(confirmed == len(submitted) == waits + saved, "unconfirmed events")
+    if tx.index_gpu_group > 1 and windows >= 4:
+        require(saved > 0, "no window waits were coalesced")
+    return dict(modeled_events=confirmed, modeled_waits=waits, rows=shape.rows, windows=windows, steps=steps, lookahead=lead, early_refill=early,
                 peak_held=peak, native=n, direct=s.get("read_ds_map_direct_batches", 0),
                 verified_bytes=steps*shape.rows*WIDTH, p50_us=median(elapsed)/1e3)
 

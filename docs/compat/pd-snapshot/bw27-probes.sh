@@ -41,6 +41,7 @@ case $target in
         observe cpu cpu 6 1 --crop-tail
         observe cache cache 6 1 --crop-tail
         observe futex bpf 3 .25 --bpf-seconds 3
+        observe callers syncstack 3 .25 --bpf-seconds 3 --crop-tail
         observe spe spe 6 .2 --crop-tail
         observe ummu ummu 6 .5 ;;
     local|pinned)
@@ -75,6 +76,12 @@ if ! audit_target initial && [[ -s "$root/initial.json" ]]; then
                     observe retry-ftrace ftrace 128 .15 --offset "${BW27_CLOSE_RETRY_OFFSET:-.12}"
                 else
                     observe retry-ftrace ftrace 3 .12
+                fi ;;
+            syncstack)
+                if grep -q "sync_sample_cap_reached" "$root/initial.json"; then
+                    BW28_SYNC_INTERVAL=$((${BW28_SYNC_INTERVAL:-1024} * 4)) observe retry-syncstack syncstack 1 .25 --bpf-seconds 3 --crop-tail
+                else
+                    observe retry-syncstack syncstack 1 .25 --bpf-seconds 3 --crop-tail
                 fi ;;
             bpf) observe retry-bpf bpf 1 .25 --bpf-seconds 2 ;;
             sched|threads|syscalls|stat) observe "retry-$kind" "$kind" 2 .15 ;;

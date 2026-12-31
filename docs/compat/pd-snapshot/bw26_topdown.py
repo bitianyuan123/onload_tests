@@ -67,7 +67,7 @@ def accounting(record, private, schedstats):
                 schedstats_enabled=str(schedstats) == "1", process_snapshot_ns=elapsed,
                 matched_sum=total, busy_cores=total["runtime_ns"] / elapsed, focus=focus,
                 focus_busy_cores=focus["runtime_ns"] / elapsed if focus else None,
-                listed=len(rows), threads=rows if record["kind"] == "threads" else None,
+                listed=len(rows), threads=rows if record["kind"] in ("threads", "syncstack") else None,
                 all_matched=len(rows) == record["matched"])
 
 
@@ -97,6 +97,9 @@ def sensor(record, probe):
         return perf_summary(k, e)
     if k == "threads":
         return {}
+    if k == "syncstack":
+        capture.bw28_sync.verify(e)
+        return e
     if k == "waitstack":
         capture.bw27_wait.verify(e)
         return e
@@ -232,6 +235,10 @@ def audit(paths, scope, case, requested):
                 observed.add(kind)
                 if kind in PERF and record["detail"]["resolved_fraction"] >= 0.70:
                     resolved.add(kind)
+                if kind == "syncstack" and capture.bw28_sync.usable(
+                    record["detail"], "onload" if scope == "runtime" else "read"
+                ):
+                    resolved.add(kind)
                 if kind == "threads" and record["cpu"] and record["cpu"]["all_matched"]:
                     threads = True
                 if kind == "cpu":
@@ -249,7 +256,7 @@ def audit(paths, scope, case, requested):
             gaps.append("step_127_cpu_samples")
         if identity["shape"].get("mode") in ("local", "remote", "mixed") and not seal:
             gaps.append("drain_seal_cpu_samples")
-    limited = sorted((set(requested) & observed & PERF) - resolved)
+    limited = sorted((set(requested) & observed & (PERF | {"syncstack"})) - resolved)
     return dict(schema="bw26-topdown-v1", scope=scope, case=case, identity=identity["identity"],
                 shape=identity.get("shape"), pinned_cpu=identity.get("pinned_cpu"),
                 requested=requested, missing=missing, gaps=gaps, limited_symbols=limited,

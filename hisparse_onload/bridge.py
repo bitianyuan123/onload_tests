@@ -432,6 +432,9 @@ class PageTransfer:
         self.index_readers = None
         workers = int(os.getenv("HISPARSE_INDEX_READERS", "0")) if self.native_index else 0
         self.index_workers = workers
+        self.index_gpu_group = int(os.getenv("HISPARSE_INDEX_GPU_GROUP", "1"))
+        if self.index_gpu_group not in (1, 2, 4, 8):
+            raise ValueError("GPU event group width must be 1, 2, 4 or 8")
         self.index_defer_last = int(os.getenv("HISPARSE_INDEX_DEFER_LAST", "0")) if workers else 0
         if self.index_defer_last not in (0, 1, 2):
             raise ValueError("invalid indexed completion policy")

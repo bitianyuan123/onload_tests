@@ -17,9 +17,10 @@ import bw23_system as sysdiag
 import bw25_collect as sensors
 import profile_threads
 import bw27_wait
+import bw28_sync
 from bw23_system import check
 
-KINDS = (*sysdiag.KINDS, "stall", "tlb", "waitstack")
+KINDS = (*sysdiag.KINDS, "stall", "tlb", "waitstack", "syncstack")
 DEFAULT = "threads,stat,syscalls,cpu,cache,sched,ftrace,bpf,spe,ummu"
 
 
@@ -143,7 +144,10 @@ def workload(root, scope):
     normalized = ["@OUT@" if arg == str(root.resolve() / "app") else arg for arg in command]
     if scope == "shm" and "--seconds" in normalized:
         normalized[normalized.index("--seconds") + 1] = "@SECONDS@"
-    identity = digest([normalized, {k: data.get(k) for k in keys}])
+    ingredients = [normalized, {k: data.get(k) for k in keys}]
+    if (root / "lane_settings.private").exists():
+        ingredients.append(read(root / "lane_settings.private"))
+    identity = digest(ingredients)
     return (
         phases,
         mark,
@@ -168,13 +172,16 @@ def measure(a, private):
         a.tid = matches[0]
     focus = next(key for key in snapshot if key[0] == (a.tid or pid))
     begin = time.monotonic_ns()
-    detail = (bw27_wait.capture if a.kind == "waitstack" else sensors.capture)(a, private, focus)
+    capture = {"waitstack": bw27_wait.capture, "syncstack": bw28_sync.capture}.get(a.kind, sensors.capture)
+    detail = capture(a, private, focus)
     end = time.monotonic_ns()
     (private / "focus").write_text(f"{pid} {focus[0]} {focus[1]}\n")
     try:
         after = profile_threads.snapshot(proc)
     except FileNotFoundError:
         after = {}
+    if a.kind == "syncstack" and focus not in after:
+        bw28_sync.snapshot(private, pid, snapshot, after, end - begin, None)
     if focus not in after and getattr(a, "crop_tail", False):
         return dict(begin_ns=begin, end_ns=end, seconds=a.seconds, detail=detail,
                     target="thread" if a.tid or a.kind == "waitstack" else "process")
@@ -182,6 +189,8 @@ def measure(a, private):
     if a.tid:
         check(after[focus]["affinity"] == str(a.pinned_cpu), "focus_cpu_changed")
     report = sysdiag.thread_stats(snapshot, after, end - begin, focus)
+    if a.kind == "syncstack":
+        bw28_sync.snapshot(private, pid, snapshot, after, end - begin, report)
     return {
         "begin_ns": begin,
         "end_ns": end,
@@ -199,7 +208,7 @@ def measure(a, private):
 def clip_tail(row, mark):
     if row["end_ns"] <= mark["end_ns"]:
         return
-    check(row["kind"] in ("cpu", "cache", "spe", "waitstack"), "unclippable_evidence")
+    check(row["kind"] in ("cpu", "cache", "spe", "waitstack", "syncstack"), "unclippable_evidence")
     row["record_end_ns"] = row["end_ns"]
     row["end_ns"] = mark["end_ns"]
     row["detail"]["end_ns"] = min(mark["end_ns"], row["detail"]["end_ns"])
@@ -211,7 +220,7 @@ def verify(row, mark, phases):
     check(mark["start_ns"] <= a < b <= mark["end_ns"], "outside_replay")
     if "record_end_ns" in row:
         check(
-            kind in ("cpu", "cache", "spe", "waitstack")
+            kind in ("cpu", "cache", "spe", "waitstack", "syncstack")
             and b == mark["end_ns"] < row["record_end_ns"]
             and b - a >= 50_000_000
             and "threads" not in row,
@@ -234,7 +243,9 @@ def verify(row, mark, phases):
         phases.duration(start, stop) == row["phase_ns"] and row["phase_ns"]["outside"] < stop - start,
         "no_active_interval",
     )
-    if kind == "waitstack":
+    if kind == "syncstack":
+        bw28_sync.verify(detail)
+    elif kind == "waitstack":
         bw27_wait.verify(detail)
     else:
         sensors.verify(kind, detail, row["seconds"])
@@ -337,7 +348,7 @@ def run(a):
     for kind in a.kinds:
         seconds = (
             a.bpf_seconds
-            if kind in ("bpf", "waitstack")
+            if kind in ("bpf", "waitstack", "syncstack")
             else min(a.seconds, 0.25)
             if kind in ("sched", "ftrace")
             else a.seconds
@@ -364,6 +375,9 @@ def run(a):
         env["BW23_DIAG_SECONDS"] = str(duration)
     argv = [str(out / "app") if s == "@OUT@" else str(duration) if s == "@SECONDS@" else s for s in cmd]
     write(out / "command.private", argv)
+    lanes = {k: env[k] for k in ("DS_NATIVE_READ_LANE_NOTIFY", "DS_NATIVE_READ_LANE_TICKET") if k in env}
+    if lanes:
+        write(out / "lane_settings.private", lanes)
     rows = []
     idle_before = background(out, opts.get("ummu"), "idle_before")
     with (
@@ -417,6 +431,10 @@ def run(a):
                     if ids:
                         row["step_range"] = [ids[0], ids[-1]]
                         row["seal_steps"] = [i for i in ids if i % 64 == 63]
+                if k == "syncstack":
+                    with sysdiag.deadline(a.decode_timeout):
+                        bw28_sync.symbols.symbols(private)
+                        row["detail"].update(bw28_sync.attribute(private, phases, x, y))
                 if k == "waitstack":
                     writers = set()
                     if a.scope == "runtime":
@@ -501,6 +519,27 @@ def audit(paths, scope, case, required):
                     r["commands"] == {p.stem: int(p.read_text()) for p in private.glob("*.rc")},
                     "changed_tool_exit",
                 )
+                if kind == "syncstack":
+                    saved = r["detail"]
+                    check(
+                        json.loads((private / "syncstack.cmd").read_text())[-4:]
+                        == [
+                            pid,
+                            str(saved["interval"]),
+                            str(saved["thread_cap"]),
+                            tid if r["target"] == "thread" else "0",
+                        ],
+                        "changed_sync_settings",
+                    )
+                    check(
+                        bw28_sync.attribute(private, phases, saved["begin_ns"], saved["end_ns"])
+                        == {
+                            k: v
+                            for k, v in saved.items()
+                            if k not in ("interval", "thread_cap", "begin_ns", "end_ns")
+                        },
+                        "changed_sync_summary",
+                    )
                 if kind == "ummu":
                     selected = {
                         f"ummu_pmcg_{idx}/{event}/"
@@ -582,7 +621,7 @@ def main():
                 or (
                     args.scope == "runtime"
                     and len(args.kinds) == 1
-                    and args.kinds[0] in ("cpu", "cache", "spe", "waitstack")
+                    and args.kinds[0] in ("cpu", "cache", "spe", "waitstack", "syncstack")
                 )
             )
             and 1 <= args.decode_timeout <= 3600

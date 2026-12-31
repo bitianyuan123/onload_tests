@@ -1,0 +1,818 @@
+{
+  "schema": "bw28-optical-v1",
+  "sdk": {
+    "rounds": {
+      "r1": {
+        "order": "ABBA",
+        "legs": [
+          {
+            "read_release_us": 6131.143953125,
+            "read_release_p99_us": 7070.237,
+            "cpu_ns_per_row": 795.205864906311,
+            "mean_us": 5967.1261328125,
+            "p99_us": 6907.807,
+            "plan_us": 1301.5152578125,
+            "native_us": 4464.9480703125,
+            "release_us": 164.0178203125,
+            "release_cpu_us": 174.315234375,
+            "read_release_cpu_us": 13028.652890625,
+            "read_release_GBps": 1.7530014108577356,
+            "call_GBps": 1.8011859915108186,
+            "series_GBps": 1.2232325807644457,
+            "admit_ns": 45213710865.0,
+            "retire_ns": 6076622539.0
+          },
+          {
+            "read_release_us": 3517.8883046875,
+            "read_release_p99_us": 4076.543,
+            "cpu_ns_per_row": 1065.4121780395508,
+            "mean_us": 3280.54384375,
+            "p99_us": 3835.853,
+            "plan_us": 2002.290890625,
+            "native_us": 9363.2355,
+            "release_us": 237.3444609375,
+            "release_cpu_us": 461.205546875,
+            "read_release_cpu_us": 17455.713125,
+            "read_release_GBps": 3.055214682535168,
+            "call_GBps": 3.2762567768989292,
+            "series_GBps": 1.7462618804855454,
+            "admit_ns": 41209734096.0,
+            "retire_ns": 6093761629.0
+          },
+          {
+            "read_release_us": 3718.0818046875,
+            "read_release_p99_us": 4141.783,
+            "cpu_ns_per_row": 1158.0722284317017,
+            "mean_us": 3479.7494140625,
+            "p99_us": 3897.964,
+            "plan_us": 1993.8443828125,
+            "native_us": 9983.584,
+            "release_us": 238.332390625,
+            "release_cpu_us": 460.9115625,
+            "read_release_cpu_us": 18973.855390625,
+            "read_release_GBps": 2.890712083432319,
+            "call_GBps": 3.0887005703816337,
+            "series_GBps": 1.6845475633989542,
+            "admit_ns": 42721504638.0,
+            "retire_ns": 6415887629.0
+          },
+          {
+            "read_release_us": 6519.6475234375,
+            "read_release_p99_us": 6677.179,
+            "cpu_ns_per_row": 823.6692714691162,
+            "mean_us": 6332.773796875,
+            "p99_us": 6487.769,
+            "plan_us": 1265.0198203125,
+            "native_us": 4806.4569765625,
+            "release_us": 186.8737265625,
+            "release_cpu_us": 198.931953125,
+            "read_release_cpu_us": 13494.99734375,
+            "read_release_GBps": 1.6485406552060258,
+            "call_GBps": 1.6971874165636092,
+            "series_GBps": 1.1087214585916563,
+            "admit_ns": 42810005271.0,
+            "retire_ns": 6355833475.0
+          }
+        ],
+        "pairs": {
+          "read_release_us": [
+            0.573773561929574,
+            0.5702887757844818
+          ],
+          "read_release_p99_us": [
+            0.5765779845852409,
+            0.6202893467435874
+          ],
+          "cpu_ns_per_row": [
+            1.339794165332363,
+            1.4059917840156115
+          ]
+        },
+        "median": {
+          "read_release_us": 0.5720311688570279,
+          "read_release_p99_us": 0.5984336656644141,
+          "cpu_ns_per_row": 1.3728929746739873
+        }
+      },
+      "r2": {
+        "order": "BAAB",
+        "legs": [
+          {
+            "read_release_us": 3354.6536171875,
+            "read_release_p99_us": 3664.282,
+            "cpu_ns_per_row": 975.5187129974365,
+            "mean_us": 3114.62084375,
+            "p99_us": 3419.893,
+            "plan_us": 2089.0720859375,
+            "native_us": 8861.401796875,
+            "release_us": 240.0327734375,
+            "release_cpu_us": 467.136015625,
+            "read_release_cpu_us": 15982.89859375,
+            "read_release_GBps": 3.2038789176126357,
+            "call_GBps": 3.4507904939914087,
+            "series_GBps": 1.785400136025225,
+            "admit_ns": 41657089763.0,
+            "retire_ns": 5999240506.0
+          },
+          {
+            "read_release_us": 5080.6130625,
+            "read_release_p99_us": 5278.661,
+            "cpu_ns_per_row": 722.50563621521,
+            "mean_us": 4913.3227578125,
+            "p99_us": 5111.852,
+            "plan_us": 1350.6410703125,
+            "native_us": 3363.480203125,
+            "release_us": 167.2903046875,
+            "release_cpu_us": 177.66203125,
+            "read_release_cpu_us": 11837.53234375,
+            "read_release_GBps": 2.1154738351027493,
+            "call_GBps": 2.187502130388267,
+            "series_GBps": 1.3860717211029816,
+            "admit_ns": 42953689637.0,
+            "retire_ns": 5960766964.0
+          },
+          {
+            "read_release_us": 5030.7091171875,
+            "read_release_p99_us": 5234.811,
+            "cpu_ns_per_row": 729.701075553894,
+            "mean_us": 4860.2725,
+            "p99_us": 5062.441,
+            "plan_us": 1326.2598203125,
+            "native_us": 3332.802984375,
+            "release_us": 170.4366171875,
+            "release_cpu_us": 180.5615625,
+            "read_release_cpu_us": 11955.422421875,
+            "read_release_GBps": 2.1364590457594956,
+            "call_GBps": 2.211378888735148,
+            "series_GBps": 1.3932661871007201,
+            "admit_ns": 40972917105.0,
+            "retire_ns": 6172453070.0
+          },
+          {
+            "read_release_us": 3632.35621875,
+            "read_release_p99_us": 3947.083,
+            "cpu_ns_per_row": 1121.9338274002075,
+            "mean_us": 3397.2039296875,
+            "p99_us": 3717.693,
+            "plan_us": 2041.980578125,
+            "native_us": 9678.085796875,
+            "release_us": 235.1522890625,
+            "release_cpu_us": 460.8540625,
+            "read_release_cpu_us": 18381.763828125,
+            "read_release_GBps": 2.9589344636740136,
+            "call_GBps": 3.1637500198549082,
+            "series_GBps": 1.7076722702732976,
+            "admit_ns": 41697916781.0,
+            "retire_ns": 6323994782.0
+          }
+        ],
+        "pairs": {
+          "read_release_us": [
+            0.6602852010022561,
+            0.722036622300422
+          ],
+          "read_release_p99_us": [
+            0.6941688431971669,
+            0.7540067826708549
+          ],
+          "cpu_ns_per_row": [
+            1.3501883779171828,
+            1.5375252483334787
+          ]
+        },
+        "median": {
+          "read_release_us": 0.6911609116513391,
+          "read_release_p99_us": 0.7240878129340109,
+          "cpu_ns_per_row": 1.4438568131253309
+        }
+      },
+      "r3": {
+        "order": "ABBA",
+        "legs": [
+          {
+            "read_release_us": 5127.6694453125,
+            "read_release_p99_us": 5713.81,
+            "cpu_ns_per_row": 744.2323541641235,
+            "mean_us": 4962.3237890625,
+            "p99_us": 5547.07,
+            "plan_us": 1409.6848203125,
+            "native_us": 3351.39196875,
+            "release_us": 165.34565625,
+            "release_cpu_us": 174.6525,
+            "read_release_cpu_us": 12193.502890625,
+            "read_release_GBps": 2.0960602306034533,
+            "call_GBps": 2.165901391539493,
+            "series_GBps": 1.3733469417294828,
+            "admit_ns": 41795321759.0,
+            "retire_ns": 6296255521.0
+          },
+          {
+            "read_release_us": 3659.115703125,
+            "read_release_p99_us": 4025.863,
+            "cpu_ns_per_row": 1092.4423837661743,
+            "mean_us": 3419.692578125,
+            "p99_us": 3786.423,
+            "plan_us": 2056.9867265625,
+            "native_us": 9886.6871015625,
+            "release_us": 239.423125,
+            "release_cpu_us": 466.463671875,
+            "read_release_cpu_us": 17898.576015625,
+            "read_release_GBps": 2.937295475740478,
+            "call_GBps": 3.1429445058166663,
+            "series_GBps": 1.7099909539872078,
+            "admit_ns": 43563970677.0,
+            "retire_ns": 6280987147.0
+          },
+          {
+            "read_release_us": 3874.710453125,
+            "read_release_p99_us": 8699.174,
+            "cpu_ns_per_row": 1165.6139135360718,
+            "mean_us": 3586.3714609375,
+            "p99_us": 6551.518,
+            "plan_us": 2047.1525625,
+            "native_us": 10246.109796875,
+            "release_us": 288.3389921875,
+            "release_cpu_us": 468.7209375,
+            "read_release_cpu_us": 19097.418359375,
+            "read_release_GBps": 2.7738599128953463,
+            "call_GBps": 2.996874171308075,
+            "series_GBps": 1.6438643139859357,
+            "admit_ns": 42822989648.0,
+            "retire_ns": 6397411321.0
+          },
+          {
+            "read_release_us": 5081.05928125,
+            "read_release_p99_us": 5511.19,
+            "cpu_ns_per_row": 729.5293569564819,
+            "mean_us": 4914.1153046875,
+            "p99_us": 5342.86,
+            "plan_us": 1340.3232578125,
+            "native_us": 3370.3905859375,
+            "release_us": 166.9439765625,
+            "release_cpu_us": 177.8884375,
+            "read_release_cpu_us": 11952.608984375,
+            "read_release_GBps": 2.115288054138957,
+            "call_GBps": 2.1871493307753154,
+            "series_GBps": 1.3843661420646716,
+            "admit_ns": 42666752795.0,
+            "retire_ns": 6415782469.0
+          }
+        ],
+        "pairs": {
+          "read_release_us": [
+            0.713602103674996,
+            0.7625792651983734
+          ],
+          "read_release_p99_us": [
+            0.7045846816747493,
+            1.5784565583839427
+          ],
+          "cpu_ns_per_row": [
+            1.4678781131373133,
+            1.5977614915990328
+          ]
+        },
+        "median": {
+          "read_release_us": 0.7380906844366847,
+          "read_release_p99_us": 1.141520620029346,
+          "cpu_ns_per_row": 1.5328198023681732
+        }
+      },
+      "hold": {
+        "order": "ABBA",
+        "legs": [
+          {
+            "read_release_us": 4972.1898203125,
+            "read_release_p99_us": 5179.321,
+            "cpu_ns_per_row": 719.3396854400635,
+            "mean_us": 4807.6985,
+            "p99_us": 5018.092,
+            "plan_us": 1323.77978125,
+            "native_us": 3284.7129609375,
+            "release_us": 164.4913203125,
+            "release_cpu_us": 175.32796875,
+            "read_release_cpu_us": 11785.66140625,
+            "read_release_GBps": 2.1616037175597005,
+            "call_GBps": 2.2355611525972354,
+            "series_GBps": 1.4019715970322109,
+            "admit_ns": 41506150780.0,
+            "retire_ns": 6004030748.0
+          },
+          {
+            "read_release_us": 3734.962078125,
+            "read_release_p99_us": 4800.261,
+            "cpu_ns_per_row": 1135.3970623016357,
+            "mean_us": 3489.8735625,
+            "p99_us": 4509.662,
+            "plan_us": 2120.561265625,
+            "native_us": 10006.2681171875,
+            "release_us": 245.088515625,
+            "release_cpu_us": 473.712421875,
+            "read_release_cpu_us": 18602.34546875,
+            "read_release_GBps": 2.877647423235844,
+            "call_GBps": 3.079740227694854,
+            "series_GBps": 1.6655178490336564,
+            "admit_ns": 42125053564.0,
+            "retire_ns": 6250273822.0
+          },
+          {
+            "read_release_us": 3514.423140625,
+            "read_release_p99_us": 3883.873,
+            "cpu_ns_per_row": 1091.411452293396,
+            "mean_us": 3275.2864453125,
+            "p99_us": 3642.683,
+            "plan_us": 2042.66325,
+            "native_us": 9235.896375,
+            "release_us": 239.1366953125,
+            "release_cpu_us": 464.39,
+            "read_release_cpu_us": 17881.685234375,
+            "read_release_GBps": 3.0582270745259796,
+            "call_GBps": 3.2815157328856244,
+            "series_GBps": 1.746637382524696,
+            "admit_ns": 40895862261.0,
+            "retire_ns": 5979498051.0
+          },
+          {
+            "read_release_us": 5077.74490625,
+            "read_release_p99_us": 5270.541,
+            "cpu_ns_per_row": 733.0282163619995,
+            "mean_us": 4913.364453125,
+            "p99_us": 5107.921,
+            "plan_us": 1368.18696875,
+            "native_us": 3345.447859375,
+            "release_us": 164.380453125,
+            "release_cpu_us": 175.21859375,
+            "read_release_cpu_us": 12009.934296875,
+            "read_release_GBps": 2.1166687571821146,
+            "call_GBps": 2.187483567021802,
+            "series_GBps": 1.3869976503468577,
+            "admit_ns": 40956096194.0,
+            "retire_ns": 6550149931.0
+          }
+        ],
+        "pairs": {
+          "read_release_us": [
+            0.7511704526779831,
+            0.692122823322462
+          ],
+          "read_release_p99_us": [
+            0.9268128003651445,
+            0.7369021510315544
+          ],
+          "cpu_ns_per_row": [
+            1.5783879094715105,
+            1.4889078318295077
+          ]
+        },
+        "median": {
+          "read_release_us": 0.7216466380002226,
+          "read_release_p99_us": 0.8318574756983494,
+          "cpu_ns_per_row": 1.5336478706505092
+        }
+      }
+    },
+    "training": {
+      "read_release_us": 0.6911609116513391,
+      "read_release_p99_us": 0.7240878129340109,
+      "cpu_ns_per_row": 1.4438568131253309
+    },
+    "holdout": {
+      "read_release_us": 0.7216466380002226,
+      "read_release_p99_us": 0.8318574756983494,
+      "cpu_ns_per_row": 1.5336478706505092
+    },
+    "limits": {
+      "read_release_us": 0.95,
+      "read_release_p99_us": 1.05,
+      "cpu_ns_per_row": 1.1
+    },
+    "retain": false,
+    "arm_medians": {
+      "A": {
+        "read_release_us": 5080.836171875,
+        "read_release_p99_us": 5394.925499999999,
+        "cpu_ns_per_row": 731.3646459579468,
+        "mean_us": 4913.73987890625,
+        "p99_us": 5227.356,
+        "plan_us": 1333.2915390625,
+        "native_us": 3357.4360859375,
+        "release_us": 166.14481640625002,
+        "release_cpu_us": 176.495,
+        "read_release_cpu_us": 11982.678359375,
+        "read_release_GBps": 2.115380944620853,
+        "call_GBps": 2.1873164488985584,
+        "series_GBps": 1.3852189315838266,
+        "admit_ns": 42231037277.0,
+        "retire_ns": 6234354295.5
+      },
+      "B": {
+        "read_release_us": 3645.7359609375,
+        "read_release_p99_us": 4051.203,
+        "cpu_ns_per_row": 1107.188105583191,
+        "mean_us": 3408.44825390625,
+        "p99_us": 3811.138,
+        "plan_us": 2044.90790625,
+        "native_us": 9782.38644921875,
+        "release_us": 239.27991015625,
+        "release_cpu_us": 465.42683593749996,
+        "read_release_cpu_us": 18140.169921875,
+        "read_release_GBps": 2.9481149697072455,
+        "call_GBps": 3.153347262835787,
+        "series_GBps": 1.7088316121302527,
+        "admit_ns": 41911485172.5,
+        "retire_ns": 6265630484.5
+      }
+    },
+    "pair_medians": {
+      "read_release_us": 0.702862463498729,
+      "read_release_p99_us": 0.7207434163531519,
+      "cpu_ns_per_row": 1.4783929724834106
+    },
+    "pairs_over_limit": {
+      "read_release_us": 0,
+      "read_release_p99_us": 1,
+      "cpu_ns_per_row": 8
+    }
+  },
+  "shape16": {
+    "reuse90_cold": {
+      "windows": 16,
+      "legs": [
+        {
+          "mean_us": 9957.594,
+          "cpu_ns_per_row": 809.8464965820312,
+          "GBps": 4.317470264403228,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 9746.973,
+          "cpu_ns_per_row": 679.7151184082031,
+          "GBps": 4.410765885983269,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 9857.622,
+          "cpu_ns_per_row": 717.840576171875,
+          "GBps": 4.361256294875174,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 9787.193,
+          "cpu_ns_per_row": 793.2467651367188,
+          "GBps": 4.392640055223188,
+          "peak_jobs": 4
+        }
+      ],
+      "pairs": {
+        "mean_us": [
+          0.9788482036925789,
+          1.0071960366981625
+        ],
+        "cpu_ns_per_row": [
+          0.8393135258063726,
+          0.9049398090493981
+        ],
+        "GBps": [
+          1.0216088625668707,
+          0.9928553762763475
+        ]
+      },
+      "median": {
+        "mean_us": 0.9930221201953706,
+        "cpu_ns_per_row": 0.8721266674278854,
+        "GBps": 1.0072321194216092
+      }
+    },
+    "reuse90_steady": {
+      "windows": 254,
+      "legs": [
+        {
+          "mean_us": 1018.949188976378,
+          "cpu_ns_per_row": 707.5183702910298,
+          "GBps": 4.202729681057018,
+          "p99_us": 1073.478,
+          "peak_jobs": 2
+        },
+        {
+          "mean_us": 1035.0121102362205,
+          "cpu_ns_per_row": 697.0724655511812,
+          "GBps": 4.137505211434325,
+          "p99_us": 1113.398,
+          "peak_jobs": 2
+        },
+        {
+          "mean_us": 1143.454188976378,
+          "cpu_ns_per_row": 795.6723430021615,
+          "GBps": 3.745115494162108,
+          "p99_us": 1257.968,
+          "peak_jobs": 2
+        },
+        {
+          "mean_us": 1021.1599606299213,
+          "cpu_ns_per_row": 712.5298291068395,
+          "GBps": 4.193630934528947,
+          "p99_us": 1102.128,
+          "peak_jobs": 2
+        }
+      ],
+      "pairs": {
+        "mean_us": [
+          1.0157642024093263,
+          1.1197601091517702
+        ],
+        "cpu_ns_per_row": [
+          0.9852358536845456,
+          1.1166863624496137
+        ],
+        "GBps": [
+          0.9844804509039259,
+          0.8930484233426661
+        ],
+        "p99_us": [
+          1.03718753435096,
+          1.1413991841238043
+        ]
+      },
+      "median": {
+        "mean_us": 1.0677621557805481,
+        "cpu_ns_per_row": 1.0509611080670798,
+        "GBps": 0.9387644371232959,
+        "p99_us": 1.0892933592373821
+      }
+    },
+    "scatter_cold": {
+      "windows": 16,
+      "legs": [
+        {
+          "mean_us": 9913.703,
+          "cpu_ns_per_row": 775.6748962402344,
+          "GBps": 4.3365850278145315,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 10192.101,
+          "cpu_ns_per_row": 747.1600341796875,
+          "GBps": 4.218130883907057,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 9831.963,
+          "cpu_ns_per_row": 701.7462158203125,
+          "GBps": 4.372638098821161,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 9960.124,
+          "cpu_ns_per_row": 801.1408996582031,
+          "GBps": 4.316373571252727,
+          "peak_jobs": 4
+        }
+      ],
+      "pairs": {
+        "mean_us": [
+          1.0280821404474192,
+          0.9871325899155472
+        ],
+        "cpu_ns_per_row": [
+          0.9632386426339682,
+          0.8759335793737455
+        ],
+        "GBps": [
+          0.9726849253161836,
+          1.0130351385577834
+        ]
+      },
+      "median": {
+        "mean_us": 1.0076073651814832,
+        "cpu_ns_per_row": 0.9195861110038568,
+        "GBps": 0.9928600319369835
+      }
+    },
+    "scatter_steady": {
+      "windows": 2032,
+      "legs": [
+        {
+          "mean_us": 8130.912653543308,
+          "cpu_ns_per_row": 709.1666706715981,
+          "GBps": 5.287428094712716,
+          "p99_us": 8575.984,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 8330.424511811023,
+          "cpu_ns_per_row": 692.7788009042815,
+          "GBps": 5.1607953399068345,
+          "p99_us": 8816.964,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 7953.817724409449,
+          "cpu_ns_per_row": 625.8139482633335,
+          "GBps": 5.405154793535581,
+          "p99_us": 8254.135,
+          "peak_jobs": 4
+        },
+        {
+          "mean_us": 8586.004937007874,
+          "cpu_ns_per_row": 775.0474428191899,
+          "GBps": 5.007173454407783,
+          "p99_us": 9396.404,
+          "peak_jobs": 4
+        }
+      ],
+      "pairs": {
+        "mean_us": [
+          1.0245374494560302,
+          0.9263700385410288
+        ],
+        "cpu_ns_per_row": [
+          0.9768913706113728,
+          0.8074524392816158
+        ],
+        "GBps": [
+          0.97605021713061,
+          1.0794822353872038
+        ],
+        "p99_us": [
+          1.028099399439178,
+          0.8784355163954211
+        ]
+      },
+      "median": {
+        "mean_us": 0.9754537439985296,
+        "cpu_ns_per_row": 0.8921719049464942,
+        "GBps": 1.027766226258907,
+        "p99_us": 0.9532674579172995
+      }
+    }
+  },
+  "baseline_flight": {
+    "flight/0": {
+      "mean_wr": [
+        43.45398022744008,
+        61.76265094606494
+      ],
+      "empty_fraction": [
+        0.1941946902874463,
+        0.31778609815180453
+      ],
+      "peak": 256,
+      "active_sq_ns": 612549920
+    },
+    "flight/1": {
+      "mean_wr": [
+        44.66368085073677,
+        62.35990442802193
+      ],
+      "empty_fraction": [
+        0.2042820960418437,
+        0.31830498634600396
+      ],
+      "peak": 256,
+      "active_sq_ns": 600580224
+    },
+    "flight-trace/0": {
+      "mean_wr": [
+        43.06992683422621,
+        61.71441364905738
+      ],
+      "empty_fraction": [
+        0.20112630543051285,
+        0.32762013335960166
+      ],
+      "peak": 256,
+      "active_sq_ns": 615778084
+    },
+    "flight-trace/1": {
+      "mean_wr": [
+        45.95963224782155,
+        64.33954034675168
+      ],
+      "empty_fraction": [
+        0.19174127621810755,
+        0.3043363214335828
+      ],
+      "peak": 256,
+      "active_sq_ns": 595271416
+    }
+  },
+  "baseline_system": {
+    "full": {
+      "threads": {
+        "elapsed_ns": 2000069228,
+        "focus_cpu_ns": 1806369040,
+        "focus_cores": 0.9031532582531189,
+        "process_cores": 1.8643053089360364,
+        "listed": 16,
+        "matched": 66,
+        "read_fraction": 0.6148663760152606,
+        "verify_fraction": 0.2994125566337647
+      },
+      "futex": {
+        "span_ns": 4216579344,
+        "censored": 742,
+        "wait128": 669344,
+        "eagain128": 397968,
+        "eagain_fraction": 0.5945642300521107,
+        "timeout128": 221183,
+        "wake129": 589590,
+        "wake_zero": 531888,
+        "wake_zero_fraction": 0.9021319900269679,
+        "wait_bitset": 8558
+      },
+      "sched": {
+        "offcpu": {
+          "n": 184,
+          "p50_ns": 144000,
+          "p99_ns": 228000
+        },
+        "wake_to_run": {
+          "n": 184,
+          "p50_ns": 1000,
+          "p99_ns": 2000
+        },
+        "runnable_to_run": {
+          "n": 0,
+          "p50_ns": null,
+          "p99_ns": null
+        }
+      },
+      "stat": {
+        "cycles": 10002678769.0,
+        "instructions": 18187044441.0,
+        "cache-references": 6696537518.0,
+        "cache-misses": 400544031.0,
+        "cpu-migrations": 0.0,
+        "context-switches": 209888.0,
+        "ipc": 1.8182173856632025,
+        "miss_fraction": 0.05981360216729245
+      },
+      "cpu_samples": 3206,
+      "symbols_resolved": 0.6487835308796007,
+      "spe_read": {
+        "tlb_miss": 40150,
+        "tlb_hit": 7668187,
+        "tlb_unknown": 1915,
+        "cpu_remote": 3288,
+        "loads": 6281990,
+        "stores": 1428262
+      },
+      "ummu_valid": false
+    },
+    "io": {
+      "threads": {
+        "elapsed_ns": 2000065108,
+        "focus_cpu_ns": 1704679950,
+        "focus_cores": 0.8523122288277027,
+        "process_cores": 2.362821505708703,
+        "listed": 16,
+        "matched": 66,
+        "read_fraction": 0.928789277693854,
+        "verify_fraction": 0.005750611794583639
+      },
+      "futex": {
+        "span_ns": 4127788570,
+        "censored": 1408,
+        "wait128": 925281,
+        "eagain128": 651368,
+        "eagain_fraction": 0.7039677676295093,
+        "timeout128": 193668,
+        "wake129": 964529,
+        "wake_zero": 871762,
+        "wake_zero_fraction": 0.9038214506769625,
+        "wait_bitset": 14163
+      },
+      "sched": {
+        "offcpu": {
+          "n": 288,
+          "p50_ns": 144000,
+          "p99_ns": 205000
+        },
+        "wake_to_run": {
+          "n": 288,
+          "p50_ns": 1000,
+          "p99_ns": 2000
+        },
+        "runnable_to_run": {
+          "n": 0,
+          "p50_ns": null,
+          "p99_ns": null
+        }
+      },
+      "stat": {
+        "cycles": 13807184717.0,
+        "instructions": 22356908699.0,
+        "cache-references": 8482915980.0,
+        "cache-misses": 516449206.0,
+        "cpu-migrations": 2.0,
+        "context-switches": 252239.0,
+        "ipc": 1.619222829073418,
+        "miss_fraction": 0.06088109409755111
+      },
+      "cpu_samples": 1002,
+      "symbols_resolved": 0.5499001996007984,
+      "spe_read": null,
+      "ummu_valid": false
+    }
+  }
+}

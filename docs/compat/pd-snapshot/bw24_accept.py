@@ -54,7 +54,7 @@ def check_profile(detail, expected):
     cfg = detail["settings"]
     switches = dict(compact="COMPACT_CHUNKS", wide="WIDE_DIRECTORY", scope="BATCH_SCOPE",
                     shared="SHARED_SNAPSHOT", ring="SQ_RING", credits="CREDIT_SHARDS")
-    require(set(tokens) <= set(switches) | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull", "tail", "spin", "handshake"}
+    require(set(tokens) <= set(switches) | {"base", "legacy", "caller", "parallel", "native", "fused", "refill", "balance", "defer", "pull", "tail", "spin", "handshake", "join", "idle", "notify", "ticket"}
             and len(set(tokens)) == len(tokens), "unknown or duplicated feature")
     fused = int(bool(set(tokens) & {"fused", "parallel", "native"}))
     require(all(cfg[key] == fused for key in ("FUSED_ACQUIRE", "PAIR_SNAPSHOT", "PARENT_SLOTS"))
@@ -64,6 +64,13 @@ def check_profile(detail, expected):
             and ("pull" not in tokens or "ring" in tokens)
             and cfg.get("SPARSE_TAIL", 0) == int("tail" in tokens)
             and ("tail" not in tokens or "compact" in tokens)
+            and cfg.get("TEAM_JOIN", 0) == int("join" in tokens)
+            and 0 <= cfg.get("POLL_IDLE_US", 0) <= 1000
+            and (cfg.get("POLL_IDLE_US", 0) > 0) == ("idle" in tokens)
+            and ("idle" not in tokens or cfg.get("POLL_SPIN") == 2)
+            and cfg.get("LANE_TICKET", 0) == int("ticket" in tokens)
+            and cfg.get("LANE_NOTIFY", 0) == int("notify" in tokens)
+            and (not {"ticket", "notify"}.intersection(tokens) or "native" in tokens)
             and cfg.get("TEAM_HANDSHAKE", 0) == int("handshake" in tokens)
             and 0 <= cfg.get("LANE_SPIN_US", 0) <= 100
             and (cfg.get("LANE_SPIN_US", 0) > 0) == ("spin" in tokens)

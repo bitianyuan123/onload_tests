@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 830" width="1200" height="830" role="img">
+  <title>BW25 光组网 · SDK indexed READ 逐对复算</title>
+  <desc>128K B256 的八对读加释放时延、p99 与 CPU 比值及 16K B64 的两种访存对照</desc>
+  <rect width="1200" height="830" fill="#f7fafc" />
+  <text x="40" y="45" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="28" text-anchor="start" font-weight="700">BW25 光组网  /  DS SDK indexed READ</text>
+  <text x="40" y="79" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="18" text-anchor="start" font-weight="400">128K · B256 · 16,384 行/步 · 656 B/行 · A 逐窗执行，B 原生四窗并发（含其他配置变化）</text>
+  <text x="40" y="130" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="400">读加释放均值 · 每组八次的中位数</text>
+  <text x="40" y="170" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="28" text-anchor="start" font-weight="700">5.08 → 3.65 ms</text>
+  <text x="423" y="130" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="400">读加释放 p99 · 每组八次的中位数</text>
+  <text x="423" y="170" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="28" text-anchor="start" font-weight="700">5.39 → 4.05 ms</text>
+  <text x="806" y="130" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="400">进程 CPU · 每组八次的中位数</text>
+  <text x="806" y="170" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="28" text-anchor="start" font-weight="700">731.36 → 1,107.19 ns/行</text>
+  <line x1="40" x2="1160" y1="195" y2="195" stroke="#d5dfe6" stroke-width="1" />
+  <text x="40" y="231" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="21" text-anchor="start" font-weight="700">相邻两次执行配对  /  B ÷ A</text>
+  <text x="1160" y="231" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="end" font-weight="400">小于 1 表示改善。末两对更换随机种子。</text>
+  <line x1="89" x2="1160" y1="530.0" y2="530.0" stroke="#d5dfe6" stroke-width="1" />
+  <text x="75" y="535.0" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="15" text-anchor="end" font-weight="400">0.4</text>
+  <line x1="89" x2="1160" y1="491.0" y2="491.0" stroke="#d5dfe6" stroke-width="1" />
+  <text x="75" y="496.0" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="15" text-anchor="end" font-weight="400">0.6</text>
+  <line x1="89" x2="1160" y1="452.0" y2="452.0" stroke="#d5dfe6" stroke-width="1" />
+  <text x="75" y="457.0" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="15" text-anchor="end" font-weight="400">0.8</text>
+  <line x1="89" x2="1160" y1="413.0" y2="413.0" stroke="#485f72" stroke-width="2" />
+  <text x="75" y="418.0" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="15" text-anchor="end" font-weight="400">1.0</text>
+  <line x1="89" x2="1160" y1="374.0" y2="374.0" stroke="#d5dfe6" stroke-width="1" />
+  <text x="75" y="379.0" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="15" text-anchor="end" font-weight="400">1.2</text>
+  <line x1="89" x2="1160" y1="335.0" y2="335.0" stroke="#d5dfe6" stroke-width="1" />
+  <text x="75" y="340.0" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="15" text-anchor="end" font-weight="400">1.4</text>
+  <line x1="89" x2="1160" y1="296.0" y2="296.0" stroke="#d5dfe6" stroke-width="1" />
+  <text x="75" y="301.0" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="15" text-anchor="end" font-weight="400">1.6</text>
+  <line x1="897" x2="897" y1="257" y2="530" stroke="#d5dfe6" stroke-width="1" />
+  <text x="150" y="558" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="middle" font-weight="400">R1 · 1</text>
+  <line x1="111" x2="111" y1="413.0" y2="496.1141554237331" stroke="#006b67" stroke-width="2" />
+  <circle cx="111" cy="496.1141554237331" r="5" fill="#006b67" />
+  <text x="111" y="518.1141554237331" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.57</text>
+  <line x1="150" x2="150" y1="413.0" y2="495.567293005878" stroke="#3562aa" stroke-width="2" />
+  <circle cx="150" cy="495.567293005878" r="5" fill="#3562aa" />
+  <text x="150" y="517.567293005878" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.58</text>
+  <line x1="189" x2="189" y1="413.0" y2="346.7401377601892" stroke="#a84716" stroke-width="2" />
+  <circle cx="189" cy="346.7401377601892" r="5" fill="#a84716" />
+  <text x="189" y="334.7401377601892" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.34</text>
+  <text x="286" y="558" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="middle" font-weight="400">R1 · 2</text>
+  <line x1="247" x2="247" y1="413.0" y2="496.79368872202605" stroke="#006b67" stroke-width="2" />
+  <circle cx="247" cy="496.79368872202605" r="5" fill="#006b67" />
+  <text x="247" y="518.793688722026" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.57</text>
+  <line x1="286" x2="286" y1="413.0" y2="487.04357738500045" stroke="#3562aa" stroke-width="2" />
+  <circle cx="286" cy="487.04357738500045" r="5" fill="#3562aa" />
+  <text x="286" y="509.04357738500045" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.62</text>
+  <line x1="325" x2="325" y1="413.0" y2="333.83160211695576" stroke="#a84716" stroke-width="2" />
+  <circle cx="325" cy="333.83160211695576" r="5" fill="#a84716" />
+  <text x="325" y="321.83160211695576" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.41</text>
+  <text x="422" y="558" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="middle" font-weight="400">R2 · 1</text>
+  <line x1="383" x2="383" y1="413.0" y2="479.24438580456007" stroke="#006b67" stroke-width="2" />
+  <circle cx="383" cy="479.24438580456007" r="5" fill="#006b67" />
+  <text x="383" y="501.24438580456007" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.66</text>
+  <line x1="422" x2="422" y1="413.0" y2="472.63707557655243" stroke="#3562aa" stroke-width="2" />
+  <circle cx="422" cy="472.63707557655243" r="5" fill="#3562aa" />
+  <text x="422" y="494.63707557655243" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.69</text>
+  <line x1="461" x2="461" y1="413.0" y2="344.71326630614936" stroke="#a84716" stroke-width="2" />
+  <circle cx="461" cy="344.71326630614936" r="5" fill="#a84716" />
+  <text x="461" y="332.71326630614936" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.35</text>
+  <text x="558" y="558" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="middle" font-weight="400">R2 · 2</text>
+  <line x1="519" x2="519" y1="413.0" y2="467.2028586514177" stroke="#006b67" stroke-width="2" />
+  <circle cx="519" cy="467.2028586514177" r="5" fill="#006b67" />
+  <text x="519" y="489.2028586514177" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.72</text>
+  <line x1="558" x2="558" y1="413.0" y2="460.9686773791833" stroke="#3562aa" stroke-width="2" />
+  <circle cx="558" cy="460.9686773791833" r="5" fill="#3562aa" />
+  <text x="558" y="482.9686773791833" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.75</text>
+  <line x1="597" x2="597" y1="413.0" y2="308.1825765749717" stroke="#a84716" stroke-width="2" />
+  <circle cx="597" cy="308.1825765749717" r="5" fill="#a84716" />
+  <text x="597" y="296.1825765749717" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.54</text>
+  <text x="694" y="558" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="middle" font-weight="400">R3 · 1</text>
+  <line x1="655" x2="655" y1="413.0" y2="468.8475897833758" stroke="#006b67" stroke-width="2" />
+  <circle cx="655" cy="468.8475897833758" r="5" fill="#006b67" />
+  <text x="655" y="490.8475897833758" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.71</text>
+  <line x1="694" x2="694" y1="413.0" y2="470.6059870734239" stroke="#3562aa" stroke-width="2" />
+  <circle cx="694" cy="470.6059870734239" r="5" fill="#3562aa" />
+  <text x="694" y="492.6059870734239" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.70</text>
+  <line x1="733" x2="733" y1="413.0" y2="321.76376793822396" stroke="#a84716" stroke-width="2" />
+  <circle cx="733" cy="321.76376793822396" r="5" fill="#a84716" />
+  <text x="733" y="309.76376793822396" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.47</text>
+  <text x="830" y="558" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="middle" font-weight="400">R3 · 2</text>
+  <line x1="791" x2="791" y1="413.0" y2="459.2970432863172" stroke="#006b67" stroke-width="2" />
+  <circle cx="791" cy="459.2970432863172" r="5" fill="#006b67" />
+  <text x="791" y="481.2970432863172" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.76</text>
+  <line x1="830" x2="830" y1="413.0" y2="300.20097111513115" stroke="#3562aa" stroke-width="2" />
+  <circle cx="830" cy="300.20097111513115" r="5" fill="#3562aa" />
+  <text x="830" y="288.20097111513115" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.58</text>
+  <line x1="869" x2="869" y1="413.0" y2="296.4365091381886" stroke="#a84716" stroke-width="2" />
+  <circle cx="869" cy="296.4365091381886" r="5" fill="#a84716" />
+  <text x="869" y="284.4365091381886" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.60</text>
+  <text x="966" y="558" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="middle" font-weight="400">留出 · 1</text>
+  <line x1="927" x2="927" y1="413.0" y2="461.5217617277933" stroke="#006b67" stroke-width="2" />
+  <circle cx="927" cy="461.5217617277933" r="5" fill="#006b67" />
+  <text x="927" y="483.5217617277933" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.75</text>
+  <line x1="966" x2="966" y1="413.0" y2="427.27150392879685" stroke="#3562aa" stroke-width="2" />
+  <circle cx="966" cy="427.27150392879685" r="5" fill="#3562aa" />
+  <text x="966" y="449.27150392879685" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.93</text>
+  <line x1="1005" x2="1005" y1="413.0" y2="300.21435765305546" stroke="#a84716" stroke-width="2" />
+  <circle cx="1005" cy="300.21435765305546" r="5" fill="#a84716" />
+  <text x="1005" y="288.21435765305546" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.58</text>
+  <text x="1102" y="558" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="middle" font-weight="400">留出 · 2</text>
+  <line x1="1063" x2="1063" y1="413.0" y2="473.0360494521199" stroke="#006b67" stroke-width="2" />
+  <circle cx="1063" cy="473.0360494521199" r="5" fill="#006b67" />
+  <text x="1063" y="495.0360494521199" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.69</text>
+  <line x1="1102" x2="1102" y1="413.0" y2="464.30408054884685" stroke="#3562aa" stroke-width="2" />
+  <circle cx="1102" cy="464.30408054884685" r="5" fill="#3562aa" />
+  <text x="1102" y="486.30408054884685" fill="#3562aa" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">0.74</text>
+  <line x1="1141" x2="1141" y1="413.0" y2="317.662972793246" stroke="#a84716" stroke-width="2" />
+  <circle cx="1141" cy="317.662972793246" r="5" fill="#a84716" />
+  <text x="1141" y="305.662972793246" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="14" text-anchor="middle" font-weight="400">1.49</text>
+  <text x="40" y="601" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="21" text-anchor="start" font-weight="700">16K · B64  /  稳态每步耗时</text>
+  <text x="1160" y="601" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="end" font-weight="400">各一轮 ABBA。仅比较 read 与 bw23，不能据此确定并发阈值。</text>
+  <text x="40" y="644" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="18" text-anchor="start" font-weight="700">reuse90 · 每步 2 窗</text>
+  <text x="40" y="678" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="400">第 1 对   1,019 → 1,035 µs</text>
+  <text x="325" y="678" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="700">+1.58%</text>
+  <text x="40" y="713" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="400">第 2 对   1,021 → 1,143 µs</text>
+  <text x="325" y="713" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="700">+11.98%</text>
+  <text x="620" y="644" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="18" text-anchor="start" font-weight="700">scatter · 每步 16 窗</text>
+  <text x="620" y="678" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="400">第 1 对   8,131 → 8,330 µs</text>
+  <text x="905" y="678" fill="#a84716" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="700">+2.45%</text>
+  <text x="620" y="713" fill="#142b42" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="400">第 2 对   8,586 → 7,954 µs</text>
+  <text x="905" y="713" fill="#006b67" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="17" text-anchor="start" font-weight="700">-7.36%</text>
+  <line x1="40" x2="1160" y1="746" y2="746" stroke="#d5dfe6" stroke-width="1" />
+  <text x="40" y="778" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="start" font-weight="400">门槛按轮内两对取中位，再按三轮取中位。p99 来自每次执行的 128 步，未合并步骤重算。</text>
+  <text x="40" y="806" fill="#485f72" font-family="Arial, Noto Sans CJK SC, sans-serif" font-size="16" text-anchor="start" font-weight="400">数据来源  BW25 SDK 四组 trials.csv 与 shape16k-b64.txt。计时范围仅为 SDK 回放。</text>
+</svg>

@@ -293,7 +293,12 @@ class Completion:
             if profile is None:
                 self._event.synchronize()
             else:
-                profile.event(stage, self._event.synchronize, window)
+                from .window_fences import _StreamGroup
+
+                if isinstance(self._event, _StreamGroup):
+                    self._event.synchronize(profile, stage, window)
+                else:
+                    profile.event(stage, self._event.synchronize, window)
         except BaseException as exc:
             _quarantined.append(self._buffers)
             self._error = DrainError("device stream did not confirm completion")

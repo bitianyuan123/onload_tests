@@ -38,8 +38,10 @@ def trial(client, batch, indexed, delayed, observe=False):
         out["index"] = indexed
         if timers:
             counts = out.pop("index_sample")
+            fast = os.getenv("HISPARSE_INDEX_BATCH_APPEND") == "1"
             if (
-                counts.get("meta_sdk_set_local_calls") != 128 * batch
+                counts.get("meta_sdk_set_local_calls") != (4 if fast else 128) * batch
+                or counts.get("meta_sdk_append_local_calls",0) != (124 if fast else 0)
                 or counts.get("meta_sdk_set_calls") != 2 * batch
                 or counts["meta_indexes_changed"]
                 or any(v for k, v in counts.items() if k.endswith(("_failures", "_declines")))

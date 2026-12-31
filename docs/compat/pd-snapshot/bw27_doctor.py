@@ -17,10 +17,20 @@ if __name__ == "__main__":
 
 import bw23_system as base
 import bw25_collect as sensors
+import bw28_sync
 import profile_threads
 
-KINDS = (*base.KINDS, "stall", "tlb", "waitstack")
-DURATION = {"cpu": 1.2, "cache": 1.2, "spe": 0.2, "sched": 0.2, "ftrace": 0.2, "bpf": 4, "waitstack": 4}
+KINDS = (*base.KINDS, "stall", "tlb", "waitstack", "syncstack")
+DURATION = {
+    "cpu": 1.2,
+    "cache": 1.2,
+    "spe": 0.2,
+    "sched": 0.2,
+    "ftrace": 0.2,
+    "bpf": 4,
+    "waitstack": 4,
+    "syncstack": 3,
+}
 ACTIONS = {
     "permissions": "Check tracefs access, perf permissions, cgroup limits and kernel lockdown on this host.",
     "install": "Check PATH, tools matching the running kernel and perf version --build-options.",
@@ -66,9 +76,10 @@ def workload(cpu, root, stack=False):
                 "-fno-omit-frame-pointer",
                 "-fno-optimize-sibling-calls",
                 "-rdynamic",
+                "-pthread",
                 "-o",
                 str(exe),
-                str(Path(__file__).with_name("bw27_wait_probe.c")),
+                str(Path(__file__).with_name("bw28_sync_probe.c" if stack == "syncstack" else "bw27_wait_probe.c")),
             ],
             15,
         )
@@ -110,12 +121,30 @@ def recommend(kind, cause, logs):
         return "symbols"
     if "short_or_idle" in notes or "deadline" in notes:
         return "duration"
-    return {"bpf": "bpf", "waitstack": "bpf", "sched": "sched", "ftrace": "sched", "spe": "spe"}.get(
-        kind, "private"
-    )
+    return {
+        "bpf": "bpf",
+        "waitstack": "bpf",
+        "syncstack": "bpf",
+        "sched": "sched",
+        "ftrace": "sched",
+        "spe": "spe",
+    }.get(kind, "private")
 
 
 def evidence(kind, detail, seconds):
+    if kind == "syncstack":
+        bw28_sync.verify(detail)
+        samples = detail["phases"].get("probe", {})
+        base.check(
+            bw28_sync.usable(detail, "probe")
+            and all(
+                any(r["result"] == label and any(name in f for f in r["stack"]) for r in detail["top"])
+                for label, name in (("wait_eagain", "bw28_probe_eagain"), ("wake_zero", "bw28_probe_wake"))
+            )
+            and len(detail["threads"]) >= 2,
+            "missing_wait_caller",
+        )
+        return dict(samples=samples, threads=len(detail["threads"]), capped=detail["full_capped"])
     if kind == "waitstack":
         import bw27_wait
 
@@ -192,7 +221,7 @@ def probe(args, kind, attempt, seconds, period):
         os.environ["BW27_SPE_PERIOD"] = str(period)
     start = time.monotonic()
     try:
-        with workload(args.cpu, root, kind == "waitstack") as pid:
+        with workload(args.cpu, root, kind if kind in ("waitstack", "syncstack") else False) as pid:
             options.pid = pid
             proc = Path("/proc") / str(pid)
             first = profile_threads.snapshot(proc)
@@ -200,7 +229,11 @@ def probe(args, kind, attempt, seconds, period):
             row["stage"] = "capture"
             begin = time.monotonic_ns()
             with base.deadline(args.timeout + seconds):
-                if kind == "waitstack":
+                if kind == "syncstack":
+                    options.sync_stride = 8
+                    options.sync_cap = 2048
+                    detail = bw28_sync.capture(options, root, focus)
+                elif kind == "waitstack":
                     import bw27_wait
 
                     detail = bw27_wait.capture(options, root, focus)
@@ -218,6 +251,14 @@ def probe(args, kind, attempt, seconds, period):
             elapsed = time.monotonic_ns() - begin
             last = profile_threads.snapshot(proc)
             stats = base.thread_stats(first, last, elapsed, focus)
+            if kind == "syncstack":
+                bw28_sync.snapshot(root, pid, first, last, elapsed, stats)
+                bw28_sync.symbols.symbols(root)
+                detail.update(
+                    bw28_sync.attribute(
+                        root, SimpleNamespace(at=lambda _: "probe"), detail["begin_ns"], detail["end_ns"]
+                    )
+                )
             row["load_cpu_ns"] = stats["totals"]["runtime_ns"]
             base.check(row["load_cpu_ns"] > 0, "inactive_probe")
         row["stage"] = "decode"

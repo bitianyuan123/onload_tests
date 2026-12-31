@@ -6,7 +6,7 @@ bw24_profile() {
     IFS=+ read -r -a features <<<"$arm"
     for token in "${features[@]}"; do
         case "$token" in
-            base|compact|wide|scope|shared|ring|credits|legacy|caller|refill|balance|defer|pull|tail|spin|handshake) ;;
+            base|compact|wide|scope|shared|ring|credits|legacy|caller|refill|balance|defer|pull|tail|spin|handshake|join|idle|notify|ticket) ;;
             fused) [[ $old == parallel ]] || old=fused ;;
             parallel|native) old=parallel ;;
             *) echo "Unknown BW24 feature $token" >&2; return 2 ;;
@@ -19,12 +19,17 @@ bw24_profile() {
     export DS_NATIVE_READ_ASYNC_THREADS=0 DS_NATIVE_READ_ASYNC_CPUS="" DS_NATIVE_READ_OWNER_RETIRE=1
     export DS_NATIVE_READ_RING_PULL=0 BW25_REFILL=0 DS_NATIVE_READ_LANE_BALANCE=0 DS_NATIVE_READ_RETIRE_DEPTH=0
     export DS_NATIVE_READ_SPARSE_TAIL=0 DS_NATIVE_READ_LANE_SPIN_US=0 DS_NATIVE_READ_TEAM_HANDSHAKE=0
+    export DS_NATIVE_READ_LANE_NOTIFY=0 DS_NATIVE_READ_LANE_TICKET=0 DS_NATIVE_READ_TEAM_JOIN=0 DS_URMA_POLL_IDLE_US=0
     export DS_NATIVE_READ_SQ_RING=0 DS_NATIVE_READ_CREDIT_SHARDS=0 BW24_SINGLE_DIRECT=1
     for token in "${features[@]}"; do
         case "$token" in
             compact) export DS_NATIVE_READ_COMPACT_CHUNKS=1 ;;
             tail) export DS_NATIVE_READ_SPARSE_TAIL=1 ;;
             spin) export DS_NATIVE_READ_LANE_SPIN_US=${BW26_SPIN_US:-4} ;;
+            notify) export DS_NATIVE_READ_LANE_NOTIFY=1 ;;
+            ticket) export DS_NATIVE_READ_LANE_TICKET=1 ;;
+            join) export DS_NATIVE_READ_TEAM_JOIN=1 ;;
+            idle) export DS_URMA_POLL_IDLE_US=${BW28_IDLE_US:-64} ;;
             handshake) export DS_NATIVE_READ_TEAM_HANDSHAKE=1 ;;
             wide) export DS_NATIVE_READ_WIDE_DIRECTORY=1 ;;
             scope) export DS_NATIVE_READ_BATCH_SCOPE=1 ;;
@@ -47,4 +52,10 @@ bw24_profile() {
                 export DS_NATIVE_READ_CREDIT_SHARDS=1 ;;
         esac
     done
+    if (( DS_NATIVE_READ_LANE_NOTIFY || DS_NATIVE_READ_LANE_TICKET )); then
+        (( DS_NATIVE_READ_ASYNC_THREADS )) || { echo "notify and ticket require native" >&2; return 2; }
+    fi
+    if (( DS_URMA_POLL_IDLE_US )); then
+        [[ ${DS_URMA_POLL_SPIN:-0} == 2 ]] || { echo "idle requires DS_URMA_POLL_SPIN=2" >&2; return 2; }
+    fi
 }

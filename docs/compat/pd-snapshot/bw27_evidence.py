@@ -276,6 +276,8 @@ def analyze(doc):
         for item, sample in zip(result["writes"]["waits"], raw["waits"], strict=True):
             item["start_at"] = when(sample["start_ns"])
     post = info.get("post_drain", {})
+    if "seal_notifications" in info:
+        result["seal_notifications"] = info["seal_notifications"]
     if ds and str(cfg.get("HISPARSE_INDEX_TIMING", 0)) != "0" and stage != 2:
         check(
             post.get("meta_install_page_calls", 0) >= expected
@@ -294,6 +296,7 @@ def analyze(doc):
         if k.startswith(
             (
                 "meta_",
+                "mirror_index_", "read_row_gpu_", "far_read_index_lane_", "here_read_index_lane_",
                 "read_stage_",
                 "seal_",
                 "write_tail_",
@@ -311,7 +314,7 @@ def analyze(doc):
             for k in s
             if (k.endswith("_ns") and k != "step_start_mono")
             or k in ("step", "misses")
-            or k.startswith(("meta_", "read_stage_", "seal_"))
+            or k.startswith(("meta_", "read_stage_", "seal_", "mirror_index_", "read_row_gpu_"))
         }
     )
     result["curve"] = dict(columns=names, values=[[s.get(k) for k in names] for s in steps])

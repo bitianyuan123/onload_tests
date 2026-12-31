@@ -1,0 +1,49 @@
+// PID, Bernoulli denominator, per-thread cap, optional TID. Only the private log contains addresses.
+BEGIN { printf("BEGIN %llu\n", nsecs(monotonic)); }
+tracepoint:syscalls:sys_enter_futex
+/pid == $1 && (!$4 || tid == $4)/
+{
+    $op = args->op & 127;
+    if ($op == 0 || $op == 1 || $op == 9 || $op == 10) {
+        @seen[tid, $op]++;
+        if (rand % $2 == 0) {
+            if (@taken[tid] < (int64)$3) {
+                @taken[tid]++;
+                @op[tid] = args->op;
+                @addr[tid] = (uint64)args->uaddr;
+                @cpu[tid] = cpu;
+                @begin[tid] = nsecs(monotonic);
+            } else {
+                @capped[tid]++;
+            }
+        }
+    }
+}
+tracepoint:sched:sched_switch
+/@begin[tid]/
+{
+    @off[tid] = nsecs(monotonic);
+}
+tracepoint:sched:sched_switch
+/@off[(uint32)args->next_pid]/
+{
+    $t = (uint32)args->next_pid;
+    @away[$t] += nsecs(monotonic) - @off[$t];
+    delete(@off[$t]);
+}
+tracepoint:syscalls:sys_exit_futex
+/pid == $1 && @begin[tid]/
+{
+    $now = nsecs(monotonic);
+    @done[tid]++;
+    printf("SYNC %llu %llu %u %u %u %d %lld %llu %llu\n%s\nDONE\n",
+           @begin[tid], $now, tid, @cpu[tid], cpu, @op[tid], (int64)args->ret,
+           @addr[tid], @away[tid], ustack(perf, 16));
+    delete(@begin[tid]); delete(@op[tid]); delete(@addr[tid]); delete(@cpu[tid]);
+    if (@away[tid]) { delete(@away[tid]); }
+}
+END
+{
+    printf("END %llu\n", nsecs(monotonic));
+    clear(@begin); clear(@op); clear(@addr); clear(@cpu); clear(@away); clear(@off);
+}

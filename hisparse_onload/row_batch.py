@@ -47,6 +47,25 @@ class RowIndex:
             return False
         return self.sdk.set(page_id, owner.store, ref, valid_mask)
 
+    def append_local(self, blocks, refs):
+        """Publish a completed append without replacing any backing storage or grant."""
+        append = getattr(self.sdk, "append_local", None)
+        if append is None or not 1 < len(blocks) == len(refs):
+            return False
+        masks = []
+        for block, ref in zip(blocks, refs):
+            old = self.tails.get(block)
+            if (old is None or not isinstance(ref, PrivateTail) or old.complete or ref.complete
+                    or ref.transfer is not old.transfer or ref.data is not old.data
+                    or ref.transfer._lock is not self._lock or not ref.transfer.scoped_reads
+                    or not ref.transfer.merge_tails):
+                return False
+            masks.append(ref.mask)
+        if not append(blocks, masks):
+            return False
+        self.tails.update(zip(blocks, refs))
+        return True
+
     def erase(self, page_id):
         self.tails.pop(page_id, None)
         self.sdk.erase(page_id)
@@ -250,8 +269,13 @@ def _pipeline(tx, rows, chunk, depth, targets, layout, indexes, submit, finish, 
                                 for _, f, _, _, _ in (ready if eager else ready[:1]))):
                     defer_ready += 1
                     continue
+                group = getattr(pending[0], "_stream_group", None)
+                if group is not None and group.accepting() and ready:
+                    continue
                 lone_close += len(pending) == 1
                 finish(pending.pop(0))
+                while group is not None and pending and getattr(pending[0], "_stream_group", None) is group:
+                    finish(pending.pop(0))
             fill()
         return True
     finally:
@@ -301,6 +325,11 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
         row_bytes = len(targets) * sum(s.length for s in layout.segments)
         limit = tx.store.window_bytes // (chunk * row_bytes)
         depth = max(depth, min(windows, workers + tx.index_lookahead, limit))
+    fences = None
+    width = min(depth, getattr(tx, "index_gpu_group", 1))
+    if width > 1 and len(targets) == 1:
+        from .window_fences import WindowFences
+        fences = WindowFences(width)
     pending = []
     issued = 0
 
@@ -326,6 +355,8 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
             finish(pending.pop(0))
         job = ExitStack()
         pending.append(job)
+        if fences is not None:
+            job._window_fences = fences
         if prepared is not None:
             from functools import partial
             window = None
@@ -356,6 +387,8 @@ def _chunks(tx, rows, targets, lookup, stream, layout, indexes, chunk, depth):
         return all(submit(rows[i:i + chunk]) for i in range(0, len(rows), chunk))
     finally:
         with ExitStack() as drain:
+            if fences is not None:
+                drain.callback(fences.finish, tx)
             reap = getattr(tx.store, "drain_indexed_rows", None)
             if callable(reap):
                 def drain_jobs():

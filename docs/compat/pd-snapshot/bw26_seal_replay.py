@@ -4,7 +4,7 @@ import argparse
 import json
 import mmap
 import os
-from time import perf_counter_ns
+from time import perf_counter_ns, thread_time_ns, process_time_ns
 from unittest.mock import patch
 
 import torch
@@ -79,16 +79,27 @@ def run(batch, data_receipt, delayed=False, *, attach=None):
         flat, dest = rows.view(-1, WIDTH), out.view(-1, WIDTH)
         wall = 0
         ordinary = []
+        sampled = os.getenv("BW28_MIRROR_CPU") == "1"
+        ordinary_cpu = ordinary_process = mirror_cpu = mirror_process = 0
         try:
             for step in range(STEPS):
                 selected = [i * STEPS + step for i in range(batch)]
                 entries = [(i, i + ROWS, 1) for i in selected]
+                if sampled:
+                    tc, pc = thread_time_ns(), process_time_ns()
                 start = perf_counter_ns()
                 source.mirror(rows, entries)
                 delta = perf_counter_ns() - start
+                if sampled:
+                    dc, dp = thread_time_ns() - tc, process_time_ns() - pc
+                    mirror_cpu += dc
+                    mirror_process += dp
                 wall += delta
                 if 2 <= step <= 62 or 66 <= step <= 126:
                     ordinary.append(delta)
+                    if sampled:
+                        ordinary_cpu += dc
+                        ordinary_process += dp
                 if step in (0, 62, 63, 64, 126, 127):
                     source.gather(out, [(i + ROWS, i) for i in selected])
                     if not torch.equal(flat[selected], dest[selected]):
@@ -126,7 +137,11 @@ def run(batch, data_receipt, delayed=False, *, attach=None):
                 source.close()
         if kv.objects or store.window_used:
             raise RuntimeError("incomplete reclamation")
-        return dict(data_receipt=data_receipt, private_cache=private, index_sample=snapshot if probe else None, pages=expected, payload_bytes=size, shm_used=kv.cursor,
+        extra = dict(getattr(source.guard.writes.seals, "notify_stats", {}))
+        if sampled:
+            extra.update(ordinary_cpu_ns=ordinary_cpu, ordinary_process_ns=ordinary_process,
+                         mirror_cpu_ns=mirror_cpu, mirror_process_ns=mirror_process)
+        return dict(**extra, data_receipt=data_receipt, private_cache=private, index_sample=snapshot if probe else None, pages=expected, payload_bytes=size, shm_used=kv.cursor,
                     writes=sum(stats.get(f"write_{k}_set_keys", 0) for k in ("intent", "data", "receipt")),
                     mirror_ns=wall, drain_ns=drain, ordinary_ns=sum(ordinary), ordinary_count=len(ordinary))
 
